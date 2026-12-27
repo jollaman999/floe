@@ -5,11 +5,12 @@
 //! as it arrives; the motion thread injects motion itself (see
 //! `DirectMotion`). The `libei` thread sleeps in `poll` on the libei socket and
 //! on the portal session's [`Wake`], so pings, device changes and the end of
-//! the session are seen as they come. They share the devices and the screen
-//! under a lock. Neither wakes up while nothing happens.
+//! the session are seen as they come; while the socket is full it waits for
+//! room there too, and sends what was left. They share the devices and the
+//! screen under a lock. Neither wakes up while nothing happens.
 
 use std::collections::BTreeSet;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -23,6 +24,7 @@ use proto::wake::Wake;
 use reis::PendingRequestResult;
 use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
@@ -94,21 +96,21 @@ pub(crate) fn start(
             let core = Arc::new(Mutex::new(Core::default()));
             let stop = Arc::new(AtomicBool::new(false));
             let wake = session.waker();
+            let out = Out {
+                ctx: ctx.clone(),
+                full: Arc::default(),
+                wake: wake.clone(),
+            };
             let (conn_tx, conn_rx) = mpsc::sync_channel(1);
-            let (ei_ctx, ei_events, ei_core, ei_stop, ei_wake) = (
-                ctx.clone(),
-                events.clone(),
-                core.clone(),
-                stop.clone(),
-                wake.clone(),
-            );
+            let (ei_ctx, ei_events, ei_core, ei_stop, ei_out) =
+                (ctx, events.clone(), core.clone(), stop.clone(), out.clone());
             // The event converter stays on the thread that makes it.
             let reading = thread::Builder::new().name("libei".into()).spawn(move || {
                 proto::prio::raise_current_thread("libei");
                 let conv = EiEventConverter::new(&ei_ctx, resp);
                 let _ = conn_tx.send(conv.connection().clone());
                 let mut reader = Reader {
-                    session,
+                    closed: Box::new(move || session.closed()),
                     ctx: ei_ctx,
                     conv,
                     core: ei_core,
@@ -116,7 +118,7 @@ pub(crate) fn start(
                     events: ei_events,
                     started: Instant::now(),
                     stop: ei_stop,
-                    wake: ei_wake,
+                    out: ei_out,
                 };
                 if let Some(why) = reader.run() {
                     let _ = reader.events.send(Event::InjectorFailed(why));
@@ -134,7 +136,7 @@ pub(crate) fn start(
                 return;
             };
             *shared.lock() = Some(Injector {
-                ctx,
+                out,
                 conn,
                 core,
                 moves: 0,
@@ -321,7 +323,7 @@ fn lock(core: &Mutex<Core>) -> MutexGuard<'_, Core> {
 /// What the `inject` thread applies the commands with, shared with the
 /// motion thread.
 struct Injector {
-    ctx: ei::Context,
+    out: Out,
     conn: reis::event::Connection,
     core: Arc<Mutex<Core>>,
     moves: u64,
@@ -334,9 +336,74 @@ struct Injector {
     places: Vec<Pos>,
 }
 
+/// Sends what either thread wrote to the libei socket.
+#[derive(Clone)]
+struct Out {
+    ctx: ei::Context,
+    /// The socket had no room for all of it: the `libei` thread sends the
+    /// rest once there is.
+    full: Arc<AtomicBool>,
+    /// Wakes the `libei` thread.
+    wake: Arc<Wake>,
+}
+
+impl Out {
+    /// Hands what is written to libei, without waiting. reis keeps what a
+    /// full socket does not take: the `libei` thread is woken to wait for
+    /// room, once until it looks.
+    fn flush(&self) {
+        if self.is_full_after_flush() && !self.full.swap(true, Ordering::AcqRel) {
+            self.wake.wake();
+        }
+    }
+
+    /// [`Out::flush`] on the `libei` thread itself: whether it is to wait
+    /// for room.
+    fn flush_rest(&self) -> bool {
+        // Before the flush: one that finds the socket full after it wakes
+        // this thread again.
+        self.full.store(false, Ordering::Release);
+        let full = self.is_full_after_flush();
+        if full {
+            self.full.store(true, Ordering::Release);
+        }
+        full
+    }
+
+    /// Any other error is the connection's end, which reading it tells.
+    fn is_full_after_flush(&self) -> bool {
+        self.ctx.flush() == Err(rustix::io::Errno::WOULDBLOCK)
+    }
+}
+
+/// Blocks until `fd` is readable (or hung up), a wake came, `timeout` passed
+/// (`None`: no limit) or, with `room`, `fd` takes more.
+fn wait(
+    fd: BorrowedFd<'_>,
+    wake: &Wake,
+    room: bool,
+    timeout: Option<Duration>,
+) -> std::io::Result<()> {
+    if !room {
+        return wake.wait(fd, timeout).map(|_| ());
+    }
+    let mut fds = [
+        PollFd::new(&fd, PollFlags::IN | PollFlags::OUT),
+        PollFd::new(wake, PollFlags::IN),
+    ];
+    let timeout = timeout.and_then(|d| Timespec::try_from(d).ok());
+    match poll(&mut fds, timeout.as_ref()) {
+        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        Err(e) => return Err(e.into()),
+    }
+    // Uses up a wake that came.
+    wake.wait(fd, Some(Duration::ZERO)).map(|_| ())
+}
+
 /// The `libei` thread: reads the libei socket and watches the portal session.
 struct Reader {
-    session: portal::Session,
+    /// Why the portal session ended, once it did.
+    closed: Box<dyn Fn() -> Option<String> + Send>,
     ctx: ei::Context,
     conv: EiEventConverter,
     core: Arc<Mutex<Core>>,
@@ -345,7 +412,7 @@ struct Reader {
     started: Instant,
     /// Set by the `inject` thread, with a wake, when it ends.
     stop: Arc<AtomicBool>,
-    wake: Arc<Wake>,
+    out: Out,
 }
 
 fn now_us() -> u64 {
@@ -361,12 +428,13 @@ impl Reader {
             if self.stop.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some(why) = self.session.closed() {
+            if let Some(why) = (self.closed)() {
                 return Some(why);
             }
             if let Err(why) = self.read_ei() {
                 return Some(why);
             }
+            let full = self.out.flush_rest();
             let timeout = if lock(&self.core).state.is_none() {
                 let left = DEVICE_WAIT.saturating_sub(self.started.elapsed());
                 if left.is_zero() {
@@ -376,7 +444,7 @@ impl Reader {
             } else {
                 None
             };
-            if let Err(e) = self.wake.wait(self.ctx.as_fd(), timeout) {
+            if let Err(e) = wait(self.ctx.as_fd(), &self.out.wake, full, timeout) {
                 return Some(format!("libei poll: {e}"));
             }
         }
@@ -459,8 +527,6 @@ impl Reader {
         if changed {
             update_screen(&mut core, &self.events);
         }
-        drop(core);
-        let _ = self.ctx.flush();
         Ok(())
     }
 }
@@ -623,7 +689,7 @@ impl Injector {
             return;
         }
         end_frame(&self.conn, core, touched);
-        let _ = self.ctx.flush();
+        self.out.flush();
     }
 }
 
@@ -717,6 +783,11 @@ impl Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use reis::eis;
+    use reis::handshake::EisHandshaker;
+    use reis::request::{DeviceCapability as Has, EisRequest, EisRequestConverter};
 
     fn r(x: i32, y: i32, w: u32, h: u32) -> Rect {
         Rect { x, y, w, h }
@@ -809,5 +880,236 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// The other end of the libei socket, with one device for everything,
+    /// on a thread of its own.
+    struct Compositor {
+        ctx: eis::Context,
+        conv: Option<EisRequestConverter>,
+        hello: EisHandshaker,
+        device: Option<reis::request::Device>,
+        keys: Vec<(u32, bool)>,
+        moves: usize,
+    }
+
+    impl Compositor {
+        fn new(socket: UnixStream) -> Compositor {
+            let ctx = eis::Context::new(socket).unwrap();
+            Compositor {
+                hello: EisHandshaker::new(&ctx, 1),
+                ctx,
+                conv: None,
+                device: None,
+                keys: Vec::new(),
+                moves: 0,
+            }
+        }
+
+        /// Reads what comes within `wait`, and answers it.
+        fn read(&mut self, wait: Duration) {
+            if !proto::wake::readable(self.ctx.as_fd(), Some(wait)).unwrap() {
+                return;
+            }
+            self.ctx.read().unwrap();
+            while let Some(r) = self.ctx.pending_request() {
+                let PendingRequestResult::Request(r) = r else {
+                    panic!("{r:?}");
+                };
+                let Some(conv) = &mut self.conv else {
+                    if let Some(resp) = self.hello.handle_request(r).unwrap() {
+                        let conv = EisRequestConverter::new(&self.ctx, resp, 1);
+                        let _ = conv.handle().add_seat(
+                            Some("seat"),
+                            Has::PointerAbsolute | Has::Button | Has::Scroll | Has::Keyboard,
+                        );
+                        self.conv = Some(conv);
+                    }
+                    continue;
+                };
+                conv.handle_request(r).unwrap();
+                while let Some(r) = conv.next_request() {
+                    match r {
+                        EisRequest::Bind(b) if self.device.is_none() => {
+                            let device = b.seat.add_device(
+                                Some("all"),
+                                eis::device::DeviceType::Virtual,
+                                b.capabilities,
+                                |d| d.device().region(0, 0, 1920, 1080, 1.0),
+                            );
+                            device.resumed();
+                            self.device = Some(device);
+                        }
+                        EisRequest::KeyboardKey(k) => self
+                            .keys
+                            .push((k.key, k.state == eis::keyboard::KeyState::Press)),
+                        EisRequest::PointerMotionAbsolute(_) => self.moves += 1,
+                        _ => {}
+                    }
+                }
+            }
+            self.ctx.flush().unwrap();
+        }
+    }
+
+    /// An injector and its `libei` thread, on a compositor that offered its
+    /// device; `turns` counts how often that thread woke up.
+    struct Running {
+        inj: Injector,
+        comp: Compositor,
+        turns: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        thread: JoinHandle<Option<String>>,
+    }
+
+    impl Running {
+        fn new() -> Running {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let ready = Arc::new(AtomicBool::new(false));
+            let ready2 = ready.clone();
+            let answering = thread::spawn(move || {
+                let mut c = Compositor::new(theirs);
+                while !ready2.load(Ordering::Acquire) {
+                    c.read(Duration::from_millis(10));
+                }
+                c
+            });
+            let ctx = ei::Context::new(ours).unwrap();
+            let resp = reis::handshake::ei_handshake_blocking(
+                &ctx,
+                "test",
+                ei::handshake::ContextType::Sender,
+            )
+            .unwrap();
+            let core = Arc::new(Mutex::new(Core::default()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let turns = Arc::new(AtomicUsize::new(0));
+            let out = Out {
+                ctx: ctx.clone(),
+                full: Arc::default(),
+                wake: Arc::new(Wake::new().unwrap()),
+            };
+            let (conn_tx, conn_rx) = mpsc::channel();
+            let (events, screens) = mpsc::channel();
+            let (core2, stop2, turns2, out2) =
+                (core.clone(), stop.clone(), turns.clone(), out.clone());
+            let thread = thread::spawn(move || {
+                let conv = EiEventConverter::new(&ctx, resp);
+                conn_tx.send(conv.connection().clone()).unwrap();
+                Reader {
+                    closed: Box::new(move || {
+                        turns2.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }),
+                    ctx,
+                    conv,
+                    core: core2,
+                    sequence: 0,
+                    events,
+                    started: Instant::now(),
+                    stop: stop2,
+                    out: out2,
+                }
+                .run()
+            });
+            let conn = conn_rx.recv().unwrap();
+            let end = Instant::now() + Duration::from_secs(30);
+            while !lock(&core).infos.iter().any(|i| i.resumed) || lock(&core).state.is_none() {
+                assert!(Instant::now() < end, "no device came");
+                thread::sleep(Duration::from_millis(1));
+            }
+            ready.store(true, Ordering::Release);
+            let comp = answering.join().unwrap();
+            assert!(matches!(screens.recv().unwrap(), Event::Screen(_)));
+            let inj = Injector {
+                out,
+                conn,
+                core,
+                moves: 0,
+                status: Arc::new(Status::new()),
+                coalesced: 0,
+                stats_at: Instant::now(),
+                ops: Vec::new(),
+                touched: Vec::new(),
+                places: Vec::new(),
+            };
+            Running {
+                inj,
+                comp,
+                turns,
+                stop,
+                thread,
+            }
+        }
+
+        fn send(&mut self, op: Op) {
+            let core = self.inj.core.clone();
+            self.inj.ops.clear();
+            self.inj.ops.push(op);
+            self.inj.send_ops(&mut lock(&core));
+        }
+
+        fn key(&mut self, down: bool) {
+            self.send(Op::Key { code: 30, down });
+        }
+
+        fn end(self) {
+            self.stop.store(true, Ordering::Release);
+            self.inj.out.wake.wake();
+            assert_eq!(self.thread.join().unwrap(), None);
+        }
+    }
+
+    /// The last input sent while the compositor does not read gets there
+    /// once it does, with no input after it: a key let go stayed held.
+    #[test]
+    fn what_a_full_socket_did_not_take_goes_out_once_there_is_room() {
+        const MOVES: usize = 20_000;
+        let mut r = Running::new();
+        r.key(true);
+        for x in 0..MOVES {
+            r.send(Op::MoveTo {
+                x: (x % 1920) as f32,
+                y: 5.0,
+            });
+        }
+        r.key(false);
+        // The `libei` thread sleeps while there is no room.
+        thread::sleep(Duration::from_millis(100));
+        let before = r.turns.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(300));
+        let woke = r.turns.load(Ordering::Relaxed) - before;
+        let end = Instant::now() + Duration::from_secs(10);
+        while r.comp.keys.len() < 2 && Instant::now() < end {
+            r.comp.read(Duration::from_millis(20));
+        }
+        assert_eq!(r.comp.keys, [(30, true), (30, false)]);
+        assert_eq!(r.comp.moves, MOVES);
+        assert!(woke <= 2, "woke up {woke} times with nothing to do");
+        // Room again: it no longer waits for that.
+        thread::sleep(Duration::from_millis(50));
+        let before = r.turns.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        let woke = r.turns.load(Ordering::Relaxed) - before;
+        assert!(woke <= 2, "woke up {woke} times with nothing to do");
+        r.end();
+    }
+
+    /// Input that fits does not wake the `libei` thread.
+    #[test]
+    fn input_that_fits_goes_out_without_the_other_thread() {
+        let mut r = Running::new();
+        thread::sleep(Duration::from_millis(50));
+        let before = r.turns.load(Ordering::Relaxed);
+        for down in [true, false] {
+            r.key(down);
+            let end = Instant::now() + Duration::from_secs(10);
+            while r.comp.keys.last() != Some(&(30, down)) && Instant::now() < end {
+                r.comp.read(Duration::from_millis(20));
+            }
+        }
+        assert_eq!(r.comp.keys, [(30, true), (30, false)]);
+        assert_eq!(r.turns.load(Ordering::Relaxed), before);
+        r.end();
     }
 }
