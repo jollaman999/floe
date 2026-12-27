@@ -1335,15 +1335,7 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
     }
     // Started without the console it had: its output goes to the log file,
     // added after what this one wrote there, which may write more.
-    let log = live::log_path();
-    if let Some(dir) = log.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(f) = std::fs::File::options()
-        .create(true)
-        .append(true)
-        .open(&log)
-    {
+    if let Ok(f) = live::open_log(&live::log_path()) {
         if let Ok(f2) = f.try_clone() {
             cmd.stdout(f2);
         }

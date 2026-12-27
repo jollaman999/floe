@@ -87,6 +87,39 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     io::Write::write_all(&mut open_private(path, true)?, bytes)
 }
 
+/// Opens the log file at `path` to add to it, made with its folder when they
+/// are not there, for this user alone (0700 and 0600 on Unix): it names the
+/// other computers and the files copied. Those an earlier Floe made open to
+/// others are narrowed; a folder that is a link is left as it is.
+pub fn open_log(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        let _ = make_dir(dir);
+        #[cfg(unix)]
+        if fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            narrow(dir, 0o700);
+        }
+    }
+    let mut o = fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let f = o.open(path)?;
+    #[cfg(unix)]
+    if f.metadata().is_ok_and(|m| m.is_file()) {
+        narrow(path, 0o600);
+    }
+    Ok(f)
+}
+
+/// Gives `path` the permissions `mode` when others have any on it.
+#[cfg(unix)]
+fn narrow(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::metadata(path).is_ok_and(|m| m.permissions().mode() & 0o077 != 0) {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+}
+
 /// Takes the lock `name`, a file in [`dir`], trying for `wait`: `Ok(None)`
 /// while another process holds it. It is let go of when the [`Held`] is
 /// dropped or the process ends, and programs this one starts do not keep it.
@@ -1062,6 +1095,28 @@ mod tests {
             outcome_text(&PrioOutcome::TimeCritical, Lang::Ko),
             "THREAD_PRIORITY_TIME_CRITICAL"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_is_for_this_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let top = std::env::temp_dir().join(format!("floe-log-mode-{}", std::process::id()));
+        let dir = top.join("floe");
+        let log = dir.join("floe.log");
+        io::Write::write_all(&mut open_log(&log).unwrap(), b"one ").unwrap();
+        let made = [mode(&dir), mode(&log)];
+        // As an earlier Floe left them.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o644)).unwrap();
+        io::Write::write_all(&mut open_log(&log).unwrap(), b"two").unwrap();
+        let narrowed = [mode(&dir), mode(&log)];
+        let text = fs::read_to_string(&log).unwrap();
+        fs::remove_dir_all(&top).unwrap();
+        assert_eq!(made, [0o700, 0o600]);
+        assert_eq!(narrowed, [0o700, 0o600]);
+        assert_eq!(text, "one two");
     }
 
     #[test]

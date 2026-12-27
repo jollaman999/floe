@@ -74,7 +74,7 @@ fn check(out: &mut impl Output, path: &Path, limit: u64, may_turn: bool) -> io::
     if step == Step::Turn {
         fs::rename(path, old_path(path))?;
     }
-    let new = File::options().create(true).append(true).open(path)?;
+    let new = crate::live::open_log(path)?;
     out.point_to(new)?;
     Ok(step == Step::Turn)
 }
@@ -292,6 +292,8 @@ pub fn follow_std(may_turn: bool) {
     if fds.is_empty() {
         return;
     }
+    // Made by launchd or by an earlier Floe, it may be open to others.
+    let _ = crate::live::open_log(&crate::live::log_path());
     *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Fds(fds));
     watch(may_turn);
 }
@@ -393,6 +395,28 @@ mod tests {
         assert_eq!(read(&old), "123456");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_turned_log_goes_on_in_a_file_for_this_user_alone() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("mode");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.join("floe.log");
+        let mut std_err = File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .unwrap();
+        std_err.write_all(b"123456").unwrap();
+        let mut out = Fds(vec![std_err.as_raw_fd()]);
+        assert!(check(&mut out, &log, 5, true).unwrap());
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let modes = [mode(&dir), mode(&log)];
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(modes, [0o700, 0o600]);
     }
 
     #[cfg(unix)]

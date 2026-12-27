@@ -670,11 +670,7 @@ fn spawn_detached(program: &Path, role: &str) -> Started {
         }
         // Its output goes to the log file, as when started again after a
         // settings change.
-        let log = crate::live::log_path();
-        if let Some(dir) = log.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
-        let opened = fs::File::options().create(true).append(true).open(&log);
+        let opened = crate::live::open_log(&crate::live::log_path());
         cmd.stderr(opened.map_or_else(|_| Stdio::null(), Stdio::from));
         // A session of its own: a terminal closing does not end it.
         // SAFETY: setsid is async-signal-safe, as pre_exec requires.
@@ -3246,10 +3242,9 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
     if let Some(d) = path.parent() {
         fs::create_dir_all(d).map_err(make(Part::LaunchAgentFolder))?;
     }
+    // Made here: launchd would make it readable by every user.
     let log = crate::live::log_path();
-    if let Some(d) = log.parent() {
-        let _ = fs::create_dir_all(d);
-    }
+    let _ = crate::live::open_log(&log);
     fs::write(&path, launch_agent(&bin, &log)).map_err(make(Part::LaunchAgent))
 }
 
