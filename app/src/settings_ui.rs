@@ -10048,6 +10048,16 @@ impl Redrawn for InfoApp {
     }
 }
 
+/// Has wgpu compile its shaders with FXC, which comes with Windows. Left to
+/// itself it looks first for `dxcompiler.dll`, which does not: any such file
+/// in the current folder or on the PATH would be loaded.
+#[cfg(windows)]
+fn compile_shaders_with_fxc(options: &mut eframe::NativeOptions) {
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(new) = &mut options.wgpu_options.wgpu_setup {
+        new.instance_descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    }
+}
+
 /// Opens the app in `slot` in a window with `options`, and puts it back
 /// there when the window closes or fails, with what was typed in it and not
 /// saved: to be drawn again in a new window at `place`, where this one was.
@@ -10061,6 +10071,8 @@ fn open_kept<A: Redrawn>(
     let making_loop = std::rc::Rc::new(std::cell::Cell::new(false));
     let making = making_loop.clone();
     options.event_loop_builder = Some(Box::new(move |_| making.set(true)));
+    #[cfg(windows)]
+    compile_shaders_with_fxc(&mut options);
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             TITLE,
