@@ -29,6 +29,9 @@
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::source::Edge;
 use crate::{Rect, Side};
 
@@ -170,6 +173,46 @@ impl Watch {
     }
 }
 
+/// The windows of one start, made and closed in jobs the main thread runs
+/// later, one after the other.
+struct Windows<T> {
+    /// Set before the job that closes them is queued: a job making windows
+    /// that comes after it makes none.
+    stopped: AtomicBool,
+    made: Mutex<Vec<T>>,
+}
+
+impl<T> Default for Windows<T> {
+    fn default() -> Windows<T> {
+        Windows {
+            stopped: AtomicBool::new(false),
+            made: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<T> Windows<T> {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn add(&self, window: T) {
+        self.made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(window);
+    }
+
+    /// The windows made so far, to close.
+    fn take(&self) -> Vec<T> {
+        std::mem::take(&mut *self.made.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub use imp::{MacDragSource, pump_main};
 
@@ -186,7 +229,7 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{CocoaRect, STRIP, Watch, around, edge_screens, strip};
+    use super::{CocoaRect, STRIP, Watch, Windows, around, edge_screens, strip};
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect, Side};
 
@@ -845,7 +888,8 @@ mod imp {
 
     /// The macOS drag source: a strip window along each edge while started.
     pub struct MacDragSource {
-        windows: Arc<Mutex<Vec<Window>>>,
+        /// Those of the last start, until it is stopped.
+        windows: Option<Arc<Windows<Window>>>,
         shared: Option<Arc<Shared>>,
         /// A crossed drag ends by itself (see [`MacDragSource::holding`]).
         hold: bool,
@@ -855,7 +899,7 @@ mod imp {
         pub fn new(log: Log) -> MacDragSource {
             *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
             MacDragSource {
-                windows: Arc::default(),
+                windows: None,
                 shared: None,
                 hold: false,
             }
@@ -900,11 +944,14 @@ mod imp {
                 watch: Mutex::new(Watch::default()),
             });
             self.shared = Some(shared.clone());
-            let windows = self.windows.clone();
+            let windows = Arc::<Windows<Window>>::default();
+            self.windows = Some(windows.clone());
             let (made_tx, made) = mpsc::channel();
             on_main(move || {
-                let mut list = windows.lock().unwrap_or_else(|e| e.into_inner());
                 for (side, s, frame) in strips {
+                    if windows.stopped() {
+                        break;
+                    }
                     // SAFETY: on the main thread.
                     match unsafe { open_window(frame, Some(&shared), STATUS_LEVEL) } {
                         Ok(w) => {
@@ -915,7 +962,7 @@ mod imp {
                                 s.right,
                                 s.bottom
                             );
-                            list.push(Window(w));
+                            windows.add(Window(w));
                         }
                         Err(e) => log!("file drags not watched at the {side:?} edge: {e}"),
                     }
@@ -971,13 +1018,13 @@ mod imp {
 
         fn stop(&mut self) {
             self.shared = None;
-            let windows =
-                std::mem::take(&mut *self.windows.lock().unwrap_or_else(|e| e.into_inner()));
-            if windows.is_empty() {
+            let Some(windows) = self.windows.take() else {
                 return;
-            }
+            };
+            windows.stop();
+            // Taken in the job: the one making them may not have run yet.
             on_main(move || {
-                for w in windows {
+                for w in windows.take() {
                     // SAFETY: on the main thread; made by `open_window`.
                     unsafe { close_window(w.id()) };
                 }
@@ -1157,5 +1204,25 @@ mod tests {
         w.entered();
         let g = w.left();
         assert!(w.settle(g));
+    }
+
+    #[test]
+    fn a_stop_closes_the_windows_whenever_they_are_made() {
+        let make = |w: &Windows<u8>| {
+            if !w.stopped() {
+                w.add(1);
+            }
+        };
+        // Stopped while the making waits for the main thread: it runs first.
+        let w = Windows::default();
+        make(&w);
+        w.stop();
+        assert_eq!(w.take(), [1]);
+        // Stopped on the main thread, ahead of the making.
+        let w = Windows::default();
+        w.stop();
+        assert!(w.take().is_empty());
+        make(&w);
+        assert!(w.take().is_empty(), "made after the stop");
     }
 }
