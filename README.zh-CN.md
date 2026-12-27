@@ -43,6 +43,13 @@ Floe 为每秒上报 1000 次及以上的鼠标而设计。每次移动都立即
 一个服务端可以同时连接多个客户端。Floe 使用自己的协议，不能与 Synergy、Deskflow、
 Input Leap 混用。
 
+## 名字的由来
+
+floe 指漂在海面上的平坦浮冰。每台电脑是一块浮冰，光标从一块跳到下一块，像冰面
+一直延伸那样滑过去，中间没有任何东西拖慢它。图标画的就是这个场景。这个名字很短，
+作为命令很好输入，也点明了 Floe 唯一在意的事：让光标在多台电脑之间自由、顺滑地
+移动。
+
 ## 有何不同
 
 | | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |

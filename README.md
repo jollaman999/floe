@@ -46,6 +46,14 @@ Floe runs as server and client on:
 A server takes several clients at once. Floe has its own protocol and does
 not work with Synergy, Deskflow or Input Leap.
 
+## The name
+
+A floe is a flat sheet of ice drifting on the sea. Each computer is a floe.
+The cursor hops from one to the next and glides on as if the ice continued,
+with nothing in between to slow it down. That is what the icon shows. The name
+is short, easy to type as a command, and names the one thing Floe is about:
+the cursor moving freely and smoothly between machines.
+
 ## How it differs
 
 | | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
