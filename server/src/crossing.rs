@@ -67,9 +67,39 @@ pub(crate) fn unpack(bits: u64) -> Crossing {
     }
 }
 
+/// Whether the packed `bits` need the key of the evdev code `code` seen: a
+/// modifier, or the other key of a combination. None is when no combination
+/// is set.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn watches(bits: u64, code: u32) -> bool {
+    let c = unpack(bits);
+    let held = match c.cross {
+        Cross::Held(keys) => Some(keys),
+        _ => None,
+    };
+    let mut combos = [held, c.next_screen].into_iter().flatten().peekable();
+    combos.peek().is_some() && (Mods::of_key(code).is_some() || combos.any(|c| c.key == Some(code)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_keys_of_the_combinations_are_watched() {
+        let combo = |s: &str| s.parse::<Combo>().unwrap();
+        let of = |cross, next_screen| pack(Crossing { cross, next_screen });
+        let (ctrl, shift, a, right) = (97, 42, 30, 106);
+        for none in [of(Cross::Free, None), of(Cross::HotkeyOnly, None)] {
+            assert!(![ctrl, shift, a, right].iter().any(|k| watches(none, *k)));
+        }
+        let held = of(Cross::Held(combo("ctrl")), None);
+        assert!(watches(held, ctrl) && watches(held, shift));
+        assert!(!watches(held, a) && !watches(held, right));
+        let both = of(Cross::Held(combo("ctrl+a")), Some(combo("ctrl+alt+right")));
+        assert!(watches(both, a) && watches(both, right));
+        assert!(!watches(both, 31));
+    }
 
     #[test]
     fn a_crossing_unpacks_as_packed() {

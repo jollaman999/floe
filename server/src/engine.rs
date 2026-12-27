@@ -195,6 +195,9 @@ pub struct Engine {
     /// The key that completed the hotkey, while down: neither the client nor
     /// the server's own system gets it.
     hot: Option<u32>,
+    /// Those of `down` whose press was swallowed: the system does not know
+    /// of them (see [`Engine::ask_keys`]).
+    kept: u128,
     /// Asks the system whether a key is down while the cursor is on the
     /// server, where it can tell (see [`Engine::with_key_state`]).
     key_state: Option<fn(u32) -> Option<bool>>,
@@ -439,6 +442,7 @@ impl Engine {
             down: 0,
             muted: 0,
             hot: None,
+            kept: 0,
             key_state: None,
             monitors: Vec::new(),
             lone_modifier: false,
@@ -527,6 +531,7 @@ impl Engine {
         let Some(state) = self.key_state.filter(|_| !self.is_remote()) else {
             return;
         };
+        let keys = keys & !self.kept;
         for code in (0..128).filter(|c| keys & key_bit(*c) != 0) {
             match state(code) {
                 Some(true) => self.down |= key_bit(code),
@@ -1430,12 +1435,35 @@ impl Engine {
         out: &mut Vec<Out>,
     ) -> bool {
         self.check_live(out);
-        if !keymap::is_fake_shift(scan, extended)
-            && let Some(code) = keymap::to_evdev(vk, scan, extended)
-            && let Some(swallow) = self.on_combo_key(code, down, out)
-        {
-            return swallow;
+        let code = if keymap::is_fake_shift(scan, extended) {
+            None
+        } else {
+            keymap::to_evdev(vk, scan, extended)
+        };
+        let Some(code) = code else {
+            return self.on_plain_key(vk, scan, extended, down, out);
+        };
+        let swallow = match self.on_combo_key(code, down, out) {
+            Some(swallow) => swallow,
+            None => self.on_plain_key(vk, scan, extended, down, out),
+        };
+        self.kept &= !key_bit(code);
+        if down && swallow {
+            self.kept |= key_bit(code);
         }
+        swallow
+    }
+
+    /// [`Engine::on_key`] for a key that is not one of the hotkey or held
+    /// for the cursor to go over.
+    fn on_plain_key(
+        &mut self,
+        vk: u32,
+        scan: u32,
+        extended: bool,
+        down: bool,
+        out: &mut Vec<Out>,
+    ) -> bool {
         if !self.is_remote() {
             return false;
         }
@@ -1678,6 +1706,7 @@ impl Engine {
     pub fn let_go_unseen(&mut self, out: &mut Vec<Out>) -> bool {
         self.down = 0;
         self.muted = 0;
+        self.kept = 0;
         self.hot = None;
         if !self.is_remote() {
             return false;
@@ -5069,6 +5098,28 @@ pub(crate) mod tests {
         assert!(!e.is_remote() && out.is_empty());
         assert!(e.on_evdev_key(RIGHT_KEY, true, &mut out), "pressed again");
         assert!(e.is_remote());
+    }
+
+    #[test]
+    fn the_hotkey_goes_on_with_its_modifiers_kept_down() {
+        const VK_LMENU: u32 = 0xA4;
+        const VK_RIGHT: u32 = 0x27;
+        // Windows does not know of a key whose press was swallowed.
+        let mut e = single(RIGHT, CLIENT).with_key_state(|_| Some(false));
+        cross_by(&mut e, hotkey(Cross::Free));
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out));
+        assert!(e.on_key(VK_LMENU, 0x38, false, true, &mut out));
+        for remote in [false, true, false] {
+            assert!(e.on_key(VK_RIGHT, 0x4D, true, true, &mut out));
+            assert_eq!(e.is_remote(), remote);
+            assert!(e.on_key(VK_RIGHT, 0x4D, true, false, &mut out));
+        }
+        // Let go of, they are up as Windows says.
+        e.on_key(VK_LCONTROL, 0x1D, false, false, &mut out);
+        e.on_key(VK_LCONTROL, 0x1D, false, true, &mut out);
+        assert!(!e.on_key(VK_RIGHT, 0x4D, true, true, &mut out));
     }
 
     #[test]

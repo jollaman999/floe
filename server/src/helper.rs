@@ -12,8 +12,10 @@
 //! helper to hand it the input ([`RELAY`]): the helper hooks the mouse and
 //! keyboard and sends each event to the server's window ([`MOUSE`],
 //! [`KEY`]), which answers whether to swallow it and where to put the
-//! cursor ([`Answer`]). The helper reads nothing while the cursor is on the
-//! server, and nothing on another desktop than the user's (the UAC prompt,
+//! cursor ([`Answer`]). While the cursor is on the server the helper reads
+//! nothing, but for the modifier keys and the keys of the combinations set
+//! to cross with or for the next screen, when there are any ([`COMBOS`]).
+//! It reads nothing on another desktop than the user's (the UAC prompt,
 //! the lock and logon screens), where the server's own input reaches
 //! Windows as it is.
 //!
@@ -57,6 +59,12 @@ pub const MOUSE: u32 = WM_APP + 0x44;
 pub const KEY: u32 = WM_APP + 0x45;
 /// Helper to itself: stop handing on the input.
 pub const RELAY_OFF: u32 = WM_APP + 0x46;
+
+/// Server to helper (posted): wparam the server's token ([`RAISED`]),
+/// lparam how the cursor crosses (`crossing::pack`), whose keys the helper
+/// hands on ([`KEY`]) while the cursor is on the server too; 0 for none.
+/// Asked again as [`RELAY`] is.
+pub const COMBOS: u32 = WM_APP + 0x47;
 
 /// How long the helper waits for the server's answer to an event.
 pub const ANSWER_WAIT: Duration = Duration::from_millis(100);

@@ -30,9 +30,10 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-    MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN,
-    MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_ESCAPE,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
@@ -56,6 +57,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
+use crate::crossing;
 use crate::edge::Rect;
 use crate::engine::{Desktop, Engine, InputDesktop, Out};
 use crate::helper::{self, Answer, INJECTED, INJECTED_SINK};
@@ -92,6 +94,12 @@ const WM_SINK: u32 = WM_APP + 6;
 /// Posted by the session thread (see [`watch_session`]): the session just
 /// came to hold the cursor on the server, bring it back.
 const WM_SESSION: u32 = WM_APP + 7;
+/// Asks the capture thread to put in [`VK_NOTHING`] (see
+/// [`Engine::take_lone_modifier`]).
+const WM_LONE_MODIFIER: u32 = WM_APP + 8;
+/// A virtual key that means nothing, to any program: with it in between,
+/// Alt or the Windows key going down and up opens no menu.
+const VK_NOTHING: u16 = 0xE8;
 /// How often the session thread looks at the session.
 const SESSION_EVERY: Duration = Duration::from_secs(1);
 /// The `SendInput` up of each button: button, flags, `mouseData`.
@@ -265,6 +273,9 @@ struct Link {
     /// It was asked to hand on the input. It may have stopped by itself
     /// since: asked again each second (see [`helper::relay_post`]).
     relay: bool,
+    /// The keys it was last asked for as the cursor is on the server (see
+    /// [`helper::COMBOS`]).
+    combos: u64,
     /// [`POLL_TIMER`] runs.
     polling: bool,
     /// Where [`POLL_TIMER`] last saw the cursor.
@@ -284,6 +295,7 @@ impl Link {
             token: 0,
             raised: false,
             relay: false,
+            combos: 0,
             polling: false,
             poll_last: None,
             passed: helper::Passed::default(),
@@ -348,6 +360,11 @@ fn follow_helper(remote: bool, again: bool) {
         {
             unsafe { PostMessageW(l.agent, helper::RELAY, l.token, on as LPARAM) };
         }
+        let combos = crossing::CROSSING.load(Ordering::Relaxed);
+        if linked && (combos != l.combos || (again && combos != 0)) {
+            l.combos = combos;
+            unsafe { PostMessageW(l.agent, helper::COMBOS, l.token, combos as LPARAM) };
+        }
         if relay != l.relay {
             l.relay = relay;
             lines.push(if relay {
@@ -379,6 +396,9 @@ fn let_go_of_helper() {
         let mut l = l.borrow_mut();
         if l.relay && !l.agent.is_null() {
             unsafe { PostMessageW(l.agent, helper::RELAY, l.token, 0) };
+        }
+        if l.combos != 0 && !l.agent.is_null() {
+            unsafe { PostMessageW(l.agent, helper::COMBOS, l.token, 0) };
         }
         if l.polling && !window.is_null() {
             unsafe { KillTimer(window, POLL_TIMER) };
@@ -594,6 +614,9 @@ impl Ctx {
                     // A drop the sink still holds would land on the server
                     // wherever the cursor is when its files come.
                     queue_sink(&mut self.sink_out, SinkCall::Leave);
+                    if self.engine.take_lone_modifier() {
+                        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_LONE_MODIFIER, 0, 0) };
+                    }
                 }
                 Out::Left { reason, warp: to } => {
                     self.last_pt = None;
@@ -1294,6 +1317,13 @@ fn key_event(info: &KBDLLHOOKSTRUCT) -> Option<bool> {
     let down = info.flags & LLKHF_UP == 0;
     let extended = info.flags & LLKHF_EXTENDED != 0;
     let (swallow, to) = with_ctx(|c| {
+        if down && c.engine.crossing().next_screen.is_some() {
+            let desk = virtual_screen();
+            if c.monitors.0 != desk {
+                c.monitors = (desk, list_monitors().into_iter().map(|(r, _)| r).collect());
+            }
+            c.engine.set_monitors(&c.monitors.1);
+        }
         let s = c
             .engine
             .on_key(info.vkCode, info.scanCode, extended, down, &mut c.out);
@@ -1306,6 +1336,54 @@ fn key_event(info: &KBDLLHOOKSTRUCT) -> Option<bool> {
     })?;
     warp(to);
     Some(swallow)
+}
+
+/// Whether the modifier key of an evdev code is down, as Windows knows: the
+/// hook misses keys while a window above this process's integrity level is in
+/// front or the input is on another desktop. Not told while such a window is
+/// in front, where Windows does not tell, nor for other keys, whose virtual
+/// key depends on the layout.
+fn key_state(code: u32) -> Option<bool> {
+    let vk = match code {
+        29 => 0xA2,  // VK_LCONTROL
+        97 => 0xA3,  // VK_RCONTROL
+        56 => 0xA4,  // VK_LMENU
+        100 => 0xA5, // VK_RMENU
+        42 => 0xA0,  // VK_LSHIFT
+        54 => 0xA1,  // VK_RSHIFT
+        125 => 0x5B, // VK_LWIN
+        126 => 0x5C, // VK_RWIN
+        _ => return None,
+    };
+    if LINK.with(|l| l.try_borrow().is_ok_and(|l| l.raised)) {
+        return None;
+    }
+    // SAFETY: a plain call.
+    Some(unsafe { GetAsyncKeyState(vk) } < 0)
+}
+
+/// Puts [`VK_NOTHING`] in down and up, marked [`INJECTED`].
+fn put_nothing_key() {
+    let inputs = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_NOTHING,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: INJECTED,
+            },
+        },
+    });
+    // SAFETY: the list is as long as said.
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
 }
 
 /// Input marked [`INJECTED`] goes on without the engine seeing it.
@@ -2095,7 +2173,7 @@ fn capture_thread(
                 },
                 Vec::new(),
             ),
-            engine: p.engine,
+            engine: p.engine.with_key_state(key_state),
             motion: p.motion,
             events: p.events,
             out: Vec::new(),
@@ -2153,6 +2231,10 @@ fn capture_thread(
         }
         if msg.hwnd.is_null() && msg.message == WM_DRAG_UP {
             let_go_of_carried_drag(msg.wParam as u32);
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_LONE_MODIFIER {
+            put_nothing_key();
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_SINK {

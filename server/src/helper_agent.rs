@@ -5,7 +5,9 @@
 //! It keeps a hidden window, tells the server that says hello whether a
 //! window above the user's integrity level is in front, puts the cursor
 //! where the server asks, and hooks the mouse and keyboard only while that
-//! server asks for the input and such a window is in front.
+//! server asks for the input and such a window is in front. While the server
+//! asks only for the keys of its combinations (`helper::COMBOS`), it hooks
+//! the keyboard alone and hands on those keys alone.
 //!
 //! Any program of the user can post to the window. A window says hello as
 //! the server only when its process runs in the session at the console and
@@ -38,13 +40,14 @@ use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, Unho
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
     EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, GetMessageW, GetWindowThreadProcessId,
-    HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT,
-    PostMessageW, RegisterClassExW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
-    SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINEVENT_OUTOFCONTEXT, WM_TIMER, WNDCLASSEXW,
+    HC_ACTION, HHOOK, HWND_MESSAGE, IsWindow, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSGFLT_ALLOW,
+    MSLLHOOKSTRUCT, PostMessageW, RegisterClassExW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SendMessageTimeoutW, SetCursorPos, SetTimer, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_TIMER, WNDCLASSEXW,
 };
 
 use crate::helper::{self, Answer, Refused, Stop, Stops};
+use crate::{crossing, keymap};
 
 /// How often the window in front and the server's window are looked at, in
 /// case Windows did not tell of a change (see [`front_changed`]).
@@ -74,6 +77,9 @@ struct State {
     refused: Refused,
     /// The server asks for the input.
     wants: bool,
+    /// How the cursor crosses (`helper::COMBOS`): the keys of it are handed
+    /// on without `wants` too.
+    combos: u64,
     /// As last told the server.
     raised: bool,
     mouse: HHOOK,
@@ -174,7 +180,35 @@ fn trusted(pid: u32, path: Option<PathBuf>) -> Result<(), String> {
 
 /// Hooks the mouse and keyboard while the server asks for the input and a
 /// window above the user's integrity level is in front; unhooks otherwise.
+/// The keyboard alone while it asks for some keys only.
 fn apply(s: &mut State) {
+    apply_input(s);
+    let want = !s.server.is_null() && s.raised && (s.wants || s.combos != 0);
+    if want == !s.keys.is_null() {
+        return;
+    }
+    // SAFETY: plain calls; the hook is this thread's.
+    unsafe {
+        if want {
+            let module = GetModuleHandleW(null());
+            s.keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
+            if s.keys.is_null() {
+                let e = std::io::Error::last_os_error();
+                if s.stops.stopped(Stop::Unhooked, Instant::now()) {
+                    say(&format!("cannot hook the keyboard: {e}"));
+                }
+                s.combos = 0;
+            }
+            s.unanswered = 0;
+        } else {
+            UnhookWindowsHookEx(s.keys);
+            s.keys = null_mut();
+        }
+    }
+}
+
+/// The part of [`apply`] for all of the input.
+fn apply_input(s: &mut State) {
     let want = !s.server.is_null() && s.wants && s.raised;
     let hooked = !s.mouse.is_null();
     if want == hooked {
@@ -185,7 +219,9 @@ fn apply(s: &mut State) {
         if want {
             let module = GetModuleHandleW(null());
             s.mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0);
-            s.keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
+            if s.keys.is_null() {
+                s.keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0);
+            }
             if s.mouse.is_null() || s.keys.is_null() {
                 let e = std::io::Error::last_os_error();
                 if s.stops.stopped(Stop::Unhooked, Instant::now()) {
@@ -201,6 +237,7 @@ fn apply(s: &mut State) {
                 s.mouse = null_mut();
                 s.keys = null_mut();
                 s.wants = false;
+                s.combos = 0;
             } else {
                 if !s.stops.going_on() {
                     say(
@@ -210,12 +247,7 @@ fn apply(s: &mut State) {
             }
             s.unanswered = 0;
         } else {
-            if !s.mouse.is_null() {
-                UnhookWindowsHookEx(s.mouse);
-            }
-            if !s.keys.is_null() {
-                UnhookWindowsHookEx(s.keys);
-            }
+            UnhookWindowsHookEx(s.mouse);
             if !s.stops.going_on() {
                 say("no longer handing the server the input");
             }
@@ -223,7 +255,6 @@ fn apply(s: &mut State) {
     }
     if !want {
         s.mouse = null_mut();
-        s.keys = null_mut();
     }
 }
 
@@ -235,6 +266,7 @@ fn look(s: &mut State) {
         s.server = null_mut();
         s.token = 0;
         s.wants = false;
+        s.combos = 0;
     }
     let raised = (s.raised_now)();
     if raised != s.raised {
@@ -317,6 +349,7 @@ unsafe extern "system" fn wnd_proc(
                     s.server = from;
                     s.token = new_token();
                     s.wants = false;
+                    s.combos = 0;
                 }
                 // SAFETY: a plain call.
                 unsafe {
@@ -330,6 +363,15 @@ unsafe extern "system" fn wnd_proc(
             with_state(|s| {
                 if !s.server.is_null() && helper::from_server(s.token, wparam) {
                     s.wants = lparam != 0;
+                    apply(s);
+                }
+            });
+            0
+        }
+        helper::COMBOS => {
+            with_state(|s| {
+                if !s.server.is_null() && helper::from_server(s.token, wparam) {
+                    s.combos = lparam as u64;
                     apply(s);
                 }
             });
@@ -355,6 +397,7 @@ unsafe extern "system" fn wnd_proc(
                     ));
                 }
                 s.wants = false;
+                s.combos = 0;
                 apply(s);
             });
             0
@@ -439,12 +482,24 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-/// Hands each key to the server, but Floe's own (see `helper::ours`).
+/// Whether the key of `info` is to be handed on: each while the server asks
+/// for the input, else those of the combinations it named.
+fn key_wanted(info: &KBDLLHOOKSTRUCT) -> bool {
+    let extended = info.flags & LLKHF_EXTENDED != 0;
+    with_state(|s| {
+        s.wants
+            || keymap::to_evdev(info.vkCode, info.scanCode, extended)
+                .is_some_and(|code| crossing::watches(s.combos, code))
+    }) == Some(true)
+}
+
+/// Hands each key wanted to the server, but Floe's own (see
+/// `helper::ours`).
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: Windows passes this structure with the hook code.
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if !helper::ours(info.dwExtraInfo) {
+        if !helper::ours(info.dwExtraInfo) && key_wanted(info) {
             let answer = ask(
                 helper::KEY,
                 helper::pack_key(info.vkCode, info.scanCode),
@@ -499,8 +554,8 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
         ));
     }
     // The server runs with less than SYSTEM's integrity level: its posts
-    // are let through, these three alone.
-    for m in [helper::HELLO, helper::RELAY, helper::WARP] {
+    // are let through, these alone.
+    for m in [helper::HELLO, helper::RELAY, helper::WARP, helper::COMBOS] {
         // SAFETY: a plain call.
         if unsafe { ChangeWindowMessageFilterEx(window, m, MSGFLT_ALLOW, null_mut()) } == 0 {
             return Err(format!(
@@ -517,6 +572,7 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             token: 0,
             refused: Refused::default(),
             wants: false,
+            combos: 0,
             raised: false,
             mouse: null_mut(),
             keys: null_mut(),
