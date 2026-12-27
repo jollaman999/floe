@@ -842,12 +842,16 @@ mod linux {
             if tid == 0 {
                 continue;
             }
-            let mut all = lock(&THREADS);
-            if let Some(e) = all.iter_mut().find(|e| e.tid == tid) {
-                e.outcome = PrioOutcome::Normal {
-                    reason: "ran past RLIMIT_RTTIME without blocking; put back".into(),
-                };
-                eprintln!("floe: thread priority: {}: {}", e.name, e.outcome);
+            let outcome = PrioOutcome::Normal {
+                reason: "ran past RLIMIT_RTTIME without blocking; put back".into(),
+            };
+            let name = lock(&THREADS).iter_mut().find(|e| e.tid == tid).map(|e| {
+                e.outcome = outcome.clone();
+                e.name
+            });
+            // The list is let go of first: each thread raised waits for it.
+            if let Some(name) = name {
+                crate::logln!("floe: thread priority: {name}: {outcome}");
             }
         }
     }
