@@ -775,7 +775,7 @@ fn run(
             (st.log)(format_args!("drag: Wayland: {e}"));
             break;
         }
-        if let Err(e) = exchange(&conn, &queue, POLL) {
+        if let Err(e) = exchange(&conn, &queue, None, Some(POLL)) {
             (st.log)(format_args!("drag: Wayland connection lost: {e}"));
             break;
         }

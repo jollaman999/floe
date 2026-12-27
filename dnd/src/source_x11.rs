@@ -60,6 +60,7 @@
 //! the Wayland source.
 
 use std::ffi::OsString;
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -69,7 +70,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::portal::{FILES_MAX, list_too_long};
-use rustix::event::{PollFd, PollFlags, Timespec};
+use proto::wake::Wake;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::randr;
@@ -86,8 +87,13 @@ use crate::{Log, Rect, Side};
 /// How thick a drop target strip is, in pixels. The capture crosses on the
 /// outermost pixel; a drag has to be over a strip a little before that.
 pub const STRIP: i32 = 2;
-/// Longest wait on the X connection before commands are looked at.
+/// How often the drag thread looks at what no event tells of while a drag
+/// is over the strips or may come to them ([`Xdnd::rest`]).
 const POLL: Duration = Duration::from_millis(20);
+/// How often a client's drag thread looks for a catch-up
+/// ([`OnFiles::catch_up`]) meanwhile. A press or a drag that starts wakes it
+/// before, so what comes after it is told from what came before.
+const CATCH_UP: Duration = Duration::from_secs(1);
 /// How long the strips stay up after the last button went up, so that the
 /// drop (or leave) that follows the release still reaches them.
 const LINGER: Duration = Duration::from_millis(500);
@@ -237,6 +243,8 @@ pub struct X11Source {
     ready: Option<Xdnd>,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
+    /// Wakes the thread for what `cmds` and `stop` carry.
+    wake: Option<Arc<Wake>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -248,6 +256,7 @@ impl X11Source {
             ready: None,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
+            wake: None,
             thread: None,
         }
     }
@@ -282,6 +291,13 @@ impl X11Source {
         if let Some(tx) = &self.cmds {
             let _ = tx.send(cmd);
         }
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.wake {
+            w.wake();
+        }
     }
 }
 
@@ -292,13 +308,15 @@ impl DragSource for X11Source {
             Some(x) => x,
             None => Xdnd::open(&edges, self.log, None, self.hold)?,
         };
+        let wake = Arc::new(Wake::new().map_err(|e| format!("cannot wake the drag thread: {e}"))?);
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
         self.cmds = Some(tx);
+        self.wake = Some(wake.clone());
         let thread = thread::Builder::new()
             .name("drag-x11".into())
-            .spawn(move || x.run(&stop, &rx, &on_files))
+            .spawn(move || x.run(&stop, &rx, &wake, &on_files))
             .map_err(|e| format!("cannot start the drag thread: {e}"))?;
         self.thread = Some(thread);
         Ok(())
@@ -331,6 +349,7 @@ impl DragSource for X11Source {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         self.cmds = None;
+        self.wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -951,7 +970,32 @@ impl Xdnd {
         self.sweep(wl, false);
     }
 
-    fn run(mut self, stop: &AtomicBool, cmds: &Receiver<Cmd>, on_files: &OnFiles) {
+    /// How long the drag thread sleeps with nothing to read, `None` as long
+    /// as nothing wakes it. `over`: a drag is over the strips; `ending`: one
+    /// is to be ended soon.
+    fn rest(&self, over: bool, ending: bool, wl: &Wl) -> Option<Duration> {
+        let busy = self.mapped
+            || over
+            || ending
+            || match &self.wayland {
+                None => false,
+                // No event comes of a button held near the border.
+                Some(_) if self.hold => true,
+                // Nor of a crossing, which matters while a drag was here.
+                Some(_) => {
+                    wl.sweeping.is_some()
+                        || wl.crossed.is_some()
+                        || wl.seen.is_some_and(|t| t.elapsed() < RECENT)
+                }
+            };
+        match (busy, self.hold) {
+            (true, _) => Some(POLL),
+            (false, true) => Some(CATCH_UP),
+            (false, false) => None,
+        }
+    }
+
+    fn run(mut self, stop: &AtomicBool, cmds: &Receiver<Cmd>, wake: &Wake, on_files: &OnFiles) {
         let mut over: Option<Over> = None;
         // From `crossed` until the local drag ends: every drop is declined.
         let mut declining = false;
@@ -1089,13 +1133,11 @@ impl Xdnd {
                     {
                         on_files.caught_up(n);
                     }
-                    let fd = self.conn.stream();
-                    let mut fds = [PollFd::new(fd, PollFlags::IN)];
-                    let t = Timespec::try_from(POLL).unwrap_or(Timespec {
-                        tv_sec: 0,
-                        tv_nsec: 20_000_000,
-                    });
-                    let _ = rustix::event::poll(&mut fds, Some(&t));
+                    let rest = self.rest(over.is_some(), end_at.is_some(), &wl);
+                    if let Err(e) = wake.wait(self.conn.stream().as_fd(), rest) {
+                        (self.log)(format_args!("file drag: waiting for the X server: {e}"));
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -1901,6 +1943,125 @@ mod tests {
         d.button(false);
         assert!(reports.recv_timeout(Duration::from_millis(300)).is_err());
         clip::files::report_to(None);
+        source.stop();
+    }
+
+    /// The drag threads of this process.
+    fn drag_threads() -> Vec<String> {
+        let mut out = Vec::new();
+        for t in std::fs::read_dir("/proc/self/task").unwrap() {
+            let dir = t.unwrap().path();
+            let name = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
+            if name.trim() == "drag-x11" {
+                out.push(dir.to_string_lossy().into_owned());
+            }
+        }
+        out
+    }
+
+    /// How often the thread at `dir` woke up in a second.
+    fn wakes(dir: &str) -> u64 {
+        let count = || -> u64 {
+            let status = std::fs::read_to_string(format!("{dir}/status")).unwrap();
+            let line = status
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"));
+            line.unwrap().trim().parse().unwrap()
+        };
+        let before = count();
+        thread::sleep(Duration::from_secs(1));
+        count() - before
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose buttons it presses.
+    #[test]
+    #[ignore]
+    fn the_source_sleeps_until_a_drag_starts_and_after_it() {
+        let before = drag_threads();
+        let (mut source, reports) = watching();
+        let d = Dragger::open();
+        let mut threads = drag_threads();
+        threads.retain(|t| !before.contains(t));
+        let [thread] = &threads[..] else {
+            panic!("{threads:?}");
+        };
+        thread::sleep(Duration::from_millis(100));
+        let n = wakes(thread);
+        assert!(n < 5, "woke {n} times with no drag");
+        for end in [false, true] {
+            let (strip, req) = d.drag();
+            d.put(&req, b"file:///tmp/a\r\n");
+            d.notify(&req);
+            let wait = Duration::from_secs(3);
+            assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+            if end {
+                // Over to a client and back: the drag ends declined.
+                source.crossed();
+                source.end_drag();
+                d.button(false);
+                d.tell(strip, d.atoms.drop, [d.win, 0, 0, 0, 0]);
+                let declined = d.next(|e| match e {
+                    XEvent::ClientMessage(m) if m.type_ == d.atoms.finished => {
+                        Some(m.data.as_data32()[1] & 1 == 0)
+                    }
+                    _ => None,
+                });
+                assert_eq!(declined, Some(true));
+            } else {
+                d.tell(strip, d.atoms.leave, [d.win, 0, 0, 0, 0]);
+                assert_eq!(reports.recv_timeout(wait), Ok(vec![]));
+                d.button(false);
+            }
+            assert!(d.strip(Duration::ZERO).is_some(), "down before LINGER");
+            thread::sleep(LINGER + Duration::from_millis(100));
+            assert!(d.strip(Duration::ZERO).is_none(), "up after LINGER");
+            let n = wakes(thread);
+            assert!(n < 5, "woke {n} times after the drag");
+        }
+        let started = Instant::now();
+        source.stop();
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Needs an X server (`DISPLAY`).
+    #[test]
+    #[ignore]
+    fn a_client_with_no_drag_still_answers_catch_ups_and_crossings() {
+        #[derive(Default)]
+        struct Asks {
+            n: std::sync::atomic::AtomicU64,
+            caught: std::sync::atomic::AtomicU64,
+        }
+        impl crate::source::CursorState for Asks {
+            fn away(&self) -> bool {
+                false
+            }
+            fn crossings(&self) -> u64 {
+                0
+            }
+            fn catch_up(&self) -> u64 {
+                self.n.load(Ordering::SeqCst)
+            }
+            fn caught_up(&self, n: u64) {
+                self.caught.store(n, Ordering::SeqCst);
+            }
+        }
+        let asks = Arc::new(Asks::default());
+        let mut source = X11Source::holding(|a| eprintln!("{a}"));
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        source
+            .start(vec![edge], OnFiles::new(Box::new(|_| {}), asks.clone()))
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        source.crossed();
+        assert!(started.elapsed() < DECLINE_WAIT);
+        asks.n.store(1, Ordering::SeqCst);
+        thread::sleep(CATCH_UP + Duration::from_millis(200));
+        assert_eq!(asks.caught.load(Ordering::SeqCst), 1);
         source.stop();
     }
 }

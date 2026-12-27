@@ -99,7 +99,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::portal::{FILES_MAX, list_too_long};
-use proto::wake;
+use proto::wake::{self, Wake};
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
@@ -118,7 +118,8 @@ use crate::source_x11::{STRIP, X11Source, parse_uri_list};
 use crate::{Log, Rect as Monitor, Side};
 
 const URI_LIST: &str = "text/uri-list";
-/// Longest wait on the Wayland connection before commands are looked at.
+/// How often the drag thread looks at what no event tells of while a drag
+/// is over the strips or may come to them ([`St::rest`]).
 const POLL: Duration = Duration::from_millis(20);
 /// How long a drag that left a strip still counts as over it: on its way
 /// to a screen edge behind the dock or a panel, it leaves the strip before
@@ -197,6 +198,8 @@ pub struct WaylandSource {
     hold: bool,
     stop: Arc<AtomicBool>,
     cmds: Option<Sender<Cmd>>,
+    /// Wakes the thread for what `cmds` and `stop` carry.
+    wake: Option<Arc<Wake>>,
     thread: Option<JoinHandle<()>>,
     /// The strips on Xwayland, when they are there (see the module comment).
     xwayland: Option<X11Source>,
@@ -211,6 +214,7 @@ impl WaylandSource {
             hold: false,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
+            wake: None,
             thread: None,
             xwayland: None,
         }
@@ -226,6 +230,7 @@ impl WaylandSource {
             hold: true,
             stop: Arc::new(AtomicBool::new(false)),
             cmds: None,
+            wake: None,
             thread: None,
             xwayland: None,
         }
@@ -234,6 +239,13 @@ impl WaylandSource {
     fn send(&self, cmd: Cmd) {
         if let Some(tx) = &self.cmds {
             let _ = tx.send(cmd);
+        }
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Some(w) = &self.wake {
+            w.wake();
         }
     }
 }
@@ -264,6 +276,7 @@ impl DragSource for WaylandSource {
             (self.late_drag, self.escape),
             self.hold,
         )?;
+        self.wake = Some(st.wake.clone());
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.stop = stop.clone();
@@ -317,6 +330,7 @@ impl DragSource for WaylandSource {
         }
         self.stop.store(true, Ordering::Relaxed);
         self.cmds = None;
+        self.wake();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -489,6 +503,8 @@ struct St {
     /// offer again.
     lists_tx: Sender<(u64, Vec<PathBuf>)>,
     lists: Receiver<(u64, Vec<PathBuf>)>,
+    /// Wakes the drag thread: from the reader threads, and for commands.
+    wake: Arc<Wake>,
     /// How many readings were started.
     readings: u64,
     errors: u32,
@@ -512,9 +528,10 @@ struct St {
 }
 
 impl St {
-    fn new(on_files: OnFiles, log: Log, late_drag: Duration, hold: bool) -> St {
+    fn new(on_files: OnFiles, log: Log, late_drag: Duration, hold: bool) -> Result<St, String> {
+        let wake = Wake::new().map_err(|e| format!("cannot wake the drag thread: {e}"))?;
         let (lists_tx, lists) = mpsc::channel();
-        St {
+        Ok(St {
             log,
             late_drag,
             on_files,
@@ -543,6 +560,7 @@ impl St {
             nudge: None,
             lists_tx,
             lists,
+            wake: Arc::new(wake),
             readings: 0,
             errors: 0,
             escape: None,
@@ -554,7 +572,7 @@ impl St {
             asked: 0,
             synced: None,
             declined: Vec::new(),
-        }
+        })
     }
 
     fn open(
@@ -569,7 +587,7 @@ impl St {
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
         conn.display().get_registry(&qh, ());
-        let mut st = St::new(on_files, log, late_drag, hold);
+        let mut st = St::new(on_files, log, late_drag, hold)?;
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) =
             (&st.compositor, &st.shm, &st.seat, &st.ddm)
@@ -965,7 +983,7 @@ impl St {
         drop(w);
         self.readings += 1;
         let id = self.readings;
-        let (tx, log) = (self.lists_tx.clone(), self.log);
+        let (tx, log, wake) = (self.lists_tx.clone(), self.log, self.wake.clone());
         thread::Builder::new()
             .name("drag-list".into())
             .spawn(move || {
@@ -980,10 +998,26 @@ impl St {
                     }
                 };
                 let _ = tx.send((id, paths));
+                wake.wake();
             })
             .ok()?;
         self.reading = Some((id, Instant::now()));
         Some(id)
+    }
+
+    /// How long the drag thread sleeps with nothing to read, `None` as long
+    /// as nothing wakes it.
+    fn rest(&self) -> Option<Duration> {
+        // On a client no event comes of a button held near the border, on
+        // the toplevel none of a crossing, which matters while a drag was
+        // here or the hole is open.
+        let busy = self.hold
+            || self.over.is_some()
+            || self.sweeping.is_some()
+            || self.crossed.is_some()
+            || self.hole.is_some()
+            || (self.toplevel && self.seen.is_some_and(|t| t.elapsed() < RECENT));
+        busy.then_some(POLL)
     }
 
     /// Reports the file lists read since, of the drag over the strips.
@@ -1034,14 +1068,15 @@ fn read_to_end(mut r: PipeReader, wait: Duration) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// Sends what is queued for the compositor, waits for its events at most
-/// `max` and reads them. A compositor that does not take everything now
-/// gets the rest as soon as it can: that is no error, nor is an event that
-/// came only in part.
+/// Sends what is queued for the compositor, waits for its events, a `wake`
+/// or `max` to pass and reads the events. A compositor that does not take
+/// everything now gets the rest as soon as it can: that is no error, nor is
+/// an event that came only in part.
 pub(crate) fn exchange<S>(
     conn: &Connection,
     queue: &EventQueue<S>,
-    max: Duration,
+    wake: Option<&Wake>,
+    max: Option<Duration>,
 ) -> Result<(), WaylandError> {
     let later = |e: WaylandError| match e {
         WaylandError::Io(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
@@ -1055,13 +1090,22 @@ pub(crate) fn exchange<S>(
     let Some(guard) = queue.prepare_read() else {
         return Ok(());
     };
-    let mut fds = [PollFd::from_borrowed_fd(guard.connection_fd(), flags)];
-    let t = Timespec::try_from(max).unwrap_or(Timespec {
-        tv_sec: 0,
-        tv_nsec: 20_000_000,
+    let fd = guard.connection_fd();
+    let mut fds = vec![PollFd::from_borrowed_fd(fd, flags)];
+    fds.extend(wake.map(|w| PollFd::new(w, PollFlags::IN)));
+    let t = max.map(|max| {
+        Timespec::try_from(max).unwrap_or(Timespec {
+            tv_sec: 0,
+            tv_nsec: 20_000_000,
+        })
     });
-    let _ = rustix::event::poll(&mut fds, Some(&t));
-    if fds[0].revents().intersects(!PollFlags::OUT) {
+    let _ = rustix::event::poll(&mut fds, t.as_ref());
+    let ready = fds[0].revents().intersects(!PollFlags::OUT);
+    if let Some(w) = wake.filter(|_| !fds[1].revents().is_empty()) {
+        // Used up, before what was queued with it is looked at.
+        let _ = w.wait(fd, Some(Duration::ZERO));
+    }
+    if ready {
         guard.read().map(|_| ()).or_else(later)?;
     }
     Ok(())
@@ -1520,7 +1564,7 @@ fn run(
             (st.log)(format_args!("file drag: Wayland: {e}"));
             break;
         }
-        if let Err(e) = exchange(&conn, &queue, POLL) {
+        if let Err(e) = exchange(&conn, &queue, Some(&st.wake), st.rest()) {
             (st.log)(format_args!("file drag: Wayland connection lost: {e}"));
             break;
         }
@@ -2193,9 +2237,11 @@ mod tests {
         }
     }
 
+    type Wired = (UnixStream, Connection, EventQueue<St>, St, Arc<Told>);
+
     /// A source connected to a socket whose other end is the test, as the
     /// compositor; `None` where there is no libwayland.
-    fn wired() -> Option<(UnixStream, Connection, EventQueue<St>, St, Arc<Told>)> {
+    fn wired(hold: bool) -> Option<Wired> {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let conn = match Connection::from_socket(theirs) {
             Ok(c) => c,
@@ -2210,7 +2256,7 @@ mod tests {
             Box::new(move |f| t.files.lock().unwrap().push(f)),
             told.clone(),
         );
-        let st = St::new(on_files, |a| eprintln!("{a}"), Duration::ZERO, true);
+        let st = St::new(on_files, |a| eprintln!("{a}"), Duration::ZERO, hold).unwrap();
         let queue = conn.new_event_queue();
         Some((ours, conn, queue, st, told))
     }
@@ -2234,13 +2280,13 @@ mod tests {
 
     #[test]
     fn a_late_file_list_is_not_taken_for_the_next_drags() {
-        let Some((mut to, conn, mut queue, mut st, told)) = wired() else {
+        let Some((mut to, conn, mut queue, mut st, told)) = wired(true) else {
             return;
         };
         let qh = queue.handle();
         let mut send = |bytes: Vec<u8>, st: &mut St| {
             to.write_all(&bytes).unwrap();
-            exchange(&conn, &queue, Duration::from_secs(5)).unwrap();
+            exchange(&conn, &queue, None, Some(Duration::from_secs(5))).unwrap();
             queue.dispatch_pending(st).unwrap();
         };
         let registry = conn.display().get_registry(&qh, ());
@@ -2300,7 +2346,7 @@ mod tests {
 
     #[test]
     fn a_compositor_slow_to_read_is_waited_for() {
-        let Some((mut to, conn, queue, _st, _told)) = wired() else {
+        let Some((mut to, conn, queue, _st, _told)) = wired(true) else {
             return;
         };
         let qh = queue.handle();
@@ -2310,27 +2356,62 @@ mod tests {
         });
         assert!(full, "the socket never filled up");
         let started = Instant::now();
-        exchange(&conn, &queue, Duration::from_millis(100)).unwrap();
+        exchange(&conn, &queue, None, Some(Duration::from_millis(100))).unwrap();
         assert!(started.elapsed() >= Duration::from_millis(90), "no wait");
         // Once it reads on, the rest goes.
         to.set_nonblocking(true).unwrap();
         let mut buf = vec![0; 1 << 20];
         while to.read(&mut buf).is_ok_and(|n| n > 0) {}
-        exchange(&conn, &queue, Duration::from_millis(100)).unwrap();
+        exchange(&conn, &queue, None, Some(Duration::from_millis(100))).unwrap();
         conn.flush().unwrap();
         drop(to);
-        assert!(exchange(&conn, &queue, Duration::from_secs(5)).is_err());
+        assert!(exchange(&conn, &queue, None, Some(Duration::from_secs(5))).is_err());
     }
 
     #[test]
     fn a_lost_connection_answers_every_catch_up() {
-        let Some((to, conn, queue, st, told)) = wired() else {
+        let Some((to, conn, queue, st, told)) = wired(true) else {
             return;
         };
         drop(to);
         let (_cmds, rx) = mpsc::channel();
         run(conn, queue, st, &AtomicBool::new(false), &rx);
         assert_eq!(*told.caught.lock().unwrap(), [u64::MAX]);
+    }
+
+    #[test]
+    fn a_server_with_no_drag_sleeps_until_it_is_woken() {
+        let Some((_to, conn, queue, st, _told)) = wired(false) else {
+            return;
+        };
+        let wake = st.wake.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let (tid_tx, tid) = mpsc::channel();
+        let (_cmds, rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            let me = std::fs::read_link("/proc/thread-self").unwrap();
+            tid_tx.send(PathBuf::from("/proc").join(me)).unwrap();
+            run(conn, queue, st, &stop2, &rx);
+        });
+        let status = tid.recv().unwrap().join("status");
+        let count = || -> u64 {
+            let s = std::fs::read_to_string(&status).unwrap();
+            let line = s
+                .lines()
+                .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"));
+            line.unwrap().trim().parse().unwrap()
+        };
+        thread::sleep(Duration::from_millis(100));
+        let before = count();
+        thread::sleep(Duration::from_secs(1));
+        let n = count() - before;
+        assert!(n < 5, "woke {n} times");
+        stop.store(true, Ordering::Relaxed);
+        let started = Instant::now();
+        wake.wake();
+        thread.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
