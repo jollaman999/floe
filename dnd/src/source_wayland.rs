@@ -98,6 +98,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use clip::portal::{FILES_MAX, list_too_long};
 use proto::wake;
 use rustix::event::{PollFd, PollFlags, Timespec};
 use wayland_client::backend::WaylandError;
@@ -146,8 +147,6 @@ const RECENT: Duration = Duration::from_secs(3);
 /// Longest time the surfaces take input everywhere after `end_drag` while
 /// no drag is over them.
 const SWEEP_MAX: Duration = Duration::from_secs(30);
-/// The longest `text/uri-list` read.
-const LIST_MAX: u64 = 4 << 20;
 /// How long the strips of a client stay up after a drag may no longer be on
 /// its way to them, so that the drop (or leave) that follows the release
 /// still reaches them.
@@ -974,6 +973,9 @@ impl St {
                     Ok(data) => parse_uri_list(&data),
                     Err(e) => {
                         log(format_args!("file drag: reading its file list: {e}"));
+                        if e.kind() == ErrorKind::FileTooLarge {
+                            list_too_long();
+                        }
                         Vec::new()
                     }
                 };
@@ -1006,11 +1008,10 @@ impl St {
     }
 }
 
-/// What comes through `r` until its other end is closed, at most
-/// [`LIST_MAX`]; an error when that takes longer than `wait`.
-fn read_to_end(r: PipeReader, wait: Duration) -> std::io::Result<Vec<u8>> {
+/// What comes through `r` until its other end is closed; an error when that
+/// is more than [`FILES_MAX`] bytes or takes longer than `wait`.
+fn read_to_end(mut r: PipeReader, wait: Duration) -> std::io::Result<Vec<u8>> {
     let end = Instant::now() + wait;
-    let mut r = r.take(LIST_MAX);
     let mut data = Vec::new();
     let mut buf = vec![0; 64 << 10];
     loop {
@@ -1018,11 +1019,14 @@ fn read_to_end(r: PipeReader, wait: Duration) -> std::io::Result<Vec<u8>> {
         if left.is_zero() {
             return Err(ErrorKind::TimedOut.into());
         }
-        if !wake::readable(r.get_ref().as_fd(), Some(left))? {
+        if !wake::readable(r.as_fd(), Some(left))? {
             continue;
         }
         match r.read(&mut buf) {
             Ok(0) => return Ok(data),
+            Ok(n) if data.len() + n > FILES_MAX => {
+                return Err(ErrorKind::FileTooLarge.into());
+            }
             Ok(n) => data.extend_from_slice(&buf[..n]),
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
@@ -2327,6 +2331,19 @@ mod tests {
         let (_cmds, rx) = mpsc::channel();
         run(conn, queue, st, &AtomicBool::new(false), &rx);
         assert_eq!(*told.caught.lock().unwrap(), [u64::MAX]);
+    }
+
+    #[test]
+    fn a_file_list_too_long_is_refused_whole() {
+        let read = |len: usize| {
+            let (r, mut w) = std::io::pipe().unwrap();
+            let writes = thread::spawn(move || w.write_all(&vec![b'a'; len]));
+            let got = read_to_end(r, Duration::from_secs(30));
+            let _ = writes.join().unwrap();
+            got.map(|d| d.len()).map_err(|e| e.kind())
+        };
+        assert_eq!(read(FILES_MAX), Ok(FILES_MAX));
+        assert_eq!(read(FILES_MAX + 1), Err(ErrorKind::FileTooLarge));
     }
 
     #[test]
