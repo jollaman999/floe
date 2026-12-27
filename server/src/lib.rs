@@ -3234,9 +3234,10 @@ fn greet(conn: &mut Conn, id: u64) -> Result<Greeting, ServerError> {
     let monitors = layout::Monitors::new(&monitors);
     let name: String = name.chars().take(CLIENT_NAME_MAX).collect();
     log!(
-        "client {name:?}{} Floe {}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
+        "client {name:?}{} Floe {}, {}, screen {w}x{h}, scale {scale_pct}%, {} monitor(s)",
         if helper { " (its input helper)" } else { "" },
         clip::said(&app),
+        conn.cipher(),
         monitors.len()
     );
     let app = proto::plain(&app, proto::APP_MAX);
@@ -9847,7 +9848,7 @@ mod tests {
     }
 
     /// What [`greet`] makes of `first`, and the lines it logs.
-    fn greeted(first: Msg) -> (Result<Greeting, ServerError>, Vec<String>) {
+    fn greeted(first: Msg) -> (Result<Greeting, ServerError>, Vec<String>, proto::Cipher) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = thread::spawn(move || {
@@ -9861,9 +9862,10 @@ mod tests {
         log_through(Some(tx));
         let greeting = greet(&mut conn, 1);
         log_through(None);
+        let cipher = conn.cipher();
         drop(conn);
         client.join().unwrap();
-        (greeting, lines.try_iter().collect())
+        (greeting, lines.try_iter().collect(), cipher)
     }
 
     #[test]
@@ -9878,14 +9880,16 @@ mod tests {
             app: app.into(),
             helper: false,
         };
-        let (_, lines) = greeted(hello("desk", "0.3.3"));
+        let (_, lines, cipher) = greeted(hello("desk", "0.3.3"));
         assert_eq!(
             lines,
-            ["client \"desk\" Floe 0.3.3, screen 100x100, scale 100%, 0 monitor(s)"]
+            [format!(
+                "client \"desk\" Floe 0.3.3, {cipher}, screen 100x100, scale 100%, 0 monitor(s)"
+            )]
         );
         let long = "x".repeat(100_000);
         let forged = format!("1\n[   1.000] forged \u{202e}{long}");
-        let (greeting, lines) = greeted(hello(&format!("a\nb{long}"), &forged));
+        let (greeting, lines, _) = greeted(hello(&format!("a\nb{long}"), &forged));
         assert_eq!(lines.len(), 1);
         assert!(!lines[0].contains(['\n', '\u{202e}']), "{}", lines[0]);
         assert!(
@@ -9917,7 +9921,7 @@ mod tests {
 
     #[test]
     fn a_message_in_place_of_hello_is_told_by_its_kind_alone() {
-        let (greeting, _) = greeted(Msg::ClipOffer {
+        let (greeting, _, _) = greeted(Msg::ClipOffer {
             seq: 1,
             formats: vec![("text/plain".into(), b"hunter2".to_vec())],
         });

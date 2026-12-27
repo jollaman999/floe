@@ -1,5 +1,7 @@
+use std::fmt;
+
 use pake_cpace::{CPace, STEP1_PACKET_BYTES, STEP2_PACKET_BYTES, Step1Out};
-use ring::aead::{self, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
+use ring::aead::{self, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{hkdf, hmac};
 
@@ -15,15 +17,59 @@ pub(crate) const PAKE2_LEN: usize = STEP2_PACKET_BYTES;
 /// The secret both sides hold once the PAKE is done.
 pub(crate) const SHARED_LEN: usize = 64;
 
-const INFO_TCP_C2S: &[u8] = b"floe v5 tcp c2s";
-const INFO_TCP_S2C: &[u8] = b"floe v5 tcp s2c";
-const INFO_UDP_S2C: &[u8] = b"floe v5 udp s2c";
-const INFO_UDP_C2S: &[u8] = b"floe v5 udp c2s";
+/// The labels of the keys a cipher is used with: tcp c2s, tcp s2c, udp s2c,
+/// udp c2s and identity. Each cipher has its own, so no key is ever used with
+/// both.
+const INFO_CHACHA: [&[u8]; 5] = [
+    b"floe v5 tcp c2s",
+    b"floe v5 tcp s2c",
+    b"floe v5 udp s2c",
+    b"floe v5 udp c2s",
+    b"floe v7 identity",
+];
+const INFO_AES: [&[u8]; 5] = [
+    b"floe v8 aes tcp c2s",
+    b"floe v8 aes tcp s2c",
+    b"floe v8 aes udp s2c",
+    b"floe v8 aes udp c2s",
+    b"floe v8 aes identity",
+];
 const INFO_CONFIRM: &[u8] = b"floe v5 confirm";
-const INFO_IDENTITY: &[u8] = b"floe v7 identity";
 
 pub(crate) const LABEL_SERVER: &[u8] = b"server";
 pub(crate) const LABEL_CLIENT: &[u8] = b"client";
+
+/// What a connection is encrypted with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cipher {
+    /// Where both processors have instructions for it, which makes it the
+    /// faster one.
+    Aes256Gcm,
+    /// Everywhere else: fast, and in constant time, in plain software.
+    ChaCha20Poly1305,
+}
+
+impl fmt::Display for Cipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Cipher::Aes256Gcm => "AES-256-GCM",
+            Cipher::ChaCha20Poly1305 => "ChaCha20-Poly1305",
+        })
+    }
+}
+
+/// Whether this processor has the instructions AES-GCM is made of: AES
+/// rounds and the carry-less multiplication.
+pub(crate) fn has_aes() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return std::arch::is_x86_feature_detected!("aes")
+        && std::arch::is_x86_feature_detected!("pclmulqdq");
+    #[cfg(target_arch = "aarch64")]
+    return std::arch::is_aarch64_feature_detected!("aes")
+        && std::arch::is_aarch64_feature_detected!("pmull");
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    false
+}
 
 /// Who takes part in a PAKE run, and on what. Both sides must give the same
 /// values or they end up with different secrets.
@@ -123,10 +169,12 @@ fn expand(prk: &hkdf::Prk, info: &[u8]) -> [u8; 32] {
     out
 }
 
-pub(crate) fn aead_key(bytes: &[u8; 32]) -> LessSafeKey {
-    LessSafeKey::new(
-        UnboundKey::new(&CHACHA20_POLY1305, bytes).expect("ChaCha20-Poly1305 key is 32 bytes"),
-    )
+pub(crate) fn aead_key(cipher: Cipher, bytes: &[u8; 32]) -> LessSafeKey {
+    let algorithm = match cipher {
+        Cipher::Aes256Gcm => &AES_256_GCM,
+        Cipher::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+    };
+    LessSafeKey::new(UnboundKey::new(algorithm, bytes).expect("both ciphers take 32-byte keys"))
 }
 
 pub(crate) fn random() -> Result<[u8; RANDOM_LEN], ProtoError> {
@@ -138,8 +186,10 @@ pub(crate) fn random() -> Result<[u8; RANDOM_LEN], ProtoError> {
 }
 
 impl SessionKeys {
-    /// Keys from the PAKE's shared secret. The randoms go in as the salt.
+    /// Keys for `cipher` from the PAKE's shared secret. The randoms go in as
+    /// the salt.
     pub(crate) fn derive(
+        cipher: Cipher,
         shared: &[u8; SHARED_LEN],
         client_random: &[u8; RANDOM_LEN],
         server_random: &[u8; RANDOM_LEN],
@@ -148,12 +198,17 @@ impl SessionKeys {
         salt[..RANDOM_LEN].copy_from_slice(client_random);
         salt[RANDOM_LEN..].copy_from_slice(server_random);
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(shared);
+        let [tcp_c2s, tcp_s2c, udp_s2c, udp_c2s, identity] = match cipher {
+            Cipher::Aes256Gcm => INFO_AES,
+            Cipher::ChaCha20Poly1305 => INFO_CHACHA,
+        }
+        .map(|info| aead_key(cipher, &expand(&prk, info)));
         Self {
-            tcp_c2s: aead_key(&expand(&prk, INFO_TCP_C2S)),
-            tcp_s2c: aead_key(&expand(&prk, INFO_TCP_S2C)),
-            udp_s2c: aead_key(&expand(&prk, INFO_UDP_S2C)),
-            udp_c2s: aead_key(&expand(&prk, INFO_UDP_C2S)),
-            identity: aead_key(&expand(&prk, INFO_IDENTITY)),
+            tcp_c2s,
+            tcp_s2c,
+            udp_s2c,
+            udp_c2s,
+            identity,
             confirm: hmac::Key::new(hmac::HMAC_SHA256, &expand(&prk, INFO_CONFIRM)),
         }
     }
@@ -210,6 +265,8 @@ pub(crate) fn open<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CHACHA: Cipher = Cipher::ChaCha20Poly1305;
 
     const CTX: PakeContext<'static> = PakeContext {
         client_id: "FLOE client",
@@ -280,31 +337,48 @@ mod tests {
     #[test]
     fn same_inputs_give_same_keys_and_confirm() {
         let (c, s) = ([1u8; 32], [2u8; 32]);
-        let a = SessionKeys::derive(&[3; SHARED_LEN], &c, &s);
-        let b = SessionKeys::derive(&[3; SHARED_LEN], &c, &s);
+        let a = SessionKeys::derive(CHACHA, &[3; SHARED_LEN], &c, &s);
+        let b = SessionKeys::derive(CHACHA, &[3; SHARED_LEN], &c, &s);
         let tag = a.confirm(LABEL_SERVER, b"t");
         assert!(b.verify_confirm(LABEL_SERVER, b"t", &tag));
         assert!(!b.verify_confirm(LABEL_CLIENT, b"t", &tag));
         assert!(!b.verify_confirm(LABEL_SERVER, b"u", &tag));
         assert!(
-            !SessionKeys::derive(&[4; SHARED_LEN], &c, &s).verify_confirm(LABEL_SERVER, b"t", &tag)
+            !SessionKeys::derive(CHACHA, &[4; SHARED_LEN], &c, &s).verify_confirm(
+                LABEL_SERVER,
+                b"t",
+                &tag
+            )
         );
         assert!(
-            !SessionKeys::derive(&[3; SHARED_LEN], &s, &c).verify_confirm(LABEL_SERVER, b"t", &tag)
+            !SessionKeys::derive(CHACHA, &[3; SHARED_LEN], &s, &c).verify_confirm(
+                LABEL_SERVER,
+                b"t",
+                &tag
+            )
         );
     }
 
     #[test]
     fn direction_keys_differ() {
-        let k = SessionKeys::derive(&[3; SHARED_LEN], &[1; 32], &[2; 32]);
-        let mut buf = b"xyz".to_vec();
-        seal(&k.tcp_c2s, 0, b"", &mut buf, 0).unwrap();
-        for other in [&k.tcp_s2c, &k.udp_s2c, &k.udp_c2s, &k.identity] {
+        for cipher in [Cipher::ChaCha20Poly1305, Cipher::Aes256Gcm] {
+            let k = SessionKeys::derive(cipher, &[3; SHARED_LEN], &[1; 32], &[2; 32]);
+            let mut buf = b"xyz".to_vec();
+            seal(&k.tcp_c2s, 0, b"", &mut buf, 0).unwrap();
+            for other in [&k.tcp_s2c, &k.udp_s2c, &k.udp_c2s, &k.identity] {
+                let mut copy = buf.clone();
+                assert!(open(other, 0, b"", &mut copy).is_err());
+            }
             let mut copy = buf.clone();
-            assert!(open(other, 0, b"", &mut copy).is_err());
+            assert!(open(&k.tcp_c2s, 1, b"", &mut copy).is_err());
+            assert_eq!(open(&k.tcp_c2s, 0, b"", &mut buf).unwrap(), b"xyz");
         }
-        let mut copy = buf.clone();
-        assert!(open(&k.tcp_c2s, 1, b"", &mut copy).is_err());
-        assert_eq!(open(&k.tcp_c2s, 0, b"", &mut buf).unwrap(), b"xyz");
+    }
+
+    #[test]
+    fn the_two_ciphers_share_no_key() {
+        for a in INFO_AES {
+            assert!(!INFO_CHACHA.contains(&a));
+        }
     }
 }

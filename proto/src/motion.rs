@@ -532,9 +532,10 @@ impl MotionReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::Cipher;
 
     fn key(b: u8) -> MotionKey {
-        MotionKey::new(crypto::aead_key(&[b; 32]))
+        MotionKey::new(crypto::aead_key(Cipher::ChaCha20Poly1305, &[b; 32]))
     }
 
     /// Where `n` motions `sender` sends to a new loopback socket come from.

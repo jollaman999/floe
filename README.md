@@ -64,7 +64,7 @@ command.
 | Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.87 ms | 0.41 / 2.95 ms | 0.41 / 2.93 ms | 0.24 / 5.80 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
-| Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max |
+| Encryption | AES-256-GCM or ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max |
 | How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Certificate fingerprints, as a code to compare on both screens |
 | License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
 
@@ -96,7 +96,7 @@ Against Deskflow and Lan Mouse in more detail:
 |---|---|---|---|
 | Cursor moves | UDP, each move as the new position; a late or lost packet holds nothing up | TCP: one late packet holds up every move behind it | UDP (DTLS), each move as a step; a lost step is lost |
 | Keys, buttons | TCP, on a connection of their own: none lost or repeated | TCP, with the moves | UDP, with the moves, no resend |
-| Encryption | ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on |
+| Encryption | AES-256-GCM or ChaCha20-Poly1305, always on | TLS 1.2+ (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on |
 | How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | The receiver checks the sender's certificate fingerprint; the sender does not check the receiver |
 | Clipboard | Text, HTML, images, both ways | Text, HTML, images; on Wayland text and images only, if the portal allows | None |
 | Copied passwords | Not sent when marked secret | Not handled | None |
@@ -491,8 +491,10 @@ in the process list, where other users of the computer may see it.
 
 - **Pairing.** The client connects to the server over TCP on port 24900. Both
   prove they hold the same pairing secret without sending it (CPace), and
-  make keys for this connection only. Keys and cursor moves are encrypted with
-  ChaCha20-Poly1305.
+  make keys for this connection only. Everything after that is encrypted: with
+  AES-256-GCM when the processors of both computers have instructions for it,
+  which is faster, and with ChaCha20-Poly1305 otherwise. Floe chooses on its
+  own, and the log says which one a connection uses.
 - **Server identity.** The server signs each connection with its own key,
   made on its first run and kept beside the settings (`server.key`). A client
   accepts only the server its pairing string names, so another computer

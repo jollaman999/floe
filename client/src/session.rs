@@ -179,9 +179,15 @@ fn log(msg: impl AsRef<str>) {
 }
 
 /// The log line of a new connection; the server said it runs `app`.
-fn connected_line(server: SocketAddr, session: u64, app: &str, (w, h): (u32, u32)) -> String {
+fn connected_line(
+    server: SocketAddr,
+    session: u64,
+    app: &str,
+    cipher: proto::Cipher,
+    (w, h): (u32, u32),
+) -> String {
     format!(
-        "connected to {server} (session {session:016x}, Floe {}), sent screen {w}x{h}",
+        "connected to {server} (session {session:016x}, Floe {}, {cipher}), sent screen {w}x{h}",
         clip::said(app)
     )
 }
@@ -971,6 +977,7 @@ impl Connection {
             cfg.server,
             session_id,
             &server_app,
+            conn.cipher(),
             (b.w, b.h),
         ));
         let server_app = proto::plain(&server_app, proto::APP_MAX);
@@ -2911,11 +2918,12 @@ mod tests {
 
     #[test]
     fn what_the_server_says_of_itself_stays_on_its_line_of_the_log() {
-        let server = "10.0.0.1:24900".parse().unwrap();
-        let line = |app: &str| connected_line(server, 7, app, (1280, 800));
+        let server = "192.0.2.1:24900".parse().unwrap();
+        let line =
+            |app: &str| connected_line(server, 7, app, proto::Cipher::Aes256Gcm, (1280, 800));
         assert_eq!(
             line("0.3.3"),
-            "connected to 10.0.0.1:24900 (session 0000000000000007, Floe 0.3.3), \
+            "connected to 192.0.2.1:24900 (session 0000000000000007, Floe 0.3.3, AES-256-GCM), \
              sent screen 1280x800"
         );
         let forged = line(&format!(

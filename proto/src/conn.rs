@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 use ring::aead::LessSafeKey;
 
 use crate::crypto::{
-    self, CONFIRM_LEN, LABEL_CLIENT, LABEL_SERVER, PAKE1_LEN, PAKE2_LEN, PakeClient, PakeContext,
-    RANDOM_LEN, SessionKeys, TAG_LEN,
+    self, CONFIRM_LEN, Cipher, LABEL_CLIENT, LABEL_SERVER, PAKE1_LEN, PAKE2_LEN, PakeClient,
+    PakeContext, RANDOM_LEN, SessionKeys, TAG_LEN,
 };
 use crate::error::ProtoError;
 use crate::identity::{Fingerprint, Identity, PUBLIC_LEN, SIGNATURE_LEN, ServerKey};
@@ -21,6 +21,13 @@ use crate::{MAX_FRAME_LEN, PROTOCOL_VERSION};
 const MAGIC: [u8; 4] = *b"FLOE";
 const FILES_MAGIC: [u8; 4] = *b"FLOF";
 const HELLO_LEN: usize = MAGIC.len() + 2 + RANDOM_LEN;
+/// Stands in place of the last eight bytes of a hello's random and says that
+/// AES-GCM may be used: the client's that it can, the server's, only in answer
+/// to that, that it is. A Floe that does not know it reads random bytes, and
+/// its own hold this by chance once in 2^64 connections. The other 24 bytes
+/// keep the hellos from ever coming twice. Whoever changes it on the way makes
+/// the confirm values fail, as they cover the hellos.
+const AES_MARK: [u8; 8] = *b"\xf1oe-aes\x01";
 const PEEK_PAUSE: Duration = Duration::from_millis(10);
 /// The handshake's last flight: the server's key and its signature over the
 /// transcript, sealed with the session's identity key.
@@ -105,6 +112,7 @@ pub struct Conn {
     writer: ConnWriter,
     udp_tx: MotionKey,
     udp_rx: MotionKey,
+    cipher: Cipher,
     server_key: Option<ServerKey>,
 }
 
@@ -175,6 +183,28 @@ fn hello_bytes(magic: [u8; 4], random: &[u8; RANDOM_LEN]) -> [u8; HELLO_LEN] {
     out[4..6].copy_from_slice(&PROTOCOL_VERSION.to_be_bytes());
     out[6..].copy_from_slice(random);
     out
+}
+
+/// The random of a hello, with [`AES_MARK`] in it if `aes`.
+fn hello_random(aes: bool) -> Result<[u8; RANDOM_LEN], ProtoError> {
+    let mut random = crypto::random()?;
+    if aes {
+        random[RANDOM_LEN - AES_MARK.len()..].copy_from_slice(&AES_MARK);
+    }
+    Ok(random)
+}
+
+fn marked(random: &[u8]) -> bool {
+    random.ends_with(&AES_MARK)
+}
+
+/// The cipher the two hellos agree on.
+fn agreed(client_random: &[u8; RANDOM_LEN], server_random: &[u8; RANDOM_LEN]) -> Cipher {
+    if marked(client_random) && marked(server_random) {
+        Cipher::Aes256Gcm
+    } else {
+        Cipher::ChaCha20Poly1305
+    }
 }
 
 fn parse_hello(magic: [u8; 4], buf: &[u8; HELLO_LEN]) -> Result<[u8; RANDOM_LEN], ProtoError> {
@@ -322,13 +352,24 @@ impl Conn {
         expect: Option<&Fingerprint>,
         channel: Channel,
     ) -> Result<Conn, ProtoError> {
+        Conn::client_with(stream, secret, expect, channel, crypto::has_aes())
+    }
+
+    /// [`Conn::client_for`] offering AES-GCM if `aes`.
+    fn client_with(
+        stream: TcpStream,
+        secret: &str,
+        expect: Option<&Fingerprint>,
+        channel: Channel,
+        aes: bool,
+    ) -> Result<Conn, ProtoError> {
         let magic = channel.magic();
         if secret.is_empty() {
             return Err(ProtoError::EmptySecret);
         }
         let mut stream = stream;
         stream.set_nodelay(true)?;
-        let client_random = crypto::random()?;
+        let client_random = hello_random(aes)?;
         let client_hello = hello_bytes(magic, &client_random);
         stream.write_all(&client_hello)?;
 
@@ -353,7 +394,8 @@ impl Conn {
         let server_confirm = &reply[PAKE2_LEN..];
 
         let shared = pake.finish(&pake2)?;
-        let keys = SessionKeys::derive(&shared, &client_random, &server_random);
+        let cipher = agreed(&client_random, &server_random);
+        let keys = SessionKeys::derive(cipher, &shared, &client_random, &server_random);
         let t = transcript(&hellos, &pake1, &pake2);
         // Sent before the server's value is checked so that a server with
         // another secret reports the mismatch too. It gives nothing to check a
@@ -377,6 +419,7 @@ impl Conn {
             keys.tcp_c2s,
             keys.udp_c2s,
             keys.udp_s2c,
+            cipher,
         )?;
         conn.server_key = Some(server_key);
         Ok(conn)
@@ -390,17 +433,19 @@ impl Conn {
         identity: &Identity,
         channel: Channel,
     ) -> Result<Conn, ProtoError> {
-        Conn::server_with(stream, secret, channel, |keys, t| {
+        Conn::server_with(stream, secret, channel, crypto::has_aes(), |keys, t| {
             identity_flight(keys, identity, t)
         })
     }
 
-    /// [`Conn::server_for`] with `last` making the last flight from the
-    /// session keys and the transcript.
+    /// [`Conn::server_for`] taking AES-GCM when the client offers it if `aes`,
+    /// with `last` making the last flight from the session keys and the
+    /// transcript.
     fn server_with(
         stream: TcpStream,
         secret: &str,
         channel: Channel,
+        aes: bool,
         last: impl FnOnce(&SessionKeys, &[u8]) -> Result<Vec<u8>, ProtoError>,
     ) -> Result<Conn, ProtoError> {
         let magic = channel.magic();
@@ -414,7 +459,7 @@ impl Conn {
         if client_hello[..4] != magic {
             return Err(ProtoError::BadMagic);
         }
-        let server_random = crypto::random()?;
+        let server_random = hello_random(aes && marked(&client_hello))?;
         let server_hello = hello_bytes(magic, &server_random);
         // Sent before the version is checked so that a client of another
         // version can tell the user which one this server speaks.
@@ -431,7 +476,8 @@ impl Conn {
         let mut pake1 = [0u8; PAKE1_LEN];
         stream.read_exact(&mut pake1)?;
         let (shared, pake2) = crypto::pake_answer(secret, &ctx, &pake1)?;
-        let keys = SessionKeys::derive(&shared, &client_random, &server_random);
+        let cipher = agreed(&client_random, &server_random);
+        let keys = SessionKeys::derive(cipher, &shared, &client_random, &server_random);
         let t = transcript(&hellos, &pake1, &pake2);
         let mut out = [0u8; PAKE2_LEN + CONFIRM_LEN];
         out[..PAKE2_LEN].copy_from_slice(&pake2);
@@ -452,6 +498,7 @@ impl Conn {
             keys.tcp_s2c,
             keys.udp_s2c,
             keys.udp_c2s,
+            cipher,
         )
     }
 
@@ -461,6 +508,7 @@ impl Conn {
         tx: LessSafeKey,
         udp_tx: LessSafeKey,
         udp_rx: LessSafeKey,
+        cipher: Cipher,
     ) -> Result<Conn, ProtoError> {
         let read_half = stream.try_clone_private()?;
         Ok(Conn {
@@ -479,8 +527,14 @@ impl Conn {
             },
             udp_tx: MotionKey::new(udp_tx),
             udp_rx: MotionKey::new(udp_rx),
+            cipher,
             server_key: None,
         })
+    }
+
+    /// What this connection is encrypted with, its motion datagrams too.
+    pub fn cipher(&self) -> Cipher {
+        self.cipher
     }
 
     /// The client's side: the key the server proved it holds. `None` on the
@@ -609,7 +663,7 @@ mod tests {
     use std::net::TcpListener;
 
     fn key() -> LessSafeKey {
-        crypto::aead_key(&[7; 32])
+        crypto::aead_key(Cipher::ChaCha20Poly1305, &[7; 32])
     }
 
     fn frames(msgs: &[Msg]) -> Vec<u8> {
@@ -1002,12 +1056,14 @@ mod tests {
         };
         // Answering the recorded pake1 as the server would.
         let (shared, _) = crypto::pake_answer(guess, &ctx, &pake1).unwrap();
-        let keys = SessionKeys::derive(&shared, &randoms.0, &randoms.1);
+        let cipher = agreed(&randoms.0, &randoms.1);
+        let keys = SessionKeys::derive(cipher, &shared, &randoms.0, &randoms.1);
         assert!(!keys.verify_confirm(LABEL_SERVER, &t, server_confirm));
         assert!(!keys.verify_confirm(LABEL_CLIENT, &t, client_confirm));
         // Finishing the recorded pake2 as the client would.
         let (pake, _) = PakeClient::start(guess, &ctx).unwrap();
-        let keys = SessionKeys::derive(&pake.finish(&pake2).unwrap(), &randoms.0, &randoms.1);
+        let shared = pake.finish(&pake2).unwrap();
+        let keys = SessionKeys::derive(cipher, &shared, &randoms.0, &randoms.1);
         assert!(!keys.verify_confirm(LABEL_SERVER, &t, server_confirm));
         assert!(!keys.verify_confirm(LABEL_CLIENT, &t, client_confirm));
         // The points are valid group elements under any guess, so their
@@ -1016,6 +1072,77 @@ mod tests {
             assert!(crypto::pake_answer(wrong, &ctx, &pake1).is_ok());
             let (pake, _) = PakeClient::start(wrong, &ctx).unwrap();
             assert!(pake.finish(&pake2).is_ok());
+        }
+    }
+
+    /// A connection whose sides have the AES instructions as told.
+    fn pair_with(channel: Channel, client_aes: bool, server_aes: bool) -> (Conn, Conn) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(SECS5).unwrap();
+            let id = identity();
+            Conn::server_with(s, "pw", channel, server_aes, |keys, t| {
+                identity_flight(keys, &id, t)
+            })
+        });
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(SECS5).unwrap();
+        let client = Conn::client_with(s, "pw", None, channel, client_aes).unwrap();
+        (client, server.join().unwrap().unwrap())
+    }
+
+    #[test]
+    fn aes_is_used_only_where_both_sides_have_it() {
+        for channel in [Channel::Control, Channel::Files] {
+            for (c, s) in [(true, true), (true, false), (false, true), (false, false)] {
+                let (mut client, mut server) = pair_with(channel, c, s);
+                let want = if c && s {
+                    Cipher::Aes256Gcm
+                } else {
+                    Cipher::ChaCha20Poly1305
+                };
+                assert_eq!((client.cipher(), server.cipher()), (want, want));
+                client.send(&Msg::Leave).unwrap();
+                assert_eq!(server.recv().unwrap(), Msg::Leave);
+                server.send(&Msg::Enter { x: 1, y: 2 }).unwrap();
+                assert_eq!(client.recv().unwrap(), Msg::Enter { x: 1, y: 2 });
+
+                let to_client = UdpSocket::bind("127.0.0.1:0").unwrap();
+                to_client.set_read_timeout(SECS5).unwrap();
+                let addr = to_client.local_addr().unwrap();
+                let from_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let mut tx = server.motion_sender(from_server, addr);
+                let mut rx = client.motion_receiver(to_client);
+                tx.send(7, 9).unwrap();
+                let (got, _) = rx.recv().unwrap();
+                assert_eq!((got.x, got.y), (7, 9));
+            }
+        }
+    }
+
+    #[test]
+    fn a_mark_changed_on_the_way_fails() {
+        let end = HELLO_LEN - AES_MARK.len();
+        // Taken out of either hello, to have the weaker choice made, and put
+        // in the server's though the client gave none.
+        for (flight, mark) in [(0, [0u8; 8]), (1, [0; 8]), (0, AES_MARK), (1, AES_MARK)] {
+            let changed = std::cell::Cell::new(false);
+            let (ends, _) = relay(
+                "pw",
+                "pw",
+                (Channel::Control, Channel::Control),
+                |prev, buf| {
+                    if prev.len() == flight && buf[end..] != mark {
+                        buf[end..].copy_from_slice(&mark);
+                        changed.set(true);
+                    }
+                },
+            );
+            if changed.get() {
+                assert!(both_mismatch(&ends), "flight {flight}");
+            }
         }
     }
 
@@ -1052,7 +1179,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (s, _) = listener.accept().unwrap();
             s.set_read_timeout(SECS5).unwrap();
-            Conn::server_with(s, "pw", Channel::Control, |keys, _| {
+            Conn::server_with(s, "pw", Channel::Control, true, |keys, _| {
                 let mut out = key.bytes().to_vec();
                 out.extend_from_slice(&signature);
                 crypto::seal(&keys.identity, 0, &[], &mut out, 0)?;

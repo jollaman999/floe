@@ -1,7 +1,7 @@
 //! Wire protocol shared by the Floe server and client.
 //!
 //! - Control channel (TCP): [`Conn`] runs a PAKE handshake on the pairing secret, then carries
-//!   [`Msg`] values as `u32 len | ChaCha20-Poly1305 ciphertext` frames. A
+//!   [`Msg`] values as `u32 len | ciphertext` frames, sealed with the connection's [`Cipher`]. A
 //!   large clipboard goes in parts ([`ClipSender`], [`ClipJoiner`]) so keys
 //!   and pings are not held up behind it.
 //! - Motion channel (UDP): [`MotionSender`] / [`MotionReceiver`] carry absolute
@@ -29,6 +29,13 @@
 //! needs one side's private scalar, so a recorded connection gives nothing to
 //! guess against offline, and an active attacker gets one guess per connection.
 //!
+//! The connection's [`Cipher`] is AES-256-GCM where both processors have
+//! instructions for it, ChaCha20-Poly1305 otherwise. A client that has them
+//! ends its random with a fixed mark, and a server that has them too answers
+//! with the same mark. To a Floe that does not know the mark it is random
+//! bytes, so the protocol version stays. The hellos are covered by the PAKE and
+//! the confirm values: a mark changed on the way ends the handshake.
+//!
 //! Keys come from HKDF-SHA256 with salt = client_random | server_random and the
 //! PAKE's shared secret as input key material. The confirm values are
 //! HMAC-SHA256 over the transcript (hellos, pake1, pake2) with a role label, so
@@ -39,7 +46,7 @@
 //! tells that the other end belongs to the pairing. Who the server is, its
 //! last flight tells: its long-term Ed25519 key ([`Identity`]) and its
 //! signature over `"floe v7 server identity\0" | transcript`, sealed with
-//! ChaCha20-Poly1305 under a key of its own from the same HKDF (nonce 0). It
+//! the connection's cipher under a key of its own from the same HKDF (nonce 0). It
 //! goes only to a client whose confirm checked out. The client takes the key
 //! only when the signature checks out and the key is the one it expects
 //! ([`Trust`]), else [`ProtoError::ServerChanged`]. A client that holds the
@@ -73,6 +80,7 @@ mod wire;
 
 pub use clipparts::{CLIP_WINDOW, ClipJoiner, ClipSender, ClipWhole};
 pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
+pub use crypto::Cipher;
 pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
 pub use motion::{
