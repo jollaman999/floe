@@ -133,8 +133,9 @@ pub enum Error {
     BadProfileName(String),
     /// `server` as a client name.
     ServerName,
-    /// A line without `=`.
-    NoEquals(String),
+    /// A line without `=`: the key it starts with, if it is one. Nothing
+    /// else of the line is kept: it may be the secret, and errors are logged.
+    NoEquals(Option<String>),
     /// A key set on line `first` already.
     SetTwice {
         key: String,
@@ -214,7 +215,10 @@ impl std::fmt::Display for Error {
                 "profile name {n:?}: at most {NAME_MAX} characters, without '.', '#', '=' \
                  or a space at either end"
             ),
-            Error::NoEquals(t) => write!(f, "expected `key = value`, got {t:?}"),
+            Error::NoEquals(Some(k)) => {
+                write!(f, "expected `key = value`, but {k:?} has no `=` after it")
+            }
+            Error::NoEquals(None) => f.write_str("expected `key = value`"),
             Error::SetTwice { key, first } => {
                 write!(f, "{key} is already set on line {first}")
             }
@@ -907,6 +911,19 @@ fn line_key(line: &str) -> Option<&str> {
     Some(text.split_once('=').map_or(text, |(k, _)| k).trim())
 }
 
+/// The first word of `text`, a line without `=`, when it is a key. Any other
+/// word may be the secret itself, on a line of its own or with a separator
+/// other than `=`.
+fn first_key(text: &str) -> Option<String> {
+    let word = text.split_whitespace().next()?;
+    // Known: whatever is said of the value, it is not that of the key.
+    let known = !matches!(
+        Config::default().set(word, "x"),
+        Err(Error::UnknownKey(_) | Error::BadName(_) | Error::BadProfileName(_))
+    );
+    known.then(|| word.to_string())
+}
+
 /// Reads settings file text; errors name the line (from 1).
 pub fn parse(text: &str) -> Result<Config, Error> {
     parse_with(text, true).map(|(cfg, _)| cfg)
@@ -927,7 +944,7 @@ fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<Error>), Error
         }
         let at_line = |e: Error| Error::Line(n, Box::new(e));
         let Some((key, value)) = text.split_once('=') else {
-            return Err(at_line(Error::NoEquals(text.to_string())));
+            return Err(at_line(Error::NoEquals(first_key(text))));
         };
         let (key, value) = (key.trim(), value.trim());
         if let Some((_, first)) = seen.iter().find(|(k, _)| k == key) {
@@ -1550,6 +1567,37 @@ mod tests {
         }
         assert!(profile_name_ok(&"x".repeat(NAME_MAX)));
         assert!(!profile_name_ok(&"x".repeat(NAME_MAX + 1)));
+    }
+
+    #[test]
+    fn a_line_without_equals_is_named_without_what_is_on_it() {
+        let said = |line: &str| {
+            let e = parse(&format!("side = left\n{line}\n")).unwrap_err();
+            for t in [e.to_string(), format!("{e:?}")] {
+                assert!(!t.contains("abcde") && !t.contains("45678"), "{line}: {t}");
+            }
+            for lang in crate::i18n::Lang::ALL {
+                let t = crate::error_text::config(&e, lang);
+                assert!(!t.contains("abcde") && !t.contains("45678"), "{line}: {t}");
+            }
+            e.to_string()
+        };
+        assert_eq!(
+            said(&format!("secret {SECRET}")),
+            "line 2: expected `key = value`, but \"secret\" has no `=` after it"
+        );
+        assert_eq!(
+            said(&format!("client.lap.side {SECRET}")),
+            "line 2: expected `key = value`, but \"client.lap.side\" has no `=` after it"
+        );
+        for line in [
+            SECRET.to_string(),
+            format!("secret:{SECRET}"),
+            format!("sercet {SECRET}"),
+            format!("client.{SECRET}"),
+        ] {
+            assert_eq!(said(&line), "line 2: expected `key = value`", "{line}");
+        }
     }
 
     #[test]

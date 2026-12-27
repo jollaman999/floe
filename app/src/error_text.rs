@@ -43,6 +43,7 @@ pub enum E {
     ServerName,
     BadProfileName,
     NoEquals,
+    NotAPair,
     SetTwice,
     NoValue,
     Line,
@@ -217,7 +218,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 192] = [
+    const ALL: [E; 193] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -240,6 +241,7 @@ impl E {
         E::ServerName,
         E::BadProfileName,
         E::NoEquals,
+        E::NotAPair,
         E::SetTwice,
         E::NoValue,
         E::Line,
@@ -642,14 +644,24 @@ impl E {
                 "nombre de perfil {a}: {b} caracteres como mucho, sin '.', '#', '=' ni espacios al principio o al final",
             ],
             E::NoEquals => [
-                "expected `key = value`, got {a}",
-                "`key = value` 형식이 아닙니다: {a}",
-                "`key = value` の形式ではありません: {a}",
-                "应为 `key = value`，实际为 {a}",
-                "應為 `key = value`，實際為 {a}",
-                "`key = value` erwartet, {a} erhalten",
-                "`key = value` attendu, reçu {a}",
-                "se esperaba `key = value`, se obtuvo {a}",
+                "expected `key = value`, but {a} has no `=` after it",
+                "{a} 뒤에 `=` 가 없습니다. `key = value` 형식으로 쓰세요",
+                "{a} の後に `=` がありません。`key = value` の形式で書いてください",
+                "{a} 后面缺少 `=`，应写成 `key = value`",
+                "{a} 後面缺少 `=`，應寫成 `key = value`",
+                "nach {a} fehlt `=`, erwartet `key = value`",
+                "il manque `=` après {a}, attendu `key = value`",
+                "falta `=` después de {a}, se esperaba `key = value`",
+            ],
+            E::NotAPair => [
+                "expected `key = value`",
+                "`key = value` 형식이 아닙니다",
+                "`key = value` の形式ではありません",
+                "应写成 `key = value`",
+                "應寫成 `key = value`",
+                "`key = value` erwartet",
+                "`key = value` attendu",
+                "se esperaba `key = value`",
             ],
             E::SetTwice => [
                 "{a} is already set on line {b}",
@@ -2508,7 +2520,8 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::BadProfileName(n) => {
             E::BadProfileName.fill(lang, &quoted(n), &crate::config::NAME_MAX.to_string())
         }
-        Error::NoEquals(t) => one(E::NoEquals, &quoted(t)),
+        Error::NoEquals(Some(k)) => one(E::NoEquals, &quoted(k)),
+        Error::NoEquals(None) => E::NotAPair.text(lang).to_string(),
         Error::SetTwice { key, first } => E::SetTwice.fill(lang, key, &first.to_string()),
         Error::NoValue(k) => one(E::NoValue, k),
         Error::Line(n, e) => E::Line.fill(lang, &n.to_string(), &config(e, lang)),
@@ -2815,7 +2828,8 @@ mod tests {
             Error::BadName("a b".into()),
             Error::ServerName,
             Error::BadProfileName("a.b".into()),
-            Error::NoEquals("side".into()),
+            Error::NoEquals(Some("side".into())),
+            Error::NoEquals(None),
             Error::SetTwice {
                 key: "side".into(),
                 first: 1,
