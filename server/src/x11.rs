@@ -32,6 +32,11 @@
 //! held goes remote without the pointer grab as above until the button is
 //! up.
 //!
+//! Raw keys say which keys are down while local, for crossing only while
+//! some are held. The hotkey to the next screen is grabbed on the root window
+//! (`XGrabKey`), so the window in front does not get it, and is taken from
+//! that grab; where another program has it, from the raw keys.
+//!
 //! A pointer that reports where it is rather than how far it moved (the
 //! tablet of a virtual machine) has its raw values turned into moves (see
 //! `Absolute`).
@@ -53,7 +58,7 @@ use clip::{ClipError, Clipboard};
 use proto::status::Status;
 use proto::wake::Wake;
 use proto::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Combo, Msg, SUBPIXELS,
 };
 use rustix::event::{PollFd, PollFlags, Timespec};
 use x11rb::connection::{Connection, RequestConnection};
@@ -90,6 +95,8 @@ const NOTCH: i32 = proto::WHEEL_DELTA;
 const ALL_DEVICES: u16 = 0;
 /// `XIAllMasterDevices`.
 const ALL_MASTER_DEVICES: u16 = 1;
+/// Caps Lock and Num Lock (Mod2) on or off, in the modifier bits.
+const LOCKS: [u16; 4] = [0, 0x02, 0x10, 0x12];
 /// How many X errors are logged before the rest are only counted.
 const ERRORS_LOGGED: u64 = 10;
 
@@ -221,7 +228,7 @@ impl X {
     /// Asks for raw motion, buttons and keys from every master device, and for key
     /// releases that are not sent for auto repeat.
     fn select_input(&self) -> Result<(), String> {
-        // Raw keys are used only while remote without the grabs.
+        // Raw keys are used while local, and while remote without the grabs.
         let mask = xinput::XIEventMask::RAW_MOTION
             | xinput::XIEventMask::RAW_BUTTON_PRESS
             | xinput::XIEventMask::RAW_BUTTON_RELEASE
@@ -419,6 +426,69 @@ impl X {
             Ok(s) => Err(format!("the keyboard: {s:?}")),
             Err(e) => Err(format!("the keyboard: {e}")),
         }
+    }
+
+    /// The keys down now, bit `n` for the evdev code `n` below 128.
+    fn keys_down(&self) -> Option<u128> {
+        let keys = self.conn.query_keymap().ok()?.reply().ok()?.keys;
+        // A bit for each X key code, from the lowest bit of the first byte.
+        const FIRST: usize = KEYCODE_OFFSET as usize / 8;
+        let codes: [u8; 16] = keys.get(FIRST..FIRST + 16)?.try_into().ok()?;
+        Some(u128::from_le_bytes(codes))
+    }
+
+    /// The modifier bits the server's keymap gives the keys of `keys.mods`.
+    fn modifier_mask(&self, keys: Combo) -> Option<u16> {
+        let map = self.conn.get_modifier_mapping().ok()?.reply().ok()?;
+        let per = usize::from(map.keycodes_per_modifier()).max(1);
+        // Shift, Lock, Control, Mod1 to Mod5, `per` key codes each.
+        let mut mask = 0;
+        for (kind, pair) in crate::engine::MODIFIERS {
+            if !keys.mods.has(kind) {
+                continue;
+            }
+            let bit = map.keycodes.chunks(per).position(|row| {
+                pair.iter()
+                    .any(|k| row.contains(&(*k as u8 + KEYCODE_OFFSET)))
+            })?;
+            mask |= 1 << bit;
+        }
+        Some(mask)
+    }
+
+    /// Grabs the key of the hotkey `keys` on the root window, whatever Caps
+    /// Lock and Num Lock are. False when not all of it could be, as another
+    /// program has it.
+    fn grab_hotkey(&self, keys: Combo) -> bool {
+        let (Some(key), Some(mask)) = (keys.key, self.modifier_mask(keys)) else {
+            return false;
+        };
+        let grabs: Vec<_> = LOCKS
+            .iter()
+            .map(|locks| {
+                self.conn.grab_key(
+                    false,
+                    self.root,
+                    xproto::ModMask::from(mask | locks),
+                    key as u8 + KEYCODE_OFFSET,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                )
+            })
+            .collect();
+        // Every one is waited for: an error left would come as an event.
+        let mut all = true;
+        for grab in grabs {
+            all &= grab.is_ok_and(|g| g.check().is_ok());
+        }
+        all
+    }
+
+    fn let_go_of_hotkey(&self, key: u32) {
+        let _ = self
+            .conn
+            .ungrab_key(key as u8 + KEYCODE_OFFSET, self.root, xproto::ModMask::ANY);
+        let _ = self.conn.flush();
     }
 
     /// Hides the cursor and puts it at `at`, with no pointer grab: for a
@@ -966,11 +1036,48 @@ struct Ctx {
     /// Remote without the pointer grab, while a file manager drags.
     ungrabbed: Option<Ungrabbed>,
     order: ButtonOrder,
+    /// The hotkey in use, and whether it is grabbed.
+    hotkey: Option<(Combo, bool)>,
     x_errors: u64,
     stats: Stats,
 }
 
 impl Ctx {
+    /// Grabs the hotkey as it is set now, if that changed. Done for each raw
+    /// key: its modifiers go down before it.
+    fn follow_hotkey(&mut self) {
+        let now = self.engine.crossing().next_screen;
+        if now == self.hotkey.map(|h| h.0) {
+            return;
+        }
+        if let Some((Combo { key: Some(key), .. }, _)) = self.hotkey {
+            self.x.let_go_of_hotkey(key);
+        }
+        self.hotkey = now.map(|keys| {
+            let grabbed = self.x.grab_hotkey(keys);
+            if !grabbed {
+                log!("another program has the hotkey {keys}: it may not work here");
+            }
+            (keys, grabbed)
+        });
+    }
+
+    /// Whether the key of `code` comes from the grab of the hotkey rather
+    /// than from the raw events.
+    fn is_grabbed_hotkey(&self, code: u32) -> bool {
+        self.hotkey
+            .is_some_and(|(keys, grabbed)| grabbed && keys.key == Some(code))
+    }
+
+    /// Takes which keys are down from the X server: before the first event,
+    /// and once the keyboard is grabbed, as one let go of just before was
+    /// seen by neither.
+    fn sync_keys(&mut self) {
+        if let Some(down) = self.x.keys_down() {
+            self.engine.sync_keys(u128::MAX, down);
+        }
+    }
+
     /// The move of a raw motion in pixels: `raw` for a relative device, or
     /// the step between positions for an absolute one ([`Absolute::step`]).
     fn moved(
@@ -1043,12 +1150,22 @@ impl Ctx {
                     self.engine.on_evdev_key(code, down, out);
                 }
             }
-            // The sink's drag does not hold the keyboard: Escape here ends it.
-            XEvent::XinputRawKeyPress(e)
-                if !self.engine.is_remote() && e.detail == u32::from(KEYCODE_OFFSET) + KEY_ESC =>
+            XEvent::XinputRawKeyPress(e) | XEvent::XinputRawKeyRelease(e)
+                if !self.engine.is_remote() =>
             {
-                if let Some(sink) = crate::lock(&self.sink).clone() {
+                let down = e.event_type == xinput::RAW_KEY_PRESS_EVENT;
+                let code = e.detail.saturating_sub(u32::from(KEYCODE_OFFSET));
+                // The sink's drag does not hold the keyboard: Escape here
+                // ends it.
+                if down
+                    && code == KEY_ESC
+                    && let Some(sink) = crate::lock(&self.sink).clone()
+                {
                     sink.escape();
+                }
+                self.follow_hotkey();
+                if !self.is_grabbed_hotkey(code) {
+                    self.engine.on_evdev_key(code, down, &mut self.out);
                 }
             }
             XEvent::ButtonPress(e) => match press_of(u32::from(e.detail)) {
@@ -1188,6 +1305,7 @@ impl Ctx {
                         self.held = Some(at);
                         self.moves = Accum::default();
                         self.grab_failed = None;
+                        self.sync_keys();
                     }
                     Err(e) if hold_without_grab(&e, true) => {
                         let keyboard = self.x.hold_ungrabbed(edge);
@@ -1224,6 +1342,7 @@ impl Ctx {
                         self.held = Some(at);
                         self.moves = Accum::default();
                         self.grab_failed = None;
+                        self.sync_keys();
                     }
                     Err(e) => {
                         if self.grab_failed.is_none() {
@@ -1330,6 +1449,7 @@ impl Ctx {
         let now = self.x.monitors();
         if !now.is_empty() && now != self.monitors {
             log_monitors(&now);
+            self.engine.set_monitors(&now);
             self.monitors = now;
             self.spare.forget();
         }
@@ -1465,9 +1585,13 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
         grab_failed: None,
         ungrabbed: None,
         order: ButtonOrder::default(),
+        hotkey: None,
         x_errors: 0,
         stats: Stats::default(),
     };
+    c.engine.set_monitors(&c.monitors);
+    c.follow_hotkey();
+    c.sync_keys();
     let _ = ready.send(Ok(()));
     log!("input capture started");
 
@@ -2054,6 +2178,7 @@ mod tests {
             grab_failed: None,
             ungrabbed: None,
             order: ButtonOrder::default(),
+            hotkey: None,
             x_errors: 0,
             stats: Stats::default(),
         };
@@ -2098,6 +2223,204 @@ mod tests {
         server.wait().unwrap();
         assert_eq!(end, 48);
         assert_eq!(buttons, [(true, 6), (false, 26)]);
+    }
+
+    /// Starts an X server of its own, as the tests above, and changes how the
+    /// cursor crosses for the whole process.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_held_keys_and_the_hotkey_take_the_cursor_over() {
+        use proto::{Cross, Crossing};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        const CTRL: u8 = 37;
+        const ALT: u8 = 64;
+        const RIGHT: u8 = 114;
+        const NUM_LOCK: u8 = 77;
+        let (mut server, _alone) = x_server();
+        let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
+        let live = Arc::new(layout::Live::new(plan.len()));
+        live.set(
+            0,
+            Some(layout::Present {
+                id: 7,
+                size: crate::edge::Size { w: 800, h: 600 },
+                scale_pct: 100,
+                monitors: layout::Monitors::default(),
+            }),
+        );
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        // The window in front, which gets the keys that are not Floe's.
+        let window = user.generate_id().unwrap();
+        user.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            0,
+            0,
+            100,
+            100,
+            0,
+            xproto::WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &xproto::CreateWindowAux::new()
+                .event_mask(xproto::EventMask::KEY_PRESS | xproto::EventMask::EXPOSURE),
+        )
+        .unwrap();
+        user.map_window(window).unwrap();
+        user.flush().unwrap();
+        while !matches!(user.wait_for_event().unwrap(), XEvent::Expose(_)) {}
+        user.set_input_focus(xproto::InputFocus::NONE, window, x11rb::CURRENT_TIME)
+            .unwrap();
+        let typed = || {
+            user.get_input_focus().unwrap().reply().unwrap();
+            let mut keys = Vec::new();
+            while let Some(e) = user.poll_for_event().unwrap() {
+                if let XEvent::KeyPress(e) = e {
+                    keys.push(e.detail);
+                }
+            }
+            keys
+        };
+        let pointer = || {
+            let p = user.query_pointer(root).unwrap().reply().unwrap();
+            (p.root_x, p.root_y)
+        };
+
+        let (events, rx) = mpsc::channel();
+        let capture = start_capture(CaptureParams {
+            engine: Engine::new(layout::Shared {
+                plan: Arc::new(plan),
+                live,
+            }),
+            motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+            events: events.clone(),
+            sink: SinkSlot::default(),
+            end: crate::CaptureEnd {
+                run: 3,
+                events,
+                why: None,
+            },
+            may_ask: true,
+            drag: crate::drag::DragState::new(),
+        })
+        .unwrap();
+        let put = |ty: u8, detail: u8, x: i16| {
+            user.xtest_fake_input(ty, detail, 0, root, x, 0, 0).unwrap();
+            user.flush().unwrap();
+            thread::sleep(Duration::from_millis(30));
+        };
+        let press = |k: u8| put(xproto::KEY_PRESS_EVENT, k, 0);
+        let release = |k: u8| put(xproto::KEY_RELEASE_EVENT, k, 0);
+        let push = |x: i16| put(xproto::MOTION_NOTIFY_EVENT, 1, x);
+        // What the client was told, the moves left out.
+        let told = || {
+            thread::sleep(Duration::from_millis(100));
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    Event::Target(id) => Some(format!("target {id}")),
+                    Event::Send(Msg::Enter { x, y }) => Some(format!("enter {x} {y}")),
+                    Event::Send(Msg::Leave) => Some("leave".into()),
+                    Event::Send(Msg::Key { code, down }) => Some(format!("key {code} {down}")),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let combo = |s: &str| Some(s.parse::<Combo>().unwrap());
+
+        // Only with Ctrl held, which the client hears nothing of.
+        crate::set_crossing(Crossing {
+            cross: Cross::Held(combo("ctrl").unwrap()),
+            next_screen: None,
+        });
+        push(2000);
+        push(5);
+        assert_eq!(told(), Vec::<String>::new());
+        press(CTRL);
+        assert_eq!(typed(), [CTRL]);
+        push(5);
+        let entered = told();
+        assert_eq!(entered.len(), 2, "{entered:?}");
+        assert!(entered[1].starts_with("enter 0 "), "{entered:?}");
+        // It repeats, then goes up.
+        thread::sleep(Duration::from_millis(900));
+        release(CTRL);
+        assert_eq!(told(), Vec::<String>::new());
+        press(CTRL);
+        release(CTRL);
+        assert_eq!(told(), ["key 29 true", "key 29 false"]);
+        // Back with none held.
+        push(-10);
+        assert_eq!(told(), ["leave"]);
+        let keys = user.query_keymap().unwrap().reply().unwrap().keys;
+        assert_eq!(keys, [0; 32], "a key is left down");
+        typed();
+
+        // The hotkey only, set while it runs; Num Lock does not matter.
+        crate::set_crossing(Crossing {
+            cross: Cross::HotkeyOnly,
+            next_screen: combo("ctrl+alt+right"),
+        });
+        for num_lock in [false, true] {
+            if num_lock {
+                press(NUM_LOCK);
+                release(NUM_LOCK);
+                typed();
+            }
+            push(2000);
+            assert_eq!(told(), Vec::<String>::new());
+            press(CTRL);
+            press(ALT);
+            press(RIGHT);
+            // Held on for as long as it takes to repeat.
+            thread::sleep(Duration::from_millis(900));
+            assert_eq!(told(), ["target 7", "enter 400 300"], "{num_lock}");
+            release(RIGHT);
+            release(ALT);
+            release(CTRL);
+            assert_eq!(told(), Vec::<String>::new());
+            assert!(!typed().contains(&RIGHT), "the window got the hotkey");
+            push(-3000);
+            assert_eq!(told(), Vec::<String>::new());
+            press(CTRL);
+            press(ALT);
+            press(RIGHT);
+            thread::sleep(Duration::from_millis(900));
+            assert_eq!(
+                told(),
+                [
+                    "key 29 true",
+                    "key 56 true",
+                    "key 56 false",
+                    "key 29 false",
+                    "leave"
+                ]
+            );
+            let size = user.get_geometry(root).unwrap().reply().unwrap();
+            assert_eq!(
+                pointer(),
+                (size.width as i16 / 2, size.height as i16 / 2),
+                "not in the middle"
+            );
+            release(RIGHT);
+            release(ALT);
+            release(CTRL);
+            assert!(!typed().contains(&RIGHT), "the window got the hotkey");
+        }
+
+        // No hotkey any more: the key is the window's again.
+        crate::set_crossing(Crossing::default());
+        for k in [CTRL, ALT, RIGHT] {
+            press(k);
+        }
+        assert_eq!(typed(), [CTRL, ALT, RIGHT]);
+        for k in [RIGHT, ALT, CTRL] {
+            release(k);
+        }
+        assert_eq!(told(), Vec::<String>::new());
+        capture.stop();
+        server.kill().unwrap();
+        server.wait().unwrap();
     }
 
     #[test]
