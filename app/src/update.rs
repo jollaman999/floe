@@ -63,7 +63,17 @@ pub const RELEASES_PAGE: &str = "https://github.com/jollaman999/floe/releases";
 const CHECK_SIGNATURE: bool = !cfg!(feature = "dev");
 /// Largest `SHA256SUMS.sig` taken: it is 64 bytes.
 const SIG_LIMIT: u64 = 1 << 10;
-const TIMEOUT: Duration = Duration::from_secs(60);
+/// How long asking for a small file (what is out, the checksums) may take.
+const ASKING: Limits = Limits {
+    whole: Duration::from_secs(60),
+    still: Duration::from_secs(60),
+};
+/// How long downloading a program or package may take: a slow connection
+/// goes on for as long as something comes, but not for ever.
+const DOWNLOADING: Limits = Limits {
+    whole: Duration::from_secs(60 * 60),
+    still: Duration::from_secs(60),
+};
 /// Largest download taken: the program, or its bundle zipped, is a few MiB.
 const LIMIT: u64 = 64 << 20;
 
@@ -256,6 +266,15 @@ pub struct Release {
     urls: Vec<String>,
 }
 
+/// How long getting a file may take.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// All of it.
+    whole: Duration,
+    /// Nothing coming, or no connection.
+    still: Duration,
+}
+
 fn agent() -> ureq::Agent {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     #[allow(deprecated)]
@@ -269,16 +288,25 @@ fn agent() -> ureq::Agent {
         .tls_config(tls)
         .user_agent(format!("floe/{}", env!("CARGO_PKG_VERSION")))
         .https_only(true)
-        .timeout_global(Some(TIMEOUT))
         .build()
         .new_agent()
 }
 
 fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Error> {
-    get_limited(agent, url, LIMIT)
+    get_limited(agent, url, LIMIT, ASKING)
 }
 
-fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+/// [`get`] for a program or package, which takes long on a slow connection.
+fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Error> {
+    get_limited(agent, url, LIMIT, DOWNLOADING)
+}
+
+fn get_limited(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: u64,
+    within: Limits,
+) -> Result<Vec<u8>, Error> {
     // A development build may take a release from a folder (see
     // `releases_base`).
     if !CHECK_SIGNATURE && let Some(path) = url.strip_prefix("file://") {
@@ -290,6 +318,13 @@ fn get_limited(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Vec<u8>, Er
     }
     let mut resp = agent
         .get(url)
+        .config()
+        .timeout_global(Some(within.whole))
+        .timeout_resolve(Some(within.still))
+        .timeout_connect(Some(within.still))
+        .timeout_per_read(Some(within.still))
+        .timeout_per_write(Some(within.still))
+        .build()
         .header(
             "Accept",
             "application/vnd.github+json, application/octet-stream",
@@ -606,7 +641,7 @@ fn install_checked(rel: &Release) -> Result<(), Error> {
     }
     let sums = get(&agent, &rel.sums_url)?;
     let sig = match (&rel.sig_url, CHECK_SIGNATURE) {
-        (Some(url), true) => Some(get_limited(&agent, url, SIG_LIMIT)?),
+        (Some(url), true) => Some(get_limited(&agent, url, SIG_LIMIT, ASKING)?),
         _ => None,
     };
     trust(
@@ -623,7 +658,7 @@ fn install_checked(rel: &Release) -> Result<(), Error> {
             rel.tag
         );
     }
-    let program = get(&agent, &url)?;
+    let program = download(&agent, &url)?;
     matches_sum(&String::from_utf8_lossy(&sums), &name, &program)?;
     if let Some(tool) = tool {
         return install_package(tool, &name, &program);
@@ -831,7 +866,12 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, Error> {
     let agent = agent();
     let sums = get(&agent, &url("SHA256SUMS"))?;
     let sig = if CHECK_SIGNATURE {
-        Some(get_limited(&agent, &url("SHA256SUMS.sig"), SIG_LIMIT)?)
+        Some(get_limited(
+            &agent,
+            &url("SHA256SUMS.sig"),
+            SIG_LIMIT,
+            ASKING,
+        )?)
     } else {
         None
     };
@@ -847,7 +887,7 @@ pub fn own_bundle(me: &Path) -> Result<Vec<u8>, Error> {
         std::fs::read(me).map_err(|e| Error::ReadSelf(me.to_path_buf(), e.to_string()))?;
     matches_sum(&sums, alone, &program)
         .map_err(|e| Error::NotRelease(alone.to_string(), Box::new(e)))?;
-    let zip = get(&agent, &url(name))?;
+    let zip = download(&agent, &url(name))?;
     matches_sum(&sums, name, &zip)?;
     Ok(zip)
 }
@@ -1541,5 +1581,65 @@ mod tests {
         put_aside_and_in(&new, &bin, &old).unwrap();
         assert_eq!(read(&bin).as_deref(), Some("3"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Gets a file of `pieces` ten-byte pieces, `every` apart, from a server
+    /// here that says it has `says` of them and keeps the connection open.
+    fn get_slowly(
+        pieces: usize,
+        says: usize,
+        every: Duration,
+        within: Limits,
+    ) -> Result<Vec<u8>, Error> {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/floe", server.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            let mut asked = Vec::new();
+            let mut b = [0u8; 1024];
+            while !asked.ends_with(b"\r\n\r\n") {
+                let n = s.read(&mut b).unwrap();
+                asked.extend_from_slice(&b[..n]);
+            }
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", says * 10);
+            s.write_all(head.as_bytes()).unwrap();
+            for _ in 0..pieces {
+                std::thread::sleep(every);
+                if s.write_all(&[7; 10]).is_err() {
+                    return;
+                }
+            }
+            // Until the other end lets go.
+            let _ = s.read(&mut b);
+        });
+        let agent = ureq::Agent::config_builder().build().new_agent();
+        let r = get_limited(&agent, &url, LIMIT, within);
+        drop(agent);
+        serving.join().unwrap();
+        r
+    }
+
+    #[test]
+    fn a_slow_download_goes_on_while_something_comes() {
+        let ms = Duration::from_millis;
+        let within = |whole, still| Limits {
+            whole: ms(whole),
+            still: ms(still),
+        };
+        // Longer in all than nothing may come for.
+        let got = get_slowly(12, 12, ms(150), within(60_000, 1_000)).unwrap();
+        assert_eq!(got.len(), 120);
+        // Nothing more comes.
+        let at = std::time::Instant::now();
+        let r = get_slowly(2, 12, ms(10), within(60_000, 500));
+        assert!(matches!(r, Err(Error::Read(..))), "{r:?}");
+        assert!(at.elapsed() < ms(20_000), "{:?}", at.elapsed());
+        // It comes, but for longer than all of it may take.
+        let r = get_slowly(100, 100, ms(100), within(1_000, 10_000));
+        assert!(matches!(r, Err(Error::Read(..))), "{r:?}");
+        // The largest package at 0.2 Mbps.
+        let slow = Duration::from_secs(35 * 8 * 1_000_000 / 200_000);
+        assert!(DOWNLOADING.whole > slow);
     }
 }
