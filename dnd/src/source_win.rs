@@ -28,6 +28,12 @@
 //! that button-up drops nothing on the window under the border even when it
 //! comes before the drag takes the Escape.
 
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
 use crate::{Rect, Side};
 
 /// Thickness of each strip, in pixels. The cursor stops on the last pixel of
@@ -43,6 +49,10 @@ const NEAR_STRIP: i32 = 200;
 /// Holding strips stay up this many polls after the buttons of a crossed
 /// drag went up, for the drop that button-up makes to land on them.
 const HOLD_POLLS: u32 = 2;
+
+/// How long [`WinSource::stop`] waits for the strip thread, which may be
+/// asking a slow network folder about a drag's files.
+const STOP_WAIT: Duration = Duration::from_secs(1);
 
 const DROPEFFECT_NONE: u32 = 0;
 const DROPEFFECT_COPY: u32 = 1;
@@ -184,6 +194,31 @@ fn hold_strips(down: bool, crossed: bool, up_polls: &mut u32) -> (bool, bool) {
     (true, false)
 }
 
+/// Waits for `thread`, whose end drops the sender of `ended`, at most
+/// `max`; false when it still runs then and is left to end by itself.
+fn join_within(thread: JoinHandle<()>, ended: &Receiver<()>, max: Duration) -> bool {
+    if ended.recv_timeout(max) == Err(RecvTimeoutError::Timeout) {
+        return false;
+    }
+    let _ = thread.join();
+    true
+}
+
+/// Reports `paths` through `on_files` unless the source was `stopped`.
+/// Stopped while that took its time, it is taken back: no strip is there any
+/// more to tell that the drag left. Returns whether the report stands.
+fn report(stopped: &AtomicBool, on_files: impl Fn(Vec<PathBuf>), paths: Vec<PathBuf>) -> bool {
+    if stopped.load(Ordering::SeqCst) {
+        return false;
+    }
+    on_files(paths);
+    if stopped.load(Ordering::SeqCst) {
+        on_files(Vec::new());
+        return false;
+    }
+    true
+}
+
 #[cfg(windows)]
 pub use imp::WinSource;
 
@@ -232,8 +267,8 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{
-        NEAR_STRIP, POLL_MS, Press, effect, hold_strips, near_strip, press, raise_again, strips,
-        want_strips,
+        NEAR_STRIP, POLL_MS, Press, STOP_WAIT, effect, hold_strips, join_within, near_strip, press,
+        raise_again, report, strips, want_strips,
     };
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
@@ -246,18 +281,23 @@ mod imp {
     const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
     const IID_IDROPTARGET: GUID = GUID::from_u128(0x00000122_0000_0000_c000_000000000046);
 
-    /// What the hub thread and the strip thread share.
+    /// What the hub thread and the strip thread share, from one start to its
+    /// stop.
     #[derive(Default)]
     struct Shared {
         /// The last reported drag crossed to a client.
         crossed: AtomicBool,
         /// The thread running the drag last seen over a strip (0: none).
         source_thread: AtomicU32,
+        /// The source was stopped: nothing is reported any more.
+        stopped: AtomicBool,
     }
 
     struct Worker {
         thread_id: u32,
         thread: JoinHandle<()>,
+        /// Its sender goes when the thread ends.
+        ended: mpsc::Receiver<()>,
     }
 
     /// The Windows [`DragSource`].
@@ -305,8 +345,8 @@ mod imp {
     impl DragSource for WinSource {
         fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
             self.stop();
-            self.shared.crossed.store(false, Ordering::SeqCst);
-            self.shared.source_thread.store(0, Ordering::SeqCst);
+            // Its own: a thread stopped before may still run.
+            self.shared = Arc::default();
             let edges: Vec<_> = edges.iter().map(|e| (e.side, e.server_monitor)).collect();
             if edges.is_empty() {
                 return Ok(());
@@ -315,13 +355,21 @@ mod imp {
             let shared = self.shared.clone();
             let hold = self.hold;
             let log = self.log;
+            let (running, ended) = mpsc::channel();
             let thread = thread::Builder::new()
                 .name("drag-source".into())
-                .spawn(move || strip_thread(edges, hold, on_files, shared, log, tx))
+                .spawn(move || {
+                    strip_thread(edges, hold, on_files, shared, log, tx);
+                    drop(running);
+                })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
             match rx.recv() {
                 Ok(Ok(thread_id)) => {
-                    self.worker = Some(Worker { thread_id, thread });
+                    self.worker = Some(Worker {
+                        thread_id,
+                        thread,
+                        ended,
+                    });
                     Ok(())
                 }
                 Ok(Err(e)) => {
@@ -361,9 +409,15 @@ mod imp {
 
         fn stop(&mut self) {
             if let Some(w) = self.worker.take() {
+                self.shared.stopped.store(true, Ordering::SeqCst);
                 // SAFETY: plain call; the thread ends its loop on WM_QUIT.
                 unsafe { PostThreadMessageW(w.thread_id, WM_QUIT, 0, 0) };
-                let _ = w.thread.join();
+                if !join_within(w.thread, &w.ended, STOP_WAIT) {
+                    (self.log)(format_args!(
+                        "file drag source: still looking at the files of a drag (a slow \
+                         network folder?); left to end by itself"
+                    ));
+                }
             }
         }
     }
@@ -885,7 +939,9 @@ mod imp {
                 if unsafe { CoGetCallerTID(&mut tid) } >= 0 && tid != 0 {
                     me.shared.source_thread.store(tid, Ordering::SeqCst);
                 }
-                (me.on_files)(paths);
+                if !report(&me.shared.stopped, &*me.on_files, paths) {
+                    me.files.set(false);
+                }
             }
             if !effect_out.is_null() {
                 unsafe { *effect_out = effect(files, crossed, *effect_out) };
@@ -1239,5 +1295,43 @@ mod tests {
         assert_eq!(hold_strips(false, true, &mut up), (true, false));
         assert_eq!(hold_strips(true, true, &mut up), (true, false));
         assert_eq!(up, 0);
+    }
+
+    #[test]
+    fn a_thread_that_takes_long_is_left_behind() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (running, ended) = std::sync::mpsc::channel();
+        let slow = std::thread::spawn(move || {
+            let _ = wait.recv();
+            drop(running);
+        });
+        assert!(!join_within(slow, &ended, Duration::from_millis(50)));
+        drop(go);
+        let (running, ended) = std::sync::mpsc::channel();
+        let quick = std::thread::spawn(move || drop(running));
+        assert!(join_within(quick, &ended, Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_report_that_comes_after_the_stop_does_not_stand() {
+        let stopped = AtomicBool::new(false);
+        let told = std::cell::RefCell::new(Vec::new());
+        let files = vec![PathBuf::from("a")];
+        assert!(report(
+            &stopped,
+            |f| told.borrow_mut().push(f),
+            files.clone()
+        ));
+        assert_eq!(told.take(), std::slice::from_ref(&files));
+        // Stopped while it is made: taken back.
+        let slow = |f: Vec<PathBuf>| {
+            stopped.store(true, Ordering::SeqCst);
+            told.borrow_mut().push(f);
+        };
+        assert!(!report(&stopped, slow, files.clone()));
+        assert_eq!(told.take(), [files.clone(), Vec::new()]);
+        // Stopped before: not made.
+        assert!(!report(&stopped, |f| told.borrow_mut().push(f), files));
+        assert!(told.take().is_empty());
     }
 }
