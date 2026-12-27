@@ -26,6 +26,7 @@
 //! that the portal's signals and the commands from other threads use, so it
 //! does not wake up while nothing happens.
 
+use std::cell::{Cell, OnceCell};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
@@ -416,7 +417,7 @@ impl Opened for Backend {
         cmds.send(Cmd::Start(p, tx))
             .map_err(|_| ServerError::Capture("the input capture thread ended".into()))?;
         match rx.recv() {
-            Ok(Ok(())) => Ok(Box::new(LinuxCapture { cmds })),
+            Ok(Ok(())) => Ok(Box::new(LinuxCapture::new(cmds))),
             Ok(Err(e)) => Err(failure(e)),
             Err(_) => Err(ServerError::Capture(
                 "the input capture thread ended".into(),
@@ -439,15 +440,55 @@ impl Drop for Backend {
     }
 }
 
+/// Longest the hub waits for a capture to stop. What is held on the client is
+/// let go of first; the rest are calls of the portal, which the capture thread
+/// goes on with when it does not answer. The next capture starts after them.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
 struct LinuxCapture {
     cmds: Cmds,
+    /// When it was asked to stop, and where it says that it did.
+    asked: OnceCell<(Instant, Receiver<()>)>,
+    done: Cell<bool>,
+}
+
+impl LinuxCapture {
+    fn new(cmds: Cmds) -> LinuxCapture {
+        LinuxCapture {
+            cmds,
+            asked: OnceCell::new(),
+            done: Cell::new(false),
+        }
+    }
+
+    fn ask(&self) -> &(Instant, Receiver<()>) {
+        self.asked.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(1);
+            // With the capture thread gone, `rx` sees its end.
+            let _ = self.cmds.send(Cmd::Stop(tx));
+            (Instant::now(), rx)
+        })
+    }
 }
 
 impl Capture for LinuxCapture {
+    fn ask_to_stop(&self) {
+        self.ask();
+    }
+
+    fn stopped(&self) -> bool {
+        let (at, done) = self.ask();
+        if done.try_recv() != Err(TryRecvError::Empty) {
+            self.done.set(true);
+        }
+        self.done.get() || at.elapsed() >= STOP_WAIT
+    }
+
     fn stop(self: Box<Self>) {
-        let (tx, rx) = mpsc::sync_channel(1);
-        if self.cmds.send(Cmd::Stop(tx)).is_ok() {
-            let _ = rx.recv();
+        let (at, done) = self.ask();
+        let left = STOP_WAIT.saturating_sub(at.elapsed());
+        if !self.done.get() && done.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+            log!("the portal does not answer: not waited for the input capture to stop");
         }
     }
 }
@@ -1470,5 +1511,58 @@ mod tests {
         let per = SCROLL_PER_NOTCH / WHEEL_NOTCH as f32;
         assert_eq!(s.take(0.0, 10.0, per), (0, 120));
         assert_eq!(s.take(0.0, -5.0, per), (0, -60));
+    }
+
+    #[test]
+    fn a_portal_that_hangs_does_not_hold_up_the_hub() {
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(Wake::new().unwrap());
+        let capture = || {
+            Box::new(LinuxCapture::new(Cmds {
+                tx: tx.clone(),
+                wake: wake.clone(),
+            }))
+        };
+        let (done, ended) = mpsc::channel();
+        // Nobody takes the command.
+        let c = capture();
+        c.ask_to_stop();
+        assert!(!c.stopped());
+        let hung = capture();
+        drop(tx);
+        thread::scope(|s| {
+            s.spawn(|| {
+                hung.stop();
+                done.send(()).unwrap();
+            });
+            let r = ended.recv_timeout(STOP_WAIT * 5);
+            // Asked once, however often it is looked at.
+            let asked: Vec<Cmd> = rx.try_iter().collect();
+            assert_eq!((r, asked.len()), (Ok(()), 2));
+            assert!(c.stopped());
+            for cmd in asked {
+                if let Cmd::Stop(reply) = cmd {
+                    // Nobody waits for that of the first any more.
+                    let _ = reply.send(());
+                }
+            }
+        });
+        c.stop();
+    }
+
+    #[test]
+    fn a_capture_that_stops_is_waited_for_no_longer() {
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(Wake::new().unwrap());
+        let c = Box::new(LinuxCapture::new(Cmds { tx, wake }));
+        assert!(!c.stopped());
+        let Ok(Cmd::Stop(reply)) = rx.try_recv() else {
+            panic!("not asked to stop");
+        };
+        reply.send(()).unwrap();
+        assert!(c.stopped());
+        let begun = Instant::now();
+        c.stop();
+        assert!(begun.elapsed() < STOP_WAIT / 2);
     }
 }

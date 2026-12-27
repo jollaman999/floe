@@ -1160,7 +1160,8 @@ pub(crate) trait SinkFiles: Send + Sync {
 /// The sink, while the server has one.
 pub(crate) type SinkSlot = Arc<Mutex<Option<Arc<dyn sink::ServerSink>>>>;
 
-/// A running input capture. `stop` returns once local input is no longer captured.
+/// A running input capture. `stop` returns once local input is no longer
+/// captured, or soon when a desktop portal does not answer.
 pub(crate) trait Capture {
     /// Has it stop, without waiting. Followed by [`Capture::stop`].
     fn ask_to_stop(&self) {}

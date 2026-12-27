@@ -191,7 +191,11 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         } else if wlr::chosen() {
             wlr::start(events_tx.clone(), status.clone())?
         } else {
-            ei::start(events_tx.clone(), status.clone())?
+            match ei::start(events_tx.clone(), status.clone()) {
+                // The dialog was called off for it.
+                Err(_) if status.quit_requested() => return Ok(()),
+                started => started?,
+            }
         };
         #[cfg(target_os = "macos")]
         let (inj, injector) = mac::start(events_tx.clone(), status.clone())?;

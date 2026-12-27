@@ -26,6 +26,12 @@ use zbus::names::{BusName, InterfaceName, MemberName};
 use zbus::proxy::{CacheProperties, SignalStream};
 use zbus::{AsyncDrop, DynamicType, Error, MatchRule, Message, MessageStream, ObjectPath, Result};
 
+/// Whether a call failed because no reply came within the connection's
+/// `method_timeout`.
+pub fn timed_out(e: &Error) -> bool {
+    matches!(e, Error::InputOutput(e) if e.kind() == io::ErrorKind::TimedOut)
+}
+
 /// A connection to a bus. A clone is the same connection, which goes once
 /// the last one does, or when one is closed.
 #[derive(Debug, Clone)]

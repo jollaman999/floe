@@ -84,6 +84,9 @@ const REFUSALS: u32 = 8;
 /// Longest wait, once the command senders are gone, for a compositor that
 /// does not read to take the last input (the release of what is held).
 const LAST_WAIT: Duration = Duration::from_secs(1);
+/// Longest wait for the portal to say what it has: this call may be the one
+/// that starts it.
+const PORTAL_WAIT: Duration = Duration::from_secs(25);
 const NOTCH: i32 = proto::WHEEL_DELTA;
 /// What one wheel notch scrolls, in `wl_pointer.axis` units (as libinput).
 const NOTCH_AXIS: f64 = 15.0;
@@ -107,7 +110,8 @@ fn log(msg: impl AsRef<str>) {
 /// RemoteDesktop portal cannot hand out libei (GNOME and KDE keep the portal),
 /// and the compositor offers a virtual pointer and a virtual keyboard.
 pub(crate) fn chosen() -> bool {
-    let portal = proto::bus::Connection::session()
+    let bus = zbus::connection::Builder::session().method_timeout(PORTAL_WAIT);
+    let portal = proto::bus::Connection::open(bus)
         .map_err(|e| format!("session bus: {e}"))
         .and_then(|c| portal::check_remote_desktop(&c));
     if portal.is_ok() {

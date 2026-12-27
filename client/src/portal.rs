@@ -43,8 +43,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use proto::bus::{Connection, Messages};
+use proto::bus::{Connection, Messages, timed_out};
 use proto::wake::Wake;
+use zbus::connection::Builder;
 use zbus::message::Type;
 use zbus::{MatchRule, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
@@ -62,10 +63,17 @@ const DEVICE_KEYBOARD: u32 = 1;
 const DEVICE_POINTER: u32 = 2;
 const PERSIST_UNTIL_REVOKED: u32 = 2;
 
-/// Longest wait for a portal call, or for a `Response` that needs no user.
+/// Longest wait for the reply to a method call. The portal replies before it
+/// asks the user: what the user decides comes as a `Response`.
+const REPLY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 5000 });
+/// Longest wait for a `Response` that needs no user.
 const CALL_WAIT: Duration = Duration::from_secs(10);
 /// How long the desktop's dialog may wait for the user.
 pub const DIALOG_WAIT: Duration = Duration::from_secs(300);
+/// How often a wait for a `Response` looks whether to give up.
+const QUIT_POLL: Duration = Duration::from_millis(100);
+/// How [`open`] fails once its `quit` says so.
+const CALLED_OFF: &str = "called off";
 const LONGEST_TOKEN: usize = 256;
 
 type Dict = HashMap<String, OwnedVariant>;
@@ -295,13 +303,15 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.conn.call_method(
-            Some(PORTAL),
-            self.path.as_str(),
-            Some(SESSION),
-            "Close",
-            &(),
-        );
+        if !self.path.is_empty() {
+            let _ = self.conn.call_method(
+                Some(PORTAL),
+                self.path.as_str(),
+                Some(SESSION),
+                "Close",
+                &(),
+            );
+        }
         let _ = self.conn.clone().close();
     }
 }
@@ -336,26 +346,42 @@ fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Signal>, Str
     Ok(rx)
 }
 
+/// Waits for the `Response` of `request`, which is closed, dialog and all,
+/// when none came within `wait` or `quit` says to give up.
 fn wait_response(
-    signals: &Receiver<Signal>,
+    session: &Session,
     request: &str,
-    session: Option<&str>,
     wait: Duration,
+    quit: &impl Fn() -> bool,
 ) -> Result<(u32, Dict), String> {
     let deadline = Instant::now() + wait;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match signals.recv_timeout(left) {
+        match session.signals.recv_timeout(left.min(QUIT_POLL)) {
             Ok(Signal::Response {
                 path,
                 code,
                 results,
             }) if path == request => return Ok((code, results)),
-            Ok(Signal::Closed { path }) if Some(path.as_str()) == session => {
+            Ok(Signal::Closed { path }) if path == session.path => {
                 return Err("the portal closed the session".into());
             }
             Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => return Err("no answer from the portal".into()),
+            Err(RecvTimeoutError::Timeout) => {
+                let quit = quit();
+                if !quit && Instant::now() < deadline {
+                    continue;
+                }
+                let _ =
+                    session
+                        .conn
+                        .call_method(Some(PORTAL), request, Some(REQUEST), "Close", &());
+                return Err(if quit {
+                    CALLED_OFF.into()
+                } else {
+                    "no answer from the portal".into()
+                });
+            }
             Err(RecvTimeoutError::Disconnected) => return Err("session bus connection lost".into()),
         }
     }
@@ -423,19 +449,20 @@ fn lists_method(xml: &str, iface: &str, method: &str) -> bool {
 
 /// Looks at the portal before anything shows a dialog (see [`check_portal`]).
 pub(crate) fn check_remote_desktop(conn: &Connection) -> Result<(), String> {
-    let version = conn
-        .call_method(
-            Some(PORTAL),
-            PORTAL_PATH,
-            Some(PROPERTIES),
-            "Get",
-            &(REMOTE_DESKTOP, "version"),
-        )
-        .map_err(|e| e.to_string())
-        .and_then(|r| {
-            let v: OwnedVariant = r.body().deserialize().map_err(|e| e.to_string())?;
-            u32::try_from(v).map_err(|e| e.to_string())
-        });
+    let version = conn.call_method(
+        Some(PORTAL),
+        PORTAL_PATH,
+        Some(PROPERTIES),
+        "Get",
+        &(REMOTE_DESKTOP, "version"),
+    );
+    if version.as_ref().is_err_and(timed_out) {
+        return Err("the desktop portal does not answer".into());
+    }
+    let version = version.map_err(|e| e.to_string()).and_then(|r| {
+        let v: OwnedVariant = r.body().deserialize().map_err(|e| e.to_string())?;
+        u32::try_from(v).map_err(|e| e.to_string())
+    });
     let connect_to_eis = conn
         .call_method(
             Some(PORTAL),
@@ -465,12 +492,36 @@ fn not_requested(e: &str) -> String {
 }
 
 /// Opens a session with keyboard and pointer and returns it with the libei
-/// socket. `log` gets one line per step that may need the user.
-pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, OwnedFd), String> {
-    let conn = Connection::session().map_err(|e| format!("session bus: {e}"))?;
-    check_remote_desktop(&conn)?;
+/// socket. `log` gets one line per step that may need the user. Fails soon
+/// once `quit` says so, with the dialog called off.
+pub fn open(
+    token_file: Option<&Path>,
+    log: impl Fn(&str),
+    quit: impl Fn() -> bool,
+) -> Result<(Session, OwnedFd), String> {
+    open_on(Builder::session(), token_file, log, quit)
+}
+
+fn open_on(
+    bus: Builder<'_>,
+    token_file: Option<&Path>,
+    log: impl Fn(&str),
+    quit: impl Fn() -> bool,
+) -> Result<(Session, OwnedFd), String> {
+    let conn = Connection::open(bus.method_timeout(REPLY_WAIT))
+        .map_err(|e| format!("session bus: {e}"))?;
     let wake = Arc::new(Wake::new().map_err(|e| format!("eventfd: {e}"))?);
     let signals = subscribe(&conn, wake.clone())?;
+    // From here on the connection is closed however this ends, and with it a
+    // session the portal opens only after it was given up on.
+    let mut session = Session {
+        conn: conn.clone(),
+        path: String::new(),
+        signals,
+        wake,
+        clipboard: false,
+    };
+    check_remote_desktop(&conn)?;
 
     let options: HashMap<&str, Variant> = HashMap::from([
         ("handle_token", token(1).into()),
@@ -486,19 +537,13 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
         )
         .map_err(call_err("CreateSession"))?,
     )?;
-    let (code, results) = wait_response(&signals, &request, None, CALL_WAIT)?;
+    let (code, results) = wait_response(&session, &request, CALL_WAIT, &quit)?;
     check_code("CreateSession", code)?;
     let path = dict_str(&results, "session_handle")
         .ok_or_else(|| "CreateSession: no session_handle".to_string())?;
-    let mut session = Session {
-        conn: conn.clone(),
-        path: path.clone(),
-        signals,
-        wake,
-        clipboard: false,
-    };
     let session_path =
         ObjectPath::try_from(path.as_str()).map_err(|e| format!("session handle: {e}"))?;
+    session.path = path.clone();
     let clipboard_asked = match clip::portal::request_clipboard(&conn, &session_path) {
         Ok(()) => true,
         Err(e) => {
@@ -533,7 +578,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
         )
         .map_err(call_err("SelectDevices"))?,
     )?;
-    let (code, _) = wait_response(&session.signals, &request, Some(&path), CALL_WAIT)?;
+    let (code, _) = wait_response(&session, &request, CALL_WAIT, &quit)?;
     check_code("SelectDevices", code)?;
 
     log(if restore.is_some() {
@@ -541,6 +586,9 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
     } else {
         "starting the remote desktop session: allow it in the dialog your desktop shows"
     });
+    if quit() {
+        return Err(CALLED_OFF.into());
+    }
     let options: HashMap<&str, Variant> = HashMap::from([("handle_token", token(4).into())]);
     let request = request_of(
         conn.call_method(
@@ -552,10 +600,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
         )
         .map_err(call_err("Start"))?,
     )?;
-    let (code, results) = wait_response(&session.signals, &request, Some(&path), DIALOG_WAIT)
-        .inspect_err(|_| {
-            let _ = conn.call_method(Some(PORTAL), request.as_str(), Some(REQUEST), "Close", &());
-        })?;
+    let (code, results) = wait_response(&session, &request, DIALOG_WAIT, &quit)?;
     if let Err(e) = check_code("Start", code) {
         if let Some(p) = token_file {
             let _ = forget_token(p);
@@ -604,6 +649,7 @@ pub fn open(token_file: Option<&Path>, log: impl Fn(&str)) -> Result<(Session, O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::bus::block_on;
 
     #[test]
     fn token_file_round_trip_and_rejects_junk() {
@@ -742,5 +788,189 @@ mod tests {
         assert!(check_code("x", 0).is_ok());
         assert!(check_code("x", 1).unwrap_err().contains("cancelled"));
         assert!(check_code("x", 2).unwrap_err().contains("ended"));
+    }
+
+    /// A desktop portal on a bus of its own that takes calls and does not
+    /// answer those of `mute`.
+    struct MutePortal {
+        daemon: std::process::Child,
+        address: String,
+        bus: Connection,
+        /// The members called, with who called.
+        calls: Receiver<(String, String)>,
+    }
+
+    impl MutePortal {
+        /// `None` where there is no `dbus-daemon`. The user answers the
+        /// dialog after `dialog`, or never.
+        fn start(mute: &'static [&'static str], dialog: Option<Duration>) -> Option<MutePortal> {
+            use std::io::{BufRead, BufReader};
+            let mut daemon = match std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("no dbus-daemon here ({e}): not looked at");
+                    return None;
+                }
+            };
+            let mut address = String::new();
+            BufReader::new(daemon.stdout.take().unwrap())
+                .read_line(&mut address)
+                .unwrap();
+            let address = address.trim().to_owned();
+            let bus = Connection::open(Builder::address(address.as_str())).unwrap();
+            block_on(bus.inner().request_name(PORTAL)).unwrap();
+            let calls = Messages::all(&bus);
+            let (told, seen) = mpsc::channel();
+            let served = bus.clone();
+            thread::spawn(move || {
+                let c = served.inner();
+                for m in calls.flatten() {
+                    let h = m.header();
+                    if h.message_type() != Type::MethodCall {
+                        continue;
+                    }
+                    let member = h.member().unwrap().to_string();
+                    let from = h.sender().unwrap().to_string();
+                    let _ = told.send((member.clone(), from));
+                    if mute.contains(&member.as_str()) {
+                        continue;
+                    }
+                    let request = format!("{PORTAL_PATH}/request/{member}");
+                    let request = OwnedObjectPath::try_from(request).unwrap();
+                    let session = format!("{PORTAL_PATH}/session/1");
+                    let _ = match member.as_str() {
+                        "Get" => block_on(c.reply(&h, &Variant::from(2u32))),
+                        "CreateSession" | "SelectDevices" | "Start" => {
+                            block_on(c.reply(&h, &request))
+                        }
+                        _ => block_on(c.reply(&h, &())),
+                    };
+                    let wait = match member.as_str() {
+                        "Start" => dialog,
+                        "CreateSession" | "SelectDevices" => Some(Duration::ZERO),
+                        _ => None,
+                    };
+                    let Some(wait) = wait else { continue };
+                    let results = HashMap::from([
+                        ("session_handle", Variant::from(session)),
+                        ("devices", Variant::from(3u32)),
+                    ]);
+                    let c = c.clone();
+                    thread::spawn(move || {
+                        thread::sleep(wait);
+                        let to = None::<zbus::names::BusName>;
+                        block_on(c.emit_signal(to, &request, REQUEST, "Response", &(0u32, results)))
+                    });
+                }
+            });
+            Some(MutePortal {
+                daemon,
+                address,
+                bus,
+                calls: seen,
+            })
+        }
+
+        /// Waits for a call of `member`; returns who called.
+        fn called(&self, member: &str) -> String {
+            loop {
+                let (m, from) = self.calls.recv_timeout(Duration::from_secs(5)).unwrap();
+                if m == member {
+                    return from;
+                }
+            }
+        }
+
+        /// Whether the connection `name` ends soon: the portal closes the
+        /// sessions and requests of a caller that is gone.
+        fn sees_end_of(&self, name: &str) -> bool {
+            let dbus = "org.freedesktop.DBus";
+            (0..100).any(|_| {
+                thread::sleep(Duration::from_millis(20));
+                let r = self.bus.call_method(
+                    Some(dbus),
+                    "/org/freedesktop/DBus",
+                    Some(dbus),
+                    "NameHasOwner",
+                    &name,
+                );
+                !r.unwrap().body().deserialize::<bool>().unwrap()
+            })
+        }
+    }
+
+    impl Drop for MutePortal {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    /// What `f` comes to, which must not take long.
+    fn soon<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || tx.send(f()));
+        rx.recv_timeout(REPLY_WAIT * 5).expect("it hangs")
+    }
+
+    fn open_with(
+        portal: &MutePortal,
+        quit: impl Fn() -> bool + Send + 'static,
+    ) -> Result<(Session, OwnedFd), String> {
+        let address = portal.address.clone();
+        soon(move || open_on(Builder::address(address.as_str()), None, |_| {}, quit))
+    }
+
+    #[test]
+    fn a_portal_that_does_not_answer_is_given_up_on_and_its_session_closed() {
+        for mute in ["CreateSession", "SelectDevices", "ConnectToEIS"] {
+            let muted: &'static [&'static str] = match mute {
+                "CreateSession" => &["CreateSession", "Close"],
+                "SelectDevices" => &["SelectDevices", "Close"],
+                _ => &["ConnectToEIS", "Close"],
+            };
+            // The user takes longer than a call may.
+            let dialog = REPLY_WAIT + Duration::from_millis(500);
+            let Some(portal) = MutePortal::start(muted, Some(dialog)) else {
+                return;
+            };
+            let failed = open_with(&portal, || false).err().unwrap();
+            assert!(failed.starts_with(mute), "{failed}");
+            assert!(portal.sees_end_of(&portal.called(mute)));
+        }
+        let Some(portal) = MutePortal::start(&["Get"], None) else {
+            return;
+        };
+        let failed = open_with(&portal, || false).err().unwrap();
+        assert_eq!(failed, "the desktop portal does not answer");
+    }
+
+    #[test]
+    fn a_quit_calls_the_dialog_off() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(portal) = MutePortal::start(&[], None) else {
+            return;
+        };
+        let quit = Arc::new(AtomicBool::new(false));
+        let asked = quit.clone();
+        let address = portal.address.clone();
+        let opening = thread::spawn(move || {
+            let bus = Builder::address(address.as_str());
+            open_on(bus, None, |_| {}, || asked.load(Ordering::Acquire)).err()
+        });
+        let caller = portal.called("Start");
+        thread::sleep(REPLY_WAIT + Duration::from_millis(500));
+        assert!(!opening.is_finished());
+        quit.store(true, Ordering::Release);
+        portal.called("Close");
+        assert_eq!(
+            soon(|| opening.join().unwrap()).as_deref(),
+            Some(CALLED_OFF)
+        );
+        assert!(portal.sees_end_of(&caller));
     }
 }

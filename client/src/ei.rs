@@ -51,7 +51,8 @@ fn log(msg: impl AsRef<str>) {
     proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
-/// Opens the portal session (which may wait for the user) and starts the
+/// Opens the portal session (which may wait for the user, until a quit
+/// request in `status`) and starts the
 /// injector threads. The first screen layout arrives as [`Event::Screen`].
 /// The returned thread ends when every command sender is dropped, after
 /// applying what was queued, and once the `libei` thread has ended. Each
@@ -61,8 +62,12 @@ pub(crate) fn start(
     status: Arc<Status>,
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
     let token_file = portal::default_token_file();
-    let (session, fd) =
-        portal::open(token_file.as_deref(), |m| log(m)).map_err(ClientError::Injector)?;
+    let (session, fd) = portal::open(
+        token_file.as_deref(),
+        |m| log(m),
+        || status.quit_requested(),
+    )
+    .map_err(ClientError::Injector)?;
     let clip = if session.clipboard_enabled() {
         join_clipboard(&session)
     } else {

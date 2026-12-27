@@ -192,9 +192,14 @@ impl Drop for Running {
     }
 }
 
+/// Longest wait for the portal to say whether it has InputCapture: this
+/// call may be the one that starts it.
+const PORTAL_WAIT: Duration = Duration::from_secs(25);
+
 /// Whether the desktop portal has the InputCapture interface.
 fn input_capture_portal() -> bool {
-    let Ok(conn) = proto::bus::Connection::session() else {
+    let bus = zbus::connection::Builder::session().method_timeout(PORTAL_WAIT);
+    let Ok(conn) = proto::bus::Connection::open(bus) else {
         return false;
     };
     conn.call_method(
