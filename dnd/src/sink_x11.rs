@@ -28,11 +28,12 @@
 //! the drag. For a copy that is not all in then, the `XdndDrop` waits
 //! instead: it goes once the files are in ([`DragSink::files_in`], or the
 //! core letting the drop go, [`DragSink::dropped`]), and an `XdndLeave` goes
-//! when the core calls the drag off. The file list is handed out at once
-//! all the same: no target copies the files before the drop, and one that
-//! reads the list as the drag comes over (Qt) gives up on a list that does
-//! not come in a few seconds, and declines the drag then. A target waits
-//! for the drop as long as it takes.
+//! when the core calls the drag off. The grab ends with that button-up, not
+//! with the drag: the user clicks elsewhere while the target copies. The
+//! file list is handed out at once all the same: no target copies the files
+//! before the drop, and one that reads the list as the drag comes over (Qt)
+//! gives up on a list that does not come in a few seconds, and declines the
+//! drag then. A target waits for the drop as long as it takes.
 //!
 //! [`format_uri_list`] is shared with the Wayland sink.
 
@@ -432,6 +433,9 @@ struct Drag {
     pending: Option<(i16, i16, u32)>,
     /// The button went up while a status was awaited: decide on it then.
     release: Option<u32>,
+    /// The button went up at this time while the drag's own grab holds the
+    /// pointer (see [`Drag::let_go`]).
+    up: Option<Instant>,
     /// The files can be read: a drop goes at the button-up.
     ready: bool,
     /// How the drag ended, when that is known: the target took the drop,
@@ -487,6 +491,7 @@ impl Drag {
             awaiting: None,
             pending: None,
             release: None,
+            up: None,
             ready: true,
             took: None,
             taking,
@@ -663,6 +668,7 @@ impl Drag {
                 // The sink forgot this drag (dropped): run it to its end.
                 Err(TryRecvError::Disconnected) => {}
             }
+            self.let_go();
             let waited = since.elapsed();
             match self.phase {
                 Phase::Armed if started.elapsed() >= PRESS_WAIT => {
@@ -718,6 +724,9 @@ impl Drag {
                 XEvent::ButtonRelease(e)
                     if e.detail == self.button || self.phase == Phase::Cancelled =>
                 {
+                    if self.grab && e.detail == self.button {
+                        self.up.get_or_insert_with(Instant::now);
+                    }
                     match self.phase {
                         Phase::Dragging => {
                             if let Some((x, y, t)) = self.pending.take() {
@@ -758,6 +767,36 @@ impl Drag {
                 _ => {}
             }
         }
+    }
+
+    /// Lets go of the pointer grabbed for the drag once its button is up,
+    /// for clicks to go where they are made from then on. The press the core
+    /// puts in may come after a quick button-up: until it and its button-up
+    /// went by, at most [`RELEASE_WAIT`], the grab keeps them from the window
+    /// under the pointer.
+    fn let_go(&mut self) {
+        let Some(up) = self.up else {
+            return;
+        };
+        if up.elapsed() < RELEASE_WAIT && (!self.pressed || self.button_down()) {
+            return;
+        }
+        self.up = None;
+        let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
+        let _ = self.conn.flush();
+    }
+
+    /// Whether the X server has the drag's button down.
+    fn button_down(&self) -> bool {
+        let mask = BUTTON_MASKS
+            .iter()
+            .find(|(b, _)| *b == self.button)
+            .map_or(0, |(_, m)| *m);
+        self.conn
+            .query_pointer(self.root)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|p| u16::from(p.mask) & mask != 0)
     }
 
     /// How the drag ended: the target took the drop, or nothing did. Told
@@ -1132,5 +1171,155 @@ mod tests {
             button(false);
             assert_eq!(heard(), 2, "the next click, pressed {pressed}");
         }
+    }
+
+    /// A window that takes file drags and never finishes one, at the top
+    /// left of the screen with the pointer on it. The button is down already,
+    /// pressed where no window took it, as the capture leaves it.
+    struct Slow {
+        c: RustConnection,
+        root: u32,
+        win: u32,
+        atoms: Atoms,
+    }
+
+    impl Slow {
+        fn open() -> Slow {
+            let (c, screen) = RustConnection::connect(None).unwrap();
+            let root = c.setup().roots[screen].root;
+            let atoms = Atoms::new(&c).unwrap();
+            let win = c.generate_id().unwrap();
+            c.create_window(
+                0,
+                win,
+                root,
+                0,
+                0,
+                400,
+                400,
+                0,
+                xproto::WindowClass::INPUT_OUTPUT,
+                0,
+                &xproto::CreateWindowAux::new().override_redirect(1),
+            )
+            .unwrap();
+            c.change_property32(
+                xproto::PropMode::REPLACE,
+                win,
+                atoms.aware,
+                xproto::AtomEnum::ATOM,
+                &[XDND_VERSION],
+            )
+            .unwrap();
+            c.map_window(win).unwrap();
+            c.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 100, 100, 0)
+                .unwrap();
+            let slow = Slow {
+                c,
+                root,
+                win,
+                atoms,
+            };
+            slow.button(true);
+            slow.c.get_input_focus().unwrap().reply().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let mask = xproto::EventMask::BUTTON_PRESS | xproto::EventMask::BUTTON_RELEASE;
+            let aux = xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+            slow.c.change_window_attributes(win, &aux).unwrap();
+            slow.c.get_input_focus().unwrap().reply().unwrap();
+            slow
+        }
+
+        fn button(&self, down: bool) {
+            let kind = if down {
+                xproto::BUTTON_PRESS_EVENT
+            } else {
+                xproto::BUTTON_RELEASE_EVENT
+            };
+            self.c
+                .xtest_fake_input(kind, 1, 0, self.root, 0, 0, 0)
+                .unwrap();
+            self.c.flush().unwrap();
+        }
+
+        /// Takes the drag for 300 ms: how many clicks and button-ups came
+        /// here, and whether the drop did.
+        fn heard(&self) -> (i32, bool) {
+            let (mut n, mut dropped) = (0, false);
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                let Some(e) = self.c.poll_for_event().unwrap() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                match e {
+                    XEvent::ButtonPress(_) | XEvent::ButtonRelease(_) => n += 1,
+                    XEvent::ClientMessage(m) if m.type_ == self.atoms.position => {
+                        let from = m.data.as_data32()[0];
+                        let data = [self.win, 1, 0, 0, self.atoms.copy];
+                        let ev = xproto::ClientMessageEvent::new(32, from, self.atoms.status, data);
+                        self.c
+                            .send_event(false, from, xproto::EventMask::NO_EVENT, ev)
+                            .unwrap();
+                        self.c.flush().unwrap();
+                    }
+                    XEvent::ClientMessage(m) => dropped |= m.type_ == self.atoms.drop,
+                    _ => {}
+                }
+            }
+            (n, dropped)
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn clicks_go_through_while_the_target_of_a_servers_drag_copies() {
+        // The core's press goes in before the real button-up, or after it.
+        for early in [false, true] {
+            let to = Slow::open();
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            let mut dropped = false;
+            if early {
+                to.button(false);
+                let (n, d) = to.heard();
+                assert_eq!(n, 0, "the real button-up");
+                dropped |= d;
+                to.button(true);
+            }
+            sink.pressed(1);
+            sink.files_in();
+            let (n, d) = to.heard();
+            assert_eq!(n, 0, "the press put in");
+            dropped |= d;
+            to.button(false);
+            let (n, d) = to.heard();
+            assert_eq!(n, 0, "the button-up that drops");
+            assert!(dropped | d, "dropped, early {early}");
+            to.button(true);
+            to.button(false);
+            assert_eq!(to.heard().0, 2, "the next click, early {early}");
+            sink.cancel();
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_servers_drag_called_off_keeps_the_button_up_to_itself() {
+        let to = Slow::open();
+        let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+        sink.begin(vec!["/tmp/x".into()]).unwrap();
+        sink.pressed(1);
+        sink.cancel();
+        assert_eq!(to.heard(), (0, false));
+        to.button(false);
+        assert_eq!(to.heard(), (0, false), "the button-up of the drag");
+        to.button(true);
+        to.button(false);
+        assert_eq!(to.heard().0, 2, "the next click");
     }
 }
