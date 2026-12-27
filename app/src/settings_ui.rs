@@ -152,6 +152,25 @@ enum Ask {
     Update,
 }
 
+/// What a thread of its own ([`SettingsApp::start_job`]) did for a button
+/// that waits: for administrator approval, or for the running one to quit.
+enum Did {
+    /// What Install says it did, and whether something in it failed.
+    Installed(String, bool),
+    Uninstalled(Result<(), crate::install::Error>),
+    /// The input helper turned on; `was_on`: it was on already.
+    HelperOn {
+        was_on: bool,
+        said: Result<(), crate::service::Problem>,
+    },
+    HelperOff {
+        was_on: bool,
+        said: Result<(), crate::service::Problem>,
+    },
+    /// The input helper given the settings.
+    HelperGiven(Result<(), crate::service::Problem>),
+}
+
 /// What the name field under the profile list is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileEdit {
@@ -3907,6 +3926,15 @@ fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     );
 }
 
+/// What `add` adds, greyed out and not to be pressed while `busy`.
+fn unless<R>(ui: &mut egui::Ui, busy: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    if busy {
+        ui.add_enabled_ui(false, add).inner
+    } else {
+        add(ui)
+    }
+}
+
 /// The button of what cannot be taken back with another click: its text and
 /// edge in the colour of what failed, filled with it under the pointer.
 fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -4952,6 +4980,12 @@ pub struct SettingsApp {
     /// kept in its card; what they did, failed or not, over the window.
     install_note: Option<String>,
     toast: Option<Toast>,
+    /// What Install, Uninstall or the input helper's buttons started, until
+    /// it is done: meanwhile they cannot be pressed again, and the settings
+    /// file is left alone, as that reads and writes it too.
+    job: Option<std::sync::mpsc::Receiver<Did>>,
+    /// The window was closed during `job`, and closes once that is done.
+    close_after_job: bool,
     /// The input helper as last looked at (Windows client).
     helper: Option<(Instant, crate::service::State)>,
     /// When the macOS firewall was last looked at for a server, and whether
@@ -5146,6 +5180,8 @@ impl SettingsApp {
             installed: None,
             install_note: None,
             toast: None,
+            job: None,
+            close_after_job: false,
             helper: None,
             walled: None,
             asking: None,
@@ -5392,9 +5428,10 @@ impl SettingsApp {
 
     /// [`Self::look_at_file`] once every [`FILE_LOOK_EVERY`].
     fn follow_file(&mut self, ctx: &egui::Context) {
-        if self
-            .looked_at
-            .is_none_or(|t| t.elapsed() >= FILE_LOOK_EVERY)
+        if self.job.is_none()
+            && self
+                .looked_at
+                .is_none_or(|t| t.elapsed() >= FILE_LOOK_EVERY)
         {
             self.looked_at = Some(Instant::now());
             self.look_at_file();
@@ -5549,7 +5586,7 @@ impl SettingsApp {
         let Some(at) = self.changed_at else {
             return;
         };
-        if self.outside {
+        if self.outside || self.job.is_some() {
             return;
         }
         if !settled(at.elapsed(), self.esc_taken) {
@@ -5567,7 +5604,17 @@ impl SettingsApp {
     /// typing keeps what was typed. When it cannot be saved, the window
     /// stays open to say why (the field's error, or the question about
     /// copies in progress); closing again leaves without saving.
+    ///
+    /// While [`Self::job`] goes on the window stays, and closes after: the
+    /// program ends with its window, and would leave it half done.
     fn save_before_close(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_after_job = true;
+            }
+            return;
+        }
         if !ctx.input(|i| i.viewport().close_requested()) || self.changed_at.take().is_none() {
             return;
         }
@@ -5734,6 +5781,7 @@ impl SettingsApp {
     fn keys(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
             && self.can_save()
+            && self.job.is_none()
         {
             self.save();
         }
@@ -6970,6 +7018,7 @@ impl SettingsApp {
             }
             self.walled.is_some_and(|(_, w)| w)
         };
+        let busy = self.job.is_some();
         let mut install = false;
         let mut uninstall = false;
         glass_card(ui, |ui| {
@@ -6979,8 +7028,9 @@ impl SettingsApp {
                 badge(ui, text, *tone);
                 let (text, tone) = status.running;
                 badge(ui, text, tone);
-                if toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
-                    && let Err(e) = crate::install::set_autostart(self.autostart)
+                if unless(ui, busy, |ui| {
+                    toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
+                }) && let Err(e) = crate::install::set_autostart(self.autostart)
                 {
                     self.autostart = !self.autostart;
                     let e = crate::error_text::install(&e, lang);
@@ -7020,6 +7070,9 @@ impl SettingsApp {
             // only once it is installed.
             if status.button.is_some() || installed {
                 button_row(ui, |ui| {
+                    if busy {
+                        ui.disable();
+                    }
                     if let Some(b) = status.button {
                         install |= primary_button(ui, t(b)).clicked();
                     } else if status.again {
@@ -7053,12 +7106,12 @@ impl SettingsApp {
         if install {
             match crate::live::copies_going() {
                 n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
-                _ => self.install_now(),
+                _ => self.install_now(ui.ctx()),
             }
         }
         if uninstall {
             match crate::live::copies_going() {
-                0 => self.uninstall_now(),
+                0 => self.uninstall_now(ui.ctx()),
                 n => self.asking = Some((Ask::Uninstall, n)),
             }
         }
@@ -7082,6 +7135,7 @@ impl SettingsApp {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let mut chosen = None;
+        let busy = self.job.is_some();
         chip_row(ui, |ui| {
             let version = format!("{} {}", t(T::Version), env!("CARGO_PKG_VERSION"));
             badge(ui, &version, Tone::Off);
@@ -7093,7 +7147,7 @@ impl SettingsApp {
                 UpdateState::Available(r) => {
                     let out = t(T::UpdateAvailable).replace("{version}", &r.version);
                     badge(ui, &out, Tone::Warn);
-                    if primary_button(ui, t(T::Update)).clicked() {
+                    if unless(ui, busy, |ui| primary_button(ui, t(T::Update)).clicked()) {
                         chosen = Some(r.clone());
                     }
                 }
@@ -7164,9 +7218,84 @@ impl SettingsApp {
         });
     }
 
+    /// Runs `job` on a thread of its own, one at a time; what it did is
+    /// taken by [`Self::end_job`].
+    fn start_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> Did + Send + 'static) {
+        if self.job.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let started = std::thread::Builder::new()
+            .name("install".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+                ctx.request_repaint();
+            });
+        match started {
+            Ok(_) => self.job = Some(rx),
+            Err(e) => eprintln!("floe: cannot start a thread to install with: {e}"),
+        }
+    }
+
+    /// Takes what [`Self::job`] did, once it is done, and then closes the
+    /// window if it was closed meanwhile.
+    fn end_job(&mut self, ctx: &egui::Context) {
+        use std::sync::mpsc::TryRecvError;
+        let did = match self.job.as_ref().map(|j| j.try_recv()) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(Ok(did)) => Some(did),
+            // It broke off: what is there now is looked at all the same.
+            Some(Err(TryRecvError::Disconnected)) => None,
+        };
+        self.job_done(did);
+        if std::mem::take(&mut self.close_after_job) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// [`Self::end_job`] once the window is gone for good, waiting for it.
+    fn wait_for_job(&mut self) {
+        if let Some(job) = &self.job {
+            let did = job.recv().ok();
+            self.job_done(did);
+        }
+    }
+
+    fn job_done(&mut self, did: Option<Did>) {
+        self.job = None;
+        let lang = self.lang;
+        match did {
+            Some(Did::Installed(note, failed)) => self.report(note, failed),
+            Some(Did::Uninstalled(Ok(()))) => {
+                self.report(T::UninstallDone.text(lang).to_string(), false)
+            }
+            Some(Did::Uninstalled(Err(e))) => self.report(
+                E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
+                true,
+            ),
+            Some(Did::HelperOn { was_on, said }) => match said {
+                Ok(()) => self.report(T::InstallDone.text(lang).to_string(), false),
+                // Off and declined: the line under the checkbox says so.
+                Err(crate::service::Problem::Declined) if !was_on => self.install_note = None,
+                Err(p) => self.report(helper_problem(&p, lang), true),
+            },
+            Some(Did::HelperOff { was_on, said }) => match said {
+                Ok(()) => self.helper_is_off(was_on),
+                Err(p) => self.report(helper_problem(&p, lang), true),
+            },
+            Some(Did::HelperGiven(Ok(()))) => self.report(T::Saved.text(lang).to_string(), false),
+            Some(Did::HelperGiven(Err(p))) => self.report(helper_problem(&p, lang), true),
+            None => {}
+        }
+        self.autostart = crate::install::autostart_enabled();
+        self.installed = None;
+        self.helper = None;
+    }
+
     /// Installs as the role on the form; the first time, the input
     /// helper too, as the settings want it unless they say off.
-    fn install_now(&mut self) {
+    fn install_now(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
         let role = match self.form.role {
             Role::Server => "server",
@@ -7181,86 +7310,57 @@ impl SettingsApp {
             self.save();
             self.cut_ok = false;
         }
-        let (r, started) = crate::install::run_install(role);
-        let installed = r.is_ok();
-        let mut failed = !installed || matches!(started, Some(crate::install::Started::Failed(_)));
-        let mut note = install_note(lang, r, started);
-        if installed
-            && let Some(Err(p)) =
-                crate::install::helper_on_first_install(first, Duration::ZERO, || {})
-            && p != crate::service::Problem::Declined
-        {
-            // Declined, the line under the checkbox says so.
-            note = format!("{note}\n{}", helper_problem(&p, lang));
-            failed = true;
-        }
-        // A helper on another build of this version or an older one would
-        // stay behind the program just put in place: as `floe install` does,
-        // it is put in place there too.
-        if installed
-            && crate::service::behind_this()
-            && let Err(p) = crate::service::turn_on()
-        {
-            note = format!("{note}\n{}", helper_problem(&p, lang));
-            failed = true;
-        }
-        self.report(note, failed);
-        self.autostart = crate::install::autostart_enabled();
-        self.installed = None;
-        self.helper = None;
+        self.start_job(ctx, move || {
+            let (note, failed) = install_as(role, first, lang);
+            Did::Installed(note, failed)
+        });
     }
 
-    fn uninstall_now(&mut self) {
-        let lang = self.lang;
-        match crate::install::run_uninstall(false) {
-            Ok(()) => self.report(T::UninstallDone.text(lang).to_string(), false),
-            Err(e) => self.report(
-                E::UninstallFailed.fill(lang, &crate::error_text::install(&e, lang), ""),
-                true,
-            ),
-        }
-        self.autostart = crate::install::autostart_enabled();
-        self.installed = None;
-        self.helper = None;
+    fn uninstall_now(&mut self, ctx: &egui::Context) {
+        self.start_job(ctx, || {
+            Did::Uninstalled(crate::install::run_uninstall(false))
+        });
     }
 
     /// Turns the input helper on (UAC), as the settings then want it.
     /// `was_on`: it was on already, so this installs it again.
-    fn helper_on(&mut self, was_on: bool) {
+    fn helper_on(&mut self, ctx: &egui::Context, was_on: bool) {
         self.form.secure_desktop = true;
         // The settings on the form are what the helper is given.
         if self.can_save() {
             self.changed_at = None;
             self.save();
         }
-        match crate::service::turn_on() {
-            Ok(()) => self.report(T::InstallDone.text(self.lang).to_string(), false),
-            // Off and declined: the line under the checkbox says so.
-            Err(crate::service::Problem::Declined) if !was_on => self.install_note = None,
-            Err(p) => self.report(helper_problem(&p, self.lang), true),
-        }
-        self.helper = None;
+        self.start_job(ctx, move || Did::HelperOn {
+            was_on,
+            said: crate::service::turn_on(),
+        });
     }
 
     /// Turns the input helper off (UAC when it is on), and then the
-    /// settings say off; still on when that did not go.
-    fn helper_off(&mut self, was_on: bool) {
-        match crate::service::turn_off() {
-            Ok(()) => {
-                self.form.secure_desktop = false;
-                if self.can_save() {
-                    self.changed_at = None;
-                    self.save();
-                }
-                if was_on {
-                    self.report(T::UninstallDone.text(self.lang).to_string(), false);
-                } else {
-                    self.install_note = None;
-                }
-            }
-            Err(p) => self.report(helper_problem(&p, self.lang), true),
+    /// settings say off ([`Self::helper_is_off`]); still on when that did
+    /// not go.
+    fn helper_off(&mut self, ctx: &egui::Context, was_on: bool) {
+        self.start_job(ctx, move || Did::HelperOff {
+            was_on,
+            said: crate::service::turn_off(),
+        });
+    }
+
+    /// The input helper was turned off: the settings say so too.
+    fn helper_is_off(&mut self, was_on: bool) {
+        self.form.secure_desktop = false;
+        if self.changed_at.is_some() {
+            // Saved with what was typed meanwhile, once that settled.
+            self.changed_at = Some(Instant::now());
+        } else if self.can_save() {
+            self.save();
         }
-        self.helper = None;
+        if was_on {
+            self.report(T::UninstallDone.text(self.lang).to_string(), false);
+        } else {
+            self.install_note = None;
+        }
     }
 
     /// The input helper's checkbox (service.rs), as the settings
@@ -7307,10 +7407,11 @@ impl SettingsApp {
             ),
             None => (None, Tone::Off, None),
         };
+        let busy = self.job.is_some();
         let mut pressed = false;
         let mut turned = false;
         chip_row(ui, |ui| {
-            turned = toggle_chip(ui, &mut on, t(label)).changed();
+            turned = unless(ui, busy, |ui| toggle_chip(ui, &mut on, t(label)).changed());
             if let Some(status) = &status {
                 badge(ui, status, tone);
             }
@@ -7321,6 +7422,9 @@ impl SettingsApp {
         }
         if let Some(b) = action {
             button_row(ui, |ui| {
+                if busy {
+                    ui.disable();
+                }
                 pressed = if gap == Some(crate::service::Gap::StillOn) {
                     danger_button(ui, b).clicked()
                 } else {
@@ -7330,22 +7434,18 @@ impl SettingsApp {
         }
         if turned {
             if on {
-                self.helper_on(state.on);
+                self.helper_on(ui.ctx(), state.on);
             } else {
-                self.helper_off(state.on);
+                self.helper_off(ui.ctx(), state.on);
             }
         }
         if pressed {
             match gap {
-                Some(crate::service::Gap::StillOn) => self.helper_off(true),
-                Some(_) => self.helper_on(state.on),
-                None => {
-                    match crate::service::give_settings() {
-                        Ok(()) => self.report(t(T::Saved).to_string(), false),
-                        Err(p) => self.report(helper_problem(&p, lang), true),
-                    }
-                    self.helper = None;
-                }
+                Some(crate::service::Gap::StillOn) => self.helper_off(ui.ctx(), true),
+                Some(_) => self.helper_on(ui.ctx(), state.on),
+                None => self.start_job(ui.ctx(), || {
+                    Did::HelperGiven(crate::service::give_settings())
+                }),
             }
         }
     }
@@ -7460,7 +7560,7 @@ impl SettingsApp {
     /// not saved ([`Self::outside`]), says so at the top of the window and
     /// asks which to keep.
     fn draw_outside(&mut self, ctx: &egui::Context) {
-        if !self.outside {
+        if !self.outside || self.job.is_some() {
             return;
         }
         let lang = self.lang;
@@ -7633,6 +7733,10 @@ impl SettingsApp {
         let Some((ask, n)) = self.asking else {
             return;
         };
+        // The answer saves the settings.
+        if self.job.is_some() && matches!(ask, Ask::Role | Ask::Apply) {
+            return;
+        }
         let lang = self.lang;
         let (question, yes) = match ask {
             Ask::Role => (T::AskRole.text(lang).to_string(), T::Change),
@@ -7663,8 +7767,8 @@ impl SettingsApp {
             }
             // Back to the role that runs: nothing is left to save.
             (Ask::Role, false) => self.form.role = self.loaded.role,
-            (Ask::InstallAgain, true) => self.install_now(),
-            (Ask::Uninstall, true) => self.uninstall_now(),
+            (Ask::InstallAgain, true) => self.install_now(ctx),
+            (Ask::Uninstall, true) => self.uninstall_now(ctx),
             (Ask::RemoveProfile, true) => {
                 self.form.remove_profile();
                 self.left_profile();
@@ -7687,6 +7791,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         app.styled = true;
         ui.ctx().request_repaint();
     }
+    app.end_job(ui.ctx());
     app.forget_stale_error();
     app.follow_file(ui.ctx());
     app.follow_language(ui.ctx());
@@ -9324,6 +9429,35 @@ fn host_name() -> String {
         .unwrap_or_default()
 }
 
+/// Installs as `role`, for the `first` time here or again, and puts the
+/// input helper in place with it: what it did, in `lang`, and whether
+/// something in it failed.
+fn install_as(role: &str, first: bool, lang: Lang) -> (String, bool) {
+    let (r, started) = crate::install::run_install(role);
+    let installed = r.is_ok();
+    let mut failed = !installed || matches!(started, Some(crate::install::Started::Failed(_)));
+    let mut note = install_note(lang, r, started);
+    if installed
+        && let Some(Err(p)) = crate::install::helper_on_first_install(first, Duration::ZERO, || {})
+        && p != crate::service::Problem::Declined
+    {
+        // Declined, the line under the checkbox says so.
+        note = format!("{note}\n{}", helper_problem(&p, lang));
+        failed = true;
+    }
+    // A helper on another build of this version or an older one would
+    // stay behind the program just put in place: as `floe install` does,
+    // it is put in place there too.
+    if installed
+        && crate::service::behind_this()
+        && let Err(p) = crate::service::turn_on()
+    {
+        note = format!("{note}\n{}", helper_problem(&p, lang));
+        failed = true;
+    }
+    (note, failed)
+}
+
 /// What Install did, for the note under it: where the program went (or why
 /// not), and whether it runs now.
 fn install_note(
@@ -9420,6 +9554,9 @@ fn run_settings(args: &[String], display: Display, start_when_ready: bool) -> Ex
         drawn.set(drawn.get() || opened.created);
         opened
     });
+    if let Some(app) = kept.borrow_mut().as_mut() {
+        app.wait_for_job();
+    }
     closed(&display, drawn.get(), false, result)
 }
 
@@ -10768,6 +10905,150 @@ mod tests {
                 .iter()
                 .any(|(t, _)| t.contains("업데이트를 설치할까요?"))
         );
+    }
+
+    /// The commands a frame of `app` gives its window, asked to close when
+    /// `close`.
+    fn window_commands(
+        ctx: &egui::Context,
+        app: &mut SettingsApp,
+        close: bool,
+    ) -> Vec<egui::ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        if close {
+            let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+            root.events.push(egui::ViewportEvent::Close);
+        }
+        let mut out = ctx.run_ui(input, |ui| layout(app, ui));
+        out.textures_delta.clear();
+        out.viewport_output
+            .remove(&egui::ViewportId::ROOT)
+            .map(|v| v.commands)
+            .unwrap_or_default()
+    }
+
+    /// Draws `app` until its job is done.
+    fn until_done(ctx: &egui::Context, app: &mut SettingsApp) -> Vec<egui::ViewportCommand> {
+        let end = Instant::now() + Duration::from_secs(30);
+        let mut said = Vec::new();
+        while app.job.is_some() {
+            assert!(Instant::now() < end, "the job never ended");
+            std::thread::sleep(Duration::from_millis(5));
+            said = window_commands(ctx, app, false);
+        }
+        said
+    }
+
+    /// Install, Uninstall and the input helper wait for a UAC prompt: the
+    /// window goes on drawing, takes no other of them, and leaves the
+    /// settings file alone until it is answered.
+    #[test]
+    fn a_job_that_waits_leaves_the_window_drawing_and_runs_alone() {
+        let (path, dir) = temp_conf("job");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, file).unwrap();
+        let (ctx, mut app) = client_app_ko(&path);
+        let offer = UpdateState::Available(crate::update::Release::unreachable("9.9.9"));
+        set_update(&app, offer);
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        app.start_job(&ctx, move || {
+            let _ = answered.recv();
+            Did::Installed("first".into(), true)
+        });
+        app.start_job(&ctx, || Did::Installed("second".into(), true));
+        // Pressing Update does nothing meanwhile.
+        let texts = drawn_texts(&ctx, &mut app, vec![]);
+        let badge = texts
+            .iter()
+            .find(|(t, _)| t == "9.9.9 버전이 나왔습니다")
+            .map(|(_, r)| *r)
+            .expect("the release offered");
+        let at = texts
+            .iter()
+            .find(|(t, r)| t == "업데이트" && (r.center().y - badge.center().y).abs() < 12.0)
+            .map(|(_, r)| r.center())
+            .expect("Update");
+        drawn_texts(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        drawn_texts(&ctx, &mut app, vec![button(at, true)]);
+        drawn_texts(&ctx, &mut app, vec![button(at, false)]);
+        let offered = matches!(*app.update.lock().unwrap(), UpdateState::Available(_));
+        // Typed meanwhile, and settled.
+        app.form_mut().notify = false;
+        drawn_texts(&ctx, &mut app, vec![]);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(60));
+        app.changed_at = long_ago;
+        drawn_texts(&ctx, &mut app, vec![]);
+        let held = config::load(&path).unwrap().notify;
+        let going = app.job.is_some();
+        answer.send(()).unwrap();
+        until_done(&ctx, &mut app);
+        let note = app.install_note.clone();
+        app.changed_at = app.changed_at.and(long_ago);
+        drawn_texts(&ctx, &mut app, vec![]);
+        let saved = config::load(&path).unwrap().notify;
+        remove(&path, &dir);
+        assert!(offered, "Update was pressed");
+        assert!(going, "it ended before it was answered");
+        assert_eq!(held, None, "saved during the job");
+        assert_eq!(note.as_deref(), Some("first"));
+        assert_eq!(saved, Some(false));
+    }
+
+    /// The program ends with its window: closed while a job goes on, it
+    /// stays until that is done.
+    #[test]
+    fn the_window_closed_during_a_job_closes_after_it() {
+        use egui::ViewportCommand as C;
+        let (path, dir) = temp_conf("job-close");
+        let (ctx, mut app) = client_app_ko(&path);
+        let (answer, answered) = std::sync::mpsc::channel::<()>();
+        app.start_job(&ctx, move || {
+            let _ = answered.recv();
+            Did::Uninstalled(Ok(()))
+        });
+        let asked = window_commands(&ctx, &mut app, true);
+        let waiting = window_commands(&ctx, &mut app, false);
+        answer.send(()).unwrap();
+        let done = until_done(&ctx, &mut app);
+        let after = window_commands(&ctx, &mut app, true);
+        remove(&path, &dir);
+        assert!(asked.contains(&C::CancelClose), "{asked:?}");
+        assert!(!waiting.contains(&C::Close), "{waiting:?}");
+        assert!(done.contains(&C::Close), "{done:?}");
+        assert!(!after.contains(&C::CancelClose), "{after:?}");
+    }
+
+    /// The input helper turned off is what the settings then say, and one
+    /// that stayed on leaves them as they were.
+    #[test]
+    fn the_settings_say_off_once_the_input_helper_is() {
+        let (path, dir) = temp_conf("job-helper");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!(
+            "role = client\nserver = example.invalid\nsecret = {SECRET}\nsecure_desktop = on\n"
+        );
+        std::fs::write(&path, file).unwrap();
+        let (ctx, mut app) = client_app_ko(&path);
+        let said = |app: &SettingsApp| {
+            let file = config::load(&path).unwrap().secure_desktop;
+            (app.form().secure_desktop, file)
+        };
+        app.start_job(&ctx, || Did::HelperOff {
+            was_on: true,
+            said: Err(crate::service::Problem::Declined),
+        });
+        until_done(&ctx, &mut app);
+        let declined = said(&app);
+        app.start_job(&ctx, || Did::HelperOff {
+            was_on: true,
+            said: Ok(()),
+        });
+        until_done(&ctx, &mut app);
+        let off = said(&app);
+        remove(&path, &dir);
+        assert_eq!(declined, (true, Some(true)));
+        assert_eq!(off, (false, Some(false)));
     }
 
     #[test]
