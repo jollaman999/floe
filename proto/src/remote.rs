@@ -57,14 +57,29 @@ pub fn linux_env(xrdp: bool, display: Option<&str>) -> bool {
 /// documentation); looked at again at most every [`LOOK_EVERY`].
 #[cfg(target_os = "linux")]
 pub fn session() -> Option<bool> {
-    let display = std::env::var("DISPLAY").ok();
-    if linux_env(
-        std::env::var_os("XRDP_SESSION").is_some(),
-        display.as_deref(),
-    ) {
+    if env_remote() {
         return Some(true);
     }
     cached(linux::logind_remote)
+}
+
+/// [`session`], looked at now: for one who was told of a change.
+#[cfg(target_os = "linux")]
+pub fn look() -> Option<bool> {
+    if env_remote() {
+        return Some(true);
+    }
+    linux::logind_remote()
+}
+
+/// Whether this process's environment says the session is remote.
+#[cfg(target_os = "linux")]
+fn env_remote() -> bool {
+    let display = std::env::var("DISPLAY").ok();
+    linux_env(
+        std::env::var_os("XRDP_SESSION").is_some(),
+        display.as_deref(),
+    )
 }
 
 /// Whether this session is used from another computer (see the module

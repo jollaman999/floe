@@ -17,8 +17,9 @@
 //!   [`look_when_woken`], [`windows_held`], [`bring_back`]). A notification
 //!   of a lock holds the cursor at once, before any look ([`Followed`]).
 //! - Linux: logind's `LockedHint` and `Active` of the server's session,
-//!   which GNOME and KDE set while their lock screen is up, looked at every
-//!   [`LOOK_EVERY`].
+//!   which GNOME and KDE set while their lock screen is up, looked at when
+//!   logind signals a change, and now and then besides; every
+//!   [`LOOK_EVERY`] where its signals do not come ([`logind`]).
 //! - macOS: `CGSSessionScreenIsLocked` and `kCGSSessionOnConsoleKey` of the
 //!   session's dictionary, likewise.
 //!
@@ -36,7 +37,8 @@ pub(crate) static LOCKED: AtomicBool = AtomicBool::new(false);
 /// Why the cursor is held on the server, as [`Hold`].
 static HOLD: AtomicU8 = AtomicU8::new(Hold::Free as u8);
 
-/// How often Linux and macOS look at the session.
+/// How often macOS looks at the session, and Linux where logind's signals do
+/// not come.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 
@@ -287,80 +289,207 @@ fn logging_apart(follow: impl FnOnce()) {
 #[cfg(target_os = "linux")]
 fn follow() {
     use proto::bus::Connection;
-    use zbus::{OwnedObjectPath, OwnedVariant};
+
+    match Connection::system() {
+        Ok(conn) => logind::follow(&conn, proto::remote::look, |hold| {
+            set(hold);
+            true
+        }),
+        Err(e) => {
+            log!("cannot reach logind ({e}): a locked session does not keep the cursor here")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod logind {
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+    use std::time::Duration;
+
+    use proto::bus::{Connection, Messages};
+    use zbus::message::Type;
+    use zbus::{MatchRule, OwnedObjectPath, OwnedVariant};
+
+    use super::{Hold, LOOK_EVERY, hold};
 
     const LOGIN1: &str = "org.freedesktop.login1";
+    const LOGIN1_PATH: &str = "/org/freedesktop/login1";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
     const SESSION: &str = "org.freedesktop.login1.Session";
 
-    let conn = match Connection::system() {
-        Ok(c) => c,
-        Err(e) => {
-            log!("cannot reach logind ({e}): a locked session does not keep the cursor here");
-            return;
+    /// How often the session is looked at while logind's signals tell of its
+    /// changes, should one not come.
+    const LOOK_SELDOM: Duration = Duration::from_secs(3);
+
+    /// Whether logind's signals are relied on.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Told {
+        Yes,
+        /// A look found a change no signal had come of: it may be on its way
+        /// still.
+        Late,
+        /// None come: the session is looked at every [`LOOK_EVERY`].
+        No,
+    }
+
+    impl Told {
+        /// After a look that found a change or not, made because a signal
+        /// came (`signal`) or since none did for a while.
+        pub(super) fn looked(self, changed: bool, signal: bool) -> Told {
+            match self {
+                Told::No => Told::No,
+                _ if signal => Told::Yes,
+                Told::Late => Told::No,
+                Told::Yes if changed => Told::Late,
+                Told::Yes => Told::Yes,
+            }
         }
-    };
-    let get = |path: &str, interface: &str, name: &str| -> Result<OwnedVariant, String> {
-        let reply = conn
-            .call_method(
-                Some(LOGIN1),
-                path,
-                Some(PROPERTIES),
-                "Get",
-                &(interface, name),
-            )
+
+        /// How long until the next look when no signal comes. A look that
+        /// failed is made again soon.
+        pub(super) fn wait(self, failing: bool) -> Duration {
+            if self == Told::Yes && !failing {
+                LOOK_SELDOM
+            } else {
+                LOOK_EVERY
+            }
+        }
+    }
+
+    /// Gets something after each signal of logind: a session's `Active` and
+    /// `LockedHint`, and the user's `Display`, which says what session is the
+    /// graphical one, are all told of.
+    fn signals(conn: &Connection) -> Result<Receiver<()>, String> {
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(LOGIN1)
+            .path_namespace(LOGIN1_PATH)
+            .build()
             .map_err(|e| e.to_string())?;
-        reply.body().deserialize().map_err(|e| e.to_string())
-    };
-    // This process's session, else the user's graphical one (a server
-    // started outside the session, as a user service).
-    let session = || -> Result<String, String> {
-        let auto = "/org/freedesktop/login1/session/auto";
-        if get(auto, SESSION, "Active").is_ok() {
-            return Ok(auto.into());
-        }
-        let display = get(
-            "/org/freedesktop/login1/user/self",
-            "org.freedesktop.login1.User",
-            "Display",
-        )?;
-        let (_, path) =
-            <(String, OwnedObjectPath)>::try_from(display).map_err(|e| e.to_string())?;
-        if path.as_str() == "/" {
-            return Err("the user has no graphical session".into());
-        }
-        Ok(path.as_str().to_string())
-    };
-    let flag = |path: &str, name: &str| -> Result<bool, String> {
-        bool::try_from(get(path, SESSION, name)?).map_err(|e| e.to_string())
-    };
-    let mut path: Option<String> = None;
-    let mut failing = false;
-    loop {
-        let state = match &path {
-            Some(p) => Ok(p.clone()),
-            None => session(),
-        }
-        .and_then(|p| {
-            let held = flag(&p, "LockedHint")? || !flag(&p, "Active")?;
-            Ok((p, held))
-        });
-        match state {
-            Ok((p, held)) => {
-                path = Some(p);
-                failing = false;
-                set(hold(held, proto::remote::session()));
-            }
-            Err(e) => {
-                if !failing {
-                    log!("cannot read the session's lock from logind: {e}");
+        let messages = Messages::matching(rule, conn, 64).map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("logind-signals".into())
+            .spawn(move || {
+                for m in messages {
+                    if m.is_err() || tx.send(()).is_err() {
+                        return;
+                    }
                 }
-                failing = true;
-                path = None;
-                set(hold(false, proto::remote::session()));
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
+    }
+
+    /// Tells `tell` what holds the cursor after each look at the session,
+    /// until it returns false. `remote` says whether the session is remote.
+    pub(super) fn follow(
+        conn: &Connection,
+        remote: impl Fn() -> Option<bool>,
+        mut tell: impl FnMut(Hold) -> bool,
+    ) {
+        let get = |path: &str, interface: &str, name: &str| -> Result<OwnedVariant, String> {
+            let reply = conn
+                .call_method(
+                    Some(LOGIN1),
+                    path,
+                    Some(PROPERTIES),
+                    "Get",
+                    &(interface, name),
+                )
+                .map_err(|e| e.to_string())?;
+            reply.body().deserialize().map_err(|e| e.to_string())
+        };
+        // This process's session, else the user's graphical one (a server
+        // started outside the session, as a user service).
+        let session = || -> Result<String, String> {
+            let auto = "/org/freedesktop/login1/session/auto";
+            if get(auto, SESSION, "Active").is_ok() {
+                return Ok(auto.into());
             }
+            let display = get(
+                "/org/freedesktop/login1/user/self",
+                "org.freedesktop.login1.User",
+                "Display",
+            )?;
+            let (_, path) =
+                <(String, OwnedObjectPath)>::try_from(display).map_err(|e| e.to_string())?;
+            if path.as_str() == "/" {
+                return Err("the user has no graphical session".into());
+            }
+            Ok(path.as_str().to_string())
+        };
+        let flag = |path: &str, name: &str| -> Result<bool, String> {
+            bool::try_from(get(path, SESSION, name)?).map_err(|e| e.to_string())
+        };
+
+        // Before the first look, for no change to fall between the two.
+        let mut told = Told::Yes;
+        let mut signals = signals(conn)
+            .inspect_err(|e| {
+                log!("logind's signals are not to be had ({e}): the session is looked at often");
+                told = Told::No;
+            })
+            .ok();
+        let mut path: Option<String> = None;
+        let mut failing = false;
+        let mut last: Option<Hold> = None;
+        let mut signal = true;
+        loop {
+            let state = match &path {
+                Some(p) => Ok(p.clone()),
+                None => session(),
+            }
+            .and_then(|p| {
+                let held = flag(&p, "LockedHint")? || !flag(&p, "Active")?;
+                Ok((p, held))
+            });
+            let held = match state {
+                Ok((p, held)) => {
+                    path = Some(p);
+                    failing = false;
+                    held
+                }
+                Err(e) => {
+                    if !failing {
+                        log!("cannot read the session's lock from logind: {e}");
+                    }
+                    failing = true;
+                    path = None;
+                    false
+                }
+            };
+            let now = hold(held, remote());
+            if !tell(now) {
+                return;
+            }
+            let before = told;
+            told = told.looked(last.is_some_and(|l| l != now), signal);
+            if told == Told::No && before != Told::No {
+                log!("logind did not signal a change of the session: it is looked at often");
+            }
+            last = Some(now);
+            let wait = told.wait(failing);
+            signal = match &signals {
+                Some(rx) => match rx.recv_timeout(wait) {
+                    Ok(()) => {
+                        // One look does for all that came by now.
+                        while rx.try_recv().is_ok() {}
+                        true
+                    }
+                    Err(RecvTimeoutError::Timeout) => false,
+                    Err(RecvTimeoutError::Disconnected) => {
+                        signals = None;
+                        told = Told::No;
+                        false
+                    }
+                },
+                None => {
+                    std::thread::sleep(wait);
+                    false
+                }
+            };
         }
-        std::thread::sleep(LOOK_EVERY);
     }
 }
 
@@ -751,6 +880,175 @@ mod tests {
             } else if let (Some((lock, _)), None) = (told, answer) {
                 assert_eq!(held, lock, "seed {seed} at the end, as told");
             }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_change_no_signal_came_of_has_the_session_looked_at_often() {
+        use logind::Told;
+        let often = |t: Told| t.wait(false) == LOOK_EVERY;
+        assert!(!often(Told::Yes) && Told::Yes.wait(true) == LOOK_EVERY);
+        assert_eq!(Told::Yes.looked(true, true), Told::Yes);
+        assert_eq!(Told::Yes.looked(false, false), Told::Yes);
+        // Its signal may still be on its way, and is waited for no longer
+        // than until the next look.
+        let late = Told::Yes.looked(true, false);
+        assert!(late == Told::Late && often(late));
+        assert_eq!(late.looked(false, true), Told::Yes);
+        assert_eq!(late.looked(false, false), Told::No);
+        assert!(often(Told::No));
+        assert_eq!(Told::No.looked(true, true), Told::No);
+    }
+
+    /// A logind on a bus of its own.
+    #[cfg(target_os = "linux")]
+    struct FakeLogind {
+        daemon: std::process::Child,
+        address: String,
+        bus: proto::bus::Connection,
+        locked: std::sync::Arc<AtomicBool>,
+        /// How often `LockedHint` was read.
+        looks: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl FakeLogind {
+        /// `None` where there is no `dbus-daemon`.
+        fn start() -> Option<FakeLogind> {
+            use proto::bus::{Connection, Messages, block_on};
+            use std::io::{BufRead, BufReader};
+            let mut daemon = match std::process::Command::new("dbus-daemon")
+                .args(["--session", "--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+            {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!("no dbus-daemon here ({e}): not looked at");
+                    return None;
+                }
+            };
+            let mut address = String::new();
+            BufReader::new(daemon.stdout.take().unwrap())
+                .read_line(&mut address)
+                .unwrap();
+            let address = address.trim().to_owned();
+            let bus =
+                Connection::open(zbus::connection::Builder::address(address.as_str())).unwrap();
+            block_on(bus.inner().request_name("org.freedesktop.login1")).unwrap();
+            let locked = std::sync::Arc::new(AtomicBool::new(false));
+            let looks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let calls = Messages::all(&bus);
+            let (served, is_locked, looked) = (bus.clone(), locked.clone(), looks.clone());
+            std::thread::spawn(move || {
+                for m in calls.flatten() {
+                    let h = m.header();
+                    if h.message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    let (_, name): (String, String) = m.body().deserialize().unwrap();
+                    let on = match name.as_str() {
+                        "LockedHint" => {
+                            looked.fetch_add(1, Ordering::Relaxed);
+                            is_locked.load(Ordering::Relaxed)
+                        }
+                        _ => true,
+                    };
+                    let _ = block_on(served.inner().reply(&h, &zbus::Variant::from(on)));
+                }
+            });
+            Some(FakeLogind {
+                daemon,
+                address,
+                bus,
+                locked,
+                looks,
+            })
+        }
+
+        /// Follows it; what is held is told as it changes.
+        fn follow(&self) -> mpsc::Receiver<Hold> {
+            let bus = zbus::connection::Builder::address(self.address.as_str());
+            let conn = proto::bus::Connection::open(bus).unwrap();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let mut last = None;
+                logind::follow(
+                    &conn,
+                    || Some(false),
+                    |hold| last.replace(hold) == Some(hold) || tx.send(hold).is_ok(),
+                );
+            });
+            rx
+        }
+
+        fn lock(&self, on: bool, signal: bool) {
+            self.locked.store(on, Ordering::Relaxed);
+            if signal {
+                let changed =
+                    std::collections::HashMap::from([("LockedHint", zbus::Variant::from(on))]);
+                proto::bus::block_on(self.bus.inner().emit_signal(
+                    None::<zbus::names::BusName>,
+                    "/org/freedesktop/login1/session/_32",
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(
+                        "org.freedesktop.login1.Session",
+                        changed,
+                        Vec::<String>::new(),
+                    ),
+                ))
+                .unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for FakeLogind {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_logind_signals_holds_the_cursor_at_once_with_few_looks() {
+        let Some(logind) = FakeLogind::start() else {
+            return;
+        };
+        let held = logind.follow();
+        let soon = Duration::from_millis(300);
+        assert_eq!(held.recv_timeout(Duration::from_secs(5)), Ok(Hold::Free));
+        for on in [true, false, true] {
+            // Away from the time of a look made without a signal.
+            std::thread::sleep(Duration::from_millis(100));
+            logind.lock(on, true);
+            let want = if on { Hold::Locked } else { Hold::Free };
+            assert_eq!(held.recv_timeout(soon), Ok(want));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let before = logind.looks.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(2000));
+        assert!(logind.looks.load(Ordering::Relaxed) - before <= 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_logind_that_does_not_signal_is_looked_at_often_after_the_first_change() {
+        let Some(logind) = FakeLogind::start() else {
+            return;
+        };
+        let held = logind.follow();
+        assert_eq!(held.recv_timeout(Duration::from_secs(5)), Ok(Hold::Free));
+        logind.lock(true, false);
+        assert_eq!(held.recv_timeout(Duration::from_secs(5)), Ok(Hold::Locked));
+        std::thread::sleep(LOOK_EVERY * 2);
+        for on in [false, true, false] {
+            logind.lock(on, false);
+            let want = if on { Hold::Locked } else { Hold::Free };
+            assert_eq!(held.recv_timeout(LOOK_EVERY * 2), Ok(want));
         }
     }
 }
