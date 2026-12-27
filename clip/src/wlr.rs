@@ -42,8 +42,8 @@ use wayland_protocols_wlr::data_control::v1::client as zwlr;
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
 use crate::portal::{
-    FILES_MAX, PIPE_WAIT, POLLOUT, offer, offer_files, parse_files, pick, pick_files, read_all,
-    ready, write_all,
+    FILES_MAX, PIPE_WAIT, POLLOUT, deliver, list_too_long, offer, offer_files, parse_files, pick,
+    pick_files, read_all, ready, write_all,
 };
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_TEXT, OnChange, mark};
 
@@ -225,7 +225,7 @@ impl State {
                 let _ = requests.wait(BARE, 0, || offer.destroy());
                 match read {
                     Read::Formats(formats) => {
-                        gate.deliver(generation, formats);
+                        deliver(&gate, generation, formats);
                     }
                     Read::Secret(text) => {
                         gate.secret(generation, mark::KDE_HINT, text);
@@ -318,6 +318,10 @@ fn read_offer(requests: &Requests, offer: &Offer, types: &[String]) -> Read {
         match paths {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                eprintln!("clip: clipboard {mime} {e}; not sent");
+                list_too_long();
+            }
             Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
         }
     }

@@ -39,7 +39,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::portal::{FILES_MAX, GNOME_FILES, MATE_FILES};
+use crate::portal::{FILES_MAX, GNOME_FILES, MATE_FILES, deliver, list_too_long};
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
 
 /// How long a read waits for the owner of the selection to answer.
@@ -384,7 +384,7 @@ impl Owner {
                 }
                 match read(&mut self.reader) {
                     Ok(Read::Formats(formats)) => {
-                        self.gate.deliver(generation, formats);
+                        deliver(&self.gate, generation, formats);
                     }
                     Ok(Read::Secret(text)) => {
                         self.gate.secret(generation, mark::KDE_HINT, text);
@@ -578,16 +578,16 @@ fn read_files(
     else {
         return Ok(None);
     };
-    let Some(data) = fetch(conn, asking, atoms, target)? else {
-        return Ok(None);
+    let data = match fetch(conn, asking, atoms, target) {
+        Ok(Some(data)) if data.len() <= FILES_MAX => data,
+        Ok(None) => return Ok(None),
+        Ok(Some(_)) | Err(ClipError::TooLarge { .. }) => {
+            eprintln!("clip: a file list longer than {FILES_MAX} bytes; not sent");
+            list_too_long();
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
     };
-    if data.len() > FILES_MAX {
-        eprintln!(
-            "clip: a file list of {} bytes is too long; not sent",
-            data.len()
-        );
-        return Ok(None);
-    }
     let verb = target == atoms.gnome_files || target == atoms.mate_files;
     Ok(parse_files(verb, &data).map(|p| files::uri_list(&p)))
 }
@@ -1142,5 +1142,96 @@ mod tests {
         stop.store(true, Ordering::Release);
         pieces.join().unwrap();
         assert!(took < Duration::from_secs(2), "gave up after {took:?}");
+    }
+
+    /// What reading the files a program copied gives, their list handed
+    /// over in pieces of 1 MiB; `None` without an X server.
+    fn read_in_pieces(list: Vec<u8>) -> Option<Read> {
+        let program = Program::open()?;
+        let mut reader = open_reader().unwrap();
+        program.copy();
+        let answers = thread::spawn(move || {
+            let req = program.asked().unwrap();
+            let targets = program.atoms.uri_list.to_ne_bytes();
+            program.answer(&req, AtomEnum::ATOM.into(), 32, &targets);
+            let req = program.asked().unwrap();
+            let mask = x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::PROPERTY_CHANGE);
+            program
+                .conn
+                .change_window_attributes(req.requestor, &mask)
+                .unwrap();
+            program.answer(&req, program.atoms.incr, 32, &1u32.to_ne_bytes());
+            for piece in list.chunks(1 << 20).chain([&[][..]]) {
+                let deadline = Instant::now() + READ_WAIT;
+                let read = wait(&program.conn, deadline, |ev| match ev {
+                    Event::PropertyNotify(p)
+                        if p.atom == req.property && p.state == Property::DELETE =>
+                    {
+                        Some(())
+                    }
+                    _ => None,
+                });
+                if read.is_err() {
+                    return;
+                }
+                let r = program.conn.change_property8(
+                    PropMode::REPLACE,
+                    req.requestor,
+                    req.property,
+                    req.target,
+                    piece,
+                );
+                r.unwrap().check().unwrap();
+            }
+        });
+        let got = read(&mut reader).unwrap();
+        answers.join().unwrap();
+        Some(got)
+    }
+
+    /// As many copied files as one copy may have are read, with paths of a
+    /// usual length. Needs an X server (`DISPLAY`).
+    #[test]
+    fn a_list_of_as_many_files_as_a_copy_takes_is_read() {
+        let _display = display();
+        let paths: Vec<PathBuf> = (0..files::MAX_ENTRIES)
+            .map(|i| {
+                format!("/home/user/Pictures/a folder of many pictures/picture {i:06}.jpeg").into()
+            })
+            .collect();
+        let list = files::uri_list(&paths);
+        assert!(list.len() > 8 << 20, "{}", list.len());
+        let Some(got) = read_in_pieces(list) else {
+            return;
+        };
+        let Read::Formats(got) = got else {
+            panic!("read as a secret");
+        };
+        assert!(files::files_of(&got) == Some(paths));
+    }
+
+    /// A list of files longer than is read is not sent, and the user hears
+    /// of it. Needs an X server (`DISPLAY`).
+    #[test]
+    fn a_list_of_files_too_long_to_read_is_told() {
+        let _display = display();
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let t = told.clone();
+        files::report_to(Some(Arc::new(move |n: &files::Notice| {
+            t.lock().unwrap().push(n.to_owned());
+        })));
+        let got = read_in_pieces(vec![b'a'; FILES_MAX + 1]);
+        files::report_to(None);
+        let Some(got) = got else {
+            return;
+        };
+        assert!(matches!(got, Read::Formats(f) if f.is_empty()));
+        assert!(
+            told.lock()
+                .unwrap()
+                .iter()
+                .any(|n| matches!(n, files::Notice::NotSent { .. }))
+        );
     }
 }
