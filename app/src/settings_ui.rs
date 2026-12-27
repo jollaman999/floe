@@ -11032,6 +11032,12 @@ mod tests {
     fn the_window_closed_during_a_job_closes_after_it() {
         use egui::ViewportCommand as C;
         let (path, dir) = temp_conf("job-close");
+        // Set up as a client: without a file Windows starts as a server, and
+        // the role changed on an empty form keeps the window open to say why
+        // it cannot be saved.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, file).unwrap();
         let (ctx, mut app) = client_app_ko(&path);
         let (answer, answered) = std::sync::mpsc::channel::<()>();
         app.start_job(&ctx, move || {
