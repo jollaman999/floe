@@ -19,6 +19,8 @@ use proto::status::Status;
 mod config;
 mod error_text;
 mod font;
+#[allow(dead_code)]
+mod glass;
 mod i18n;
 mod install;
 mod known_screens;
