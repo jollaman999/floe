@@ -48,11 +48,10 @@ not work with Synergy, Deskflow or Input Leap.
 
 ## The name
 
-A floe is a flat sheet of ice drifting on the sea. Each computer is a floe.
-The cursor hops from one to the next and glides on as if the ice continued,
-with nothing in between to slow it down. That is what the icon shows. The name
-is short, easy to type as a command, and names the one thing Floe is about:
-the cursor moving freely and smoothly between machines.
+A floe is a flat sheet of ice drifting on the sea. Think of each computer as a
+floe, with the cursor gliding from one to the next as if the ice never broke.
+That is what the icon shows. The name is also short and easy to type as a
+command.
 
 ## How it differs
 
