@@ -15,7 +15,7 @@ use crate::inject::{Cmd, CmdSender, DirectMotion, Order, Pos, lock_order, queue_
 use proto::Spot;
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Refuses every drag; the server is told it is off.

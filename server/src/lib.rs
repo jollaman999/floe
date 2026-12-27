@@ -177,47 +177,10 @@ thread_local! {
 }
 
 /// Hands the log lines of the calling thread, whatever code on it logs them,
-/// to `to` instead of writing them; `None` writes them again. For a capture
-/// whose hooks or event tap run on it: every move and key of the desktop
-/// waits for that thread, and writing to a console waits as long as the
-/// console does not take the text.
-#[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+/// to `to` instead of writing them; `None` writes them again.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn log_through(to: Option<mpsc::Sender<String>>) {
     LOG_TO.with(|l| *l.borrow_mut() = to);
-}
-
-/// A `capture-log` thread that writes the log lines of the thread that
-/// started it ([`log_through`]). Dropped there, it writes what is queued and
-/// ends; later lines are written directly again.
-#[cfg(any(target_os = "macos", test))]
-pub(crate) struct LogThread(Option<thread::JoinHandle<()>>);
-
-#[cfg(any(target_os = "macos", test))]
-impl LogThread {
-    pub fn start() -> LogThread {
-        let (tx, rx) = mpsc::channel::<String>();
-        let thread = thread::Builder::new()
-            .name("capture-log".into())
-            .spawn(move || {
-                for line in rx {
-                    log!("{line}");
-                }
-            });
-        if thread.is_ok() {
-            log_through(Some(tx));
-        }
-        LogThread(thread.ok())
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl Drop for LogThread {
-    fn drop(&mut self) {
-        log_through(None);
-        if let Some(t) = self.0.take() {
-            let _ = t.join();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -227,6 +190,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Logs a line with the time since the start. The threads the input goes
+/// through do not wait for it to be written (see [`proto::log`]).
 #[doc(hidden)]
 pub fn log_line(args: fmt::Arguments<'_>) {
     #[cfg(test)]
@@ -244,7 +209,7 @@ pub fn log_line(args: fmt::Arguments<'_>) {
         return;
     }
     let t = start_time().elapsed();
-    eprintln!("[{:>4}.{:03}] {args}", t.as_secs(), t.subsec_millis());
+    proto::logln!("[{:>4}.{:03}] {args}", t.as_secs(), t.subsec_millis());
 }
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -316,7 +281,8 @@ pub fn run_with(cfg: ServerConfig, status: Arc<Status>) -> Result<(), ServerErro
 }
 
 /// Like [`run_with`], and keeps `watch` up to date with the connected clients
-/// and where the cursor is.
+/// and where the cursor is. A program that has [`proto::log::start`] run first
+/// keeps the input going while its standard error takes no text.
 pub fn run_watched(
     cfg: ServerConfig,
     watch: Arc<layout::Watch>,
@@ -2138,13 +2104,6 @@ mod motion_tests {
         log!("written directly");
         drop(tx);
         assert_eq!(rx.iter().collect::<Vec<_>>(), ["from here"]);
-
-        let handed = || LOG_TO.with(|l| l.borrow().is_some());
-        let logger = LogThread::start();
-        assert!(handed());
-        log!("through the thread");
-        drop(logger);
-        assert!(!handed());
     }
 
     #[test]
@@ -8262,6 +8221,92 @@ mod tests {
     fn turn(c: &mut Conn, mine: bool) {
         c.send(&Msg::Turn { mine }).unwrap();
         thread::sleep(Duration::from_millis(200));
+    }
+
+    /// A test run again in a process of its own whose standard error takes no
+    /// more text, as a terminal stopped with Ctrl-S: the other tests write
+    /// to theirs.
+    #[cfg(unix)]
+    pub(super) mod stuck_stderr {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::process::{Command, Stdio, exit};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const INNER: &str = "FLOE_TEST_STUCK_STDERR";
+
+        /// Runs the test `name` again so, and fails unless it calls [`end`]
+        /// with `true`. `false` in the process run: the test goes on there.
+        pub fn again(name: &str) -> bool {
+            if std::env::var_os(INNER).is_some() {
+                return false;
+            }
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--include-ignored", "--nocapture"])
+                .env(INNER, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                match child.try_wait().unwrap() {
+                    Some(s) => break Some(s),
+                    None if Instant::now() > until => break None,
+                    None => thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "{status:?} (none: did not end)\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            true
+        }
+
+        /// Fills the pipe the standard error goes to, which nobody reads.
+        pub fn stick() {
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().unwrap();
+            thread::spawn(move || std::fs::File::from(fd).write_all(&[b'x'; 1 << 20]));
+            thread::sleep(Duration::from_millis(300));
+        }
+
+        /// Ends the process, saying `what` and whether it is as it should be.
+        pub fn end(ok: bool, what: &str) -> ! {
+            println!("{what}");
+            exit(if ok { 0 } else { 3 })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_goes_to_the_client_while_the_log_cannot_be_written() {
+        if stuck_stderr::again("tests::input_goes_to_the_client_while_the_log_cannot_be_written") {
+            return;
+        }
+        proto::log::start();
+        let (script, addr, watch) = placed_a();
+        let mut a = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        stuck_stderr::stick();
+        let started = Instant::now();
+        script.send(Input::Local(1919, 300)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        let got: Vec<Msg> = (0..3).map(|_| next(&mut a)).collect();
+        let took = started.elapsed();
+        assert!(matches!(got[0], Msg::Enter { .. }), "{got:?}");
+        // As the program ends: its last lines wait no longer than that.
+        let ending = Instant::now();
+        let written = proto::log::flush(proto::log::FLUSH_WAIT);
+        let ended = ending.elapsed();
+        stuck_stderr::end(
+            took < Duration::from_secs(1) && !written && ended < Duration::from_secs(2),
+            &format!("{got:?} after {took:?}; log written: {written}, given up after {ended:?}"),
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 
 fn note(msg: &str) {
-    eprintln!("{} client: {msg}", crate::APP);
+    proto::logln!("{} client: {msg}", crate::APP);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

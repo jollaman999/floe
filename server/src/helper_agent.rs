@@ -56,7 +56,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 fn say(line: &str) {
-    eprintln!("floe agent: {line}");
+    proto::logln!("floe agent: {line}");
 }
 
 /// What the helper knows, on the thread of its window and hooks.

@@ -1810,6 +1810,98 @@ mod tests {
         (server, alone)
     }
 
+    /// See [`on_a_real_x_server_an_idle_capture_sleeps_and_its_end_is_told`].
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_the_pointer_is_let_go_of_while_the_log_cannot_be_written() {
+        use crate::tests::stuck_stderr;
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        if stuck_stderr::again(
+            "x11::tests::on_a_real_x_server_the_pointer_is_let_go_of_while_the_log_cannot_be_written",
+        ) {
+            return;
+        }
+        proto::log::start();
+        let (mut server, _alone) = x_server();
+        let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
+        let live = Arc::new(layout::Live::new(plan.len()));
+        live.set(
+            0,
+            Some(layout::Present {
+                id: 7,
+                size: crate::edge::Size { w: 800, h: 600 },
+                scale_pct: 100,
+                monitors: layout::Monitors::default(),
+            }),
+        );
+        let (events, _rx) = mpsc::channel();
+        let _capture = start_capture(CaptureParams {
+            engine: Engine::new(layout::Shared {
+                plan: Arc::new(plan),
+                live,
+            }),
+            motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+            events: events.clone(),
+            sink: SinkSlot::default(),
+            end: crate::CaptureEnd {
+                run: 3,
+                events,
+                why: None,
+            },
+            may_ask: true,
+            drag: crate::drag::DragState::new(),
+        })
+        .unwrap();
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        let move_by = |x: i16| {
+            user.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, root, x, 0, 0)
+                .unwrap();
+            user.flush().unwrap();
+        };
+        // Another program can grab the pointer only while the capture does not.
+        let free = || {
+            let status = user
+                .grab_pointer(
+                    false,
+                    root,
+                    xproto::EventMask::NO_EVENT,
+                    xproto::GrabMode::ASYNC,
+                    xproto::GrabMode::ASYNC,
+                    x11rb::NONE,
+                    x11rb::NONE,
+                    x11rb::CURRENT_TIME,
+                )
+                .unwrap()
+                .reply()
+                .unwrap()
+                .status;
+            user.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+            user.flush().unwrap();
+            status == xproto::GrabStatus::SUCCESS
+        };
+        thread::sleep(Duration::from_millis(300));
+        move_by(2000);
+        thread::sleep(Duration::from_millis(500));
+        let held = !free();
+        stuck_stderr::stick();
+        let started = Instant::now();
+        for _ in 0..5 {
+            move_by(-2000);
+            thread::sleep(Duration::from_millis(20));
+        }
+        while !free() && started.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let took = started.elapsed();
+        server.kill().unwrap();
+        server.wait().unwrap();
+        stuck_stderr::end(
+            held && took < Duration::from_secs(1),
+            &format!("held on the client: {held}; let go of after {took:?}"),
+        );
+    }
+
     /// Starts an X server of its own, so run it alone:
     /// `cargo test -p server --lib -- --ignored on_a_real_x_server`.
     #[test]

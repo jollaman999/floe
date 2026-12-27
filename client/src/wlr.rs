@@ -100,7 +100,7 @@ const KEYBOARD_MANAGER: &str = "zwp_virtual_keyboard_manager_v1";
 const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(50));
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Whether to inject through the compositor's wlroots protocols: the

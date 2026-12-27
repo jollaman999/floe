@@ -2093,7 +2093,14 @@ mod win {
     /// event the service asks it to end with (see [`StopEvent`]).
     pub fn agent() -> ExitCode {
         log_to_file(false);
-        let say = |m: &str| eprintln!("floe agent: {m}");
+        proto::log::start();
+        let code = run_agent();
+        proto::log::flush(proto::log::FLUSH_WAIT);
+        code
+    }
+
+    fn run_agent() -> ExitCode {
+        let say = |m: &str| proto::logln!("floe agent: {m}");
         say(&format!("Floe {OWN_VERSION}"));
         let dir = program_dir();
         if let Err(e) = note_running(&dir) {
@@ -2114,7 +2121,10 @@ mod win {
             say("the helper of a server");
             // It puts no key or button in: nothing to let go of, and its
             // hooks go with the process.
-            on_stop(Box::new(|| std::process::exit(0)));
+            on_stop(Box::new(|| {
+                proto::log::flush(proto::log::FLUSH_WAIT);
+                std::process::exit(0)
+            }));
             let raised = || {
                 client::windesk::input_desktop().is_some_and(|d| d.eq_ignore_ascii_case("Default"))
                     && client::windesk::front_raised()

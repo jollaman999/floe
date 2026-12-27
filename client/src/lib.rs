@@ -173,7 +173,8 @@ pub fn run(cfg: ClientConfig) -> Result<(), ClientError> {
 
 /// Like [`run`], and keeps `status` up to date. Also returns, with `Ok`, once
 /// [`Status::request_quit`] was called and the keys and buttons held down on
-/// this desktop are released.
+/// this desktop are released. A program that has [`proto::log::start`] run
+/// first keeps the input going while its standard error takes no text.
 pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {

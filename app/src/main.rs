@@ -318,7 +318,7 @@ fn watch_access(status: Arc<Status>, restart: Arc<AtomicBool>) {
                 .status()
                 .is_ok_and(|s| s.success());
             if given && status.waits_for_permission() {
-                eprintln!("floe: Accessibility allowed, starting again");
+                proto::logln!("floe: Accessibility allowed, starting again");
                 restart.store(true, Ordering::Release);
                 request_end(&status);
                 return;
@@ -326,12 +326,12 @@ fn watch_access(status: Arc<Status>, restart: Arc<AtomicBool>) {
         }
     };
     if let Err(e) = thread::Builder::new().name("access".into()).spawn(watch) {
-        eprintln!("floe: cannot watch for the Accessibility permission: {e}");
+        proto::logln!("floe: cannot watch for the Accessibility permission: {e}");
     }
 }
 
 fn fail(msg: &str) -> ExitCode {
-    eprintln!("floe: {msg}");
+    proto::logln!("floe: {msg}");
     ExitCode::FAILURE
 }
 
@@ -597,7 +597,8 @@ fn with_tray(
         };
     }
     log_to_file_without_console();
-    eprintln!(
+    proto::log::start();
+    proto::logln!(
         "floe {} ({})",
         env!("CARGO_PKG_VERSION"),
         env!("FLOE_COMMIT")
@@ -659,7 +660,7 @@ fn with_tray(
         QUIT_ASKED.get_or_init(Instant::now);
     });
     let tray = tray::spawn(role, status.clone(), exit.clone())
-        .map_err(|e| eprintln!("floe: no tray icon: {e}"))
+        .map_err(|e| proto::logln!("floe: no tray icon: {e}"))
         .ok();
     // Also the windows install run again closed, as it started this one.
     settings_ui::reopen(
@@ -692,12 +693,12 @@ fn with_tray(
         let (status, exit) = (status.clone(), exit.clone());
         let caught = stop_signal::catch(move || {
             if !exit.swap(true, Ordering::AcqRel) {
-                eprintln!("floe: asked to stop by a signal, quitting");
+                proto::logln!("floe: asked to stop by a signal, quitting");
                 request_end(&status);
             }
         });
         if let Err(e) = caught {
-            eprintln!("floe: a stop signal ends this at once: {e}");
+            proto::logln!("floe: a stop signal ends this at once: {e}");
         }
     }
     let result = loop {
@@ -752,7 +753,7 @@ fn with_tray(
             Err(RecvTimeoutError::Disconnected) => break Err("stopped unexpectedly".into()),
             Err(RecvTimeoutError::Timeout) if ending(&status, &reload, &exit) => {
                 if QUIT_ASKED.get_or_init(Instant::now).elapsed() > QUIT_WAIT {
-                    eprintln!("floe: did not stop within {QUIT_WAIT:?}, quitting anyway");
+                    proto::logln!("floe: did not stop within {QUIT_WAIT:?}, quitting anyway");
                     break Ok(());
                 }
             }
@@ -796,7 +797,9 @@ fn with_tray(
     // Copies called off while something of this program still read them:
     // nothing does from now on.
     clip::files::remove_kept_asked();
-    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // The standard error itself is not touched here: whoever is held up
+    // writing to it holds its lock.
+    proto::log::flush(proto::log::FLUSH_WAIT);
     let _written = panics_written(&PANIC_WRITE, PANIC_WRITE_WAIT);
     std::process::exit(if code == ExitCode::SUCCESS { 0 } else { 1 })
 }
@@ -1041,7 +1044,7 @@ fn run_until_done(
             // A Quit between the look above and the reset: its request was
             // just taken back, so end here.
             if !exit.load(Ordering::Acquire) {
-                eprintln!("floe: the settings changed, applying them");
+                proto::logln!("floe: the settings changed, applying them");
                 continue;
             }
         }
@@ -1049,7 +1052,7 @@ fn run_until_done(
             && !exit.load(Ordering::Acquire)
             && !status.quit_requested()
         {
-            eprintln!(
+            proto::logln!(
                 "floe: {e}; trying again in {} s, or when the settings change",
                 RUN_RETRY.as_secs()
             );
@@ -1064,7 +1067,7 @@ fn run_until_done(
             if reload.swap(false, Ordering::AcqRel) {
                 unchanged = false;
                 status.reset_quit();
-                eprintln!("floe: the settings changed, applying them");
+                proto::logln!("floe: the settings changed, applying them");
             }
             continue;
         }
@@ -1234,14 +1237,14 @@ fn watch_settings(
                 last = now;
                 let quit = std::fs::read_to_string(&quit_mark).unwrap_or_default();
                 if std::fs::remove_file(&quit_mark).is_ok() {
-                    eprintln!("{}", install::quit_note(&quit));
+                    proto::logln!("{}", install::quit_note(&quit));
                     handed_over.store(true, Ordering::Release);
                     exit.store(true, Ordering::Release);
                     request_end(&status);
                     return;
                 }
                 if std::fs::remove_file(&mark).is_ok() {
-                    eprintln!("floe: updated, starting the new program");
+                    proto::logln!("floe: updated, starting the new program");
                     updated.store(true, Ordering::Release);
                     restart.store(true, Ordering::Release);
                     request_end(&status);
@@ -1253,7 +1256,7 @@ fn watch_settings(
                 settings = now_settings;
                 match change {
                     Change::Role(r) => {
-                        eprintln!("floe: the role changed to {r}, starting again");
+                        proto::logln!("floe: the role changed to {r}, starting again");
                         *cmd = r;
                         restart.store(true, Ordering::Release);
                         request_end(&status);
@@ -1261,7 +1264,7 @@ fn watch_settings(
                     }
                     Change::Apply => {
                         drop(cmd);
-                        eprintln!("floe: the settings changed, applying them as it runs");
+                        proto::logln!("floe: the settings changed, applying them as it runs");
                         notify::apply_settings();
                     }
                     Change::Rerun => {

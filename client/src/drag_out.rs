@@ -57,7 +57,7 @@ const NEAR: i32 = 320;
 const NOWHERE: u64 = u64::MAX;
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

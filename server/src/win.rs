@@ -208,8 +208,7 @@ fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
     CTX.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
-/// Logs a line, on the capture thread through the `capture-log` thread (see
-/// [`crate::log_through`]).
+/// Logs a line.
 fn say(line: String) {
     log!("{line}");
 }
@@ -438,8 +437,6 @@ struct Ctx {
     /// Where the veil took the cursor from to put it on the anchor. The next
     /// hooked move may have been worked out from there.
     warped_from: Option<(i32, i32)>,
-    /// Lines for the `capture-log` thread to log.
-    log: mpsc::Sender<String>,
     /// Drops here the files of a drag from a client, if this server can.
     sink: SinkSlot,
     /// Calls for the sink, handed on at [`WM_SINK`] in the order queued.
@@ -498,11 +495,16 @@ impl Ctx {
                         y: client.1,
                     })));
                     let at = monitor_at(server).map_or(server, pointer::center);
-                    // The field, not `Ctx::log`: `self.out` is borrowed.
-                    let _ = self.log.send(format!(
+                    // Not `Ctx::log`: `self.out` is borrowed.
+                    log!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
-                        server.0, server.1, client.0, client.1, at.0, at.1
-                    ));
+                        server.0,
+                        server.1,
+                        client.0,
+                        client.1,
+                        at.0,
+                        at.1
+                    );
                     self.anchor.hold(at);
                     let pct = monitor_scale_pct(at);
                     self.engine.set_source_scale_pct(pct);
@@ -563,10 +565,7 @@ impl Ctx {
                     self.warped_from = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     let _ = self.events.send(Event::Send(Msg::Leave));
-                    let _ = self.log.send(format!(
-                        "leave ({reason:?}): server cursor at ({}, {})",
-                        to.0, to.1
-                    ));
+                    log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
                     self.anchor.release();
                     self.local_pt = Some(to);
                     warp = Some(to);
@@ -874,9 +873,9 @@ impl Ctx {
         ));
     }
 
-    /// Logs a line through the `capture-log` thread (see [`capture_thread`]).
+    /// Logs a line.
     fn log(&self, line: String) {
-        let _ = self.log.send(line);
+        log!("{line}");
     }
 }
 
@@ -1140,18 +1139,13 @@ fn bring_back_cursor() {
 /// move and key of the desktop would wait for the Terminal Services calls.
 /// The capture thread sets [`session_lock`] as well, when it is told of a
 /// lock: a look begun before that does not undo it.
-///
-/// Its lines go to `log`, let go of as it ends: while one waits to be
-/// written, the cursor could not be brought back.
-fn watch_session(capture: u32, wake: mpsc::Receiver<()>, log: mpsc::Sender<String>) {
-    crate::log_through(Some(log));
+fn watch_session(capture: u32, wake: mpsc::Receiver<()>) {
     session_lock::look_when_woken(&wake, SESSION_EVERY, || {
         if look_at_session() {
             // SAFETY: plain call; the thread may have ended, then it fails.
             unsafe { PostThreadMessageW(capture, WM_SESSION, 0, 0) };
         }
     });
-    crate::log_through(None);
 }
 
 /// The session changed, as the notification `event` tells. A lock brings the
@@ -2049,19 +2043,6 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         }
     };
     log_screens(p.engine.plan());
-    // Once the hooks are in, this thread runs them: every mouse move and key
-    // of the desktop waits for it. Writing to a console waits as long as the
-    // console does not take the text (a selection in QuickEdit mode holds it
-    // until Esc), so lines go to a thread of their own to be written there.
-    let (log_tx, log_rx) = mpsc::channel::<String>();
-    let logger = thread::Builder::new()
-        .name("capture-log".into())
-        .spawn(move || {
-            for line in log_rx {
-                log!("{line}");
-            }
-        });
-    crate::log_through(Some(log_tx.clone()));
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots: p.engine.roots(),
@@ -2084,7 +2065,6 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
             last_pt: None,
             hold_pending: None,
             warped_from: None,
-            log: log_tx.clone(),
             sink: p.sink,
             sink_out: Vec::new(),
             local_pt: cursor_pos(),
@@ -2103,17 +2083,16 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
         return;
     }
     let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
-    let _ = log_tx.send("input capture started".into());
+    log!("input capture started");
     let (session_wake, session_rx) = mpsc::channel::<()>();
     let capture_id = unsafe { GetCurrentThreadId() };
-    let session_log = log_tx.clone();
     let session = thread::Builder::new()
         .name("capture-session".into())
-        .spawn(move || watch_session(capture_id, session_rx, session_log));
+        .spawn(move || watch_session(capture_id, session_rx));
     let looker = match &session {
         Ok(_) => Looker::Thread(session_wake),
         Err(e) => {
-            let _ = log_tx.send(format!("cannot follow the session's lock each second: {e}"));
+            log!("cannot follow the session's lock each second: {e}");
             Looker::Here
         }
     };
@@ -2177,15 +2156,8 @@ fn capture_thread(p: CaptureParams, ready: mpsc::SyncSender<Result<u32, String>>
     warp(to);
     let_go_of_helper();
     drop(res);
-    // It may be waiting for the Terminal Services. It lets go of the log,
-    // which ends only then.
+    // It may be waiting for the Terminal Services.
     if let Ok(t) = session {
-        let _ = t.join();
-    }
-    // The hooks are out: lines still queued are written before the last one.
-    crate::log_through(None);
-    drop(log_tx);
-    if let Ok(t) = logger {
         let _ = t.join();
     }
     if was_remote {

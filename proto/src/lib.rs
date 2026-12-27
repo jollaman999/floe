@@ -6,6 +6,7 @@
 //!   and pings are not held up behind it.
 //! - Motion channel (UDP): [`MotionSender`] / [`MotionReceiver`] carry absolute
 //!   cursor positions as encrypted datagrams; only the newest one is accepted.
+//! - [`log`]: log lines the threads the input goes through do not wait for.
 //! - [`status::Status`]: what a running server or client shows in its tray.
 //!
 //! Handshake (before any `Msg`), all integers big-endian:
@@ -53,6 +54,7 @@ mod crypto;
 mod error;
 pub mod exe;
 mod identity;
+pub mod log;
 pub mod mac_keys;
 mod motion;
 mod msg;
@@ -72,8 +74,8 @@ pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
 pub use motion::{
     Form, Frac, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
-    MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE, Motion,
-    MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
+    MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE, Motion, MotionDrop,
+    MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
 };
 pub use msg::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, HelperNote,

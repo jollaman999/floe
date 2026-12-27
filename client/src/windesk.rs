@@ -228,7 +228,7 @@ fn steady_raised() -> bool {
     }
     let taken = steady.step(raised, Instant::now());
     if taken != before {
-        eprintln!(
+        proto::logln!(
             "{} client: a window above the user's integrity level {} the front or the cursor \
              ({})",
             crate::APP,
@@ -236,7 +236,7 @@ fn steady_raised() -> bool {
             input_words()
         );
     } else if steady.changing() && !changing && proto::status::verbose() {
-        eprintln!(
+        proto::logln!(
             "{} client: a window above the user's integrity level {} the front or the cursor, \
              not taken until it holds for {} ms ({})",
             crate::APP,
@@ -429,7 +429,7 @@ impl ServiceSeen {
             _ => {
                 let state = service_state();
                 if s.as_ref().is_none_or(|(_, was)| *was != state) {
-                    eprintln!(
+                    proto::logln!(
                         "{} client: the input helper's service {}",
                         crate::APP,
                         service_words(&state)
@@ -464,7 +464,7 @@ fn log_other_service(own: u32, other: u32) {
         return;
     }
     *told = other;
-    eprintln!(
+    proto::logln!(
         "{} client: the input helper's service runs as another process ({other}) than the \
          one that started this helper ({own}): leaving the turns to the helper it started",
         crate::APP
@@ -652,7 +652,7 @@ pub(crate) fn watch_switches() {
                     WINEVENT_OUTOFCONTEXT,
                 );
                 if hook.is_null() {
-                    eprintln!(
+                    proto::logln!(
                         "{} client: not told of desktop switches ({}): looking for them now \
                          and then",
                         crate::APP,
@@ -667,7 +667,7 @@ pub(crate) fn watch_switches() {
             }
         });
     if let Err(e) = spawned {
-        eprintln!("{} client: not told of desktop switches: {e}", crate::APP);
+        proto::logln!("{} client: not told of desktop switches: {e}", crate::APP);
     }
 }
 
@@ -794,7 +794,7 @@ impl Follow {
         let Some(desk) = open_input(GENERIC_ALL) else {
             if !self.unopened {
                 self.unopened = true;
-                eprintln!(
+                proto::logln!(
                     "{} client: cannot open the input desktop: {} (not injecting until it opens)",
                     crate::APP,
                     std::io::Error::last_os_error()
@@ -804,7 +804,7 @@ impl Follow {
         };
         if self.unopened {
             self.unopened = false;
-            eprintln!("{} client: the input desktop opens again", crate::APP);
+            proto::logln!("{} client: the input desktop opens again", crate::APP);
         }
         let name = name_of(desk).unwrap_or_default();
         if name == self.name {
@@ -817,7 +817,7 @@ impl Follow {
         // on its desktop.
         if unsafe { SetThreadDesktop(desk) } == 0 {
             if self.unmoved != name {
-                eprintln!(
+                proto::logln!(
                     "{} client: cannot move to the desktop {name:?}: {} (tried again every {} ms)",
                     crate::APP,
                     std::io::Error::last_os_error(),
@@ -828,7 +828,7 @@ impl Follow {
             return false;
         }
         self.unmoved.clear();
-        eprintln!(
+        proto::logln!(
             "{} client: on the desktop {name:?} (thread {})",
             crate::APP,
             // SAFETY: a plain call.
@@ -855,14 +855,14 @@ impl Follow {
         if raised != self.raised {
             self.raised = raised;
             if raised {
-                eprintln!(
+                proto::logln!(
                     "{} client: a window above the user's integrity level is in front or under \
                      the cursor: injecting on the desktop {:?}",
                     crate::APP,
                     self.name
                 );
             } else {
-                eprintln!(
+                proto::logln!(
                     "{} client: no window above the user's integrity level is in front or under \
                      the cursor any more: leaving the desktop {:?} to the user's client",
                     crate::APP,

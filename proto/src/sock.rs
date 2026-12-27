@@ -324,7 +324,7 @@ pub fn expedite(socket: &UdpSocket) {
     if let Err(e) = set_expedited(socket)
         && !LOGGED.swap(true, Ordering::Relaxed)
     {
-        eprintln!("floe: motion socket: DSCP 46 not set: {e}");
+        crate::logln!("floe: motion socket: DSCP 46 not set: {e}");
     }
 }
 

@@ -13,7 +13,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Turns file copy on for `link`, receiving into the usual folder, and

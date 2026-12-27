@@ -174,7 +174,7 @@ pub(crate) struct InjectorHandle {
 }
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// The log line of a new connection; the server said it runs `app`.
@@ -2706,6 +2706,114 @@ mod tests {
             h: 800,
         }])
         .unwrap()
+    }
+
+    /// A test run again in a process of its own whose standard error takes no
+    /// more text, as a terminal stopped with Ctrl-S: the other tests write
+    /// to theirs.
+    #[cfg(unix)]
+    mod stuck_stderr {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::process::{Command, Stdio, exit};
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        const INNER: &str = "FLOE_TEST_STUCK_STDERR";
+
+        /// Runs the test `name` again so, and fails unless it calls [`end`]
+        /// with `true`. `false` in the process run: the test goes on there.
+        pub fn again(name: &str) -> bool {
+            if std::env::var_os(INNER).is_some() {
+                return false;
+            }
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--include-ignored", "--nocapture"])
+                .env(INNER, "1")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(30);
+            let status = loop {
+                match child.try_wait().unwrap() {
+                    Some(s) => break Some(s),
+                    None if Instant::now() > until => break None,
+                    None => thread::sleep(Duration::from_millis(20)),
+                }
+            };
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "{status:?} (none: did not end)\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            true
+        }
+
+        /// Fills the pipe the standard error goes to, which nobody reads.
+        pub fn stick() {
+            let fd = std::io::stderr().as_fd().try_clone_to_owned().unwrap();
+            thread::spawn(move || std::fs::File::from(fd).write_all(&[b'x'; 1 << 20]));
+            thread::sleep(Duration::from_millis(300));
+        }
+
+        /// Ends the process, saying `what` and whether it is as it should be.
+        pub fn end(ok: bool, what: &str) -> ! {
+            println!("{what}");
+            exit(if ok { 0 } else { 3 })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn input_goes_to_the_injector_while_the_log_cannot_be_written() {
+        if stuck_stderr::again(
+            "session::tests::input_goes_to_the_injector_while_the_log_cannot_be_written",
+        ) {
+            return;
+        }
+        proto::log::start();
+        let (listener, _udp) = loopback_ports();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "t".into(),
+        };
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let inj = InjectorHandle {
+                cmds: cmd_tx.into(),
+                direct: None,
+                clip: None,
+            };
+            serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+        });
+        let mut conn = accept(&listener);
+        thread::sleep(Duration::from_millis(300));
+        stuck_stderr::stick();
+        let started = Instant::now();
+        conn.send(&Msg::Enter { x: 0, y: 400 }).unwrap();
+        conn.send(&Msg::Key {
+            code: 30,
+            down: true,
+        })
+        .unwrap();
+        let key = loop {
+            match cmds.recv_timeout(Duration::from_secs(5)) {
+                Ok(Cmd::Key { code: 30, down }) => break down,
+                Ok(_) => {}
+                Err(e) => stuck_stderr::end(false, &format!("no key: {e}")),
+            }
+        };
+        let took = started.elapsed();
+        stuck_stderr::end(
+            key && took < Duration::from_secs(1),
+            &format!("the key after {took:?}"),
+        );
     }
 
     /// A fake server: checks Hello, learns the motion address from the

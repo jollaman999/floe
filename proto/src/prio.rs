@@ -227,7 +227,7 @@ fn log_change(name: &'static str, o: &PrioOutcome) {
         None => logged.push((name, o.clone())),
     }
     drop(logged);
-    eprintln!("floe: thread priority: {name}: {o}");
+    crate::logln!("floe: thread priority: {name}: {o}");
 }
 
 /// The raised threads that still run, by name, newest last; of several

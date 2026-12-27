@@ -50,7 +50,7 @@ const ERRORS_LOGGED: u64 = 10;
 const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(50));
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Whether this process runs in an X11 session rather than a Wayland one:

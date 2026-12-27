@@ -187,7 +187,7 @@ pub(crate) const ACCESS_WAIT: &str = "waiting for Accessibility: allow Floe (or 
 pub(crate) const ACCESS_POLL: Duration = Duration::from_secs(2);
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Whether this process may post input; when not and `prompt`, macOS shows

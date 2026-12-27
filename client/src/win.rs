@@ -115,7 +115,7 @@ const _: () = {
 };
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Makes the process DPI aware, opens the clipboard and starts the injector

@@ -43,7 +43,7 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(50));
 
 fn log(msg: impl AsRef<str>) {
-    eprintln!("{} client: {}", crate::APP, msg.as_ref());
+    proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
 /// Opens the portal session (which may wait for the user) and starts the
