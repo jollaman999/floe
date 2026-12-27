@@ -1211,7 +1211,8 @@ fn move_profiles(path: &Path, text: &str) {
 
 /// Writes `text` as the file at `path` whole or not at all: into a file
 /// beside it first (readable by its owner only on Unix), which then takes
-/// its place. Makes the folder when missing.
+/// its place. Makes the folder when missing. Where `path` is a link, the
+/// file it leads to is the one written, and the link stays.
 pub fn write_file(path: &Path, text: &str) -> io::Result<()> {
     write_whole(path, text, true)
 }
@@ -1223,8 +1224,9 @@ pub fn write_file_soon(path: &Path, text: &str) -> io::Result<()> {
 }
 
 fn write_whole(path: &Path, text: &str, sync: bool) -> io::Result<()> {
+    fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
+    let path = &link_end(path);
     let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.new", std::process::id()));
     let new = dir.join(name);
@@ -1246,6 +1248,21 @@ fn write_whole(path: &Path, text: &str, sync: bool) -> io::Result<()> {
         let _ = fs::remove_file(&new);
     }
     written
+}
+
+/// The file `path` leads to through links, there or not; `path` when it is
+/// no link.
+fn link_end(path: &Path) -> PathBuf {
+    /// As many links in a row as Linux follows: more go round in a circle.
+    const MOST: usize = 40;
+    let mut at = path.to_path_buf();
+    for _ in 0..MOST {
+        let Ok(to) = fs::read_link(&at) else {
+            return at;
+        };
+        at = at.parent().unwrap_or(Path::new("")).join(to);
+    }
+    path.to_path_buf()
 }
 
 /// `text` with `key = value` in place of the first `key` line, later `key`
@@ -1271,32 +1288,16 @@ pub fn set_value(text: &str, key: &str, value: &str) -> String {
     out
 }
 
-/// Writes `key = value` into the settings file at `path`, making the file
-/// (readable by its owner only on Unix) and its folder when missing.
+/// Writes `key = value` into the settings file at `path`, whole or not at all
+/// ([`write_file`]), making it and its folder when missing.
 pub fn save_value(path: &Path, key: &str, value: &str) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
     crate::update_check::before_settings(path);
     let old = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
-    let mut open = fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        open.mode(0o600);
-        if path.exists() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        }
-    }
-    io::Write::write_all(
-        &mut open.open(path)?,
-        set_value(&old, key, value).as_bytes(),
-    )
+    write_file(path, &set_value(&old, key, value))
 }
 
 /// " (or `key` in PATH)", for errors about a missing setting.
@@ -2198,6 +2199,41 @@ mod tests {
         for known in [SERVER_OPTIONS, CLIENT_OPTIONS] {
             assert!(crate::options(&args[..2], known).is_ok());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_value_never_cuts_the_file_short_and_keeps_a_link_to_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("floe-save-whole-{}", std::process::id()));
+        fs::create_dir_all(dir.join("floe")).unwrap();
+        fs::create_dir_all(dir.join("dots")).unwrap();
+        let path = dir.join("floe/floe.conf");
+        let real = dir.join("dots/real.conf");
+        // Through two links, each from its own folder.
+        symlink("../dots/link.conf", &path).unwrap();
+        symlink("real.conf", dir.join("dots/link.conf")).unwrap();
+        fs::write(&real, "side = top\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut before = fs::File::open(&real).unwrap();
+        save_value(&path, "secret", SECRET).unwrap();
+        // The file from before is whole: it was not written over.
+        let mut old = String::new();
+        io::Read::read_to_string(&mut before, &mut old).unwrap();
+        let is_link = |p: &Path| fs::symlink_metadata(p).unwrap().is_symlink();
+        let links = [is_link(&path), is_link(&dir.join("dots/link.conf"))];
+        let text = fs::read_to_string(&real).unwrap();
+        let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        // One that leads to no file yet makes it there.
+        fs::remove_file(&real).unwrap();
+        save_value(&path, "side", "left").unwrap();
+        let made = fs::read_to_string(&real).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(old, "side = top\n");
+        assert_eq!(links, [true, true]);
+        assert_eq!(text, format!("side = top\nsecret = {SECRET}\n"));
+        assert_eq!(mode, 0o600);
+        assert_eq!(made, "side = left\n");
     }
 
     #[test]

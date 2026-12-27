@@ -3055,14 +3055,8 @@ pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
             .map_err(|e| FormError::from(config::Error::Write(at.clone(), e.to_string())))?;
     }
     let at = |e: std::io::Error| FormError::from(config::Error::Write(path.into(), e.to_string()));
-    let written = (|| {
-        // Makes the file, readable by its owner only, and its folder when missing.
-        if let Some((key, Some(v))) = changes.iter().find(|(_, v)| v.is_some()) {
-            config::save_value(path, key, v).map_err(at)?;
-        }
-        crate::update_check::before_settings(path);
-        std::fs::write(path, &new).map_err(at)
-    })();
+    crate::update_check::before_settings(path);
+    let written = config::write_file(path, &new).map_err(at);
     if written.is_err()
         && let Some((at, old, _)) = &profiles
         && let Err(e) = config::write_file(at, old)
@@ -11750,6 +11744,29 @@ mod tests {
             ],
         );
         assert_eq!(out, "# mine\nside = top\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_never_cuts_the_file_short_and_keeps_a_link_to_it() {
+        let (path, dir) = temp_conf("save-whole");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let real = path.with_file_name("real.conf");
+        let text = "# my floe\nname = desk\n";
+        std::fs::write(&real, text).unwrap();
+        std::os::unix::fs::symlink("real.conf", &path).unwrap();
+        let mut before = std::fs::File::open(&real).unwrap();
+        let saved = save(&path, &server_form());
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut before, &mut old).unwrap();
+        let is_link = std::fs::symlink_metadata(&path).unwrap().is_symlink();
+        let new = std::fs::read_to_string(&real).unwrap();
+        std::fs::remove_file(&real).unwrap();
+        remove(&path, &dir);
+        saved.unwrap();
+        assert_eq!(old, text, "the file from before is whole");
+        assert!(is_link);
+        assert!(new.starts_with(text) && new.contains(SECRET), "{new}");
     }
 
     #[test]
