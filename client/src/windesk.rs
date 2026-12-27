@@ -402,13 +402,18 @@ fn service_words(state: &Result<(u32, u32), String>) -> String {
     }
 }
 
+/// The state of the input helper's service and its process id, or why it
+/// cannot be read.
+type ServiceState = Result<(u32, u32), String>;
+
 /// Whether the input helper's service runs, as this side last looked:
 /// both sides look the same way, so that they take turns only while it
 /// runs (see `turn`). The helper looks for its own service: the process
 /// it first saw running (see `turn::own_service`). Logs each change.
 struct ServiceSeen {
-    /// When the service was looked at, and what it was then.
-    seen: Mutex<Option<(Instant, Result<(u32, u32), String>)>>,
+    /// When the service was looked at, and what it was then. Not held while
+    /// looking or logging: the motion thread asks too.
+    seen: Mutex<Option<(Instant, ServiceState)>>,
     /// For the helper: whether the service it looks for is its own, and
     /// the id of that one's process once seen.
     own: Option<Mutex<Option<u32>>>,
@@ -422,23 +427,39 @@ impl ServiceSeen {
         }
     }
 
-    fn running(&self) -> bool {
-        let mut s = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let state = match &*s {
-            Some((at, state)) if at.elapsed() < SERVICE_CHECK_EVERY => state.clone(),
-            _ => {
-                let state = service_state();
-                if s.as_ref().is_none_or(|(_, was)| *was != state) {
-                    proto::logln!(
-                        "{} client: the input helper's service {}",
-                        crate::APP,
-                        service_words(&state)
-                    );
-                }
-                *s = Some((Instant::now(), state.clone()));
-                state
+    /// What the service is: as last seen, or as `look` finds it when that
+    /// was [`SERVICE_CHECK_EVERY`] ago.
+    fn state(&self, look: impl FnOnce() -> ServiceState) -> ServiceState {
+        let seen = || self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, state)) = &*seen()
+            && at.elapsed() < SERVICE_CHECK_EVERY
+        {
+            return state.clone();
+        }
+        let asked = Instant::now();
+        let state = look();
+        let changed = {
+            let mut s = seen();
+            // Another thread that looked later knows better.
+            if s.as_ref().is_some_and(|(at, _)| *at > asked) {
+                return state;
             }
+            let changed = s.as_ref().is_none_or(|(_, was)| *was != state);
+            *s = Some((asked, state.clone()));
+            changed
         };
+        if changed {
+            proto::logln!(
+                "{} client: the input helper's service {}",
+                crate::APP,
+                service_words(&state)
+            );
+        }
+        state
+    }
+
+    fn running(&self) -> bool {
+        let state = self.state(service_state);
         let (running, pid) = match state {
             Ok((state, pid)) => (state == SERVICE_RUNNING, pid),
             Err(_) => (false, 0),
@@ -446,8 +467,10 @@ impl ServiceSeen {
         let Some(own) = &self.own else {
             return running;
         };
-        let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = turn::own_service(running, pid, &mut own);
+        let (mine, own) = {
+            let mut own = own.lock().unwrap_or_else(|e| e.into_inner());
+            (turn::own_service(running, pid, &mut own), *own)
+        };
         if running && !mine {
             log_other_service(own.unwrap_or_default(), pid);
         }
@@ -459,11 +482,10 @@ impl ServiceSeen {
 /// that started this helper runs.
 fn log_other_service(own: u32, other: u32) {
     static TOLD: Mutex<u32> = Mutex::new(0);
-    let mut told = TOLD.lock().unwrap_or_else(|e| e.into_inner());
-    if *told == other {
+    let told = std::mem::replace(&mut *TOLD.lock().unwrap_or_else(|e| e.into_inner()), other);
+    if told == other {
         return;
     }
-    *told = other;
     proto::logln!(
         "{} client: the input helper's service runs as another process ({other}) than the \
          one that started this helper ({own}): leaving the turns to the helper it started",
@@ -886,6 +908,32 @@ mod tests {
             matches!(level, Some(0x1000 | 0x2000 | 0x2100 | 0x3000 | 0x4000)),
             "{level:?}"
         );
+    }
+
+    /// Another thread is not kept waiting while one looks at the service.
+    #[test]
+    fn the_service_is_looked_at_without_the_lock() {
+        let s = ServiceSeen::new(false);
+        let runs = Ok((SERVICE_RUNNING, 7));
+        let looked = s.state(|| {
+            assert!(s.seen.try_lock().is_ok(), "held while looking");
+            Ok((SERVICE_RUNNING, 7))
+        });
+        assert_eq!(looked, runs);
+        assert_eq!(s.state(|| panic!("looked again at once")), runs);
+    }
+
+    /// What a slower look found does not replace what a later one did.
+    #[test]
+    fn the_later_look_at_the_service_stays() {
+        let s = ServiceSeen::new(false);
+        s.state(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            s.state(|| Ok((SERVICE_RUNNING, 7))).unwrap();
+            Ok((SERVICE_STOPPED, 0))
+        })
+        .unwrap();
+        assert_eq!(s.state(|| panic!("looked again")), Ok((SERVICE_RUNNING, 7)));
     }
 
     /// Run by hand with `FLOE_EXPECT_RAISED=0|1` and the window in front
