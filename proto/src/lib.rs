@@ -60,6 +60,7 @@ mod motion;
 mod msg;
 pub mod prio;
 pub mod remote;
+pub mod repeat;
 pub mod sock;
 pub mod status;
 mod tail;

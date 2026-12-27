@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::repeat::Repeats;
 use proto::status::Status;
 
 mod config;
@@ -1028,12 +1029,18 @@ fn find_x_authority(
     newest.or_else(|| home.map(|h| h.join(".Xauthority")).filter(|p| p.is_file()))
 }
 
+/// How long a server or client ran at least when one that ends with the
+/// error of the one before it did not just fail again: the error is logged
+/// again then.
+const RAN_WELL: Duration = Duration::from_secs(60);
+
 /// Runs the server or client, again each time the settings changed
 /// (`reload`), until it returns for good: Quit in the tray (`exit`) ends it
 /// even when the settings changed too. `run` is told whether they did not
 /// change yet: the startup options still apply. One that fails to start does
 /// not end the process: its error shows, and it runs again after
-/// [`RUN_RETRY`] or as soon as the settings change.
+/// [`RUN_RETRY`] or as soon as the settings change. An error that stays the
+/// same is not logged each time ([`Repeats`]).
 fn run_until_done(
     run: &impl Fn(Arc<Status>, bool) -> Result<(), String>,
     status: &Arc<Status>,
@@ -1041,14 +1048,20 @@ fn run_until_done(
     exit: &AtomicBool,
 ) -> Result<(), String> {
     let mut unchanged = true;
+    let mut failures = Repeats::new();
     loop {
+        let started = Instant::now();
         let r = run(status.clone(), unchanged);
+        if started.elapsed() >= RAN_WELL {
+            failures.over();
+        }
         if !exit.load(Ordering::Acquire) && reload.swap(false, Ordering::AcqRel) {
             unchanged = false;
             status.reset_quit();
             // A Quit between the look above and the reset: its request was
             // just taken back, so end here.
             if !exit.load(Ordering::Acquire) {
+                failures.over();
                 proto::logln!("floe: the settings changed, applying them");
                 continue;
             }
@@ -1057,10 +1070,13 @@ fn run_until_done(
             && !exit.load(Ordering::Acquire)
             && !status.quit_requested()
         {
-            proto::logln!(
-                "floe: {e}; trying again in {} s, or when the settings change",
+            let line = format!(
+                "floe: {e}; trying again every {} s, or when the settings change",
                 RUN_RETRY.as_secs()
             );
+            if let Some(line) = failures.say(&line, Instant::now()) {
+                proto::logln!("{line}");
+            }
             status.set_error(e);
             let until = Instant::now() + RUN_RETRY;
             while Instant::now() < until && !reload.load(Ordering::Acquire) {
@@ -1072,6 +1088,7 @@ fn run_until_done(
             if reload.swap(false, Ordering::AcqRel) {
                 unchanged = false;
                 status.reset_quit();
+                failures.over();
                 proto::logln!("floe: the settings changed, applying them");
             }
             continue;
@@ -1728,5 +1745,39 @@ mod tests {
         assert!(options(&args, &["--side"]).is_err());
         let dangling: Vec<String> = vec!["--side".into()];
         assert!(options(&dangling, &["--side"]).is_err());
+    }
+
+    /// Not a test of its own: a client that fails the same way three times,
+    /// run by the next one in a process of its own, for its log.
+    #[test]
+    #[ignore = "run by an_error_that_stays_the_same_is_logged_once"]
+    fn fail_the_same_way_three_times() {
+        let runs = std::cell::Cell::new(0);
+        let r = run_until_done(
+            &|_: Arc<Status>, _| {
+                runs.set(runs.get() + 1);
+                if runs.get() > 3 {
+                    return Ok(());
+                }
+                Err("no monitor".into())
+            },
+            &Arc::new(Status::new()),
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+        );
+        assert_eq!((r, runs.get()), (Ok(()), 4));
+    }
+
+    #[test]
+    fn an_error_that_stays_the_same_is_logged_once() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg("tests::fail_the_same_way_three_times")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        let said = log.lines().filter(|l| l.contains("no monitor")).count();
+        assert_eq!(said, 1, "{log}");
     }
 }

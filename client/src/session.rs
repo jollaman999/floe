@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use clip::Formats;
 use clip::files::{Finished, Reason};
 use dnd::sink::{Beginner, Drag, DragCtl};
+use proto::repeat::Repeats;
 use proto::status::{Failure, Rate, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, HelperNote, Motion, MotionReceiver,
@@ -323,6 +324,7 @@ fn serve_turns(
     })))?;
     let mut id = 0;
     let (quit_poll, _) = polls(mode);
+    let mut failures = Repeats::new();
     loop {
         if status.quit_requested() {
             log("quit");
@@ -339,6 +341,7 @@ fn serve_turns(
         match opened {
             None => waited = true,
             Some(Ok(conn)) => {
+                failures.over();
                 status.set_connected(&server);
                 status.clear_mismatch(&server);
                 status.set_peer_apps(vec![(server.clone(), conn.server_app.clone())]);
@@ -363,7 +366,10 @@ fn serve_turns(
                 status.set_connecting(&server);
             }
             Some(Err(e)) => {
-                log(format!("connecting to {}: {e}", cfg.server));
+                let line = format!("connecting to {}: {e}", cfg.server);
+                if let Some(line) = failures.say(&line, Instant::now()) {
+                    log(line);
+                }
                 let shown = proto::status::cannot_connect(&server, &e);
                 status.set_failed(failure_of(&e), &shown);
                 match e {
@@ -6345,5 +6351,48 @@ mod tests {
             );
         }
         conn.end(true);
+    }
+
+    /// Not a test of its own: a client whose server is off, run by the next
+    /// one in a process of its own, for its log.
+    #[test]
+    #[ignore = "run by a_server_that_stays_off_is_logged_once"]
+    fn connect_to_a_server_that_is_off() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr,
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let stop = ev_tx.clone();
+        thread::spawn(move || {
+            // Three tries.
+            thread::sleep(RECONNECT_DELAY * 2 + RECONNECT_DELAY / 2);
+            let _ = stop.send(Event::Stop);
+        });
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: None,
+        };
+        serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx).unwrap();
+    }
+
+    #[test]
+    fn a_server_that_stays_off_is_logged_once() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture"])
+            .arg("session::tests::connect_to_a_server_that_is_off")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        let tries = log.lines().filter(|l| l.contains("connecting to")).count();
+        assert_eq!(tries, 1, "{log}");
     }
 }
