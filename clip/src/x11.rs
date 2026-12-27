@@ -44,6 +44,9 @@ use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT,
 
 /// How long a read waits for the owner of the selection to answer.
 const READ_WAIT: Duration = Duration::from_secs(2);
+/// How long contents read in pieces (`INCR`) may take in all, each piece
+/// within [`READ_WAIT`]: enough for a large picture over a slow connection.
+const INCR_WAIT: Duration = Duration::from_secs(120);
 /// How many windows of requests given up on are kept for a late answer.
 const LATE_MAX: usize = 8;
 
@@ -133,6 +136,7 @@ fn open_reader() -> Result<Reader, ClipError> {
         Asking {
             window,
             late: VecDeque::new(),
+            incr_wait: INCR_WAIT,
         },
         atoms,
     ))
@@ -147,6 +151,8 @@ struct Asking {
     /// their answer came: a program writing to a window that is gone gets
     /// an X error, which ends some.
     late: VecDeque<Window>,
+    /// [`INCR_WAIT`].
+    incr_wait: Duration,
 }
 
 impl Asking {
@@ -686,8 +692,9 @@ fn convert(
     // was read (deleted); an empty piece ends them.
     conn.flush().map_err(os)?;
     let mut out = Vec::new();
+    let end = Instant::now() + asking.incr_wait;
     loop {
-        let deadline = Instant::now() + READ_WAIT;
+        let deadline = end.min(Instant::now() + READ_WAIT);
         wait(conn, deadline, |ev| match ev {
             Event::PropertyNotify(p)
                 if p.window == window && p.atom == atoms.prop && p.state == Property::NEW_VALUE =>
@@ -1094,5 +1101,46 @@ mod tests {
         }
         assert!(reader.1.late.is_empty(), "the window answered to is gone");
         answers.join().unwrap();
+    }
+
+    /// Contents that go on coming piece by piece without an end are given
+    /// up on. Needs an X server (`DISPLAY`).
+    #[test]
+    fn pieces_that_never_end_are_given_up_on() {
+        let _display = display();
+        let Some(program) = Program::open() else {
+            return;
+        };
+        let mut reader = open_reader().unwrap();
+        reader.1.incr_wait = Duration::from_millis(600);
+        program.copy();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let pieces = thread::spawn(move || {
+            let req = program.asked().unwrap();
+            program.answer(&req, program.atoms.incr, 32, &1u32.to_ne_bytes());
+            let started = Instant::now();
+            while !stop2.load(Ordering::Acquire) && started.elapsed() < Duration::from_secs(4) {
+                thread::sleep(Duration::from_millis(100));
+                program
+                    .conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        req.property,
+                        req.target,
+                        b"x",
+                    )
+                    .unwrap();
+                program.conn.flush().unwrap();
+            }
+        });
+        let started = Instant::now();
+        let (conn, asking, atoms) = &mut reader;
+        assert!(fetch(conn, asking, atoms, atoms.png).is_err());
+        let took = started.elapsed();
+        stop.store(true, Ordering::Release);
+        pieces.join().unwrap();
+        assert!(took < Duration::from_secs(2), "gave up after {took:?}");
     }
 }
