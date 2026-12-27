@@ -4260,13 +4260,11 @@ pub(crate) mod tests {
         ));
         a.cancel_sending(id + 1);
         a.cancel_sending(id);
-        loop {
-            match sent.recv_timeout(wait).unwrap() {
-                Finished::SendFailed { id: i, .. } if i == id => break,
-                // It may have gone out whole before the call.
-                Finished::Sent { id: i } if i == id => break,
-                other => panic!("{other:?}"),
-            }
+        match sent.recv_timeout(wait).unwrap() {
+            Finished::SendFailed { id: i, .. } if i == id => {}
+            // It may have gone out whole before the call.
+            Finished::Sent { id: i } if i == id => {}
+            other => panic!("{other:?}"),
         }
     }
 
