@@ -16,6 +16,7 @@
 //! [`Wake`] that [`Clipboard::set`] and dropping the clipboard use, so it
 //! does not wake up while nothing happens.
 
+use std::collections::VecDeque;
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -43,6 +44,8 @@ use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT,
 
 /// How long a read waits for the owner of the selection to answer.
 const READ_WAIT: Duration = Duration::from_secs(2);
+/// How many windows of requests given up on are kept for a late answer.
+const LATE_MAX: usize = 8;
 
 fn os(e: impl std::fmt::Display) -> ClipError {
     ClipError::Os(e.to_string())
@@ -94,6 +97,14 @@ impl Atoms {
 fn open() -> Result<(RustConnection, Window, Atoms), ClipError> {
     let (conn, screen) = x11rb::connect(None).map_err(os)?;
     let root = conn.setup().roots[screen].root;
+    let window = own_window(&conn, root)?;
+    let atoms = Atoms::new(&conn)?;
+    conn.flush().map_err(os)?;
+    Ok((conn, window, atoms))
+}
+
+/// Makes a window that is never shown, told of changes to its properties.
+fn own_window(conn: &RustConnection, root: Window) -> Result<Window, ClipError> {
     let window = conn.generate_id().map_err(os)?;
     conn.create_window(
         0,
@@ -109,9 +120,55 @@ fn open() -> Result<(RustConnection, Window, Atoms), ClipError> {
         &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
     )
     .map_err(os)?;
-    let atoms = Atoms::new(&conn)?;
-    conn.flush().map_err(os)?;
-    Ok((conn, window, atoms))
+    Ok(window)
+}
+
+/// The connection that reads the selection.
+type Reader = (RustConnection, Asking, Atoms);
+
+fn open_reader() -> Result<Reader, ClipError> {
+    let (conn, window, atoms) = open()?;
+    Ok((
+        conn,
+        Asking {
+            window,
+            late: VecDeque::new(),
+        },
+        atoms,
+    ))
+}
+
+/// The window that asks for the selection. After a request that got no
+/// answer in time the next one goes from a new window, so an answer that
+/// still comes is not taken for the next one's.
+struct Asking {
+    window: Window,
+    /// The windows of requests given up on, oldest first. They stay until
+    /// their answer came: a program writing to a window that is gone gets
+    /// an X error, which ends some.
+    late: VecDeque<Window>,
+}
+
+impl Asking {
+    fn renew(&mut self, conn: &RustConnection) -> Result<(), ClipError> {
+        let new = own_window(conn, conn.setup().roots[0].root)?;
+        self.late
+            .push_back(std::mem::replace(&mut self.window, new));
+        if self.late.len() > LATE_MAX
+            && let Some(old) = self.late.pop_front()
+        {
+            conn.destroy_window(old).map_err(os)?;
+        }
+        conn.flush().map_err(os)
+    }
+
+    /// An answer came to `window`, which was given up on.
+    fn answered(&mut self, conn: &RustConnection, window: Window) {
+        if let Some(i) = self.late.iter().position(|w| *w == window) {
+            self.late.remove(i);
+            let _ = conn.destroy_window(window);
+        }
+    }
 }
 
 pub struct X11Clipboard {
@@ -137,7 +194,7 @@ impl X11Clipboard {
         )
         .map_err(os)?;
         conn.flush().map_err(os)?;
-        let reader = open()?;
+        let reader = open_reader()?;
         let gate = Arc::new(Gate::new());
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Wake::new().map_err(os)?);
@@ -244,7 +301,7 @@ struct Owner {
     conn: RustConnection,
     window: Window,
     atoms: Atoms,
-    reader: (RustConnection, Window, Atoms),
+    reader: Reader,
     gate: Arc<Gate>,
     /// What this side offers while it owns the selection.
     offered: Formats,
@@ -319,7 +376,7 @@ impl Owner {
                     self.gate.emptied(generation);
                     return;
                 }
-                match read(&self.reader) {
+                match read(&mut self.reader) {
                     Ok(Read::Formats(formats)) => {
                         self.gate.deliver(generation, formats);
                     }
@@ -460,8 +517,8 @@ enum Read {
 
 /// Reads what the owner of the selection offers in the three shared types;
 /// of one that offers [`mark::KDE_HINT`] as `secret`, the text alone.
-fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Read, ClipError> {
-    let targets = fetch(conn, *window, atoms, atoms.targets)?
+fn read((conn, asking, atoms): &mut Reader) -> Result<Read, ClipError> {
+    let targets = fetch(conn, asking, atoms, atoms.targets)?
         .map(|b| {
             b.chunks_exact(4)
                 .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
@@ -474,27 +531,27 @@ fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Read,
     // Refused, it is taken for a secret: a copy kept back rather than a
     // password sent.
     if targets.contains(&atoms.kde_hint)
-        && fetch(conn, *window, atoms, atoms.kde_hint)?.is_none_or(|v| mark::kde_secret(&v))
+        && fetch(conn, asking, atoms, atoms.kde_hint)?.is_none_or(|v| mark::kde_secret(&v))
     {
-        let text = text.and_then(|t| fetch(conn, *window, atoms, t).ok().flatten());
+        let text = text.and_then(|t| fetch(conn, asking, atoms, t).ok().flatten());
         return Ok(Read::Secret(text.unwrap_or_default()));
     }
     let mut out = Formats::new();
-    if let Some(files) = read_files(conn, *window, atoms, &targets)? {
+    if let Some(files) = read_files(conn, asking, atoms, &targets)? {
         out.push((MIME_FILES.into(), files));
     }
     if let Some(t) = text
-        && let Some(b) = fetch(conn, *window, atoms, t)?
+        && let Some(b) = fetch(conn, asking, atoms, t)?
     {
         out.push((MIME_TEXT.into(), normalize_text(&b)));
     }
     if targets.contains(&atoms.html)
-        && let Some(b) = fetch(conn, *window, atoms, atoms.html)?
+        && let Some(b) = fetch(conn, asking, atoms, atoms.html)?
     {
         out.push((MIME_HTML.into(), normalize_html(&b)));
     }
     if targets.contains(&atoms.png)
-        && let Some(b) = fetch(conn, *window, atoms, atoms.png)?
+        && let Some(b) = fetch(conn, asking, atoms, atoms.png)?
     {
         out.push((MIME_PNG.into(), b));
     }
@@ -505,7 +562,7 @@ fn read((conn, window, atoms): &(RustConnection, Window, Atoms)) -> Result<Read,
 /// paths; `None` when none are offered or they are not all local files.
 fn read_files(
     conn: &RustConnection,
-    window: Window,
+    asking: &mut Asking,
     atoms: &Atoms,
     targets: &[Atom],
 ) -> Result<Option<Vec<u8>>, ClipError> {
@@ -515,7 +572,7 @@ fn read_files(
     else {
         return Ok(None);
     };
-    let Some(data) = fetch(conn, window, atoms, target)? else {
+    let Some(data) = fetch(conn, asking, atoms, target)? else {
         return Ok(None);
     };
     if data.len() > FILES_MAX {
@@ -562,10 +619,27 @@ fn wait<T>(
 /// The selection converted to `target`, or `None` when the owner refuses.
 fn fetch(
     conn: &RustConnection,
-    window: Window,
+    asking: &mut Asking,
     atoms: &Atoms,
     target: Atom,
 ) -> Result<Option<Vec<u8>>, ClipError> {
+    let got = convert(conn, asking, atoms, target);
+    if got.is_err()
+        && let Err(e) = asking.renew(conn)
+    {
+        eprintln!("clip: a new window to read the X clipboard with: {e}");
+    }
+    got
+}
+
+/// [`fetch`], which leaves the window to be renewed when this fails.
+fn convert(
+    conn: &RustConnection,
+    asking: &mut Asking,
+    atoms: &Atoms,
+    target: Atom,
+) -> Result<Option<Vec<u8>>, ClipError> {
+    let window = asking.window;
     conn.delete_property(window, atoms.prop).map_err(os)?;
     conn.convert_selection(
         window,
@@ -580,6 +654,10 @@ fn fetch(
     let property = wait(conn, deadline, |ev| match ev {
         Event::SelectionNotify(n) if n.requestor == window && n.target == target => {
             Some(n.property)
+        }
+        Event::SelectionNotify(n) if n.requestor != window => {
+            asking.answered(conn, n.requestor);
+            None
         }
         _ => None,
     })?;
@@ -718,8 +796,8 @@ mod tests {
         assert_eq!(clip.clear(crate::fingerprint(&first).unwrap()), Ok(true));
         clip.set(second.clone()).unwrap();
         thread::sleep(Duration::from_millis(500));
-        let reader = open().unwrap();
-        let Read::Formats(got) = read(&reader).unwrap() else {
+        let mut reader = open_reader().unwrap();
+        let Read::Formats(got) = read(&mut reader).unwrap() else {
             panic!("read as a secret");
         };
         assert_eq!(got, second);
@@ -741,7 +819,7 @@ mod tests {
             conn,
             window,
             atoms,
-            reader: open().unwrap(),
+            reader: open_reader().unwrap(),
             gate: Arc::new(Gate::new()),
             offered: Formats::new(),
         };
@@ -791,7 +869,7 @@ mod tests {
             conn,
             window,
             atoms,
-            reader: open().unwrap(),
+            reader: open_reader().unwrap(),
             gate: Arc::new(Gate::new()),
             offered: Formats::new(),
         };
@@ -812,7 +890,7 @@ mod tests {
         let answers = thread::spawn(move || other.run(&rx, &stop2, &wake2));
         let (_clip, r) = put.join().unwrap();
         thread::sleep(Duration::from_millis(100));
-        let Read::Formats(got) = read(&open().unwrap()).unwrap() else {
+        let Read::Formats(got) = read(&mut open_reader().unwrap()).unwrap() else {
             panic!("read as a secret");
         };
         stop.store(true, Ordering::Release);
@@ -838,7 +916,7 @@ mod tests {
             conn,
             window,
             atoms,
-            reader: open().unwrap(),
+            reader: open_reader().unwrap(),
             gate: Arc::new(Gate::new()),
             offered: Formats::new(),
         };
@@ -854,7 +932,7 @@ mod tests {
             PathBuf::from("/home/u/a.txt"),
             PathBuf::from("/home/u/b c.txt"),
         ];
-        let reader = open().unwrap();
+        let mut reader = open_reader().unwrap();
         for offered in [
             vec![
                 (MIME_FILES.to_owned(), uris.clone()),
@@ -865,7 +943,7 @@ mod tests {
             sets.send(offered).unwrap();
             wake.wake();
             thread::sleep(Duration::from_millis(500));
-            let Read::Formats(got) = read(&reader).unwrap() else {
+            let Read::Formats(got) = read(&mut reader).unwrap() else {
                 panic!("read as a secret");
             };
             assert_eq!(files::files_of(&got), Some(paths.clone()));
@@ -894,14 +972,127 @@ mod tests {
         kept_out.push(mark::kde_secret_hint());
         clip.set(kept_out).unwrap();
         thread::sleep(Duration::from_millis(500));
-        let reader = open().unwrap();
-        assert!(matches!(read(&reader).unwrap(), Read::Secret(_)));
+        let mut reader = open_reader().unwrap();
+        assert!(matches!(read(&mut reader).unwrap(), Read::Secret(_)));
 
         clip.set(listed.clone()).unwrap();
         thread::sleep(Duration::from_millis(500));
-        let Read::Formats(got) = read(&reader).unwrap() else {
+        let Read::Formats(got) = read(&mut reader).unwrap() else {
             panic!("read as a secret");
         };
         assert_eq!(files::files_of(&got), Some(paths));
+    }
+
+    /// A program's window owning the selection, to answer by hand.
+    struct Program {
+        conn: RustConnection,
+        window: Window,
+        atoms: Atoms,
+    }
+
+    impl Program {
+        /// `None` when there is no X server.
+        fn open() -> Option<Program> {
+            match open() {
+                Ok((conn, window, atoms)) => Some(Program {
+                    conn,
+                    window,
+                    atoms,
+                }),
+                Err(e) => {
+                    eprintln!("no X server here ({e}): X11 clipboard test skipped");
+                    None
+                }
+            }
+        }
+
+        fn copy(&self) {
+            self.conn
+                .set_selection_owner(self.window, self.atoms.clipboard, x11rb::CURRENT_TIME)
+                .unwrap();
+            self.conn.get_input_focus().unwrap().reply().unwrap();
+        }
+
+        /// The next request, `None` when none comes for a second.
+        fn asked(&self) -> Option<SelectionRequestEvent> {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            wait(&self.conn, deadline, |ev| match ev {
+                Event::SelectionRequest(r) => Some(*r),
+                _ => None,
+            })
+            .ok()
+        }
+
+        /// Answers `req` with its property holding `bytes` as `type_`.
+        fn answer(&self, req: &SelectionRequestEvent, type_: Atom, format: u8, bytes: &[u8]) {
+            let units = bytes.len() as u32 / u32::from(format / 8);
+            self.conn
+                .change_property(
+                    PropMode::REPLACE,
+                    req.requestor,
+                    req.property,
+                    type_,
+                    format,
+                    units,
+                    bytes,
+                )
+                .unwrap()
+                .check()
+                .expect("the window that asked is still there");
+            let notify = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: req.time,
+                requestor: req.requestor,
+                selection: req.selection,
+                target: req.target,
+                property: req.property,
+            };
+            self.conn
+                .send_event(false, req.requestor, EventMask::NO_EVENT, notify)
+                .unwrap();
+            self.conn.flush().unwrap();
+        }
+
+        /// Answers `req` for a copied `text`.
+        fn answer_text(&self, req: &SelectionRequestEvent, text: &str) {
+            if req.target == self.atoms.targets {
+                let utf8 = self.atoms.utf8.to_ne_bytes();
+                self.answer(req, AtomEnum::ATOM.into(), 32, &utf8);
+            } else {
+                self.answer(req, req.target, 8, text.as_bytes());
+            }
+        }
+    }
+
+    /// A program that answers only after the read gave up on it leaves the
+    /// copies after it to be read as they are. Needs an X server
+    /// (`DISPLAY`).
+    #[test]
+    fn a_late_answer_is_not_taken_for_the_next_one() {
+        let _display = display();
+        let Some(program) = Program::open() else {
+            return;
+        };
+        let mut reader = open_reader().unwrap();
+        program.copy();
+        assert!(read(&mut reader).is_err(), "no answer in time");
+        // It answers before the next copy is read.
+        let first = program.asked().unwrap();
+        program.answer_text(&first, "late");
+        let answers = thread::spawn(move || {
+            while let Some(req) = program.asked() {
+                thread::sleep(Duration::from_millis(20));
+                program.answer_text(&req, "next");
+            }
+        });
+        for _ in 0..2 {
+            let Read::Formats(got) = read(&mut reader).unwrap() else {
+                panic!("read as a secret");
+            };
+            assert_eq!(got, [(MIME_TEXT.to_owned(), b"next".to_vec())]);
+        }
+        assert!(reader.1.late.is_empty(), "the window answered to is gone");
+        answers.join().unwrap();
     }
 }
