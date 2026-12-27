@@ -35,6 +35,9 @@ pub enum E {
     BadTheme,
     BadNotify,
     BadSecureDesktop,
+    BadCross,
+    BadCrossKeys,
+    BadHotkey,
     NotOnOff,
     NotAnEvery,
     ClientMonitor,
@@ -218,7 +221,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 193] = [
+    const ALL: [E; 196] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -233,6 +236,9 @@ impl E {
         E::BadTheme,
         E::BadNotify,
         E::BadSecureDesktop,
+        E::BadCross,
+        E::BadCrossKeys,
+        E::BadHotkey,
         E::NotOnOff,
         E::NotAnEvery,
         E::ClientMonitor,
@@ -572,6 +578,36 @@ impl E {
                 "secure_desktop: {a} ist weder on noch off",
                 "secure_desktop : {a} n'est ni on ni off",
                 "secure_desktop: {a} no es on ni off",
+            ],
+            E::BadCross => [
+                "cross: {a} is not free, held or hotkey",
+                "cross 값은 free, held, hotkey 중 하나여야 합니다: {a}",
+                "cross は free、held、hotkey のどれかにしてください: {a}",
+                "cross 必须是 free、held 或 hotkey，而不是 {a}",
+                "cross 必須是 free、held 或 hotkey，而不是 {a}",
+                "cross: {a} ist keiner von free, held, hotkey",
+                "cross : {a} n'est ni free, ni held, ni hotkey",
+                "cross: {a} no es free, held ni hotkey",
+            ],
+            E::BadCrossKeys => [
+                "cross_keys: {a} is not a key combination such as ctrl or ctrl+shift",
+                "cross_keys 값은 ctrl, ctrl+shift 같은 키 조합이어야 합니다: {a}",
+                "cross_keys は ctrl や ctrl+shift のようなキーの組み合わせにしてください: {a}",
+                "cross_keys 必须是 ctrl、ctrl+shift 这样的组合键，而不是 {a}",
+                "cross_keys 必須是 ctrl、ctrl+shift 這樣的組合鍵，而不是 {a}",
+                "cross_keys: {a} ist keine Tastenkombination wie ctrl oder ctrl+shift",
+                "cross_keys : {a} n'est pas une combinaison de touches comme ctrl ou ctrl+shift",
+                "cross_keys: {a} no es una combinación de teclas como ctrl o ctrl+shift",
+            ],
+            E::BadHotkey => [
+                "next_screen_hotkey: {a} is not off or a hotkey such as ctrl+alt+right",
+                "next_screen_hotkey 값은 off 또는 ctrl+alt+right 같은 핫키여야 합니다: {a}",
+                "next_screen_hotkey は off か ctrl+alt+right のようなホットキーにしてください: {a}",
+                "next_screen_hotkey 必须是 off 或 ctrl+alt+right 这样的快捷键，而不是 {a}",
+                "next_screen_hotkey 必須是 off 或 ctrl+alt+right 這樣的快速鍵，而不是 {a}",
+                "next_screen_hotkey: {a} ist weder off noch ein Tastenkürzel wie ctrl+alt+right",
+                "next_screen_hotkey : {a} n'est ni off ni un raccourci comme ctrl+alt+right",
+                "next_screen_hotkey: {a} no es off ni un atajo como ctrl+alt+right",
             ],
             E::NotOnOff => [
                 "{a} is not on or off",
@@ -2511,6 +2547,9 @@ pub fn config(e: &Error, lang: Lang) -> String {
         Error::BadTheme(v) => one(E::BadTheme, &quoted(v)),
         Error::BadNotify(v) => one(E::BadNotify, &quoted(v)),
         Error::BadSecureDesktop(v) => one(E::BadSecureDesktop, &quoted(v)),
+        Error::BadCross(v) => one(E::BadCross, &quoted(v)),
+        Error::BadCrossKeys(v) => one(E::BadCrossKeys, &quoted(v)),
+        Error::BadHotkey(v) => one(E::BadHotkey, &quoted(v)),
         Error::NotOnOff(v) => one(E::NotOnOff, &quoted(v)),
         Error::NotAnEvery(v) => one(E::NotAnEvery, &quoted(v)),
         Error::ClientMonitor => E::ClientMonitor.text(lang).to_string(),
@@ -2821,6 +2860,9 @@ mod tests {
             Error::BadTheme("blue".into()),
             Error::BadNotify("maybe".into()),
             Error::BadSecureDesktop("yes".into()),
+            Error::BadCross("yes".into()),
+            Error::BadCrossKeys("yes".into()),
+            Error::BadHotkey("yes".into()),
             Error::NotOnOff("yes".into()),
             Error::NotAnEvery("6".into()),
             Error::ClientMonitor,
@@ -2870,6 +2912,9 @@ mod tests {
                 | Error::BadTheme(_)
                 | Error::BadNotify(_)
                 | Error::BadSecureDesktop(_)
+                | Error::BadCross(_)
+                | Error::BadCrossKeys(_)
+                | Error::BadHotkey(_)
                 | Error::NotOnOff(_)
                 | Error::NotAnEvery(_)
                 | Error::ClientMonitor

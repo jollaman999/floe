@@ -37,6 +37,13 @@
 //!   Control, so Ctrl+C and Ctrl+V copy and paste there
 //! - `reverse_wheel`: `on` or `off` (default), a client turns the wheel
 //!   the other way, up and down and left and right
+//! - `cross`: how the cursor leaves the server's screen at an edge: `free`
+//!   (default), `held`, only while `cross_keys` are held, or `hotkey`, not
+//!   at all
+//! - `cross_keys`: those keys, such as `ctrl` (default), `alt`, `shift`,
+//!   `ctrl+shift` or `ctrl+space`
+//! - `next_screen_hotkey`: takes the cursor to the next screen, such as
+//!   `ctrl+alt+right`, or `off` (default)
 //!
 //! `side`, `align`, `offset`, `server_monitor` and `split` place one client
 //! next to the server whatever its name. More clients are placed by name,
@@ -121,6 +128,12 @@ pub enum Error {
     BadNotify(String),
     /// A secure_desktop value other than on or off.
     BadSecureDesktop(String),
+    /// `cross`.
+    BadCross(String),
+    /// `cross_keys`.
+    BadCrossKeys(String),
+    /// `next_screen_hotkey`.
+    BadHotkey(String),
     /// A value other than on or off.
     NotOnOff(String),
     /// Not a time such as `6h`, `1d` or `1w`.
@@ -203,6 +216,15 @@ impl std::fmt::Display for Error {
             Error::BadTheme(v) => write!(f, "theme: {v:?} is not system, light or dark"),
             Error::BadNotify(v) => write!(f, "notify: {v:?} is not on or off"),
             Error::BadSecureDesktop(v) => write!(f, "secure_desktop: {v:?} is not on or off"),
+            Error::BadCross(v) => write!(f, "cross: {v:?} is not free, held or hotkey"),
+            Error::BadCrossKeys(v) => write!(
+                f,
+                "cross_keys: {v:?} is not a key combination such as ctrl or ctrl+shift"
+            ),
+            Error::BadHotkey(v) => write!(
+                f,
+                "next_screen_hotkey: {v:?} is not off or a hotkey such as ctrl+alt+right"
+            ),
             Error::NotOnOff(v) => write!(f, "{v:?} is not on or off"),
             Error::NotAnEvery(v) => write!(f, "{v:?} is not a time such as 6h, 1d or 1w"),
             Error::ClientMonitor => f.write_str("client_monitor is not supported yet"),
@@ -299,6 +321,12 @@ pub struct Config {
     pub swap_control_command: Option<bool>,
     /// A client turns the wheel the other way; `None` = off.
     pub reverse_wheel: Option<bool>,
+    /// How the cursor leaves the server's screen at an edge; `None` = free.
+    pub cross: Option<CrossMode>,
+    /// The keys held for [`CrossMode::Held`]; `None` = [`CROSS_KEYS`].
+    pub cross_keys: Option<proto::Combo>,
+    /// Takes the cursor to the next screen; `None` = off.
+    pub next_screen_hotkey: Option<proto::Combo>,
     /// `client.NAME.*` keys, in the order each name first appears.
     pub clients: Vec<ClientKeys>,
     /// The name of the profile in use; `None` = [`DEFAULT_PROFILE`].
@@ -306,6 +334,33 @@ pub struct Config {
     /// `profile.NAME.*` keys, in the order each name first appears.
     pub profiles: Vec<ProfileKeys>,
 }
+
+/// The `cross` key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CrossMode {
+    #[default]
+    Free,
+    Held,
+    Hotkey,
+}
+
+impl CrossMode {
+    pub const ALL: [CrossMode; 3] = [CrossMode::Free, CrossMode::Held, CrossMode::Hotkey];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CrossMode::Free => "free",
+            CrossMode::Held => "held",
+            CrossMode::Hotkey => "hotkey",
+        }
+    }
+}
+
+/// What `cross_keys` is when not given: Ctrl.
+pub const CROSS_KEYS: proto::Combo = proto::Combo {
+    mods: proto::Mods::CTRL,
+    key: None,
+};
 
 /// The `profile.NAME.*` keys of one name: the layout keys after
 /// `profile.NAME.`, read as the same keys of the file are.
@@ -633,6 +688,35 @@ impl Config {
                     }
                 })
             }
+            "cross" => {
+                self.cross = Some(
+                    CrossMode::ALL
+                        .into_iter()
+                        .find(|m| m.as_str() == value)
+                        .ok_or_else(|| Error::BadCross(value.to_string()))?,
+                )
+            }
+            "cross_keys" => {
+                self.cross_keys = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|c: &proto::Combo| c.can_be_held())
+                        .ok_or_else(|| Error::BadCrossKeys(value.to_string()))?,
+                )
+            }
+            "next_screen_hotkey" => {
+                self.next_screen_hotkey = match value {
+                    "off" => None,
+                    _ => Some(
+                        value
+                            .parse()
+                            .ok()
+                            .filter(|c: &proto::Combo| c.can_be_hotkey())
+                            .ok_or_else(|| Error::BadHotkey(value.to_string()))?,
+                    ),
+                }
+            }
             "client_monitor" => return Err(Error::ClientMonitor),
             "profile" => {
                 let name = composed(value);
@@ -756,6 +840,9 @@ impl Config {
             update_check_every: self.update_check_every.or(under.update_check_every),
             swap_control_command: self.swap_control_command.or(under.swap_control_command),
             reverse_wheel: self.reverse_wheel.or(under.reverse_wheel),
+            cross: self.cross.or(under.cross),
+            cross_keys: self.cross_keys.or(under.cross_keys),
+            next_screen_hotkey: self.next_screen_hotkey.or(under.next_screen_hotkey),
             clients: if self.clients.is_empty() {
                 under.clients
             } else {
@@ -767,6 +854,18 @@ impl Config {
             } else {
                 self.profiles
             },
+        }
+    }
+
+    /// How the cursor goes from screen to screen on a server.
+    pub fn crossing(&self) -> proto::Crossing {
+        proto::Crossing {
+            cross: match self.cross.unwrap_or_default() {
+                CrossMode::Free => proto::Cross::Free,
+                CrossMode::Held => proto::Cross::Held(self.cross_keys.unwrap_or(CROSS_KEYS)),
+                CrossMode::Hotkey => proto::Cross::HotkeyOnly,
+            },
+            next_screen: self.next_screen_hotkey,
         }
     }
 
@@ -1589,6 +1688,9 @@ mod tests {
                 update_check_every: None,
                 swap_control_command: None,
                 reverse_wheel: None,
+                cross: None,
+                cross_keys: None,
+                next_screen_hotkey: None,
                 clients: Vec::new(),
                 profile: None,
                 profiles: Vec::new(),
@@ -2646,6 +2748,35 @@ mod tests {
     }
 
     #[test]
+    fn how_the_cursor_crosses_is_read() {
+        use proto::{Cross, Crossing};
+        let of = |text: &str| parse(text).unwrap().crossing();
+        let combo = |s: &str| s.parse::<proto::Combo>().unwrap();
+        assert_eq!(of(""), Crossing::default());
+        assert_eq!(of("cross = held\n").cross, Cross::Held(combo("ctrl")));
+        assert_eq!(
+            of("cross = held\ncross_keys = ctrl+shift\nnext_screen_hotkey = ctrl+alt+right\n"),
+            Crossing {
+                cross: Cross::Held(combo("ctrl+shift")),
+                next_screen: Some(combo("ctrl+alt+right")),
+            }
+        );
+        // Kept, and without effect, while the cursor crosses freely.
+        assert_eq!(of("cross_keys = alt\n").cross, Cross::Free);
+        assert_eq!(of("cross = hotkey\n").cross, Cross::HotkeyOnly);
+        assert_eq!(of("next_screen_hotkey = off\n").next_screen, None);
+        for bad in [
+            "cross = maybe\n",
+            "cross_keys = a\n",
+            "cross_keys = off\n",
+            "next_screen_hotkey = shift+a\n",
+            "next_screen_hotkey = ctrl\n",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn swap_control_command_is_on_or_off_and_off_when_left_out() {
         assert_eq!(parse("").unwrap().swap_control_command, None);
         assert_eq!(
@@ -2801,6 +2932,9 @@ mod tests {
             ("update_check_every", "1d"),
             ("swap_control_command", "on"),
             ("reverse_wheel", "on"),
+            ("cross", "held"),
+            ("cross_keys", "alt"),
+            ("next_screen_hotkey", "ctrl+alt+right"),
             // Written out as the settings window does, meaning the same.
             ("listen", "0.0.0.0:24900"),
             ("client.desk.align", "proportional"),

@@ -112,6 +112,16 @@ pub struct ServerConfig {
     pub clients: Vec<Placement>,
 }
 
+static CROSSING: Mutex<proto::Crossing> = Mutex::new(proto::Crossing {
+    cross: proto::Cross::Free,
+    next_screen: None,
+});
+
+/// How the cursor goes from screen to screen from now on.
+pub fn set_crossing(to: proto::Crossing) {
+    *CROSSING.lock().unwrap_or_else(|e| e.into_inner()) = to;
+}
+
 #[derive(Debug)]
 pub enum ServerError {
     Io(io::Error),

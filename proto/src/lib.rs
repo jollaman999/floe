@@ -58,6 +58,7 @@
 pub mod bus;
 pub mod child;
 mod clipparts;
+mod combo;
 mod conn;
 mod crypto;
 mod error;
@@ -79,6 +80,7 @@ pub mod wake;
 mod wire;
 
 pub use clipparts::{CLIP_WINDOW, ClipJoiner, ClipSender, ClipWhole};
+pub use combo::{BadCombo, Combo, Cross, Crossing, Mods, key_name};
 pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use crypto::Cipher;
 pub use error::ProtoError;
