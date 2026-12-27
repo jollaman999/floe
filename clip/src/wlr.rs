@@ -236,7 +236,7 @@ impl State {
                 }
             });
         if let Err(e) = r {
-            eprintln!("clip: reading the clipboard: {e}");
+            proto::logln!("clip: reading the clipboard: {e}");
             self.gate.deliver(generation, Formats::new());
         }
     }
@@ -262,11 +262,11 @@ impl State {
             .name("clip-write".into())
             .spawn(move || {
                 if let Err(e) = write_all(fd, &data, PIPE_WAIT) {
-                    eprintln!("clip: serving clipboard {mime}: {e}");
+                    proto::logln!("clip: serving clipboard {mime}: {e}");
                 }
             });
         if let Err(e) = r {
-            eprintln!("clip: serving the clipboard: {e}");
+            proto::logln!("clip: serving the clipboard: {e}");
         }
     }
 
@@ -299,7 +299,7 @@ fn read_offer(requests: &Requests, offer: &Offer, types: &[String]) -> Read {
         let secret = match receive(requests, offer, hint, 64) {
             Ok(v) => mark::kde_secret(&v),
             Err(e) => {
-                eprintln!("clip: reading clipboard {hint}: {e}");
+                proto::logln!("clip: reading clipboard {hint}: {e}");
                 true
             }
         };
@@ -319,10 +319,10 @@ fn read_offer(requests: &Requests, offer: &Offer, types: &[String]) -> Read {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}
             Err(e) if e.kind() == ErrorKind::InvalidData => {
-                eprintln!("clip: clipboard {mime} {e}; not sent");
+                proto::logln!("clip: clipboard {mime} {e}; not sent");
                 list_too_long();
             }
-            Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
+            Err(e) => proto::logln!("clip: reading clipboard {mime}: {e}"),
         }
     }
     for (canonical, mime) in pick(types) {
@@ -336,10 +336,10 @@ fn read_offer(requests: &Requests, offer: &Offer, types: &[String]) -> Read {
                 formats.push((canonical.to_owned(), data));
             }
             Err(e) if e.kind() == ErrorKind::InvalidData => {
-                eprintln!("clip: clipboard {mime} {e}; not sent");
+                proto::logln!("clip: clipboard {mime} {e}; not sent");
                 return Read::TooLarge;
             }
-            Err(e) => eprintln!("clip: reading clipboard {mime}: {e}"),
+            Err(e) => proto::logln!("clip: reading clipboard {mime}: {e}"),
         }
     }
     Read::Formats(formats)
@@ -796,11 +796,11 @@ impl Owner {
     fn run(&mut self, sets: &Receiver<Formats>, stop: &AtomicBool, wake: &Wake) {
         while !stop.load(Ordering::Acquire) {
             if let Err(e) = self.pump() {
-                eprintln!("clip: Wayland connection: {e}");
+                proto::logln!("clip: Wayland connection: {e}");
                 return;
             }
             if let Some(why) = &self.state.ended {
-                eprintln!("clip: {why}");
+                proto::logln!("clip: {why}");
                 return;
             }
             // One at a time, in order.
@@ -818,7 +818,7 @@ impl Owner {
             // through the socket.
             let retry = self.unsent.then_some(TICK);
             if let Err(e) = wake.wait(self.queue.as_fd(), retry) {
-                eprintln!("clip: waiting for the Wayland connection: {e}");
+                proto::logln!("clip: waiting for the Wayland connection: {e}");
                 return;
             }
         }
@@ -935,7 +935,7 @@ impl Owner {
             Next::Put(Arc::new(data), types)
         });
         if let Err(e) = self.work() {
-            eprintln!("clip: setting the clipboard: {e}");
+            proto::logln!("clip: setting the clipboard: {e}");
         }
     }
 }

@@ -168,7 +168,7 @@ fn note(msg: &str) {
             f(msg);
         }
     });
-    eprintln!("clip: files: {msg}");
+    proto::logln!("clip: files: {msg}");
 }
 
 /// The log line of a message with no business on the file channel: its kind

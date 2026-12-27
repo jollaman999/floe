@@ -305,7 +305,7 @@ fn read() -> Result<(Read, isize), ClipError> {
         if secret.is_none() && names.iter().any(|n| n == TYPE_FILE_URL) {
             match file_paths(pb) {
                 Some(paths) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
-                None => eprintln!(
+                None => proto::logln!(
                     "clip: pasteboard file URLs not all of local files; not sent as files"
                 ),
             }
@@ -354,7 +354,7 @@ fn read() -> Result<(Read, isize), ClipError> {
                 }
                 Ok(Some(png)) => formats.push((MIME_PNG.to_owned(), png)),
                 Ok(None) => {}
-                Err(e) => eprintln!("clip: pasteboard TIFF: {e}"),
+                Err(e) => proto::logln!("clip: pasteboard TIFF: {e}"),
             }
         }
         Ok((Read::Formats(formats), count))
@@ -569,7 +569,7 @@ fn look(shared: &Shared) {
     let count = match change_count() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("clip: pasteboard: {e}");
+            proto::logln!("clip: pasteboard: {e}");
             return;
         }
     };
@@ -591,11 +591,11 @@ fn look(shared: &Shared) {
             };
         }
         Err(e @ ClipError::TooLarge { .. }) => {
-            eprintln!("clip: clipboard change {e}; not sent");
+            proto::logln!("clip: clipboard change {e}; not sent");
             shared.gate.deliver(generation, Vec::new());
         }
         Err(e) => {
-            eprintln!("clip: reading the pasteboard: {e}");
+            proto::logln!("clip: reading the pasteboard: {e}");
             shared.gate.deliver(generation, Vec::new());
         }
     }

@@ -725,7 +725,7 @@ pub(crate) fn remove_mark(dir: &Path) {
     match fs::remove_file(part_mark(dir)) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("clip: files: removing {}: {e}", part_mark(dir).display()),
+        Err(e) => proto::logln!("clip: files: removing {}: {e}", part_mark(dir).display()),
     }
 }
 
@@ -807,7 +807,7 @@ pub fn remove_dir(dir: &Path) {
         None => remove_now(dir),
         Some(Ok(())) => {}
         // Said with `KEPT` let go of: what lets go of a feed waits for it.
-        Some(Err(e)) => eprintln!("clip: files: marking {}: {e}", part_mark(dir).display()),
+        Some(Err(e)) => proto::logln!("clip: files: marking {}: {e}", part_mark(dir).display()),
     }
 }
 
@@ -854,7 +854,7 @@ fn remove_now(dir: &Path) {
     match fs::remove_dir_all(dir) {
         Ok(()) => remove_mark(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => remove_mark(dir),
-        Err(e) => eprintln!("clip: files: removing {}: {e}", dir.display()),
+        Err(e) => proto::logln!("clip: files: removing {}: {e}", dir.display()),
     }
 }
 

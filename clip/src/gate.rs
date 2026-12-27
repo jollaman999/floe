@@ -379,7 +379,7 @@ impl Gate {
         let max = proto::MAX_FRAME_LEN;
         let len = offer_len(&formats);
         if len > max {
-            eprintln!("clip: clipboard change of {len} bytes exceeds {max}; not sent");
+            proto::logln!("clip: clipboard change of {len} bytes exceeds {max}; not sent");
             self.other(generation);
             return Delivery::TooLarge;
         }
@@ -395,7 +395,7 @@ impl Gate {
             if !self.other(generation) {
                 return Delivery::Stale;
             }
-            eprintln!("clip: not shared: the text of the last copy marked secret");
+            proto::logln!("clip: not shared: the text of the last copy marked secret");
             return Delivery::Secret;
         }
         // Held across the call, so two reads cannot report out of order.
@@ -489,7 +489,7 @@ impl Gate {
         if !current {
             return Delivery::Stale;
         }
-        eprintln!("clip: not shared: marked secret by the copying program ({mark})");
+        proto::logln!("clip: not shared: marked secret by the copying program ({mark})");
         Delivery::Secret
     }
 

@@ -632,7 +632,7 @@ impl Lister<'_> {
     }
 
     fn skipped(&self, p: &Path, why: &str) {
-        eprintln!("clip: files: {} {why}; left out", p.display());
+        proto::logln!("clip: files: {} {why}; left out", p.display());
     }
 
     fn left_out(&mut self, p: &Path, why: &str) {
@@ -644,7 +644,7 @@ impl Lister<'_> {
     fn named(&mut self, p: &Path, given: &str) {
         if p.file_name().and_then(|n| n.to_str()) != Some(given) {
             self.renamed += 1;
-            eprintln!("clip: files: {} goes as {given:?}", p.display());
+            proto::logln!("clip: files: {} goes as {given:?}", p.display());
         }
     }
 

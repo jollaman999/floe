@@ -377,7 +377,7 @@ fn start_read(s: &Arc<Shared>, types: Vec<String>) {
         .name("clip-read".into())
         .spawn(move || read_changes(&reader, types, generation));
     if let Err(e) = spawned {
-        eprintln!("clip: clipboard change not read: {e}");
+        proto::logln!("clip: clipboard change not read: {e}");
         let _ = lock(&s.reading).done();
         s.gate.deliver(generation, Vec::new());
     }
@@ -682,7 +682,7 @@ fn signals(iter: MessageIterator, s: Arc<Shared>) {
                     .spawn(move || serve(&s, &mime, serial, data));
             }
             Signal::Closed { session } if ours(&session) => {
-                eprintln!("clip: the portal closed the clipboard session");
+                proto::logln!("clip: the portal closed the clipboard session");
                 s.closed.store(true, Ordering::Relaxed);
                 return;
             }
@@ -722,7 +722,7 @@ fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
             Ok(Some(paths)) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
             Ok(None) => {}
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                eprintln!("clip: clipboard {mime} {e}; not sent");
+                proto::logln!("clip: clipboard {mime} {e}; not sent");
                 list_too_long();
             }
             Err(e) => {
@@ -742,7 +742,7 @@ fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
                 formats.push((canonical.to_owned(), data));
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                eprintln!("clip: clipboard {mime} {e}; not sent");
+                proto::logln!("clip: clipboard {mime} {e}; not sent");
                 s.gate.deliver(generation, Vec::new());
                 return;
             }
@@ -760,13 +760,13 @@ fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
     }
     let nothing = !failed && formats.is_empty();
     match deliver(&s.gate, generation, formats) {
-        Delivery::Empty if nothing => eprintln!(
+        Delivery::Empty if nothing => proto::logln!(
             "clip: clipboard change not sent: none of its types is shared ({})",
             offered.join(", ")
         ),
         d => {
             if let Some(why) = unsent(d) {
-                eprintln!("clip: clipboard change not sent: {why}");
+                proto::logln!("clip: clipboard change not sent: {why}");
             }
         }
     }
@@ -801,7 +801,7 @@ pub(crate) fn deliver(gate: &Gate, generation: u64, mut formats: Formats) -> Del
 /// Reads the change kept in [`Unread`] again after `wait`, if no newer
 /// change came and nothing read it since.
 fn read_again_after(s: &Arc<Shared>, wait: Duration) {
-    eprintln!(
+    proto::logln!(
         "clip: clipboard change not read: reading it again in {} s",
         wait.as_secs()
     );
@@ -813,7 +813,7 @@ fn read_again_after(s: &Arc<Shared>, wait: Duration) {
             again.refresh();
         });
     if let Err(e) = spawned {
-        eprintln!("clip: clipboard change not read again: {e}");
+        proto::logln!("clip: clipboard change not read again: {e}");
     }
 }
 
@@ -833,7 +833,7 @@ fn unsent(d: Delivery) -> Option<&'static str> {
 /// Floe took it since.
 fn read_failed(s: &Shared, mime: &str, e: &io::Error) {
     if !s.read_failing.swap(true, Ordering::Relaxed) {
-        eprintln!(
+        proto::logln!(
             "clip: reading clipboard {mime}: {e} (more failures not logged until a read works)"
         );
     }
@@ -846,7 +846,7 @@ fn serve(s: &Shared, mime: &str, serial: u32, data: Option<Arc<[u8]>>) {
         Some(d) => write_selection(s, serial, &d),
     };
     if let Err(e) = &result {
-        eprintln!("clip: serving clipboard {mime}: {e}");
+        proto::logln!("clip: serving clipboard {mime}: {e}");
     }
     let _ = s.conn.call_method(
         Some(PORTAL),

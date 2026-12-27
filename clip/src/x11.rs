@@ -329,7 +329,7 @@ impl Owner {
                     Ok(Some(ev)) => self.event(ev),
                     Ok(None) => break,
                     Err(e) => {
-                        eprintln!("clip: X connection: {e}");
+                        proto::logln!("clip: X connection: {e}");
                         return;
                     }
                 }
@@ -340,7 +340,7 @@ impl Owner {
             // Nothing queued on the connection now, so the next event comes
             // through its socket.
             if let Err(e) = wake.wait(self.conn.stream().as_fd(), None) {
-                eprintln!("clip: waiting for the X connection: {e}");
+                proto::logln!("clip: waiting for the X connection: {e}");
                 return;
             }
         }
@@ -365,7 +365,7 @@ impl Owner {
             .map(|_| ())
             .and_then(|_| self.conn.flush().map_err(Into::into));
         if let Err(e) = r {
-            eprintln!("clip: taking the X clipboard: {e}");
+            proto::logln!("clip: taking the X clipboard: {e}");
         }
     }
 
@@ -390,7 +390,7 @@ impl Owner {
                         self.gate.secret(generation, mark::KDE_HINT, text);
                     }
                     Err(e) => {
-                        eprintln!("clip: reading the X clipboard: {e}");
+                        proto::logln!("clip: reading the X clipboard: {e}");
                         self.gate.deliver(generation, Formats::new());
                     }
                 }
@@ -466,7 +466,7 @@ impl Owner {
             .map(|_| ())
             .and_then(|_| self.conn.flush().map_err(Into::into));
         if let Err(e) = r {
-            eprintln!("clip: answering for the X clipboard: {e}");
+            proto::logln!("clip: answering for the X clipboard: {e}");
         }
     }
 
@@ -501,7 +501,7 @@ impl Owner {
             return false;
         };
         if bytes.len() + 64 > self.conn.maximum_request_bytes() {
-            eprintln!(
+            proto::logln!(
                 "clip: {} bytes are more than the X server takes at once; not offered",
                 bytes.len()
             );
@@ -582,7 +582,7 @@ fn read_files(
         Ok(Some(data)) if data.len() <= FILES_MAX => data,
         Ok(None) => return Ok(None),
         Ok(Some(_)) | Err(ClipError::TooLarge { .. }) => {
-            eprintln!("clip: a file list longer than {FILES_MAX} bytes; not sent");
+            proto::logln!("clip: a file list longer than {FILES_MAX} bytes; not sent");
             list_too_long();
             return Ok(None);
         }
@@ -633,7 +633,7 @@ fn fetch(
     if got.is_err()
         && let Err(e) = asking.renew(conn)
     {
-        eprintln!("clip: a new window to read the X clipboard with: {e}");
+        proto::logln!("clip: a new window to read the X clipboard with: {e}");
     }
     got
 }

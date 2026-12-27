@@ -106,7 +106,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn log(args: fmt::Arguments<'_>) {
-    eprintln!("clip: {args}");
+    proto::logln!("clip: {args}");
 }
 
 /// What another thread asks of the window's.
@@ -584,12 +584,12 @@ impl Window {
                 return;
             }
             Err(e @ ClipError::TooLarge { .. }) => {
-                eprintln!("clip: clipboard change {e}; not sent");
+                proto::logln!("clip: clipboard change {e}; not sent");
                 gate.deliver(generation, Vec::new());
                 return;
             }
             Err(e) => {
-                eprintln!("clip: reading the clipboard: {e}");
+                proto::logln!("clip: reading the clipboard: {e}");
                 gate.deliver(generation, Vec::new());
                 return;
             }
@@ -683,7 +683,7 @@ fn convert(raw: Raw) -> Formats {
                 .find_map(|d| match bitmap::dib_to_png(&d) {
                     Ok(p) => Some(p),
                     Err(e) => {
-                        eprintln!("clip: clipboard bitmap: {e}");
+                        proto::logln!("clip: clipboard bitmap: {e}");
                         None
                     }
                 }),
@@ -868,7 +868,7 @@ impl Clipboard for WinClipboard {
                 _ => {
                     match bitmap::png_to_dib(data, DIB_MAX) {
                         Ok(dib) => out.push((CF_DIB as u32, dib)),
-                        Err(e) => eprintln!("clip: image to bitmap: {e}"),
+                        Err(e) => proto::logln!("clip: image to bitmap: {e}"),
                     }
                     out.push((self.shared.png, data.clone()));
                 }
@@ -933,7 +933,7 @@ impl WinClipboard {
         match first_err {
             Some(e) if put == 0 => Err(e),
             Some(e) => {
-                eprintln!("clip: setting the clipboard: {e}");
+                proto::logln!("clip: setting the clipboard: {e}");
                 Ok(())
             }
             None => Ok(()),
