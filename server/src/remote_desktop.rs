@@ -33,8 +33,7 @@ use std::time::{Duration, Instant};
 use proto::bus::{Connection, Messages};
 use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
 use zbus::connection::Builder;
-use zbus::message::Type;
-use zbus::{MatchRule, Message, OwnedObjectPath, Variant};
+use zbus::{Message, OwnedObjectPath, Variant};
 
 use crate::portal::{
     self, Attempt, CALL_WAIT, DIALOG_WAIT, Dict, PERSIST_UNTIL_REVOKED, PORTAL, PORTAL_PATH,
@@ -795,12 +794,7 @@ fn signals(
     run: u64,
     events: Sender<Req>,
 ) -> Result<Receiver<Said>, String> {
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .path_namespace(PORTAL_PATH)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let iter = Messages::matching(rule, conn, 16).map_err(|e| e.to_string())?;
+    let iter = Messages::signals_of(conn, PORTAL, PORTAL_PATH, 16).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("remote-desktop-signals".into())
@@ -869,6 +863,7 @@ mod tests {
     use super::*;
     use proto::bus::block_on;
     use std::sync::atomic::{AtomicBool, AtomicU32};
+    use zbus::message::Type;
 
     #[test]
     fn an_escape_asked_for_long_ago_is_dropped() {

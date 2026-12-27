@@ -30,8 +30,7 @@ use std::time::{Duration, Instant};
 use proto::bus::{Connection, Messages, timed_out};
 use proto::wake::Wake;
 use zbus::connection::Builder;
-use zbus::message::Type;
-use zbus::{MatchRule, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::Side;
 use crate::edge::Rect;
@@ -382,12 +381,13 @@ fn raw_of(msg: &Message) -> Option<Raw> {
 /// The portal's signals, read on a thread of their own; `wake` is woken after
 /// each one and when the bus connection ends.
 fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Raw>, String> {
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .path_namespace(PORTAL_PATH)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let iter = Messages::matching(rule, conn, 256).map_err(|e| e.to_string())?;
+    let iter = Messages::signals_of(conn, PORTAL, PORTAL_PATH, 256).map_err(|e| {
+        if timed_out(&e) {
+            NO_REPLY.into()
+        } else {
+            e.to_string()
+        }
+    })?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("portal-signals".into())
@@ -889,6 +889,7 @@ impl Drop for Portal {
 mod tests {
     use super::*;
     use proto::bus::block_on;
+    use zbus::message::Type;
 
     #[test]
     fn no_input_capture_portal_says_what_to_do() {

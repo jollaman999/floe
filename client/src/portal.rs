@@ -46,8 +46,7 @@ use std::time::{Duration, Instant};
 use proto::bus::{Connection, Messages, timed_out};
 use proto::wake::Wake;
 use zbus::connection::Builder;
-use zbus::message::Type;
-use zbus::{MatchRule, Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -319,12 +318,13 @@ impl Drop for Session {
 /// The portal's signals, read on a thread of their own; `wake` is woken after
 /// each one and when the bus connection ends.
 fn subscribe(conn: &Connection, wake: Arc<Wake>) -> Result<Receiver<Signal>, String> {
-    let rule = MatchRule::builder()
-        .msg_type(Type::Signal)
-        .path_namespace(PORTAL_PATH)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let iter = Messages::matching(rule, conn, 64).map_err(|e| e.to_string())?;
+    let iter = Messages::signals_of(conn, PORTAL, PORTAL_PATH, 64).map_err(|e| {
+        if timed_out(&e) {
+            "the desktop portal does not answer".into()
+        } else {
+            e.to_string()
+        }
+    })?;
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("portal-signals".into())
@@ -650,6 +650,7 @@ fn open_on(
 mod tests {
     use super::*;
     use proto::bus::block_on;
+    use zbus::message::Type;
 
     #[test]
     fn token_file_round_trip_and_rejects_junk() {

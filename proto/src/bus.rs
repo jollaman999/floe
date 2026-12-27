@@ -22,9 +22,13 @@ use std::thread;
 use futures_core::Stream;
 pub use zbus::block_on;
 use zbus::connection::Builder;
+use zbus::message::Type;
 use zbus::names::{BusName, InterfaceName, MemberName};
 use zbus::proxy::{CacheProperties, SignalStream};
 use zbus::{AsyncDrop, DynamicType, Error, MatchRule, Message, MessageStream, ObjectPath, Result};
+
+const BUS: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 /// Whether a call failed because no reply came within the connection's
 /// `method_timeout`.
@@ -119,6 +123,43 @@ impl Messages {
             NonZeroUsize::new(queued),
         ))
         .map(|s| Self(Some(s)))
+    }
+
+    /// The signals of the service `name` from the object at `path` and those
+    /// under it, from now on, `queued` as for [`Messages::matching`]. Only
+    /// those its owner of now sends: any program on the bus can send one that
+    /// looks the same, also straight to this connection, past the bus's own
+    /// filter. A service that is not there gives none. Fails when the bus does
+    /// not answer in time ([`timed_out`]).
+    pub fn signals_of(
+        conn: &Connection,
+        name: &'static str,
+        path: &'static str,
+        queued: usize,
+    ) -> Result<Self> {
+        // Asked of the bus, which answers though the service hangs, and starts
+        // one that is not running when it can.
+        let ask = |r: Result<Message>| match r {
+            Err(e) if timed_out(&e) => Err(e),
+            r => Ok(r.ok()),
+        };
+        ask(conn.call_method(
+            Some(BUS),
+            BUS_PATH,
+            Some(BUS),
+            "StartServiceByName",
+            &(name, 0u32),
+        ))?;
+        let owner = ask(conn.call_method(Some(BUS), BUS_PATH, Some(BUS), "GetNameOwner", &name))?;
+        let from = owner
+            .and_then(|m| m.body().deserialize::<String>().ok())
+            .unwrap_or_else(|| name.to_owned());
+        let rule = MatchRule::builder()
+            .msg_type(Type::Signal)
+            .sender(from.as_str())
+            .path_namespace(path)
+            .build()?;
+        Self::matching(rule, conn, queued)
     }
 
     /// Every message that comes to `conn` from now on.
@@ -216,8 +257,6 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
-
-    use zbus::message::Type;
 
     use super::*;
 
@@ -346,6 +385,35 @@ mod tests {
         assert!(took >= limit && took < limit * 10, "{took:?}");
         // The connection goes on.
         assert!(call(&conn, NAME, "Echo").is_ok());
+    }
+
+    #[test]
+    fn signals_of_a_service_are_not_taken_from_another_program() {
+        let Some(bus) = Bus::start() else { return };
+        let service = bus.serve();
+        let conn = bus.connect();
+        let other = bus.connect();
+        let signals = Messages::signals_of(&conn, NAME, PATH, 4).unwrap();
+        let me = conn.inner().unique_name().unwrap().to_string();
+        let send = |from: &Connection, to: Option<&str>, n: u32| {
+            block_on(from.inner().emit_signal(to, PATH, NAME, "Tick", &n)).unwrap();
+        };
+        // To everyone, and straight to this connection.
+        send(&other, None, 1);
+        send(&other, Some(&me), 2);
+        send(&service, None, 3);
+        send(&service, Some(&me), 4);
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for m in signals.flatten() {
+                let _ = tx.send(m.body().deserialize::<u32>().unwrap());
+            }
+        });
+        let wait = Duration::from_secs(5);
+        assert_eq!(rx.recv_timeout(wait), Ok(3));
+        assert_eq!(rx.recv_timeout(wait), Ok(4));
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        conn.close().unwrap();
     }
 
     #[test]
