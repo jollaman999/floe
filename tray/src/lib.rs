@@ -38,6 +38,10 @@ pub const APP_NAME: &str = "Floe";
 
 /// How often the tray reads the status.
 pub const REFRESH: Duration = Duration::from_secs(1);
+
+/// How often, and how many times, an icon that could not be put there at the
+/// start is tried again ([`may_open_later`]).
+const OPEN_AGAIN: (Duration, usize) = (Duration::from_secs(5), 12);
 /// The first menu line is cut to this many characters (long errors).
 const LINE_MAX: usize = 100;
 
@@ -397,6 +401,16 @@ fn open(view: View, quit: Quit) -> Result<Backend, String> {
     sni::spawn(view, quit).map(Backend::Sni)
 }
 
+/// Whether an icon that could not be put there may be a little later: on
+/// Linux where there is a session bus, as the panel may have gone away (it
+/// restarted) while the icon was being put in it.
+fn may_open_later() -> bool {
+    #[cfg(target_os = "linux")]
+    return proto::bus::Connection::session().is_ok();
+    #[cfg(not(target_os = "linux"))]
+    false
+}
+
 #[cfg(windows)]
 fn open(view: View, quit: Quit) -> Result<Backend, String> {
     windows::spawn(view, quit).map(Backend::Windows)
@@ -494,11 +508,32 @@ pub fn spawn(role: Role, status: Arc<Status>, exit: Arc<AtomicBool>) -> Result<T
         status: status.clone(),
         exit,
     };
-    let backend = open(view.clone(), quit)?;
+    let mut backend = match open(view.clone(), quit.clone()) {
+        Ok(b) => Some(b),
+        Err(e) if may_open_later() => {
+            proto::logln!("floe: no tray icon yet: {e}; trying again");
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let (stop, stopped) = mpsc::channel::<()>();
     let refresher = thread::Builder::new()
         .name("tray".into())
         .spawn(move || {
+            let (again, mut left) = OPEN_AGAIN;
+            while backend.is_none() && left > 0 {
+                if stopped.recv_timeout(again) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
+                }
+                left -= 1;
+                view = View::new(role, &status.snapshot());
+                match open(view.clone(), quit.clone()) {
+                    Ok(b) => backend = Some(b),
+                    Err(e) if left == 0 => proto::logln!("floe: no tray icon: {e}"),
+                    Err(_) => {}
+                }
+            }
+            let Some(backend) = backend else { return };
             while stopped.recv_timeout(REFRESH) == Err(mpsc::RecvTimeoutError::Timeout) {
                 let next = View::new(role, &status.snapshot());
                 if next != view {
