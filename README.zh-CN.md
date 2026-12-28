@@ -17,8 +17,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/kvm.zh-CN-0.4.0.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu（GNOME）电脑和接在它旁边的 Mac（macOS 26）。在设置窗口中添加 Mac 并放到 Ubuntu 旁边，切换布局方案后再切回。在 Windows 上复制的文字粘贴到 Ubuntu 和 Mac，用服务器的键盘在两边输入，把图片粘贴到两边，再把文件拖到两边。接着给 Ubuntu 接上第二台显示器，设置窗口立刻画出两台，光标穿过 Ubuntu 的两台显示器到 Mac 再回来。在设置窗口中拆分 Ubuntu，让服务器位于它的两台显示器之间，再在两边的显示器和 Mac 上演示文字、输入、图片和文件" width="900" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/kvm.zh-CN-0.4.1.gif" alt="一套鼠标键盘从 Windows 电脑延伸到 Ubuntu（GNOME）电脑和接在它旁边的 Mac（macOS 26）。在设置窗口中添加 Mac 并放到 Ubuntu 旁边，切换布局方案后再切回。在 Windows 上复制的文字粘贴到 Ubuntu 和 Mac，用服务器的键盘在两边输入，把图片粘贴到两边，再把文件拖到两边。接着给 Ubuntu 接上第二台显示器，设置窗口立刻画出两台，光标穿过 Ubuntu 的两台显示器到 Mac 再回来。在设置窗口中拆分 Ubuntu，让服务器位于它的两台显示器之间，再在两边的显示器和 Mac 上演示文字、输入、图片和文件" width="900" />
   </picture>
 </p>
 
@@ -349,8 +349,8 @@ Deskflow 的商业构建。
   在客户端放行出站连接。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/settings-connection.zh-CN-0.4.0.gif" alt="连接标签页：显示配对密钥，复制后再隐藏" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/settings-connection.zh-CN-0.4.1.gif" alt="连接标签页：显示配对密钥，复制后再隐藏" width="480" />
   </picture>
 
 - 服务端的**屏幕**：逐一显示服务端的每台显示器，把客户端拖到它们周围或另一台客户端
@@ -363,8 +363,8 @@ Deskflow 的商业构建。
   改名，**删除**删掉它（最后一个会保留）。最多 20 个。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/settings-screens.zh-CN-0.4.0.gif" alt="屏幕标签页：把本机右侧的 Ubuntu 屏幕拖到左侧，再添加名为 macos 的客户端" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/settings-screens.zh-CN-0.4.1.gif" alt="屏幕标签页：把本机右侧的 Ubuntu 屏幕拖到左侧，再添加名为 macos 的客户端" width="480" />
   </picture>
 
 - 服务端的**光标切换**：光标到屏幕边缘时直接过去、只在按住按键（Ctrl、Alt、Shift 或自定
@@ -372,29 +372,29 @@ Deskflow 的商业构建。
   键即可设置，按 Esc 取消。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/settings-switching.zh-CN-0.4.0.gif" alt="光标切换标签页：改为按住按键时才越过边缘并选择 Shift，再改为仅用快捷键，把快捷键设为 Ctrl+Alt+N" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/settings-switching.zh-CN-0.4.1.gif" alt="光标切换标签页：改为按住按键时才越过边缘并选择 Shift，再改为仅用快捷键，把快捷键设为 Ctrl+Alt+N" width="480" />
   </picture>
 
 - **文件**（客户端上为**输入与文件**）：通知和一次接收的最大大小，客户端上还有滚轮方向。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/settings-files.zh-CN-0.4.0.gif" alt="文件标签页：关闭通知再打开，把单次接收的上限设为 8G" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/settings-files.zh-CN-0.4.1.gif" alt="文件标签页：关闭通知再打开，把单次接收的上限设为 8G" width="480" />
   </picture>
 
 - **程序**：语言、主题（浅色、深色或跟随系统）、安装、登录时启动，以及 Windows 的输入助手。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/settings-program.zh-CN-0.4.0.gif" alt="程序标签页：打开语言列表，切换主题后再切回" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/settings-program.zh-CN-0.4.1.gif" alt="程序标签页：打开语言列表，切换主题后再切回" width="480" />
   </picture>
 
 - **更新**：版本、新版本的更新内容和安装按钮，以及检查间隔。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.zh-CN-0.4.0-dark.gif" />
-    <img src="docs/settings-updates.zh-CN-0.4.0.gif" alt="更新标签页：检查新版本，关闭自动检查再打开，并打开检查间隔列表" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.zh-CN-0.4.1-dark.gif" />
+    <img src="docs/settings-updates.zh-CN-0.4.1.gif" alt="更新标签页：检查新版本，关闭自动检查再打开，并打开检查间隔列表" width="480" />
   </picture>
 
 ### 设置文件

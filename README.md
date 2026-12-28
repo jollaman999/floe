@@ -17,8 +17,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm-0.4.0-dark.gif" />
-    <img src="docs/kvm-0.4.0.gif" alt="One mouse and keyboard on a Windows computer carry on to an Ubuntu (GNOME) computer and a Mac (macOS 26) chained after it. The Mac is added in the settings window and put next to Ubuntu, and a layout profile is picked and put back. Text copied on Windows is pasted on Ubuntu and on the Mac, a line is typed on each with the server's keyboard, an image is pasted on each, and a file is dragged onto each. Then Ubuntu gets a second monitor and the settings window draws it at once; the cursor runs across both Ubuntu monitors to the Mac and back. Ubuntu is split in the settings window so that the server sits between its two monitors, and the text, typing, image and file go to both of them and to the Mac again" width="900" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm-0.4.1-dark.gif" />
+    <img src="docs/kvm-0.4.1.gif" alt="One mouse and keyboard on a Windows computer carry on to an Ubuntu (GNOME) computer and a Mac (macOS 26) chained after it. The Mac is added in the settings window and put next to Ubuntu, and a layout profile is picked and put back. Text copied on Windows is pasted on Ubuntu and on the Mac, a line is typed on each with the server's keyboard, an image is pasted on each, and a file is dragged onto each. Then Ubuntu gets a second monitor and the settings window draws it at once; the cursor runs across both Ubuntu monitors to the Mac and back. Ubuntu is split in the settings window so that the server sits between its two monitors, and the text, typing, image and file go to both of them and to the Mac again" width="900" />
   </picture>
 </p>
 
@@ -421,8 +421,8 @@ version.
   on the server, and outgoing traffic on the client.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection-0.4.0-dark.gif" />
-    <img src="docs/settings-connection-0.4.0.gif" alt="The Connection tab: the pairing secret is shown, copied and hidden again" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection-0.4.1-dark.gif" />
+    <img src="docs/settings-connection-0.4.1.gif" alt="The Connection tab: the pairing secret is shown, copied and hidden again" width="480" />
   </picture>
 
 - **Screens**, on a server: each of the server's monitors, with the
@@ -441,8 +441,8 @@ version.
   stays). Up to twenty.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens-0.4.0-dark.gif" />
-    <img src="docs/settings-screens-0.4.0.gif" alt="The Screens tab: the Ubuntu screen is dragged from the right of this computer to its left, and a client named macos is added" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens-0.4.1-dark.gif" />
+    <img src="docs/settings-screens-0.4.1.gif" alt="The Screens tab: the Ubuntu screen is dragged from the right of this computer to its left, and a client named macos is added" width="480" />
   </picture>
 
 - **Switching**, on a server: whether the cursor crosses at an edge right
@@ -451,32 +451,32 @@ version.
   combination, click it and press the keys; Esc cancels.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching-0.4.0-dark.gif" />
-    <img src="docs/settings-switching-0.4.0.gif" alt="The Switching tab: the cursor crosses with a key held, Shift is picked, then by hotkey only, and Ctrl+Alt+N is set as the hotkey" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching-0.4.1-dark.gif" />
+    <img src="docs/settings-switching-0.4.1.gif" alt="The Switching tab: the cursor crosses with a key held, Shift is picked, then by hotkey only, and Ctrl+Alt+N is set as the hotkey" width="480" />
   </picture>
 
 - **Files**, on a client **Input & files**: notifications and the largest copy
   to receive, and on a client the direction of the wheel.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files-0.4.0-dark.gif" />
-    <img src="docs/settings-files-0.4.0.gif" alt="The Files tab: notifications are turned off and on, and the largest copy to receive is set to 8G" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files-0.4.1-dark.gif" />
+    <img src="docs/settings-files-0.4.1.gif" alt="The Files tab: notifications are turned off and on, and the largest copy to receive is set to 8G" width="480" />
   </picture>
 
 - **Program**: language, theme (light, dark or as the system has it),
   installing, start at login and the input helper on Windows.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program-0.4.0-dark.gif" />
-    <img src="docs/settings-program-0.4.0.gif" alt="The Program tab: the list of languages opens, and the theme is switched and put back" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program-0.4.1-dark.gif" />
+    <img src="docs/settings-program-0.4.1.gif" alt="The Program tab: the list of languages opens, and the theme is switched and put back" width="480" />
   </picture>
 
 - **Updates**: the version, what changed in a new one and the button to
   install it, and how often to check.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates-0.4.0-dark.gif" />
-    <img src="docs/settings-updates-0.4.0.gif" alt="The Updates tab: Floe checks for a new version, the automatic check is turned off and on, and the list of how often to check opens" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates-0.4.1-dark.gif" />
+    <img src="docs/settings-updates-0.4.1.gif" alt="The Updates tab: Floe checks for a new version, the automatic check is turned off and on, and the list of how often to check opens" width="480" />
   </picture>
 
 ### The settings file

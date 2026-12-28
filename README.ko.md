@@ -17,8 +17,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm.ko-0.4.0-dark.gif" />
-    <img src="docs/kvm.ko-0.4.0.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu(GNOME) 컴퓨터와 그 옆에 이어 붙인 Mac(macOS 26)까지 씁니다. 설정 창에서 Mac을 추가해 Ubuntu 옆에 놓고, 배치 프로필을 바꿨다가 되돌립니다. Windows에서 복사한 글을 Ubuntu와 Mac에 붙여넣고, 서버 키보드로 양쪽에 입력하고, 이미지를 양쪽에 붙여넣고, 파일을 양쪽에 끌어 놓습니다. 이어서 Ubuntu에 모니터를 하나 더 연결하면 설정 창이 곧바로 두 대로 그리고, 커서가 Ubuntu 모니터 두 대를 지나 Mac까지 갔다가 돌아옵니다. 설정 창에서 Ubuntu를 나눠 서버를 그 모니터 두 대 사이에 두고, 글·입력·이미지·파일을 양쪽 모니터와 Mac에 다시 보여 줍니다" width="900" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm.ko-0.4.1-dark.gif" />
+    <img src="docs/kvm.ko-0.4.1.gif" alt="Windows 컴퓨터의 마우스와 키보드 하나로 Ubuntu(GNOME) 컴퓨터와 그 옆에 이어 붙인 Mac(macOS 26)까지 씁니다. 설정 창에서 Mac을 추가해 Ubuntu 옆에 놓고, 배치 프로필을 바꿨다가 되돌립니다. Windows에서 복사한 글을 Ubuntu와 Mac에 붙여넣고, 서버 키보드로 양쪽에 입력하고, 이미지를 양쪽에 붙여넣고, 파일을 양쪽에 끌어 놓습니다. 이어서 Ubuntu에 모니터를 하나 더 연결하면 설정 창이 곧바로 두 대로 그리고, 커서가 Ubuntu 모니터 두 대를 지나 Mac까지 갔다가 돌아옵니다. 설정 창에서 Ubuntu를 나눠 서버를 그 모니터 두 대 사이에 두고, 글·입력·이미지·파일을 양쪽 모니터와 Mac에 다시 보여 줍니다" width="900" />
   </picture>
 </p>
 
@@ -394,8 +394,8 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   서버에서는 들어오는 연결을, 클라이언트에서는 나가는 연결을 허용하세요.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.ko-0.4.0-dark.gif" />
-    <img src="docs/settings-connection.ko-0.4.0.gif" alt="연결 탭: 페어링 시크릿을 보고, 복사하고, 다시 숨깁니다" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.ko-0.4.1-dark.gif" />
+    <img src="docs/settings-connection.ko-0.4.1.gif" alt="연결 탭: 페어링 시크릿을 보고, 복사하고, 다시 숨깁니다" width="480" />
   </picture>
 
 - 서버의 **화면**: 서버의 모니터가 하나하나 나오고, 클라이언트를 그 둘레나 다른
@@ -412,8 +412,8 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   지웁니다(마지막 하나는 남습니다). 20개까지 만들 수 있습니다.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.ko-0.4.0-dark.gif" />
-    <img src="docs/settings-screens.ko-0.4.0.gif" alt="화면 탭: 이 컴퓨터 오른쪽에 있던 Ubuntu 화면을 왼쪽으로 끌어다 놓고, macos라는 클라이언트를 추가합니다" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.ko-0.4.1-dark.gif" />
+    <img src="docs/settings-screens.ko-0.4.1.gif" alt="화면 탭: 이 컴퓨터 오른쪽에 있던 Ubuntu 화면을 왼쪽으로 끌어다 놓고, macos라는 클라이언트를 추가합니다" width="480" />
   </picture>
 
 - 서버의 **커서 전환**: 커서를 화면 끝에서 바로 넘길지, 키(Ctrl, Alt, Shift 또는
@@ -422,31 +422,31 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   취소입니다.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.ko-0.4.0-dark.gif" />
-    <img src="docs/settings-switching.ko-0.4.0.gif" alt="커서 전환 탭: 키를 누른 채로 넘어가게 하고 Shift를 고른 다음, 핫키로만 넘어가게 바꾸고 핫키를 Ctrl+Alt+N으로 정합니다" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.ko-0.4.1-dark.gif" />
+    <img src="docs/settings-switching.ko-0.4.1.gif" alt="커서 전환 탭: 키를 누른 채로 넘어가게 하고 Shift를 고른 다음, 핫키로만 넘어가게 바꾸고 핫키를 Ctrl+Alt+N으로 정합니다" width="480" />
   </picture>
 
 - **파일**(클라이언트에서는 **입력·파일**): 알림과 한 번에 받을 최대 크기,
   클라이언트에서는 마우스 휠 방향도.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.ko-0.4.0-dark.gif" />
-    <img src="docs/settings-files.ko-0.4.0.gif" alt="파일 탭: 알림을 껐다 켜고, 한 번에 받을 최대 크기를 8G로 정합니다" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.ko-0.4.1-dark.gif" />
+    <img src="docs/settings-files.ko-0.4.1.gif" alt="파일 탭: 알림을 껐다 켜고, 한 번에 받을 최대 크기를 8G로 정합니다" width="480" />
   </picture>
 
 - **프로그램**: 언어, 테마(밝게, 어둡게, 시스템 설정 따름), 설치, 로그인할 때 시작,
   Windows의 입력 도우미.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.ko-0.4.0-dark.gif" />
-    <img src="docs/settings-program.ko-0.4.0.gif" alt="프로그램 탭: 언어 목록을 열어 보고, 테마를 바꿨다가 되돌립니다" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.ko-0.4.1-dark.gif" />
+    <img src="docs/settings-program.ko-0.4.1.gif" alt="프로그램 탭: 언어 목록을 열어 보고, 테마를 바꿨다가 되돌립니다" width="480" />
   </picture>
 
 - **업데이트**: 버전, 새 버전에서 바뀐 내용과 설치 버튼, 확인 주기.
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.ko-0.4.0-dark.gif" />
-    <img src="docs/settings-updates.ko-0.4.0.gif" alt="업데이트 탭: 새 버전이 있는지 확인하고, 자동 확인을 껐다 켜고, 확인 간격 목록을 엽니다" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.ko-0.4.1-dark.gif" />
+    <img src="docs/settings-updates.ko-0.4.1.gif" alt="업데이트 탭: 새 버전이 있는지 확인하고, 자동 확인을 껐다 켜고, 확인 간격 목록을 엽니다" width="480" />
   </picture>
 
 ### 설정 파일

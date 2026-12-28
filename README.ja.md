@@ -17,8 +17,8 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm.ja-0.4.0-dark.gif" />
-    <img src="docs/kvm.ja-0.4.0.gif" alt="Windows コンピューターのマウスとキーボードで、Ubuntu (GNOME) コンピューターと、その隣につないだ Mac (macOS 26) も操作します。設定ウィンドウで Mac を追加して Ubuntu の隣に置き、配置のプロファイルを切り替えて戻します。Windows でコピーしたテキストを Ubuntu と Mac に貼り付け、サーバーのキーボードで両方に入力し、画像を両方に貼り付け、ファイルを両方にドラッグして置きます。続いて Ubuntu に 2 台目のモニターをつなぐと設定ウィンドウがすぐに 2 台で描き直し、カーソルは Ubuntu の 2 台のモニターを通って Mac まで行って戻ります。設定ウィンドウで Ubuntu を分割してサーバーを 2 台のモニターの間に置き、テキスト・入力・画像・ファイルを両側のモニターと Mac でもう一度見せます" width="900" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/kvm.ja-0.4.1-dark.gif" />
+    <img src="docs/kvm.ja-0.4.1.gif" alt="Windows コンピューターのマウスとキーボードで、Ubuntu (GNOME) コンピューターと、その隣につないだ Mac (macOS 26) も操作します。設定ウィンドウで Mac を追加して Ubuntu の隣に置き、配置のプロファイルを切り替えて戻します。Windows でコピーしたテキストを Ubuntu と Mac に貼り付け、サーバーのキーボードで両方に入力し、画像を両方に貼り付け、ファイルを両方にドラッグして置きます。続いて Ubuntu に 2 台目のモニターをつなぐと設定ウィンドウがすぐに 2 台で描き直し、カーソルは Ubuntu の 2 台のモニターを通って Mac まで行って戻ります。設定ウィンドウで Ubuntu を分割してサーバーを 2 台のモニターの間に置き、テキスト・入力・画像・ファイルを両側のモニターと Mac でもう一度見せます" width="900" />
   </picture>
 </p>
 
@@ -417,8 +417,8 @@ X11 セッションでは何も尋ねられません。
   使います。サーバーでは受信を、クライアントでは送信を許可してください。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.ja-0.4.0-dark.gif" />
-    <img src="docs/settings-connection.ja-0.4.0.gif" alt="接続タブ: ペアリングのシークレットを表示し、コピーして、また隠します" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.ja-0.4.1-dark.gif" />
+    <img src="docs/settings-connection.ja-0.4.1.gif" alt="接続タブ: ペアリングのシークレットを表示し、コピーして、また隠します" width="480" />
   </picture>
 
 - サーバーの**画面**: サーバーのモニターが 1 台ずつ表示され、クライアントをそ
@@ -434,8 +434,8 @@ X11 セッションでは何も尋ねられません。
   1 つは残ります)。20 個まで作れます。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.ja-0.4.0-dark.gif" />
-    <img src="docs/settings-screens.ja-0.4.0.gif" alt="画面タブ: このコンピューターの右にある Ubuntu の画面を左へドラッグし、macos というクライアントを追加します" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.ja-0.4.1-dark.gif" />
+    <img src="docs/settings-screens.ja-0.4.1.gif" alt="画面タブ: このコンピューターの右にある Ubuntu の画面を左へドラッグし、macos というクライアントを追加します" width="480" />
   </picture>
 
 - サーバーの**カーソル移動**: カーソルが画面の端ですぐ移るか、キー(Ctrl、Alt、Shift
@@ -444,32 +444,32 @@ X11 セッションでは何も尋ねられません。
   取り消します。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.ja-0.4.0-dark.gif" />
-    <img src="docs/settings-switching.ja-0.4.0.gif" alt="カーソル移動タブ: キーを押しながら移る設定にして Shift を選び、次にホットキーのみに変えて、ホットキーを Ctrl+Alt+N にします" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.ja-0.4.1-dark.gif" />
+    <img src="docs/settings-switching.ja-0.4.1.gif" alt="カーソル移動タブ: キーを押しながら移る設定にして Shift を選び、次にホットキーのみに変えて、ホットキーを Ctrl+Alt+N にします" width="480" />
   </picture>
 
 - **ファイル**(クライアントでは**入力・ファイル**): 通知と一度に受け取る最大サイズ、
   クライアントではホイールの向きも。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.ja-0.4.0-dark.gif" />
-    <img src="docs/settings-files.ja-0.4.0.gif" alt="ファイルタブ: 通知をオフにしてからオンに戻し、一度に受け取る最大サイズを 8G にします" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.ja-0.4.1-dark.gif" />
+    <img src="docs/settings-files.ja-0.4.1.gif" alt="ファイルタブ: 通知をオフにしてからオンに戻し、一度に受け取る最大サイズを 8G にします" width="480" />
   </picture>
 
 - **プログラム**: 言語、テーマ(ライト、ダーク、システムに合わせる)、インストール、
   ログイン時の起動、Windows の入力ヘルパー。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.ja-0.4.0-dark.gif" />
-    <img src="docs/settings-program.ja-0.4.0.gif" alt="プログラムタブ: 言語の一覧を開き、テーマを切り替えて元に戻します" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.ja-0.4.1-dark.gif" />
+    <img src="docs/settings-program.ja-0.4.1.gif" alt="プログラムタブ: 言語の一覧を開き、テーマを切り替えて元に戻します" width="480" />
   </picture>
 
 - **アップデート**: バージョン、新しいバージョンの変更内容とインストールするボタン、
   確認の間隔。
 
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.ja-0.4.0-dark.gif" />
-    <img src="docs/settings-updates.ja-0.4.0.gif" alt="アップデートタブ: 新しいバージョンを確認し、自動確認をオフにしてからオンに戻し、確認の間隔の一覧を開きます" width="480" />
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.ja-0.4.1-dark.gif" />
+    <img src="docs/settings-updates.ja-0.4.1.gif" alt="アップデートタブ: 新しいバージョンを確認し、自動確認をオフにしてからオンに戻し、確認の間隔の一覧を開きます" width="480" />
   </picture>
 
 ### 設定ファイル
