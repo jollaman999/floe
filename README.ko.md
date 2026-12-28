@@ -60,19 +60,19 @@ floe는 바다에 떠다니는 넓적한 얼음, 곧 유빙을 뜻하는 영어 
 | macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
 | X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
 | Wayland의 Linux | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
-| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.87ms | 0.41 / 2.95ms | 0.41 / 2.93ms | 0.24 / 5.80ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
+| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.87ms | 0.41 / 2.91ms | 0.41 / 2.93ms | 0.25 / 5.65ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
 | 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
 | 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
 | 암호화 | AES-256-GCM 또는 ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS 1.2 이상(AES-256-GCM) |
 | 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 인증서 지문. 두 화면에 뜬 코드를 비교 |
 | 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
 
-- 2026년 12월에 Floe 0.3.4, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
+- 2026년 12월에 Floe 0.4.0, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
   PowerToys 0.103과 Synergy 웹사이트를 각 프로젝트의 README, 문서, 소스로
   확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
   Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.
 - 지연은 아래 그래프와 같은 측정이고, 뒤의 수는 손실 1%·흔들림 2ms입니다.
-  Input Leap은 3.0.2로 쟀고, Synergy는 재지 않았습니다.
+  Input Leap은 3.0.2로, 같은 조건에서 먼저 쟀습니다. Synergy는 재지 않았습니다.
 - Mouse Without Borders는 Windows끼리만 되므로 Windows 11 가상 머신 두 대
   사이에서 쟀습니다. 같은 조건의 1000Hz에서 Floe는 0.37 / 2.04ms, Deskflow는
   0.83 / 3.40ms였습니다. 125Hz에서는 깨끗한 네트워크에서 Floe가 가장
