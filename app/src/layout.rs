@@ -422,21 +422,27 @@ pub fn screen_parts(monitors: &[Rect], screens: &[Screen], shapes: &Shapes) -> V
 
 /// The places a client with the monitors `shape` can be cut at for a
 /// `side` (left or right: across, top or bottom: down), from 1, as the
-/// monitors on each side of each: the monitors before the cut that reach
-/// it and those after it that do (numbers in the client's list).
+/// monitors on each side of each: all those before the cut and all those
+/// after it (numbers in the client's list).
 pub fn cut_places(shape: &[proto::Monitor], side: Side) -> Vec<(Vec<usize>, Vec<usize>)> {
     let mut out = Vec::new();
     for n in 1..=crate::config::SPLIT_MAX {
-        let exits = server::layout::split_exits(side, n, shape);
-        if exits.is_empty() {
+        let Some([before, after]) = server::layout::cut(side, n, shape) else {
             break;
-        }
-        let [before, _] = split_sides(side);
-        let (a, b): (Vec<_>, Vec<_>) = exits.iter().partition(|(_, s)| *s == before.opposite());
-        out.push((
-            a.into_iter().map(|(k, _)| k).collect(),
-            b.into_iter().map(|(k, _)| k).collect(),
-        ));
+        };
+        // Nothing of one piece lies within the other along the cut's way.
+        let of = |piece: server::layout::Piece| {
+            let inside = |m: &proto::Monitor| {
+                bounds(std::slice::from_ref(m)).is_some_and(|r| {
+                    r.left >= piece.area.left
+                        && r.top >= piece.area.top
+                        && r.right <= piece.area.right
+                        && r.bottom <= piece.area.bottom
+                })
+            };
+            (0..shape.len()).filter(|&k| inside(&shape[k])).collect()
+        };
+        out.push((of(before), of(after)));
     }
     out
 }
@@ -1503,6 +1509,18 @@ mod tests {
             ]
         );
         assert_eq!(cut_places(&mac()[0].1, Side::Left), [(vec![0], vec![1])]);
+        // Three in a row: the one away from the cut is on its side too.
+        let mut row = mac()[0].1.clone();
+        row.push(proto::Monitor {
+            x: 4072,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        });
+        assert_eq!(
+            cut_places(&row, Side::Right),
+            [(vec![0], vec![1, 2]), (vec![0, 1], vec![2])]
+        );
         // Side by side: no place to cut down.
         assert!(cut_places(&mac()[0].1, Side::Top).is_empty());
         // No second place: whole on its side, as the server puts it.

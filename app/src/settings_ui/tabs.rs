@@ -951,6 +951,24 @@ impl SettingsApp {
                         .truncate()
                         .selected_text(shown)
                         .show_ui(ui, |ui| {
+                            // As wide as the longest, but within the window:
+                            // those that are longer go on more lines.
+                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            let pad = ui.spacing().button_padding.x * 2.0 + 2.0;
+                            let longest = choices
+                                .iter()
+                                .map(|(_, l)| l)
+                                .chain(&why)
+                                .map(|l| {
+                                    let color = egui::Color32::WHITE;
+                                    let line =
+                                        ui.painter().layout_no_wrap(l.clone(), font.clone(), color);
+                                    line.size().x + pad
+                                })
+                                .fold(ui.min_size().x, f32::max);
+                            let room = ui.ctx().content_rect().width() - 40.0;
+                            ui.set_max_width(longest.min(room));
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                             for (v, label) in &choices {
                                 ui.selectable_value(&mut now, *v, label.as_str());
                             }

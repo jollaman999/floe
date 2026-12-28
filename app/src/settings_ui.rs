@@ -4425,6 +4425,12 @@ fn canvas_menu(resp: &egui::Response, add: impl FnOnce(&mut egui::Ui)) -> bool {
         .is_some()
 }
 
+/// How high the split choices of a client's menu get before they scroll.
+const MENU_SPLITS_H: f32 = 300.0;
+
+/// The height the menu's entries under them take, with some to spare.
+const MENU_REST_H: f32 = 200.0;
+
 /// How wide a name field in a menu is.
 const MENU_FIELD_W: f32 = 150.0;
 
@@ -4445,8 +4451,9 @@ type SplitTo = Option<(Side, u8)>;
 /// Where screen `i` can be split (see `layout::Placement::split`), each
 /// with its label: not at all, then each place its client's monitors can
 /// be cut at, across (the parts left and right of this computer) and down
-/// (above and below it), by the monitors on each side of it; without them
-/// known, the first three places by number, on its side. The side of a
+/// (above and below it), by all the monitors on each side of it, with their
+/// sizes where there are just two (more would not fit in the menu); without
+/// them known, the first three places by number, on its side. The side of a
 /// place is the screen's own when that cuts the same way, else left or top.
 /// None where the server monitor it is next to has another monitor on
 /// either side of the cut (`monitors` in server pixels). The place it is
@@ -4485,7 +4492,13 @@ fn split_choices(
         Some(shape) => {
             let names = |list: &[usize]| {
                 list.iter()
-                    .filter_map(|&k| Some(client_monitor_name(k, shape.get(k)?, lang)))
+                    .filter_map(|&k| {
+                        let m = shape.get(k)?;
+                        Some(match shape.len() {
+                            ..=2 => client_monitor_name(k, m, lang),
+                            _ => T::Monitor.text(lang).replace("{n}", &(k + 1).to_string()),
+                        })
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -6203,14 +6216,26 @@ impl SettingsApp {
             let (choices, why) = split_choices(mons, screens, i, shapes, lang);
             let now = split_now(&s.placement);
             if choices.len() > 1 {
-                for (v, label) in &choices {
-                    if ui.selectable_label(now == *v, label.as_str()).clicked() {
-                        if let Some(x) = self.form.screens.get_mut(i) {
-                            x.placement = split_to(x.placement, *v);
+                // Many places scroll, so that the entries under them stay
+                // in the window.
+                let room = ui.ctx().content_rect().height() - MENU_REST_H;
+                egui::ScrollArea::vertical()
+                    .max_height(room.clamp(MENU_REST_H / 2.0, MENU_SPLITS_H))
+                    .show(ui, |ui| {
+                        let opened = ui.is_sizing_pass();
+                        for (v, label) in &choices {
+                            let entry = ui.selectable_label(now == *v, label.as_str());
+                            if opened && now == *v {
+                                entry.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if entry.clicked() {
+                                if let Some(x) = self.form.screens.get_mut(i) {
+                                    x.placement = split_to(x.placement, *v);
+                                }
+                                ui.close();
+                            }
                         }
-                        ui.close();
-                    }
-                }
+                    });
             }
             if let Some(why) = why {
                 ui.add_enabled(false, egui::Button::selectable(false, why));
@@ -12299,12 +12324,50 @@ mod tests {
                 Some("No room: a monitor or another client is in the way".to_string())
             )
         );
+        // Three in a row: each place names every monitor on each side.
+        let row = vec![
+            mon(0, 0, 1920, 1080),
+            mon(1920, 0, 2560, 1440),
+            mon(4480, 0, 1512, 982),
+        ];
+        let (choices, _) = split_choices(
+            &mons,
+            &[at("mac", Side::Right)],
+            0,
+            &[("mac".to_string(), row)],
+            Lang::Ko,
+        );
+        let said: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(
+            said[1..],
+            [
+                "왼쪽 모니터 1 | 오른쪽 모니터 2, 모니터 3",
+                "왼쪽 모니터 1, 모니터 2 | 오른쪽 모니터 3"
+            ]
+        );
         // Under it instead: left and right are free.
         let screens = vec![at("mac", Side::Top), at("pc", Side::Bottom)];
         let (choices, why) = split_choices(&mons, &screens, 0, &shapes, Lang::En);
         assert_eq!(choices.len(), 2, "{choices:?}");
         assert_eq!(choices[1].0, Some((Side::Left, 1)));
         assert_eq!(why, None);
+    }
+
+    #[test]
+    fn the_menu_of_a_client_of_many_monitors_stays_in_the_window() {
+        let (path, dir) = temp_conf("split-many");
+        let row = (0..proto::MAX_MONITORS as i32).map(|k| mon(k * 1920, 0, 1920, 1080));
+        let (ctx, mut app) = left_app(&path, vec![("mac".to_string(), row.collect())]);
+        right_click_screen(&ctx, &mut app, 0);
+        let texts = menu_texts(&ctx, &mut app);
+        // The entries under the places to cut at, which scroll.
+        let last = T::Remove.text(Lang::En);
+        let (_, r) = texts.iter().find(|(t, _)| t == last).expect("remove");
+        assert!(r.bottom() < WINDOW_SIZE[1], "{texts:?}");
+        let at = entry(&ctx, &mut app, last);
+        click(&ctx, &mut app, at);
+        assert!(app.form().screens.is_empty());
+        remove(&path, &dir);
     }
 
     #[test]
