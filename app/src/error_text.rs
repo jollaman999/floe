@@ -996,7 +996,7 @@ impl E {
                 "(sin nombre)",
             ],
             E::ServerRequired => [
-                "server is required: the server's HOST or HOST:PORT",
+                "The server is required: HOST or HOST:PORT",
                 "서버 주소를 넣으세요(HOST 또는 HOST:PORT)",
                 "サーバーのアドレスを入力してください(HOST または HOST:PORT)",
                 "请填写服务器地址(HOST 或 HOST:PORT)",
@@ -1016,7 +1016,7 @@ impl E {
                 "{a} no es una dirección de servidor completa: no se guardó (dirección IP entera o nombre de host, puerto si lo hay :1-65535)",
             ],
             E::NotAPort => [
-                "listen: {a} is not a port (1-65535)",
+                "Port: {a} is not a port (1-65535)",
                 "포트 번호가 아닙니다(1-65535): {a}",
                 "ポート番号ではありません(1-65535): {a}",
                 "{a} 不是端口号(1-65535)",
@@ -1026,7 +1026,7 @@ impl E {
                 "{a} no es un puerto (1-65535)",
             ],
             E::NoScreen => [
-                "layout: add a client screen",
+                "Screens: add a client screen",
                 "클라이언트 화면을 하나 추가하세요",
                 "クライアントの画面を追加してください",
                 "请添加一个客户端屏幕",
@@ -1036,7 +1036,7 @@ impl E {
                 "añada una pantalla de cliente",
             ],
             E::Layout => [
-                "layout: {a}",
+                "Screens: {a}",
                 "화면 배치: {a}",
                 "画面の配置: {a}",
                 "屏幕布局：{a}",
@@ -1216,7 +1216,7 @@ impl E {
                 "No se puede conectar a {a}: {b}",
             ],
             E::ClientNameBad => [
-                "name {a}: use letters, digits, '-', '_' or '.'",
+                "Name {a}: use letters, digits, '-', '_' or '.'",
                 "이름 {a}: 글자, 숫자, '-', '_', '.' 만 쓸 수 있습니다",
                 "名前 {a}: 文字、数字、'-'、'_'、'.' だけが使えます",
                 "名称 {a}：只能使用文字、数字、'-'、'_' 和 '.'",
@@ -1226,7 +1226,7 @@ impl E {
                 "nombre {a}: use letras, dígitos, '-', '_' y '.'",
             ],
             E::ClientNameLong => [
-                "name {a}: use up to {b} letters, digits, '-', '_' or '.'",
+                "Name {a}: use up to {b} letters, digits, '-', '_' or '.'",
                 "이름 {a}: 글자, 숫자, '-', '_', '.' 로 {b}자까지 쓸 수 있습니다",
                 "名前 {a}: 文字、数字、'-'、'_'、'.' で {b} 文字まで使えます",
                 "名称 {a}：最多 {b} 个字符，只能使用文字、数字、'-'、'_' 和 '.'",

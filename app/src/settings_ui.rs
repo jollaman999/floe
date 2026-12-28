@@ -4663,13 +4663,13 @@ fn monitor_stand(r: egui::Rect, g: &Look) -> egui::Shape {
 fn key_label(key: &str, lang: Lang) -> &str {
     let names: [&'static str; 8] = match key {
         "role" => [
-            "role", "역할", "役割", "角色", "角色", "Rolle", "Rôle", "Función",
+            "Role", "역할", "役割", "角色", "角色", "Rolle", "Rôle", "Función",
         ],
         "language" => [
-            "language", "언어", "言語", "语言", "語言", "Sprache", "Langue", "Idioma",
+            "Language", "언어", "言語", "语言", "語言", "Sprache", "Langue", "Idioma",
         ],
         "theme" => [
-            "theme",
+            "Theme",
             "테마",
             "テーマ",
             "主题",
@@ -4679,7 +4679,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Tema",
         ],
         "secret" => [
-            "secret",
+            "Secret",
             "비밀",
             "シークレット",
             "密钥",
@@ -4689,7 +4689,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Secreto",
         ],
         "screens" => [
-            "screens",
+            "Screens",
             "화면",
             "画面",
             "屏幕",
@@ -4699,10 +4699,10 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Pantallas",
         ],
         "name" => [
-            "name", "이름", "名前", "名称", "名稱", "Name", "Nom", "Nombre",
+            "Name", "이름", "名前", "名称", "名稱", "Name", "Nom", "Nombre",
         ],
         "of" => [
-            "of",
+            "Next to",
             "붙은 대상",
             "接続先",
             "所靠",
@@ -4712,7 +4712,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Unido a",
         ],
         "side" => [
-            "side",
+            "Side",
             "붙는 쪽",
             "位置",
             "位置",
@@ -4722,7 +4722,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Lado",
         ],
         "align" => [
-            "align",
+            "Align",
             "정렬",
             "揃え",
             "对齐",
@@ -4732,7 +4732,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Alineación",
         ],
         "offset" => [
-            "offset",
+            "Offset",
             "오프셋",
             "オフセット",
             "偏移",
@@ -4742,7 +4742,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Desplazamiento",
         ],
         "listen" => [
-            "listen",
+            "Port",
             "포트",
             "ポート",
             "端口",
@@ -4752,7 +4752,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Puerto",
         ],
         "server" => [
-            "server",
+            "Server",
             "서버",
             "サーバー",
             "服务器",
@@ -4762,7 +4762,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Servidor",
         ],
         "split" => [
-            "split",
+            "Split",
             "나누기",
             "分割",
             "分开",
@@ -4772,7 +4772,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Dividir",
         ],
         "server_monitor" => [
-            "monitor",
+            "Monitor",
             "모니터",
             "モニター",
             "显示器",
@@ -4782,7 +4782,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Monitor",
         ],
         "notify" => [
-            "notify",
+            "Notify",
             "알림",
             "通知",
             "通知",
@@ -4792,7 +4792,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Notificaciones",
         ],
         "swap_control_command" => [
-            "modifiers",
+            "Modifiers",
             "보조키",
             "修飾キー",
             "修饰键",
@@ -4802,7 +4802,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Modificadores",
         ],
         "reverse_wheel" => [
-            "wheel",
+            "Wheel",
             "휠",
             "ホイール",
             "滚轮",
@@ -4812,7 +4812,7 @@ fn key_label(key: &str, lang: Lang) -> &str {
             "Rueda",
         ],
         "max_copy_size" => [
-            "max_copy_size",
+            "Largest copy",
             "최대 복사 크기",
             "最大コピーサイズ",
             "最大复制大小",
@@ -10640,7 +10640,7 @@ mod tests {
             e.changes()
                 .unwrap_err()
                 .text(Lang::En)
-                .starts_with("secret: ")
+                .starts_with("Secret: ")
         );
     }
 
@@ -10693,7 +10693,7 @@ mod tests {
         assert_eq!(refused.row(), Some("server"));
         assert_eq!(
             refused.text(Lang::En),
-            "server is required: the server's HOST or HOST:PORT"
+            "The server is required: HOST or HOST:PORT"
         );
         assert_eq!(
             refused.text(Lang::Ko),
@@ -10887,7 +10887,7 @@ mod tests {
         let mut app = SettingsApp::new(Some(path.clone()));
         let e = app.error().unwrap_or_default().to_string();
         assert!(
-            e.starts_with("secret: not a secret made by `floe pair`"),
+            e.starts_with("Secret: not a secret made by `floe pair`"),
             "{e}"
         );
         assert_eq!(app.error.as_ref().and_then(FormError::row), Some("secret"));
@@ -10897,7 +10897,7 @@ mod tests {
         assert_eq!(app.form().screens[0].placement.side, Side::Left);
         // Saved as it is, the made-up secret is refused again.
         assert!(!app.save());
-        assert!(app.error().unwrap().starts_with("secret: "));
+        assert!(app.error().unwrap().starts_with("Secret: "));
         app.form_mut().secret = crate::new_secret().unwrap();
         assert!(app.save(), "{:?}", app.error());
         let cfg = config::load(&path).unwrap();
@@ -11180,15 +11180,15 @@ mod tests {
     fn errors_are_said_in_every_language() {
         assert_eq!(
             FormError::NotAPort("x".into()).text(Lang::En),
-            "listen: \"x\" is not a port (1-65535)"
+            "Port: \"x\" is not a port (1-65535)"
         );
         assert_eq!(
             FormError::NoScreen.text(Lang::En),
-            "layout: add a client screen"
+            "Screens: add a client screen"
         );
         assert_eq!(
             key_error("max_copy_size", config::Error::ZeroSize).text(Lang::En),
-            "max_copy_size: 0 takes nothing; use off for no limit"
+            "Largest copy: 0 takes nothing; use off for no limit"
         );
         assert_eq!(
             key_error("max_copy_size", config::Error::ZeroSize).text(Lang::Ko),
@@ -11219,7 +11219,7 @@ mod tests {
         assert_eq!(said, "서버 주소를 넣으세요(HOST 또는 HOST:PORT)");
         assert_eq!(
             app.error().as_deref(),
-            Some("server is required: the server's HOST or HOST:PORT")
+            Some("The server is required: HOST or HOST:PORT")
         );
     }
 
@@ -12800,7 +12800,7 @@ mod tests {
         assert_eq!(app.notice(), None);
         assert!(!app.save());
         let (e, error, shown) = app.notice().unwrap();
-        assert!(error && e.starts_with("listen"), "{e}");
+        assert!(error && e.starts_with("Port"), "{e}");
         assert_eq!(shown, 1.0);
         app.form_mut().port = "25001".into();
         app.forget_stale_error();
