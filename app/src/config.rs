@@ -43,7 +43,7 @@
 //! - `cross_keys`: those keys, such as `ctrl` (default), `alt`, `shift`,
 //!   `ctrl+shift` or `ctrl+space`
 //! - `next_screen_hotkey`: takes the cursor to the next screen, such as
-//!   `ctrl+alt+right`, or `off` (default)
+//!   `ctrl+alt+n`, or `off` (default)
 //!
 //! `side`, `align`, `offset`, `server_monitor` and `split` place one client
 //! next to the server whatever its name. More clients are placed by name,
@@ -223,7 +223,7 @@ impl std::fmt::Display for Error {
             ),
             Error::BadHotkey(v) => write!(
                 f,
-                "next_screen_hotkey: {v:?} is not off or a hotkey such as ctrl+alt+right"
+                "next_screen_hotkey: {v:?} is not off or a hotkey such as ctrl+alt+n"
             ),
             Error::NotOnOff(v) => write!(f, "{v:?} is not on or off"),
             Error::NotAnEvery(v) => write!(f, "{v:?} is not a time such as 6h, 1d or 1w"),
