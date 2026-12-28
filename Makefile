@@ -52,10 +52,14 @@ test:
 # the ARM64 Linux program, which goes without. The ARM64 Windows program is
 # linked by llvm-mingw's clang and lld; it takes the C runtime from Windows'
 # own UCRT, so it needs no crt-static, and build.rs runs llvm-mingw's
-# windres for it.
+# windres for it. WINDOWS_SIGNER, which only `release` gives, is the SHA-256
+# of the certificate the Windows programs are signed with: such a program
+# puts only a file with that signature in place as the input helper
+# (app/src/signer.rs).
 IN_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-e CARGO_HOME=/out/cargo -e CARGO_TARGET_DIR=/out -e FLOE_COMMIT=$(COMMIT) \
 	-e FLOE_PACKAGE_METADATA=1 \
+	$(if $(WINDOWS_SIGNER),-e FLOE_WINDOWS_SIGNER=$(WINDOWS_SIGNER)) \
 	-e CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C target-feature=+crt-static" \
 	-e CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-C target-feature=+crt-static" \
 	-e CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang \
@@ -285,16 +289,26 @@ binaries: image
 	cp target/release-docker/aarch64-pc-windows-gnullvm/release/floe.exe $(DIST)/floe-windows-aarch64.exe
 
 # release builds the Linux and Windows programs (binaries), signs the Windows
-# ones (sign-windows), makes the .deb and .rpm of each
-# Linux one while CI builds the macOS ones for the tag, waits for that run and
-# takes its two programs and two bundles, signs those (sign-macos), writes
-# SHA256SUMS for all twelve files with the
+# ones (sign-windows) with the certificate it built them to look for, makes
+# the .deb and .rpm of each Linux one while CI builds the macOS ones for the
+# tag, waits for that run and takes its two programs and two bundles, signs
+# those (sign-macos), writes SHA256SUMS for all twelve files with the
 # version line "# floe vX.Y.Z" first (a comment, so sha256sum -c and shasum -c
 # read the file as before), signs it, and creates the release with everything
 # at once. Nothing goes up unsigned.
 release: release-check
 	rm -f $(addprefix $(DIST)/,$(RELEASE_FILES) SHA256SUMS SHA256SUMS.sig floe-macos-aarch64.app.tar.gz floe-macos-x86_64.app.tar.gz)
-	$(MAKE) --no-print-directory binaries
+	@signer=; \
+	if [ -f "$(WINDOWS_SIGNING_KEY)" ] && [ -f "$(WINDOWS_SIGNING_CERT)" ]; then \
+		signer=$$(openssl x509 -in "$(WINDOWS_SIGNING_CERT)" -noout -fingerprint -sha256 \
+			| sed 's/.*=//; s/://g' | tr A-F a-f); \
+		[ $${#signer} = 64 ] || { echo "cannot read $(WINDOWS_SIGNING_CERT)" >&2; exit 1; }; \
+	fi; \
+	$(MAKE) --no-print-directory binaries WINDOWS_SIGNER=$$signer || exit 1; \
+	for p in $(WINDOWS_PROGRAMS); do \
+		[ -z "$$signer" ] || grep -qaF "$$signer" "$$p" \
+			|| { echo "$$p does not hold its input helper to the signature of $$signer" >&2; exit 1; }; \
+	done
 	$(MAKE) --no-print-directory sign-windows
 	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-x86_64 $(DIST) x86_64
 	packaging/linux/build.sh $(VERSION) $(DIST)/floe-linux-aarch64 $(DIST) aarch64

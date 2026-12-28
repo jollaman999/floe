@@ -562,7 +562,8 @@ in the process list, where other users of the computer may see it.
   the `cross_keys` are held. It hands them only to a window of the same
   program and version, in the console session. A program running under your
   account can still start Floe, put its own code in it, and so read what is
-  typed into such windows.
+  typed into such windows. A released Floe installs or updates the helper only
+  from a file that carries Floe's release signature.
 - **Locked server.** On Windows the cursor comes back as the server locks; on
   Linux (GNOME and KDE Plasma, which tell logind) and macOS at the next move
   or key there.
@@ -604,7 +605,8 @@ in a Debian 11 one, takes the macOS programs CI built for the tag, and signs
 `SHA256SUMS` (first line `# floe vX.Y.Z`) into `SHA256SUMS.sig` with
 `RELEASE_SIGNING_KEY` (by default `~/floe/floe-jolla.key`).
 
-A `make` build skips the signature check on updates. Set `FLOE_LATEST` to a
+A `make` build skips the signature check on updates, and only a released Floe
+checks its own signature before it installs the Windows input helper. Set `FLOE_LATEST` to a
 `file://` JSON shaped like GitHub's latest release API (download URLs
 `file://` too) to try updates without a new release.
 

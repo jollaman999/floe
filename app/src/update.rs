@@ -597,7 +597,7 @@ fn sum_for<'a>(sums: &'a str, file: &str) -> Option<&'a str> {
     })
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

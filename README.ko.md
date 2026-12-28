@@ -515,7 +515,8 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   `next_screen_hotkey`를 쓰면 커서가 서버에 있어도 그런 창이 앞에 있는 동안 수식키와 그
   조합에 든 키만 읽고, `cross_keys`를 누르고 있는 동안에는 마우스도 읽습니다. 같은
   프로그램, 같은 버전의 창이 콘솔 세션에 있을 때만 넘깁니다. 그래도 이 계정으로 실행되는 프로그램은 Floe를 띄워
-  자기 코드를 넣는 식으로 관리자 권한 창에 치는 입력을 읽을 수 있습니다.
+  자기 코드를 넣는 식으로 관리자 권한 창에 치는 입력을 읽을 수 있습니다. 배포된 Floe는
+  Floe의 배포 서명이 있는 파일로만 도우미를 설치하고 업데이트합니다.
 - **잠긴 서버.** Windows에서는 잠기는 즉시, Linux(logind에 알리는 GNOME과 KDE
   Plasma)와 macOS에서는 다음에 마우스를 움직이거나 키를 누를 때 커서가 돌아옵니다.
 - **창 그리기.** Windows에서 OpenGL 2.0이 없으면(원격 데스크톱, 그래픽 드라이버가
@@ -553,7 +554,8 @@ CI가 그 태그로 빌드한 것을 가져옵니다. 그다음 `SHA256SUMS`(첫
 `# floe vX.Y.Z`)를 `RELEASE_SIGNING_KEY`(기본값 `~/floe/floe-jolla.key`)로 서명해
 `SHA256SUMS.sig`를 만듭니다.
 
-`make`로 만든 빌드는 업데이트할 때 서명을 확인하지 않습니다. `FLOE_LATEST`에 GitHub
+`make`로 만든 빌드는 업데이트할 때 서명을 확인하지 않습니다. Windows 입력 도우미를
+설치하기 전의 서명 확인은 배포된 Floe에서만 합니다. `FLOE_LATEST`에 GitHub
 latest release API 형식의 `file://` JSON(내려받기 URL도 `file://`)을 주면 새 릴리스
 없이 업데이트를 시험할 수 있습니다.
 

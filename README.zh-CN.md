@@ -453,6 +453,7 @@ Deskflow 的商业构建。
   读取鼠标和键盘。启用 `cross = held` 或 `next_screen_hotkey` 后，光标位于服务端、且这样的
   窗口在前台时，也会读取修饰键和这些组合中的键，不读取其他键；按住 `cross_keys` 时还会读取鼠标。
   读到的内容只交给控制台会话中同一程序、同一版本的窗口。即便如此，以此账户运行的程序仍可以启动 Floe 并注入自己的代码，从而读取在管理员窗口中输入的内容。
+  发布版 Floe 只用带有 Floe 发布签名的文件来安装或更新该助手。
 - **服务端锁定。** Windows 上锁定时光标立即回来；Linux（会通知 logind 的 GNOME 和 KDE
   Plasma）和 macOS 上在服务端下一次移动鼠标或按键时回来。
 - **窗口绘制。** Windows 上没有 OpenGL 2.0 时（远程桌面、没有显卡驱动的虚拟机），改用
@@ -487,7 +488,7 @@ Debian 12 容器中构建，Linux 程序在 Debian 11 容器中构建，macOS �
 结果。随后用 `RELEASE_SIGNING_KEY`（默认为 `~/floe/floe-jolla.key`）为 `SHA256SUMS`
 （第一行为 `# floe vX.Y.Z`）签名，生成 `SHA256SUMS.sig`。
 
-`make` 生成的构建在更新时不检查签名。把 `FLOE_LATEST` 设为与 GitHub latest release API
+`make` 生成的构建在更新时不检查签名。安装 Windows 输入助手前的签名检查只有发布版 Floe 才会进行。把 `FLOE_LATEST` 设为与 GitHub latest release API
 格式相同的 `file://` JSON（下载 URL 也是 `file://`），没有新发布也能测试更新。
 
 ## 许可证

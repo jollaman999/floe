@@ -32,6 +32,7 @@ mod notify;
 mod peer_version;
 mod service;
 mod settings_ui;
+mod signer;
 mod update;
 mod update_check;
 

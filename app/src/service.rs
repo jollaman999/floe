@@ -50,8 +50,11 @@
 //! file named on its command line, never the secret itself from there, and
 //! tells how it went in its exit code only: it writes nothing where the
 //! user may. `install` and `update` put in place the program UAC started,
-//! which already runs as administrator: the user's, of whatever version or
-//! build, released or not.
+//! which already runs as administrator, of whatever version. Its file is
+//! read again for that, and a program of the user may have put another there
+//! meanwhile: a released Floe takes only a file signed as the releases are
+//! ([`crate::signer`]), looked at where only administrators can write. One
+//! not released is not signed and takes the file as it is.
 
 // Elsewhere only the parts its tests try are used.
 #![cfg_attr(not(windows), allow(dead_code))]
@@ -88,6 +91,8 @@ const NO_FIREWALL: u32 = 5;
 const NOT_INSTALLED: u32 = 6;
 /// The helper's folder cannot be used ([`data_dir`]).
 const BAD_FOLDER: u32 = 7;
+/// The program to put in place is not the released one ([`crate::signer`]).
+const NOT_RELEASED: u32 = 8;
 /// What starting it through UAC gives when the prompt was declined
 /// (`ERROR_CANCELLED`).
 const CANCELLED: u32 = 1223;
@@ -111,6 +116,9 @@ pub enum Problem {
     /// The helper's folder is missing, could not be made, or was made by a
     /// user, who could read and change what is in it.
     BadFolder,
+    /// This program's file is not as Floe's releases are signed: it was
+    /// changed.
+    NotReleased,
     /// The elevated process failed with this exit code: why is in
     /// [`log_path`], for administrators.
     Failed(u32),
@@ -139,6 +147,7 @@ impl Problem {
             NO_FIREWALL => Some(Problem::NoFirewall),
             NOT_INSTALLED => Some(Problem::NotInstalled),
             BAD_FOLDER => Some(Problem::BadFolder),
+            NOT_RELEASED => Some(Problem::NotReleased),
             code => Some(Problem::Failed(code)),
         }
     }
@@ -172,6 +181,10 @@ impl std::fmt::Display for Problem {
                 "{} is missing, in use, or was not made by an administrator, so the input \
                  helper does not use it: turn the helper off and on again to make it anew",
                 data_dir().display()
+            ),
+            Problem::NotReleased => f.write_str(
+                "Floe's program file is not the one released, so the input helper was not \
+                 changed: download Floe again and install it",
             ),
             Problem::Failed(code) => write!(
                 f,
@@ -1212,6 +1225,11 @@ mod win {
             Ok(e) => e,
             Err(_) => return FAILED,
         };
+        // Looked at before anything of the helper from before is touched.
+        let new = match stage_program(&exe) {
+            Ok(n) => n,
+            Err(r) => return not_put(r),
+        };
         if let Err(e) = stop_service() {
             log_to_file(false);
             return done(Err(e));
@@ -1224,7 +1242,7 @@ mod win {
             log_to_file(false);
             log(format!("installing Floe {OWN_VERSION} as the input helper"));
             write_conf(&text)?;
-            put_program(&fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?)?;
+            put_program(&new)?;
             register()?;
             let from = log_len();
             start_service()?;
@@ -1264,11 +1282,19 @@ mod win {
             return code;
         }
         log_to_file(false);
+        let new = proto::exe::current_exe()
+            .map_err(|e| Refusal {
+                code: FAILED,
+                why: e.to_string(),
+            })
+            .and_then(|exe| stage_program(&exe));
+        let new = match new {
+            Ok(n) => n,
+            Err(r) => return not_put(r),
+        };
         let r = (|| -> Result<(), String> {
-            let exe = proto::exe::current_exe().map_err(|e| e.to_string())?;
-            let program = fs::read(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
             stop_service()?;
-            if let Err(e) = put_program(&program) {
+            if let Err(e) = put_program(&new) {
                 // The program from before is still there: it goes on.
                 return Err(match start_service() {
                     Ok(()) => e,
@@ -1460,17 +1486,48 @@ mod win {
         fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
-    /// Puts `program` in place as the helper's program, with its version.
-    fn put_program(program: &[u8]) -> Result<(), String> {
+    /// Copies the program at `exe` beside the helper's, where only
+    /// administrators can write, and there holds it to the releases'
+    /// signature, when this Floe is a release. The copy, to be put in place
+    /// ([`put_program`]); a refused one is taken away.
+    fn stage_program(exe: &Path) -> Result<PathBuf, Refusal> {
+        let failed = |at: &Path, e: io::Error| Refusal {
+            code: FAILED,
+            why: format!("{}: {e}", at.display()),
+        };
         let dir = program_dir();
-        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        let new = dir.join("floe.new");
+        let program = fs::read(exe).map_err(|e| failed(exe, e))?;
+        fs::write(&new, program).map_err(|e| failed(&new, e))?;
+        if let Some(signer) = crate::signer::SIGNER
+            && let Err(e) = crate::signer::check(&new, signer)
+        {
+            let _ = fs::remove_file(&new);
+            return Err(Refusal {
+                code: NOT_RELEASED,
+                why: format!("{} is not put in place: {e}", exe.display()),
+            });
+        }
+        Ok(new)
+    }
+
+    /// Logs why nothing was put in place; its exit code.
+    fn not_put(r: Refusal) -> u32 {
+        log_to_file(false);
+        log(r.why);
+        r.code
+    }
+
+    /// Puts `new`, staged ([`stage_program`]), in place as the helper's
+    /// program, with its version.
+    fn put_program(new: &Path) -> Result<(), String> {
+        let dir = program_dir();
         let bin = dir.join("floe.exe");
-        let new = bin.with_extension("new");
         let old = bin.with_extension("old.exe");
         let r = (|| {
             forget_running(&dir)?;
-            fs::write(&new, program)?;
-            crate::update::put_aside_and_in(&new, &bin, &old)?;
+            crate::update::put_aside_and_in(new, &bin, &old)?;
             let _ = fs::remove_file(&old);
             Ok::<_, io::Error>(())
         })();

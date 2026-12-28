@@ -89,6 +89,7 @@ pub enum E {
     HelperFirewall,
     HelperNotInstalled,
     HelperBadFolder,
+    HelperNotReleased,
     MacFirewallBlocksAll,
     InstallFailed,
     UninstallFailed,
@@ -221,7 +222,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 196] = [
+    const ALL: [E; 197] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -290,6 +291,7 @@ impl E {
         E::HelperFirewall,
         E::HelperNotInstalled,
         E::HelperBadFolder,
+        E::HelperNotReleased,
         E::MacFirewallBlocksAll,
         E::InstallFailed,
         E::UninstallFailed,
@@ -1124,6 +1126,16 @@ impl E {
                 "Der Eingabehelfer ist nicht installiert",
                 "L'assistant de saisie n'est pas installé",
                 "El asistente de entrada no está instalado",
+            ],
+            E::HelperNotReleased => [
+                "Floe's program file is not the one released, so the input helper was not changed. Download Floe again and install it",
+                "Floe 프로그램 파일이 배포된 것과 달라 입력 도우미를 바꾸지 않았습니다. Floe를 다시 내려받아 설치하세요",
+                "Floe のプログラムファイルが配布されたものと異なるため、入力ヘルパーは変更していません。Floe をもう一度ダウンロードしてインストールしてください",
+                "Floe 的程序文件与发布的不一致，因此没有更改输入助手。请重新下载并安装 Floe",
+                "Floe 的程式檔案與發佈的不一致，因此沒有更改輸入助手。請重新下載並安裝 Floe",
+                "Die Programmdatei von Floe ist nicht die veröffentlichte, daher blieb der Eingabehelfer unverändert. Floe neu herunterladen und installieren",
+                "Le fichier du programme Floe n'est pas celui publié : l'assistant de saisie n'a pas été modifié. Téléchargez Floe à nouveau et installez-le",
+                "El archivo del programa Floe no es el publicado, así que no se cambió el asistente de entrada. Descargue Floe de nuevo e instálelo",
             ],
             E::HelperBadFolder => [
                 "{a} is missing, in use, or was not made by an administrator, so the input helper does not use it: turn the helper off and on again to make it anew",
