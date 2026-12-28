@@ -240,16 +240,17 @@ impl Accum {
     }
 }
 
-/// Takes the jump of the cursor put elsewhere out of the mouse deltas: the
-/// delta of the first event with the cursor there holds the way it was put as
-/// well (measured on macOS 15), so a cursor that went over at the right edge
-/// and was put in the middle of the monitor would go left by half its width,
-/// back over the border it came in at.
+/// Takes the jump of the cursor put elsewhere out of the mouse deltas. macOS
+/// counts a delta from where the last event had the cursor, so that of the
+/// first event after it was put elsewhere holds the way there as well (measured
+/// on macOS 15): a cursor that went over at the right edge and was put in the
+/// middle of the monitor would go left by half its width, back over the border
+/// it came in at.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Jump {
     /// Where the last mouse move had the cursor.
     last: (f64, f64),
-    /// Where the cursor was put, until a mouse move has it there.
+    /// Where the cursor was put, until a mouse move starts from there.
     put: Option<(f64, f64)>,
 }
 
@@ -263,12 +264,12 @@ impl Jump {
     /// part of its delta (`dx`, `dy`).
     pub fn own(&mut self, at: (f64, f64), (dx, dy): (f64, f64)) -> (f64, f64) {
         let from = std::mem::replace(&mut self.last, at);
+        let far = |p: (f64, f64)| (p.0 - at.0).hypot(p.1 - at.1);
         match self.put {
-            Some(p) if (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0 => {
+            // An event made before the cursor was put has it near `from`.
+            Some(p) if far(p) <= far(from) => {
                 self.put = None;
-                // Below a point there was no way to speak of.
-                let own = |d: f64, way: f64| if way.abs() < 1.0 { d } else { d - way };
-                (own(dx, at.0 - from.0), own(dy, at.1 - from.1))
+                (dx - (p.0 - from.0), dy - (p.1 - from.1))
             }
             _ => (dx, dy),
         }
@@ -473,23 +474,28 @@ mod tests {
 
     #[test]
     fn the_way_the_cursor_was_put_is_not_the_mouses() {
+        let close = |(x, y): (f64, f64), (a, b): (f64, f64)| {
+            assert!((x - a).abs() < 1.5 && (y - b).abs() < 1.5, "{x} {y}");
+        };
         let mut j = Jump::default();
         // As measured: over at (447.5, 352), put at (960, 540).
         assert_eq!(j.own((447.5, 352.0), (6.0, 0.0)), (6.0, 0.0));
         j.put((960, 540));
-        // An event on its way already has the cursor where it was.
-        assert_eq!(j.own((453.5, 352.0), (7.0, 0.0)), (7.0, 0.0));
-        let (dx, dy) = j.own((960.0, 540.0), (512.0, 188.0));
-        assert!((0.0..=7.0).contains(&dx) && dy == 0.0, "{dx} {dy}");
+        // An event made before that has the cursor where it was.
+        assert_eq!(j.own((453.6, 352.0), (7.0, 0.0)), (7.0, 0.0));
+        close(j.own((960.0, 540.0), (506.0, 188.0)), (0.0, 0.0));
         assert_eq!(j.own((960.0, 540.0), (6.0, 0.0)), (6.0, 0.0));
-        // Over at the right edge: not left again.
-        j.own((1919.98, 300.0), (6.0, 0.0));
+        // The same by the hotkey, over, back and over again before the mouse
+        // moves: the event has the cursor a step from where it was put.
+        j.own((1920.0, 606.0), (7.0, 6.0));
         j.put((960, 540));
-        let (dx, dy) = j.own((960.0, 540.0), (-954.0, 241.0));
-        assert!((dx - 5.98).abs() < 0.01 && dy == 1.0, "{dx} {dy}");
-        // Put where it is (the hotkey from the middle): all of it is its own.
         j.put((960, 540));
-        assert_eq!(j.own((960.0, 540.0), (-9.0, 4.0)), (-9.0, 4.0));
+        close(j.own((953.8, 540.0), (-965.0, -65.0)), (-6.2, 0.0));
+        assert_eq!(j.own((947.6, 540.0), (-7.0, 0.0)), (-7.0, 0.0));
+        // Put where it is: all of it is the mouse's own.
+        j.own((960.0, 540.0), (0.0, 0.0));
+        j.put((960, 540));
+        assert_eq!(j.own((951.0, 544.0), (-9.0, 4.0)), (-9.0, 4.0));
     }
 
     #[test]
