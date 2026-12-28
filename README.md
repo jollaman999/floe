@@ -225,19 +225,19 @@ is lowest at both the median and the 99th percentile.
 
 3. The settings window opens:
 
-   - Under **This computer**, choose **Server** on the computer with the mouse
-     and **Client** on the others.
-   - **Pairing**: on the server press **New** and **Copy**, and paste it on
-     each client.
-   - On the server, **Screen layout**: drag each client's box next to the edge
-     the cursor should leave through.
-   - On a client, **Connection**: the server's address, and a name for this
+   - On the **Connection** tab, choose **Server** on the computer with the
+     mouse and **Client** on the others.
+   - **Pairing**, on the same tab: on the server press **New** and **Copy**,
+     and paste it on each client.
+   - On a client, also enter the server's address there, and a name for this
      screen (the host name if left empty).
+   - On the server, the **Screens** tab: drag each client's box next to the
+     edge the cursor should leave through.
 
    Changes are saved and apply at once. Once the needed values are in, Floe
    starts with a tray icon.
 
-4. Under **Install**, press **Install**. Floe is copied into place, starts
+4. On the **Program** tab, press **Install**. Floe is copied into place, starts
    right away and again at every login (**Start at login** turns that off).
    It may ask for more:
 
@@ -291,15 +291,16 @@ is lowest at both the median and the 99th percentile.
      so nothing pauses when a window run as administrator opens or closes.
      Files you drag, and the clipboard, stay with Floe in your account. If the
      helper stops or hangs, Floe takes the input over.
-   - Declined, the settings window says why under **Also on the lock screen
-     and UAC prompts**, with a button to install it later.
-   - To go without it, untick that box, or put `secure_desktop = off` in the
+   - Declined, the **Program** tab of the settings window says why under
+     **Also on the lock screen and UAC prompts**, with a button to install it
+     later.
+   - To go without it, turn that switch off, or put `secure_desktop = off` in the
      settings file.
 
    **Windows server, input helper**
 
-   - Its box in the settings window is **Also while a window run as
-     administrator is in front**.
+   - Its switch, on the **Program** tab of the settings window, is **Also
+     while a window run as administrator is in front**.
    - The server's own UAC prompts and lock and logon screens take its mouse
      and keyboard as before.
    - After updating Floe, if the settings window says the helper is another
@@ -374,14 +375,15 @@ Update the server and every client to the same version: different versions
 may not connect. The About Floe and settings windows, the tray menu and a
 notification say which side is behind.
 
-- **About Floe** in the tray menu, and the settings window under **Install**,
-  show the version, look for a new release and install it with **Update**.
-  Only a release whose signature checks out is installed.
+- **About Floe** in the tray menu, and the **Updates** tab of the settings
+  window, show the version, look for a new release and install it. The tab
+  also lists what changed. Only a release whose signature checks out is
+  installed.
 - A running Floe also looks every 6 hours, and soon after it starts if it has
   not looked in the last hour. A new version shows a notification with an
   **Update** button and an **Update to Floe X.Y.Z** entry in the tray menu.
-  **Check for updates automatically**, under **Install**, turns this off or
-  sets how often: every hour, 6 hours, 12 hours, day or week.
+  **Check for updates automatically**, on the **Updates** tab, turns this off
+  or sets how often: every hour, 6 hours, 12 hours, day or week.
 - Opening a newer downloaded Floe asks first. **Update** replaces the
   installed one (and the input helper, if on) and starts it; **Run this time**
   leaves the installed one alone.
@@ -407,12 +409,14 @@ notification say which side is behind.
 `floe settings`, or `floe` with no arguments, opens the settings window. It
 is also in the tray menu. Saved changes apply at once.
 
-- **This computer**: server or client, and the **theme** (light, dark or as
-  the system has it).
-- Pairing secret and address. The server and client both use TCP and UDP on
-  the port: allow incoming traffic on the server, and outgoing traffic on the
-  client.
-- **Screen layout** on a server: each of the server's monitors, with the
+The settings are on tabs. A red dot on a tab says that something there needs a
+look: a new version, or on Windows an input helper that is off or of another
+version.
+
+- **Connection**: server or client, the pairing secret and the address. The
+  server and client both use TCP and UDP on the port: allow incoming traffic
+  on the server, and outgoing traffic on the client.
+- **Screens**, on a server: each of the server's monitors, with the
   clients dragged around them or beside each other. A client that has
   connected once is drawn as its monitors are, each with its number and size;
   while it is not connected, it is drawn faded with the monitors it had last
@@ -422,12 +426,20 @@ is also in the tray menu. Saved changes apply at once.
   does the same), to rename it, to change the side it is on or the monitor it
   is next to, or to remove it. Right-click one of this computer's monitors, or
   an empty spot, to add a client there.
-- Layout profiles: the list at the top right of the screen layout card
-  switches profiles, and the server takes the one picked at once. **Add**
-  makes one from the layout shown, the pencil renames the one in use, and
-  **Remove** deletes it (the last one stays). Up to twenty.
-- **Install**: install, start at login, how often to check for updates, and
-  the version with an **Update** button when a new one is out.
+  The list of layout profiles above it switches them, and the server takes
+  the one picked at once. **Add** makes one from the layout shown, **Edit
+  name** renames the one in use, and **Remove** deletes it (the last one
+  stays). Up to twenty.
+- **Switching**, on a server: whether the cursor crosses at an edge right
+  away, only while a key is held (Ctrl, Alt, Shift or a combination of your
+  own) or only by hotkey, and the hotkey to the next screen. To set a
+  combination, click it and press the keys; Esc cancels.
+- **Files**, on a client **Input & files**: notifications and the largest copy
+  to receive, and on a client the direction of the wheel.
+- **Program**: language, theme (light, dark or as the system has it),
+  installing, start at login and the input helper on Windows.
+- **Updates**: the version, what changed in a new one and the button to
+  install it, and how often to check.
 
 ### The settings file
 
