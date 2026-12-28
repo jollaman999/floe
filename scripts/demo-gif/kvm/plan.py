@@ -177,21 +177,21 @@ def mac(pt, screen=2):
 # The settings window is shown at SET_AT; the points below are offsets from
 # its top left corner, measured on the VM. Its tabs are in a row at TAB_Y.
 SET_AT = (290, 16)
-TAB_Y = 72
+TAB_Y = 62
 # The Screens tab in each language, whose texts move things: its place in the
 # row, the profile list, the row of screens in the layout, and the field to
 # add a screen with its button; and, from the right click on Ubuntu's box, "Left
 # Monitor 1 | right Monitor 2" in the menu, which opens over the click where it
 # is too wide to open right of it.
 SCREENS_TAB = {
-    "en": dict(tab=210, profile=(120, 219), box=425, name=(511, 551), add=(630, 551), split=(0, -159)),
-    "ko": dict(tab=170, profile=(343, 186), box=395, name=(511, 521), add=(630, 521), split=(0, -156)),
-    "ja": dict(tab=146, profile=(331, 186), box=395, name=(511, 521), add=(630, 521), split=(170, 46)),
-    "zh-CN": dict(tab=186, profile=(346, 182), box=386, name=(511, 508), add=(630, 508), split=(170, 46)),
+    "en": dict(tab=200, profile=(110, 189), box=375, name=(504, 499), add=(621, 499), split=(0, -159)),
+    "ko": dict(tab=159, profile=(333, 158), box=353, name=(501, 477), add=(620, 477), split=(0, -156)),
+    "ja": dict(tab=135, profile=(320, 158), box=353, name=(501, 477), add=(620, 477), split=(170, 46)),
+    "zh-CN": dict(tab=175, profile=(335, 151), box=339, name=(501, 457), add=(620, 457), split=(170, 46)),
 }
-ITEMS = {"first": 41, "second": 77}               # the profile list's items, down from it
-NOTE_H = 23                                       # the note over the field while a client has not connected yet
-NEW_X, CHAINED_X = 201, 640                       # an added screen shows up left of this computer, and goes right of Ubuntu
+ITEMS = {"first": 37, "second": 69}               # the profile list's items, down from it
+NOTE_H = 20                                       # the note over the field while a client has not connected yet
+NEW_X, CHAINED_X = 191, 630                       # an added screen shows up left of this computer, and goes right of Ubuntu
 
 
 def drag(p, x0, y0, x1, y1, ms=420):
@@ -249,7 +249,7 @@ def settings_scene(p, lang):
 # and status, so it draws Ubuntu as its two monitors) is shown at SET_AT too;
 # offsets from its top left corner, measured on the VM.
 LIVE = {
-    "ubuntu": 270,                                # Ubuntu's box (its first monitor) in the row of screens
+    "ubuntu": 260,                                # Ubuntu's box (its first monitor) in the row of screens
 }
 
 

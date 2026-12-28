@@ -6,8 +6,10 @@
 # removes the FIFO and writes the frames after it into a regular file.
 # Ends once DIR/stop exists and nothing more comes. Runs where ffmpeg is (the
 # Ubuntu image), with DIR mounted.
+# QEMU writes a frame from its main loop, so the VM stands still while the
+# FIFO is full: hence the fastest encoding (lossless), and a larger pipe.
 # usage: pipeenc.py DIR [WIDTHxHEIGHT]   (the size to scale to, default: as it comes)
-import os, re, select, subprocess, sys
+import fcntl, os, re, select, subprocess, sys
 
 d = sys.argv[1]
 size = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -16,11 +18,12 @@ if not os.path.exists(fifo):
     os.mkfifo(fifo)
     os.chmod(fifo, 0o666)
 vf = ["-vf", f"scale={size.replace('x', ':')}:flags=lanczos"] if size else []
-enc = subprocess.Popen(["nice", "-n", "5", "ffmpeg", "-loglevel", "error", "-y", "-threads", "6", "-f", "image2pipe",
-                        "-c:v", "ppm", "-framerate", "25", "-i", "-", *vf, "-c:v", "libx264", "-preset", "veryfast",
-                        "-crf", "10", "-pix_fmt", "yuv444p", os.path.join(d, "take.mkv")], stdin=subprocess.PIPE)
+enc = subprocess.Popen(["ffmpeg", "-loglevel", "error", "-y", "-threads", "6", "-f", "image2pipe",
+                        "-c:v", "ppm", "-framerate", "25", "-i", "-", *vf, "-c:v", "libx264rgb",
+                        "-preset", "ultrafast", "-qp", "0", os.path.join(d, "take.mkv")], stdin=subprocess.PIPE)
 HEAD = re.compile(rb"P6\s+(\d+)\s+(\d+)\s+255\s")
 fd = os.open(fifo, os.O_RDWR)                      # a writer of its own too: no end of file between frames
+fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, 1 << 20)
 frames = 0
 buf = bytearray()
 while True:

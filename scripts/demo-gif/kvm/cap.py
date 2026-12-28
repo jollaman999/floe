@@ -33,6 +33,7 @@ while run[0] and not os.path.exists(os.path.join(d, "stop")):
     path = os.path.join(d, "fifo" if to_fifo else f"{i:05d}.ppm")
     t = time.monotonic() - t0
     s.sendall(f"screendump {path}\n".encode())
+    time.sleep(0.008)                                         # the monitor echoes the line letter by letter: in one read
     got = b""
     while b"(qemu)" not in got.split(b"screendump")[-1]:
         got += s.recv(4096)

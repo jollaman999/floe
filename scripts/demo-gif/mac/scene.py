@@ -59,6 +59,9 @@ def stop_client():
 
 
 def close_windows():
+    # left open from allowing the app in (mac/README.md): the settings, and the question itself
+    osa('if application "System Settings" is running then tell application "System Settings" to quit', check=False)
+    run("pkill", "-x", "universalAccessAuthWarn", check=False)
     osa('if application "TextEdit" is running then tell application "TextEdit" to quit saving no', check=False)
     time.sleep(1)
     # a sheet (one asking about the file format) keeps it from quitting: when all
@@ -114,6 +117,8 @@ def prep(lang, server):
     want, locale = LANGS[lang]
     set_lang([want, "en-US"] if want != "en-US" else ["en-US"], locale)
     relaunch_ui()
+    # again: a TextEdit that came back while it was asked about keeps the language it started in
+    close_windows()
     # a bigger pointer, to be seen in the small picture of this screen
     if not os.path.exists(CURSOR):
         old = run("defaults", "read", "com.apple.universalaccess", "mouseDriverCursorSize", check=False)

@@ -170,7 +170,8 @@ Without a `LANG:THEME` it films all eight, 48 GIFs. What it does:
 4. `tabs.py cut` cuts that into the six GIFs. `VERSION` in `tabs.py` is the
    version in their names.
 
-The frames of a take are PPMs in the shared folder, deleted after the take.
+The frames of a take go through a pipe into an encoder (`pipeenc.py`), in a
+folder of the VM's storage that is deleted at the end.
 The places the films click are measured in `tabs.py` (`AT_LANG`) and `plan.py`
 (`SCREENS_TAB`): measure them again when the window's layout changes.
 

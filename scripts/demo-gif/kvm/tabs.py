@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plan
 from guest import EVENTS_FILE, IN, events, write
 
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 TABS = ("connection", "screens", "switching", "files", "program", "updates")
 SECRET = "abcde-fghjk-mnpqr-stuvw-xyz23-45678"
 AT = (600, 130)                                   # the window's top left corner
@@ -24,7 +24,9 @@ AT = (600, 130)                                   # the window's top left corner
 
 def prep(lang, theme, port):
     return f"""
-Get-Process floe, demo_input -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process floe, demo_input, notepad, mspaint, Microsoft.Lightbox -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+# folder windows a stopped record_kvm.sh left, which would cover the settings window
+foreach ($demoWin in (New-Object -ComObject Shell.Application).Windows()) {{ try {{ $demoWin.Quit() }} catch {{ }} }}
 Start-Sleep -Seconds 1
 $ProgressPreference = 'SilentlyContinue'
 netsh advfirewall set allprofiles state off | Out-Null
@@ -73,20 +75,20 @@ if ($demoP.ExitCode -eq 0) { 'helper installed' } else { "floe service install: 
 # measured on the VM: the tabs (at plan.TAB_Y), then what each film presses; the Screens
 # tab's are in plan.SCREENS_TAB.
 AT_LANG = {
-    "en": dict(tabs=(96, 210, 320, 418, 512, 620), show=(481, 436), copy=(628, 436),
-               held=(461, 183), only=(593, 183), shift=(542, 243),
-               hotkey=(620, 361), hotkey_only=(620, 302), dark=(626, 236), light=(562, 236)),
-    "ko": dict(tabs=(79, 170, 277, 385, 491, 612), show=(440, 443), copy=(629, 443),
-               held=(508, 183), only=(611, 183), shift=(530, 243),
-               hotkey=(611, 357), hotkey_only=(611, 298), dark=(619, 236), light=(549, 236)),
-    "ja": dict(tabs=(70, 146, 251, 369, 480, 607), show=(444, 443), copy=(622, 443),
-               held=(445, 183), only=(589, 183), shift=(534, 243),
-               hotkey=(622, 357), hotkey_only=(622, 298), dark=(619, 236), light=(543, 236)),
-    "zh-CN": dict(tabs=(84, 186, 302, 419, 520, 622), show=(490, 422), copy=(630, 422),
-                  held=(497, 183), only=(604, 183), shift=(549, 243),
-                  hotkey=(622, 357), hotkey_only=(622, 298), dark=(626, 236), light=(564, 236)),
+    "en": dict(tabs=(86, 200, 309, 407, 501, 609), show=(472, 375), copy=(617, 375),
+               held=(451, 150), only=(583, 150), shift=(531, 196),
+               hotkey_only=(609, 254), dark=(616, 200), light=(552, 200)),
+    "ko": dict(tabs=(68, 159, 267, 374, 480, 602), show=(431, 389), copy=(619, 389),
+               held=(498, 150), only=(601, 150), shift=(520, 196),
+               hotkey_only=(600, 247), dark=(609, 200), light=(539, 200)),
+    "ja": dict(tabs=(60, 135, 241, 360, 470, 596), show=(435, 389), copy=(612, 389),
+               held=(435, 150), only=(579, 150), shift=(523, 196),
+               hotkey_only=(612, 247), dark=(609, 200), light=(533, 200)),
+    "zh-CN": dict(tabs=(73, 175, 291, 409, 510, 612), show=(480, 361), copy=(620, 361),
+                  held=(487, 150), only=(594, 150), shift=(537, 196),
+                  hotkey_only=(612, 247), dark=(616, 200), light=(554, 200)),
 }
-START = (350, 640)                                # the cursor at the start of each film: over nothing
+START = (350, 665)                                # the cursor at the start of each film: over nothing
 ALT = 0x12
 
 
@@ -124,7 +126,7 @@ def film(lang, theme):
     press(c["show"], 1.2)
     begin(1)                                      # a screen dragged to the other side, one more added
     y = s["box"]
-    plan.drag(p, *at((428, y)), *at((120, y)), ms=900)
+    plan.drag(p, *at((418, y)), *at((110, y)), ms=900)
     p.rest(1.0)
     press(s["name"], 0.2)
     p.type("macos", pace=70)
@@ -139,24 +141,24 @@ def film(lang, theme):
         p.rest(0.09)
     p.rest(1.5)
     begin(3)                                      # notifications off and on, the largest copy
-    press((634, 180), 0.9)
-    press((634, 180), 0.9)
-    press((581, 239), 0.2)
+    press((625, 155), 0.9)
+    press((625, 155), 0.9)
+    press((571, 214), 0.2)
     p.type("8", pace=90)
     p.key(plan.VK["g"], shift=True)
     p.rest(1.4)
     begin(4)                                      # the languages, the other theme and back
-    press((550, 180), 1.4)
+    press((540, 152), 1.4)
     p.key(0x1B)
     p.rest(0.5)
     there, back = ("light", "dark") if theme == "dark" else ("dark", "light")
     press(c[there], 1.6)
     press(c[back], 1.3)
     begin(5)                                      # a check now, the automatic one off and on, how often
-    press((353, 314), 1.6)
-    press((634, 393), 0.9)
-    press((634, 393), 0.9)
-    press((580, 446), 1.4)
+    press((342, 288), 1.6)
+    press((625, 357), 0.9)
+    press((625, 357), 0.9)
+    press((570, 402), 1.4)
     p.key(0x1B)
     p.rest(3.0)
     p.mark(TABS[5] + "_end")
@@ -174,16 +176,20 @@ Start-Sleep -Milliseconds 1200
 
 
 FPS = 20
-CROP = (AT[0] + 4, AT[1] + 1, 698, 784)           # x, y, width, height: the window
+CROP = (AT[0] + 4, AT[1] + 1, 678, 704)           # x, y, width, height: the window
 
 
 def cut(lang, theme, d, out):
     from PIL import Image, ImageChops
     marks = {k: v / 1000 for k, v in film(lang, theme).marks.items()}
     times = [(int(i), float(t)) for i, t in (l.split() for l in open(f"{d}/times.txt"))]
-    times = [(i, t) for i, t in times if os.path.exists(f"{d}/{i:05d}.ppm")]
-    x, y = AT[0] + START[0], AT[1] + START[1]
-    spot = lambda i: Image.open(f"{d}/{i:05d}.ppm").convert("RGB").crop((x - 4, y - 4, x + 20, y + 24))
+    # the window out of each frame of the take, numbered as times.txt has them
+    cx, cy, w, h = CROP
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", f"{d}/take.mkv", "-vf", f"crop={w}:{h}:{cx}:{cy}",
+                    "-fps_mode", "passthrough", "-start_number", "0", f"{d}/%05d.png"], check=True)
+    times = [(i, t) for i, t in times if os.path.exists(f"{d}/{i:05d}.png")]
+    x, y = AT[0] + START[0] - cx, AT[1] + START[1] - cy
+    spot = lambda i: Image.open(f"{d}/{i:05d}.png").convert("RGB").crop((x - 4, y - 4, x + 20, y + 24))
     first = spot(times[0][0])
     t0 = next(t for i, t in times if ImageChops.difference(first, spot(i)).getbbox())
     tail = {"en": ""}.get(lang, "." + lang)
@@ -193,11 +199,10 @@ def cut(lang, theme, d, out):
         part = [(i, t) for i, t in times if a <= t <= b]
         with open(lst, "w") as f:
             for (i, t), n in zip(part, [t for _, t in part[1:]] + [b]):
-                f.write(f"file '{i:05d}.ppm'\nduration {n - t:.3f}\n")
+                f.write(f"file '{i:05d}.png'\nduration {n - t:.3f}\n")
         gif = f"{out}/settings-{name}{tail}-{VERSION}{'-dark' if theme == 'dark' else ''}.gif"
-        cx, cy, w, h = CROP
         subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-i", lst, "-filter_complex",
-                        f"fps={FPS},crop={w}:{h}:{cx}:{cy},split[a][b];[a]palettegen=max_colors=200:stats_mode=full[p];"
+                        f"fps={FPS},split[a][b];[a]palettegen=max_colors=200:stats_mode=full[p];"
                         "[b][p]paletteuse=dither=none:diff_mode=rectangle", "-loop", "0", gif], check=True)
         print(f"{gif} {b - a:.1f}s {os.path.getsize(gif) / 1e6:.2f}MB")
 

@@ -18,7 +18,7 @@
 #   KVM_PORT       the server's port (default 24900)
 #   KVM_NETWORK    the Docker network for the client's container (default: Docker's default)
 #   UBUNTU_IMAGE   the Ubuntu image to use (default: built from ./Dockerfile when missing)
-#   MIN_FREE_GB    the space a take needs free in the shared folder, in GB (default 30)
+#   MIN_FREE_GB    the space a take needs free where the VM is, in GB (default 5)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 USAGE="usage: record_tabs.sh FLOE_EXE INPUT_EXE FLOE_LINUX OUT_DIR [LANG:THEME ...]"
@@ -39,21 +39,24 @@ PORT=${KVM_PORT:-24900}
 IMAGE=${UBUNTU_IMAGE:-floe-u2604-gif:$(sha256sum "$HERE/Dockerfile" | cut -c1-12)}
 SECRET=abcde-fghjk-mnpqr-stuvw-xyz23-45678          # tabs.py's
 NAME=floe-u2604-tabs-$$
-FRAMES=tabs-frames                                  # in the shared folder
+FRAMES=/storage/floe-tabs-cap-$$                    # in the VM's container; CAPDIR is the same folder on this PC
 NET=()
 [ -z "${KVM_NETWORK:-}" ] || NET=(--network "$KVM_NETWORK")
 export PYTHONDONTWRITEBYTECODE=1
 
 fail() { echo "record_tabs.sh: $*" >&2; exit 1; }
-clear_frames() { # as root, whose files they are
-  docker exec "$VM" sh -c 'rm -f /shared/tabs-frames/*.ppm /shared/tabs-frames/*.txt /shared/tabs-frames/stop'
+clear_frames() { # as root, whose files some are
+  docker exec "$VM" sh -c "rm -f $FRAMES/*.png $FRAMES/*.txt $FRAMES/take.mkv $FRAMES/fifo $FRAMES/stop"
 }
 cleanup() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
-  # ends a cap.py that still runs, before its frames go
-  if [ -d "$SHARED/$FRAMES" ]; then touch "$SHARED/$FRAMES/stop" || true; sleep 1; fi
+  [ -n "${CAPDIR:-}" ] || return 0
+  # ends a cap.py and an encoder that still run, before their files go
+  touch "$CAPDIR/stop" 2>/dev/null || true
+  sleep 1
+  docker rm -f "$NAME-enc" >/dev/null 2>&1 || true
   clear_frames 2>/dev/null || true
-  rmdir "${SHARED:?}/${FRAMES:?}" 2>/dev/null || true
+  rmdir "${CAPDIR:?}" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -78,9 +81,13 @@ win() { # NAME SECONDS
   return 1
 }
 
-mkdir -p "$OUT" "$SHARED/q" "$SHARED/$FRAMES"
+mkdir -p "$OUT" "$SHARED/q"
 free=$(df -BG --output=avail "$SHARED" | tail -n 1 | tr -dc 0-9)
-[ "$free" -ge "${MIN_FREE_GB:-30}" ] || fail "only ${free}G free at $SHARED"
+[ "$free" -ge "${MIN_FREE_GB:-5}" ] || fail "only ${free}G free at $SHARED"
+# not in the shared folder: a FIFO there was found replaced by a file (record_kvm.sh)
+CAPDIR=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/storage"}}{{.Source}}{{end}}{{end}}' "$VM")/${FRAMES##*/}
+mkdir -p "$CAPDIR"
+chmod 777 "$CAPDIR"
 
 # 0. the VM's helpers: the queue server and the screen recorder, and the exes
 for f in srv.py agent.ps1 cap.py; do cat "$HERE/kvm/$f" > "$SHARED/$f"; done
@@ -125,14 +132,21 @@ for t in "${TAKES[@]}"; do
     sleep 1
   done
   [[ $title == *ubuntu* ]] || fail "ubuntu did not connect: ${title:-no settings window}"
-  docker exec "$VM" python3 /shared/cap.py "/shared/$FRAMES" &
+  # each frame goes into an encoder as it comes: written to the disk as they
+  # are, about 150 MB a second, they made the VM stand still for seconds
+  mkfifo -m 666 "$CAPDIR/fifo"
+  docker run -d --name "$NAME-enc" -v "$CAPDIR":/f -v "$HERE":/v:ro "$IMAGE" python3 /v/kvm/pipeenc.py /f >/dev/null
+  docker exec "$VM" python3 /shared/cap.py "$FRAMES" fifo &
   cap=$!
   sleep 1
   python3 "$HERE/kvm/tabs.py" play "$lang" "$theme" | win play 200 || fail "the guest did not play the films"
   sleep 1
-  touch "$SHARED/$FRAMES/stop"
+  touch "$CAPDIR/stop"
   wait "$cap"
-  docker run --rm -u "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$HERE":/v:ro -v "$SHARED/$FRAMES":/f -v "$OUT":/out "$IMAGE" \
+  timeout 120 docker wait "$NAME-enc" >/dev/null || fail "the encoder did not end"
+  docker logs "$NAME-enc"
+  docker rm "$NAME-enc" >/dev/null
+  docker run --rm -u "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 -v "$HERE":/v:ro -v "$CAPDIR":/f -v "$OUT":/out "$IMAGE" \
     python3 /v/kvm/tabs.py cut "$lang" "$theme" /f /out
 done
 echo "wrote the GIFs to $OUT"
