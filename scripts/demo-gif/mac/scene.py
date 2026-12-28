@@ -132,6 +132,8 @@ def prep(lang, server):
         f.write("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Helvetica;}}\\f0\\fs88 \\par}")
     run("open", "-a", "TextEdit", note)
     time.sleep(4)
+    # an empty window it may open next to it
+    osa('tell application "TextEdit" to close (every window whose name does not start with "Floe") saving no', check=False)
     osa('tell application "TextEdit" to set bounds of window 1 to {%d, %d, %d, %d}' % TEXTEDIT_AT)
     run("open", DROP)
     time.sleep(3)

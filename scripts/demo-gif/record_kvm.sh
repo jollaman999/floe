@@ -110,9 +110,9 @@ mpcin() { # like mpc, with this script's stdin
   else timeout 60 ssh -o BatchMode=yes "$MSSH" "$1"; fi
 }
 if [ -n "${MAC_SSH_KEY:-}" ]; then
-  MREMOTE='mip=$(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}" '"$MVM"' | cut -d" " -f1); ssh -i '"$MAC_SSH_KEY"' -o BatchMode=yes -o StrictHostKeyChecking=accept-new '"$MUSER"'@$mip'
+  MREMOTE='mip=$(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}" '"$MVM"' | cut -d" " -f1); ssh -i '"$MAC_SSH_KEY"' -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o HostKeyAlias='"$MVM"' '"$MUSER"'@$mip'
 else
-  MREMOTE='mip=$(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}" '"$MVM"' | cut -d" " -f1); sshpass -f '"$MPW"' ssh -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new '"$MUSER"'@$mip'
+  MREMOTE='mip=$(docker inspect -f "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}" '"$MVM"' | cut -d" " -f1); sshpass -f '"$MPW"' ssh -o PubkeyAuthentication=no -o StrictHostKeyChecking=accept-new -o HostKeyAlias='"$MVM"' '"$MUSER"'@$mip'
 fi
 mac() { # COMMAND [stdin]
   if [ "$MSSH" = local ]; then timeout "${PC_TIMEOUT:-120}" bash -c "$MREMOTE $(printf '%q' "$1")"
