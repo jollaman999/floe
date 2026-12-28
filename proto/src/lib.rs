@@ -131,13 +131,13 @@ pub fn plain(text: &str, max: usize) -> String {
 /// The Floe releases that speak each protocol version, oldest first, so a
 /// peer refused for another version can be named by the release to install.
 /// Versions without a row were never released. Add a row with every new
-/// [`PROTOCOL_VERSION`].
+/// [`PROTOCOL_VERSION`], and name a new release here that keeps the last one.
 pub const RELEASES: &[(u16, &str)] = &[
     (2, "0.1.0"),
     (3, "0.1.1"),
     (5, "0.1.2/0.1.3"),
     (7, "0.2.x"),
-    (8, "0.3.x"),
+    (8, "0.3.x/0.4.x"),
 ];
 
 /// The releases that speak protocol `version`, if any was released.
@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(release_of(5), Some("0.1.2/0.1.3"));
         assert_eq!(release_of(6), None);
         assert_eq!(release_of(7), Some("0.2.x"));
-        assert_eq!(release_of(PROTOCOL_VERSION), Some("0.3.x"));
+        assert_eq!(release_of(PROTOCOL_VERSION), Some("0.3.x/0.4.x"));
     }
 
     #[test]
