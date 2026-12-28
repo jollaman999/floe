@@ -36,8 +36,8 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
-    Accum, KEY_CAPS_LOCK, SinkCall, WheelUnits, button_number, button_of, desktop, engine_key,
-    modifier_down, modifiers_down, monitor_at, source_size,
+    Accum, Jump, KEY_CAPS_LOCK, SinkCall, WheelUnits, button_number, button_of, desktop,
+    engine_key, modifier_down, modifiers_down, monitor_at, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -337,6 +337,8 @@ struct Ctx {
     monitors: Vec<Rect>,
     /// The fractions of the mouse deltas not sent yet, while remote.
     moves: Accum,
+    /// Tells the mouse's moves from the cursor being put elsewhere.
+    jump: Jump,
     /// The same of the wheel.
     wheel: WheelUnits,
     stats: Stats,
@@ -357,21 +359,22 @@ impl Ctx {
         let out = &mut self.out;
         match ty {
             MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
+                let p = unsafe { CGEventGetLocation(event) };
+                let delta = unsafe {
+                    (
+                        CGEventGetDoubleValueField(event, MOUSE_DELTA_X),
+                        CGEventGetDoubleValueField(event, MOUSE_DELTA_Y),
+                    )
+                };
+                let (dx, dy) = self.jump.own((p.x, p.y), delta);
                 if self.engine.is_remote() {
                     self.stats.moves += 1;
-                    let (dx, dy) = unsafe {
-                        (
-                            CGEventGetDoubleValueField(event, MOUSE_DELTA_X),
-                            CGEventGetDoubleValueField(event, MOUSE_DELTA_Y),
-                        )
-                    };
                     let (dx, dy) = self.moves.take(dx, dy);
                     if dx != 0 || dy != 0 {
                         self.engine.on_fine_motion(dx, dy, out);
                     }
                     return true;
                 }
-                let p = unsafe { CGEventGetLocation(event) };
                 let at = (p.x.floor() as i32, p.y.floor() as i32);
                 let Some(desk) = desktop(&self.monitors) else {
                     return false;
@@ -465,6 +468,7 @@ impl Ctx {
                         self.engine.set_source_size(w, h);
                     }
                     self.moves = Accum::default();
+                    self.jump.put(at);
                     self.wheel = WheelUnits::default();
                     log!(
                         "enter: server ({}, {}) -> client ({}, {}), cursor held at ({}, {})",
@@ -723,6 +727,7 @@ fn capture_thread(
             out: Vec::new(),
             monitors,
             moves: Accum::default(),
+            jump: Jump::default(),
             wheel: WheelUnits::default(),
             stats: Stats::default(),
             sink: p.sink,

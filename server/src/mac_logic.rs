@@ -240,6 +240,41 @@ impl Accum {
     }
 }
 
+/// Takes the jump of the cursor put elsewhere out of the mouse deltas: the
+/// delta of the first event with the cursor there holds the way it was put as
+/// well (measured on macOS 15), so a cursor that went over at the right edge
+/// and was put in the middle of the monitor would go left by half its width,
+/// back over the border it came in at.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Jump {
+    /// Where the last mouse move had the cursor.
+    last: (f64, f64),
+    /// Where the cursor was put, until a mouse move has it there.
+    put: Option<(f64, f64)>,
+}
+
+impl Jump {
+    /// The cursor is put at `at`.
+    pub fn put(&mut self, at: (i32, i32)) {
+        self.put = Some((f64::from(at.0), f64::from(at.1)));
+    }
+
+    /// Notes a mouse move with the cursor at `at`, and gives the mouse's own
+    /// part of its delta (`dx`, `dy`).
+    pub fn own(&mut self, at: (f64, f64), (dx, dy): (f64, f64)) -> (f64, f64) {
+        let from = std::mem::replace(&mut self.last, at);
+        match self.put {
+            Some(p) if (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0 => {
+                self.put = None;
+                // Below a point there was no way to speak of.
+                let own = |d: f64, way: f64| if way.abs() < 1.0 { d } else { d - way };
+                (own(dx, at.0 - from.0), own(dy, at.1 - from.1))
+            }
+            _ => (dx, dy),
+        }
+    }
+}
+
 /// The bounding box of `monitors`.
 pub fn desktop(monitors: &[Rect]) -> Option<Rect> {
     let first = *monitors.first()?;
@@ -434,6 +469,27 @@ mod tests {
                 assert_eq!(w.take(f64::from(n), 0.0), (0, n * WHEEL_DELTA), "{rest}");
             }
         }
+    }
+
+    #[test]
+    fn the_way_the_cursor_was_put_is_not_the_mouses() {
+        let mut j = Jump::default();
+        // As measured: over at (447.5, 352), put at (960, 540).
+        assert_eq!(j.own((447.5, 352.0), (6.0, 0.0)), (6.0, 0.0));
+        j.put((960, 540));
+        // An event on its way already has the cursor where it was.
+        assert_eq!(j.own((453.5, 352.0), (7.0, 0.0)), (7.0, 0.0));
+        let (dx, dy) = j.own((960.0, 540.0), (512.0, 188.0));
+        assert!((0.0..=7.0).contains(&dx) && dy == 0.0, "{dx} {dy}");
+        assert_eq!(j.own((960.0, 540.0), (6.0, 0.0)), (6.0, 0.0));
+        // Over at the right edge: not left again.
+        j.own((1919.98, 300.0), (6.0, 0.0));
+        j.put((960, 540));
+        let (dx, dy) = j.own((960.0, 540.0), (-954.0, 241.0));
+        assert!((dx - 5.98).abs() < 0.01 && dy == 1.0, "{dx} {dy}");
+        // Put where it is (the hotkey from the middle): all of it is its own.
+        j.put((960, 540));
+        assert_eq!(j.own((960.0, 540.0), (-9.0, 4.0)), (-9.0, 4.0));
     }
 
     #[test]
