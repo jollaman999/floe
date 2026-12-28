@@ -17,6 +17,12 @@
 //! cursor just inside the edge it left by: through a virtual pointer when the
 //! compositor has one, and the lock's cursor hint otherwise.
 //!
+//! Which keys are down no protocol tells a client in the background. To cross
+//! only while some are held, a strip that is reached first asks for the
+//! keyboard: getting it comes with the keys down now, and it is given back at
+//! once unless the cursor goes over. The hotkey to the next screen works
+//! while the cursor is on a client, where the strip has the keyboard.
+//!
 //! The clipboard is shared through the compositor's data-control protocol
 //! (`clip::wlr`).
 //!
@@ -38,7 +44,7 @@ use clip::{ClipError, Clipboard};
 use proto::status::Status;
 use proto::wake::Wake;
 use proto::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Cross, Msg, SUBPIXELS,
 };
 use rustix::event::{PollFd, PollFlags, poll};
 use wayland_client::backend::{ReadEventsGuard, WaylandError};
@@ -67,7 +73,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::edge::Rect;
-use crate::engine::{Engine, Out};
+use crate::engine::{Engine, Out, key_bit};
 use crate::layout::{self, Root};
 use crate::mac_logic::{desktop, monitor_at, source_size};
 use crate::{
@@ -87,6 +93,8 @@ const PLACE_EVERY: Duration = Duration::from_secs(1);
 const KEYBOARD_GRACE: Duration = Duration::from_millis(250);
 /// How long a strip that entered waits for the keyboard focus.
 const KEYBOARD_WAIT: Duration = Duration::from_millis(500);
+/// How often a strip may ask for the keyboard to see which keys are down.
+const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// Smooth scrolling (touchpads) in `wl_pointer.axis` units per wheel notch:
 /// a wheel notch is 15 there (libinput's degrees).
 const SMOOTH_PER_NOTCH: f64 = 15.0;
@@ -638,6 +646,38 @@ fn keyboard_due(keyboard: bool, away: Option<Instant>, since: Instant) -> Option
     [back, come].into_iter().flatten().min()
 }
 
+/// A strip asking for the keyboard to see which keys are down, before the
+/// cursor may go over (`proto::Cross::Held`).
+#[derive(Default)]
+struct Look {
+    /// The strip that asks, or has the keyboard for it.
+    strip: Option<u32>,
+    /// When it asked last.
+    asked: Option<Instant>,
+}
+
+impl Look {
+    /// Whether a strip may ask at `now`: each time takes the keyboard from
+    /// the window in front for a moment.
+    fn may_ask(&self, now: Instant) -> bool {
+        self.strip.is_none() && self.asked.is_none_or(|t| now >= t + LOOK_EVERY)
+    }
+
+    /// When the keyboard counts as not given.
+    fn due(&self) -> Option<Instant> {
+        self.strip.and(self.asked).map(|t| t + KEYBOARD_WAIT)
+    }
+}
+
+/// The keys of `wl_keyboard.enter`, an array of evdev codes, one bit for each
+/// (`engine::key_bit`).
+fn keys_of(array: &[u8]) -> u128 {
+    array
+        .chunks_exact(4)
+        .filter_map(|c| Some(u32::from_ne_bytes(c.try_into().ok()?)))
+        .fold(0, |keys, code| keys | key_bit(code))
+}
+
 /// When the strips are placed again after a change at `changed`, last placed
 /// at `placed`.
 fn place_at(changed: Instant, placed: Option<Instant>) -> Instant {
@@ -688,6 +728,8 @@ struct State {
     at: (f64, f64),
     serial: u32,
     held: Option<Held>,
+    /// The keyboard was asked for to see which keys are down.
+    look: Look,
     roots: Vec<Root>,
     engine: Engine,
     motion: MotionOut,
@@ -718,6 +760,8 @@ impl State {
         self.changed = None;
         self.placed = Some(Instant::now());
         self.monitors = self.current_monitors();
+        self.engine.set_monitors(&self.monitors);
+        self.look.strip = None;
         let rects: Vec<(Rect, wl_output::WlOutput)> = self
             .outputs
             .iter()
@@ -776,8 +820,55 @@ impl State {
     }
 
     /// The pointer is on strip `id` at `at` while local: enters the client
-    /// there, if there is one.
+    /// there, if there is one. Where that takes keys held, the strip asks for
+    /// the keyboard first.
     fn try_enter(&mut self) {
+        if !matches!(self.engine.crossing().cross, Cross::Held(_)) {
+            self.enter();
+            return;
+        }
+        let now = Instant::now();
+        if !self.look.may_ask(now) {
+            return;
+        }
+        let Some(s) = self.focus.and_then(|id| self.strip(id)) else {
+            return;
+        };
+        s.layer
+            .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::Exclusive);
+        s.surface.commit();
+        self.look = Look {
+            strip: Some(s.id),
+            asked: Some(now),
+        };
+    }
+
+    /// The strip that looks has the keyboard, with `keys` down: the cursor
+    /// goes over, or the keyboard back.
+    fn looked(&mut self, keys: u128) {
+        self.engine.sync_keys(u128::MAX, keys);
+        self.enter();
+        self.flush();
+        if let Some(h) = &mut self.held {
+            self.look.strip = None;
+            h.keyboard = true;
+            self.lock();
+        } else {
+            self.stop_looking();
+        }
+    }
+
+    /// Gives the keyboard back that was asked for to look.
+    fn stop_looking(&mut self) {
+        if let Some(s) = self.look.strip.take().and_then(|id| self.strip(id)) {
+            s.layer
+                .set_keyboard_interactivity(zwlr_layer_surface_v1::KeyboardInteractivity::None);
+            s.surface.commit();
+        }
+    }
+
+    /// See [`State::try_enter`].
+    fn enter(&mut self) {
         let Some(s) = self.focus.and_then(|id| self.strip(id)) else {
             return;
         };
@@ -969,7 +1060,9 @@ impl State {
             .changed
             .filter(|_| !self.engine.is_remote())
             .map(|t| place_at(t, self.placed));
-        let keyboard = self.held.as_ref().and_then(Held::keyboard_due);
+        let keyboard = (self.held.as_ref())
+            .and_then(Held::keyboard_due)
+            .or(self.look.due());
         let stats = (proto::status::verbose() && self.stats_pending()).then_some(stats);
         let due = [place, keyboard, stats].into_iter().flatten().min()?;
         Some(due.saturating_duration_since(Instant::now()))
@@ -1039,6 +1132,9 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
         return;
     }
     state.place_strips();
+    if state.engine.crossing().next_screen.is_some() {
+        log!("this desktop tells no hotkey: it works while the cursor is on a client only");
+    }
     if let Err(e) = queue.roundtrip(&mut state) {
         let _ = ready.send(Err(format!("Wayland: {e}")));
         return;
@@ -1078,6 +1174,10 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
             .is_some_and(|h| !h.keyboard && h.since.elapsed() >= KEYBOARD_WAIT)
         {
             state.lost("the compositor did not give the edge the keyboard");
+        }
+        if state.look.due().is_some_and(|t| Instant::now() >= t) {
+            log!("the compositor did not give the edge the keyboard to see the keys held");
+            state.stop_looking();
         }
     }
 
@@ -1266,6 +1366,7 @@ fn new_state(
         at: (0.0, 0.0),
         serial: 0,
         held: None,
+        look: Look::default(),
         roots,
         engine: p.engine,
         motion: p.motion,
@@ -1463,6 +1564,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             E::Leave { .. } => {
                 state.focus = None;
+                state.stop_looking();
                 state.lost("the pointer left the edge");
             }
             E::Motion {
@@ -1575,7 +1677,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     state.engine.on_evdev_key(key, down, &mut state.out);
                 }
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
                 let id = state
                     .strips
                     .iter()
@@ -1584,9 +1686,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 if let Some(h) = &mut state.held
                     && Some(h.strip) == id
                 {
+                    if !h.keyboard {
+                        state.engine.sync_keys(u128::MAX, keys_of(&keys));
+                    }
                     h.keyboard = true;
                     h.keyboard_away = None;
                     state.lock();
+                } else if id.is_some() && state.look.strip == id {
+                    state.looked(keys_of(&keys));
                 }
             }
             wl_keyboard::Event::Leave { .. } => {
@@ -1776,6 +1883,29 @@ mod tests {
         }
     }
     const SYNC: usize = 12;
+
+    #[test]
+    fn a_strip_looks_at_the_keys_now_and_then() {
+        let now = Instant::now();
+        let mut look = Look::default();
+        assert!(look.may_ask(now) && look.due().is_none());
+        look = Look {
+            strip: Some(1),
+            asked: Some(now),
+        };
+        assert!(!look.may_ask(now + LOOK_EVERY));
+        assert_eq!(look.due(), Some(now + KEYBOARD_WAIT));
+        look.strip = None;
+        assert!(!look.may_ask(now));
+        assert!(look.may_ask(now + LOOK_EVERY) && look.due().is_none());
+    }
+
+    #[test]
+    fn the_keys_down_are_read_from_the_array() {
+        let array: Vec<u8> = [29u32, 106].iter().flat_map(|k| k.to_ne_bytes()).collect();
+        assert_eq!(keys_of(&array), 1 << 29 | 1 << 106);
+        assert_eq!(keys_of(&[]), 0);
+    }
 
     #[test]
     fn what_a_full_socket_did_not_take_goes_out_once_it_has_room() {
