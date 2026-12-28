@@ -1,7 +1,10 @@
 # Checks plan.py's event list: python3 test_plan.py (no output when it holds).
 import plan
 
-p = plan.build("Copied on Windows")
+import sys
+
+lang = sys.argv[1] if len(sys.argv) > 1 else "en"
+p = plan.build("Copied on Windows", lang=lang)
 m = p.marks
 # scene 1 reaches Ubuntu, then the Mac; scene 2 comes after all of it, the
 # second monitor before the trip, the split after the trip

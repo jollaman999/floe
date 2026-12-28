@@ -4,9 +4,9 @@
 #                    the Floe server running with Ubuntu and the Mac chained to its right,
 #                    and two settings windows parked: one in a folder of its own for the
 #                    first scene, and the server's own for the split
-#   guest.py arm     starts demo_input with plan.py's events (and writes their marks to MARKS.json)
+#   guest.py arm     (DEMO_LANG: the take's language) starts demo_input with plan.py's events (and writes their marks to MARKS.json)
 #   guest.py go      lets it play them at the server's mouse and keyboard
-# usage: guest.py prep SECRET PORT LANG | guest.py arm MARKS.json | guest.py go
+# usage: guest.py prep SECRET PORT LANG THEME | guest.py arm MARKS.json | guest.py go
 import os, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,6 +14,7 @@ import plan
 
 NOTEPAD_TEXT = "Copied on Windows"
 # PLAN_PARTS (comma separated: set, one, two) plays only those scenes, to try them
+LANG = os.environ.get("DEMO_LANG", "en")
 PARTS = tuple(os.environ.get("PLAN_PARTS", "set,one,two").split(","))
 # The settings window's two layout profiles, per language: the one in use (the
 # screens in a row) and one with the Ubuntu screen left of Windows. The list
@@ -48,7 +49,7 @@ EVENTS_FILE = "C:\\floe\\events.txt"
 GO_FILE = "C:\\floe\\go"
 
 
-def prep(secret, port, lang):
+def prep(secret, port, lang, theme):
     base = "http://host.lan:8077"
     return f"""
 $ProgressPreference = 'SilentlyContinue'
@@ -66,8 +67,8 @@ foreach ($demoWin in (New-Object -ComObject Shell.Application).Windows()) {{ try
 $demoNp = Join-Path $env:LOCALAPPDATA 'Packages\\Microsoft.WindowsNotepad_8wekyb3d8bbwe\\LocalState'
 Remove-Item (Join-Path $demoNp 'TabState\\*'), (Join-Path $demoNp 'WindowState\\*') -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force (Join-Path $env:APPDATA 'floe') | Out-Null
-Remove-Item (Join-Path $env:APPDATA 'floe\\profiles.conf') -Force -ErrorAction SilentlyContinue
-Set-Content -Path (Join-Path $env:APPDATA 'floe\\floe.conf') -Encoding ASCII -Value "role = server`nlanguage = {lang}`nsecret = {secret}`nlisten = 0.0.0.0:{port}`nclient.ubuntu.side = right`nclient.macos.side = right`nclient.macos.of = ubuntu`n"
+Remove-Item (Join-Path $env:APPDATA 'floe\\profiles.conf'), (Join-Path $env:APPDATA 'floe\\client-monitors') -Force -ErrorAction SilentlyContinue
+Set-Content -Path (Join-Path $env:APPDATA 'floe\\floe.conf') -Encoding ASCII -Value "role = server`nlanguage = {lang}`ntheme = {theme}`nsecret = {secret}`nlisten = 0.0.0.0:{port}`nclient.ubuntu.side = right`nclient.macos.side = right`nclient.macos.of = ubuntu`n"
 Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe.exe -OutFile C:\\floe\\floe.exe
 Invoke-WebRequest -UseBasicParsing -Uri {base}/file/floe-256.png -OutFile C:\\floe\\icon.png
 $floeArgs = 'server --listen 0.0.0.0:{port}'
@@ -110,7 +111,7 @@ Remove-Item $demoIso -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$demoIso\\appdata\\floe", "$demoIso\\local", "$demoIso\\temp" | Out-Null
 # UTF-8 without a byte order mark, for the profile names
 $demoUtf8 = New-Object Text.UTF8Encoding $false
-[IO.File]::WriteAllText("$demoIso\\appdata\\floe\\floe.conf", "role = server`nlanguage = {lang}`nsecret = {secret}`nlisten = 0.0.0.0:{port}`nclient.ubuntu.side = right`n", $demoUtf8)
+[IO.File]::WriteAllText("$demoIso\\appdata\\floe\\floe.conf", "role = server`nlanguage = {lang}`ntheme = {theme}`nsecret = {secret}`nlisten = 0.0.0.0:{port}`nclient.ubuntu.side = right`n", $demoUtf8)
 [IO.File]::WriteAllText("$demoIso\\appdata\\floe\\profiles.conf", "profile = {PROFILES[lang][0]}`nprofile.{PROFILES[lang][1]}.client.ubuntu.side = left`n", $demoUtf8)
 $demoPsi2 = New-Object Diagnostics.ProcessStartInfo 'C:\\floe\\floe.exe'
 $demoPsi2.Arguments = 'settings'
@@ -155,7 +156,7 @@ Invoke-WebRequest -UseBasicParsing -Method Put -Uri {base}/put/prep.done -Body p
 
 def arm():
     """Starts demo_input with the events, waiting for the go (prep found the settings window)."""
-    p = plan.build(NOTEPAD_TEXT, PARTS)
+    p = plan.build(NOTEPAD_TEXT, PARTS, LANG)
     return write(EVENTS_FILE, events(p.ev)) + f"""Remove-Item {GO_FILE} -Force -ErrorAction SilentlyContinue
 $global:demoPlayer = Start-Process -FilePath {IN} -ArgumentList 'play', '{EVENTS_FILE}', $global:demoSlot, '{GO_FILE}', $global:demoSlot2 -WindowStyle Hidden -PassThru
 Start-Sleep -Milliseconds 500
@@ -174,12 +175,12 @@ Invoke-WebRequest -UseBasicParsing -Method Put -Uri http://host.lan:8077/put/pla
 if __name__ == "__main__":
     what = sys.argv[1]
     if what == "prep":
-        sys.stdout.write(prep(sys.argv[2], sys.argv[3], sys.argv[4]))
+        sys.stdout.write(prep(*sys.argv[2:6]))
     elif what == "arm":
         sys.stdout.write(arm())
         # the marks (ms from the start of the play) for the compositor
         import json
-        marks = plan.build(NOTEPAD_TEXT, PARTS).marks
+        marks = plan.build(NOTEPAD_TEXT, PARTS, LANG).marks
         with open(sys.argv[2], "w") as f:
             json.dump({k: round(v) for k, v in marks.items()}, f)
     elif what == "go":

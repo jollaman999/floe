@@ -57,7 +57,7 @@ SHARED=${KVM_SHARED:-'$HOME/floe-kvm/shared'}
 PORT=${KVM_PORT:-24931}
 DEMO_LANG=${DEMO_LANG:-en}
 case "$DEMO_LANG" in en|ko|ja|zh-CN) ;; *) echo "record_kvm.sh: DEMO_LANG must be en, ko, ja or zh-CN" >&2; exit 2 ;; esac
-export SCREEN=${SCREEN:-1920x1080}
+export DEMO_LANG SCREEN=${SCREEN:-1920x1080}
 SECRET=abcde-fghjk-mnpqr-stuvw-xyz23-45678
 OUT=$(realpath -m "${OUT_DIR:-$(mktemp -d -t floe-kvm-gif.XXXXXX)}")
 IMAGE=${UBUNTU_IMAGE:-floe-u2604-gif:$(sha256sum "$HERE/Dockerfile" | cut -c1-12)}
@@ -166,7 +166,7 @@ pcin "cat > $SHARED/floe-128.png" < "${FLOE_ASSETS:-$HERE/../../assets}/floe-128
 pc "docker exec $VM bash -c 'pkill -f [s]rv.py; true'; docker exec -d $VM python3 /shared/srv.py 8077; mkdir -p $SHARED/q"
 
 # 1. the guest: the server, Notepad in place
-python3 "$HERE/kvm/guest.py" prep "$SECRET" "$PORT" "$DEMO_LANG" > "$OUT/prep.ps1"
+python3 "$HERE/kvm/guest.py" prep "$SECRET" "$PORT" "$DEMO_LANG" "${GIF_THEME:-light}" > "$OUT/prep.ps1"
 python3 "$HERE/kvm/guest.py" arm "$OUT/plan.json" > "$OUT/arm.ps1"
 python3 "$HERE/kvm/guest.py" go > "$OUT/go.ps1"
 pc "rm -f $SHARED/prep.done $SHARED/arm.done $SHARED/play.done $SHARED/agent.err"

@@ -69,10 +69,10 @@ MOVE = 0.8                                        # how long a move takes
 SPLIT_DELAY = 0.3                                 # after split_on, when the move starts
 # While a settings window is up, a larger view of it at the film's right end
 # (clear of Windows in every stage), as tall as the rows above the captions:
-# the part of the window on the Windows screen (plan.SET_AT, scrolled) from
-# the layout's heading down to the field to add a screen, and the view's
+# the part of the window on the Windows screen (plan.SET_AT) from the
+# profile list down to the field to add a screen, and the view's
 # scale; it steps away while Ubuntu's second monitor shows up.
-ZOOM_SRC = (288, 188, 704, 318)
+ZOOM_SRC = (290, 166, 704, 450)
 ZOOM = min((CH - CAP_BAND - 12) / ZOOM_SRC[3], 1.45)    # (wider would cover Windows)
 ZW, ZH = round(ZOOM_SRC[2] * ZOOM), round(ZOOM_SRC[3] * ZOOM)
 ZOOM_Y = 4

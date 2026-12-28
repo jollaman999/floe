@@ -175,17 +175,23 @@ def mac(pt, screen=2):
 
 
 # The settings window is shown at SET_AT; the points below are offsets from
-# its top left corner, measured on the VM (the layout preview does not move
-# with the language, only its text does).
+# its top left corner, measured on the VM. Its tabs are in a row at TAB_Y.
 SET_AT = (290, 16)
-SET = {
-    "thumb": (684, 150), "scroll": 160,           # the scroll bar's thumb, and how far it is dragged down
-    "name": (242, 451), "add": (355, 452),        # after the scroll: the field to add a screen, and its button
-    "new": (197, 321),                            # where the added screen shows up: left of this computer
-    "chained": (640, 321),                        # where it goes: right of the Ubuntu screen
-    "profile": (420, 189),                        # the profile list (guest.py prep: two profiles, the first in use)
-    "first": (375, 221), "second": (379, 249),    # its items
+TAB_Y = 72
+# The Screens tab in each language, whose texts move things: its place in the
+# row, the profile list, the row of screens in the layout, and the field to
+# add a screen with its button; and, from the right click on Ubuntu's box, "Left
+# Monitor 1 | right Monitor 2" in the menu, which opens over the click where it
+# is too wide to open right of it.
+SCREENS_TAB = {
+    "en": dict(tab=210, profile=(120, 219), box=425, name=(511, 551), add=(630, 551), split=(0, -159)),
+    "ko": dict(tab=170, profile=(343, 186), box=395, name=(511, 521), add=(630, 521), split=(0, -156)),
+    "ja": dict(tab=146, profile=(331, 186), box=395, name=(511, 521), add=(630, 521), split=(170, 46)),
+    "zh-CN": dict(tab=186, profile=(346, 182), box=386, name=(511, 508), add=(630, 508), split=(170, 46)),
 }
+ITEMS = {"first": 41, "second": 77}               # the profile list's items, down from it
+NOTE_H = 23                                       # the note over the field while a client has not connected yet
+NEW_X, CHAINED_X = 201, 640                       # an added screen shows up left of this computer, and goes right of Ubuntu
 
 
 def drag(p, x0, y0, x1, y1, ms=420):
@@ -200,35 +206,36 @@ def drag(p, x0, y0, x1, y1, ms=420):
     p.t += 40
 
 
-def settings_scene(p):
-    """Opens the settings window, scrolls to the screen layout, adds a second
+def settings_scene(p, lang):
+    """Opens the settings window at its Screens tab, adds a second
     client screen (the Mac) and drags it to the right of Ubuntu (the layout the
     rest of the film runs with), then shows another profile's layout and
     comes back."""
     ox, oy = SET_AT
     at = lambda xy: (ox + xy[0], oy + xy[1])
+    s = SCREENS_TAB[lang]
     p.mark("set_start")
     p.key(SHIFT)                                  # input from the player first, so Windows lets it bring the window up
     p.ev.append((round(p.t), 4, ox, oy))
     p.rest(1.3)
-    tx, ty = at(SET["thumb"])
-    drag(p, tx, ty, tx, ty + SET["scroll"], ms=600)               # down to the screen layout
-    p.rest(0.6)
+    p.move(*at((s["tab"], TAB_Y)), overshoot=False)               # the Screens tab
+    p.click()
+    p.rest(1.2)
     p.mark("set_mid")
-    p.move(*at(SET["name"]), overshoot=False)                     # a second client screen
+    p.move(*at((s["name"][0], s["name"][1] + NOTE_H)), overshoot=False)                     # a second client screen
     p.click()
     p.type("macos", pace=60)
-    p.move(*at(SET["add"]), overshoot=False)
+    p.move(*at((s["add"][0], s["add"][1] + NOTE_H)), overshoot=False)
     p.click()
     p.rest(0.7)
-    drag(p, *at(SET["new"]), *at(SET["chained"]), ms=900)         # right of the first one
+    drag(p, *at((NEW_X, s["box"])), *at((CHAINED_X, s["box"])), ms=900)  # right of the first one
     p.rest(1.0)
     for item, mark, picked, hold in (("second", "set_prof", "set_pick", 2.8), ("first", "set_back", None, 2.5)):
         p.mark(mark)                                              # another profile, and back
-        p.move(*at(SET["profile"]), overshoot=False)
+        p.move(*at(s["profile"]), overshoot=False)
         p.click()
         p.rest(1.5)                                               # the list open, to read
-        p.move(*at(SET[item]), overshoot=False)
+        p.move(*at((s["profile"][0], s["profile"][1] + ITEMS[item])), overshoot=False)
         p.click()
         if picked:
             p.mark(picked)
@@ -242,9 +249,7 @@ def settings_scene(p):
 # and status, so it draws Ubuntu as its two monitors) is shown at SET_AT too;
 # offsets from its top left corner, measured on the VM.
 LIVE = {
-    "thumb": (684, 150), "scroll": 160,           # as in SET
-    "ubuntu": (287, 339),                         # Ubuntu's box (its first monitor) in the layout, after the scroll
-    "split": (170, 46),                           # "Left Monitor 1 | right Monitor 2" in its menu, from the right click
+    "ubuntu": 270,                                # Ubuntu's box (its first monitor) in the row of screens
 }
 
 
@@ -377,18 +382,20 @@ def scene_one(p):
     p.mark("one_end")
 
 
-def scene_two(p):
+def scene_two(p, lang):
     """The live settings window while Ubuntu gets its second monitor; the
     cursor across both and the Mac and back; the split; the four again on
     both of Ubuntu's monitors and on the Mac."""
     ox, oy = SET_AT
     at = lambda xy: (ox + xy[0], oy + xy[1])
+    s = SCREENS_TAB[lang]
+    ubuntu = (LIVE["ubuntu"], s["box"])
     p.mark("split_start")
     p.key(SHIFT)
     p.ev.append((round(p.t), 6, ox, oy))
     p.rest(1.3)
-    tx, ty = at(LIVE["thumb"])
-    drag(p, tx, ty, tx, ty + LIVE["scroll"], ms=600)
+    p.move(*at((s["tab"], TAB_Y)), overshoot=False)
+    p.click()
     p.rest(1.2)
     p.mark("mon_add")                             # Ubuntu switches its second monitor on (scene_kvm.py)
     p.rest(7.0)                                   # its client tells the server after 5 s; the layout redraws
@@ -415,17 +422,17 @@ def scene_two(p):
     p.key(SHIFT)
     p.ev.append((round(p.t), 6, ox, oy))          # the window again, still at the layout
     p.rest(0.8)
-    p.move(*at(LIVE["ubuntu"]), overshoot=False)
+    p.move(*at(ubuntu), overshoot=False)
     p.rest(0.2)
     p.mark("split_menu")
     p.click(right=True)
     p.rest(1.2)                                   # the menu, to read
-    ux, uy = at(LIVE["ubuntu"])
-    p.move(ux + LIVE["split"][0], uy + LIVE["split"][1], overshoot=False)
+    ux, uy = at(ubuntu)
+    p.move(ux + s["split"][0], uy + s["split"][1], overshoot=False)
     p.rest(0.2)
     p.click()
     p.mark("split_on")
-    p.rest(4.5)                                   # the server between the two monitors; it takes the
+    p.rest(7.5)                                   # the server between the two monitors; it takes the
                                                   # split by starting again, and the clients come back
     p.ev.append((round(p.t), 7, 0, 0))
     p.t += 30
@@ -479,15 +486,16 @@ def scene_two(p):
     home(p, 900, 560)
 
 
-def build(notepad_text, parts=("set", "one", "two")):
+def build(notepad_text, parts=("set", "one", "two"), lang="en"):
     """The film; `parts` picks the scenes to play (all for the film, fewer to
-    try one): set (the settings window), one, two."""
+    try one): set (the settings window), one, two; `lang` is the settings
+    window's language."""
     rng.seed(11)
     p = Plan((260, 640))
     p.rest(0.7)
     p.mark("start")
     if "set" in parts:
-        settings_scene(p)
+        settings_scene(p, lang)
     # Notepad's line, typed on Windows (copied in each paste scene)
     p.move(*NOTEPAD_TEXT_AT)
     p.rest(0.1)
@@ -500,7 +508,7 @@ def build(notepad_text, parts=("set", "one", "two")):
         scene_one(p)
     p.rest(0.3)
     if "two" in parts:
-        scene_two(p)
+        scene_two(p, lang)
     p.rest(0.8)
     p.mark("end")
     return p

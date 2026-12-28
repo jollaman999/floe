@@ -118,6 +118,10 @@ How it works:
 * The settings window also switches to a second layout profile and back.
   `guest.py prep` writes the two profiles, named in the take's language, to
   the window's `profiles.conf`.
+* Both settings windows open at the Connection tab and the film clicks
+  Screens. The places of things in that tab, which move with the language, are
+  measured in `plan.py` (`SCREENS_TAB`). They are in the film's theme
+  (`GIF_THEME`), so each language is filmed once light and once dark.
 * `cap.py` records the guest's screen with the QEMU monitor's `screendump`;
   `mac/rec.sh` records the Mac's the same way.
 * `compose.py` lines each client recording up on the moment the cursor first
@@ -127,7 +131,26 @@ How it works:
   the captions (`KVM_LATENCY` trims the alignment). The monitors fill the
   film's width: it is drawn on a canvas 4/3 as large, shown 1:1 round the
   three monitors first and whole (the camera pulling back) once the fourth
-  comes; the settings window's layout part is shown 1.3 times its size. It plays the cursor's
+  comes; the settings window's layout part is shown a little larger than its size. It plays the cursor's
   moves 1.8 times and the waits 3 times as fast (`GIF_MOVE`, `GIF_WAIT`),
   from the play's events in `arm.ps1`; a caption's first 2 seconds and what
   a click or key does stay at the recording's pace.
+
+## The settings window's tabs
+
+The GIFs next to the README's text on the settings (`docs/settings-TAB-X.Y.Z.gif`,
+`settings-TAB.LANG-X.Y.Z-dark.gif` and so on) show one tab each. They need the
+Windows VM and one Linux client called `ubuntu`, no Mac. `tabs.py` has all of
+it: one play of the six films in a row, which is cut into the six GIFs.
+
+1. Put `floe.exe` and `demo_input.exe` in the shared folder, and run the Linux
+   client against the VM's address and a port, with the secret in `tabs.py`.
+2. Drop the output of `tabs.py prep LANG THEME PORT` into the agent's queue, and
+   wait until the window's title says that `ubuntu` is connected.
+3. Start `cap.py DIR` in the VM's container, drop `tabs.py play LANG THEME` into
+   the queue, and stop `cap.py` (`touch DIR/stop`) when it has played.
+4. `tabs.py cut LANG THEME DIR OUT` writes the GIFs (`VERSION` in `tabs.py`
+   is the version in their names).
+
+"Up to date" in the Updates tab is a real answer: film with a build whose
+version is not older than the latest release.

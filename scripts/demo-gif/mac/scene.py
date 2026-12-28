@@ -139,6 +139,9 @@ def prep(lang, server):
     # the client: its settings, status and log of its own
     os.makedirs(os.path.join(CFG, "floe"), exist_ok=True)
     os.makedirs(RUN, mode=0o700, exist_ok=True)
+    known = os.path.join(CFG, "floe", "known_servers")    # the server's key of an earlier take
+    if os.path.exists(known):
+        os.remove(known)
     conf = os.path.join(CFG, "floe", "floe.conf")
     fd = os.open(conf, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.write(fd, (f"role = client\nserver = {server}\nname = macos\nsecret = {secret}\n"
