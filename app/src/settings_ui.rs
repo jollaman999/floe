@@ -4337,27 +4337,35 @@ fn client_monitor_name(n: usize, m: &proto::Monitor, lang: Lang) -> String {
     format!("{name} ({} \u{d7} {})", m.w, m.h)
 }
 
-/// What monitor `n` of the client `name` is labelled with in a box `h`
-/// points high: the client's name, then the monitor's number and size;
-/// without the name where the three lines do not fit.
+/// What monitor `n` of the client `name`, which has `count` of them, is
+/// labelled with in a box `h` points high: the client's name, then the
+/// monitor's number and size. Where the three lines do not fit, the only
+/// monitor goes without its number and others without their size; where
+/// just one does, the number is said after the name.
 fn monitor_label(
     name: &str,
     n: usize,
+    count: usize,
     m: &proto::Monitor,
     h: f32,
     lang: Lang,
 ) -> (String, Vec<String>) {
     let number = T::Monitor.text(lang).replace("{n}", &(n + 1).to_string());
     let size = format!("{} \u{d7} {}", m.w, m.h);
-    if h >= MONITOR_LABEL_H {
-        (name.to_string(), vec![number, size])
+    if count < 2 && h < MONITOR_LABEL_H {
+        (name.to_string(), vec![size])
+    } else if h < MONITOR_LABEL_H2 && count > 1 {
+        (format!("{name} \u{b7} {}", n + 1), vec![size])
     } else {
-        (number, vec![size])
+        (name.to_string(), vec![number, size])
     }
 }
 
 /// The height a client monitor's box needs for its three lines.
 const MONITOR_LABEL_H: f32 = 48.0;
+
+/// The height it needs for two of them.
+const MONITOR_LABEL_H2: f32 = 34.0;
 
 /// The client of `list` screen `i` is the screen of: the one of its name,
 /// or for the only screen, kept in the single-client keys that any client
@@ -6126,7 +6134,8 @@ impl SettingsApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let (title, mut lines) = monitor_label(name, n, m, mon.height(), lang);
+                        let (title, mut lines) =
+                            monitor_label(name, n, shape.len(), m, mon.height(), lang);
                         // Said before the size, which goes first where
                         // there is no room.
                         if offline {
@@ -12626,7 +12635,7 @@ mod tests {
     }
 
     #[test]
-    fn a_monitor_label_keeps_its_number_and_size_where_the_name_does_not_fit() {
+    fn a_monitor_label_keeps_the_client_name_where_not_all_of_it_fits() {
         let m = proto::Monitor {
             x: 0,
             y: 0,
@@ -12634,18 +12643,30 @@ mod tests {
             h: 1440,
         };
         assert_eq!(
-            monitor_label("mac", 0, &m, MONITOR_LABEL_H, Lang::En),
+            monitor_label("mac", 0, 1, &m, MONITOR_LABEL_H, Lang::En),
             (
                 "mac".to_string(),
                 vec!["Monitor 1".to_string(), "2560 \u{d7} 1440".to_string()]
             )
         );
         assert_eq!(
-            monitor_label("mac", 1, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
-            ("모니터 2".to_string(), vec!["2560 \u{d7} 1440".to_string()])
+            monitor_label("mac", 0, 1, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
+            ("mac".to_string(), vec!["2560 \u{d7} 1440".to_string()])
+        );
+        // One of several says which, too: the size goes first.
+        assert_eq!(
+            monitor_label("mac", 1, 2, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
+            (
+                "mac".to_string(),
+                vec!["모니터 2".to_string(), "2560 \u{d7} 1440".to_string()]
+            )
+        );
+        assert_eq!(
+            monitor_label("mac", 1, 2, &m, MONITOR_LABEL_H2 - 1.0, Lang::Ko).0,
+            "mac \u{b7} 2"
         );
         for lang in Lang::ALL {
-            let (t, l) = monitor_label("mac", 3, &m, MONITOR_LABEL_H, lang);
+            let (t, l) = monitor_label("mac", 3, 4, &m, MONITOR_LABEL_H, lang);
             assert_eq!(t, "mac");
             assert!(l[0].contains('4'), "{lang:?}: {l:?}");
         }
