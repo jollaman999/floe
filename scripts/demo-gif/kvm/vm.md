@@ -57,7 +57,13 @@ The install takes about 20 minutes and ends at the desktop. Then:
    something Floe needs, and a released `floe.exe` does not take it: it loads
    its DLLs from System32 alone. Its window only appears with llvmpipe on one thread
    (`GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=0`, set by `prep`).
-5. Notepad's "automatically saves" tip: `guest.py prep` clicks in Notepad
+5. For the films of the settings window's tabs, `floe service install` has to
+   get administrator rights without a question on the screen. The image comes
+   with UAC off; the films were made with it on and silent: `EnableLUA` 1 and
+   `ConsentPromptBehaviorAdmin` 0 under
+   `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`, then a
+   restart of Windows. Only for a throwaway VM.
+6. Notepad's "automatically saves" tip: `guest.py prep` clicks in Notepad
    and presses Esc to put it away before the film.
 
 ## Record
@@ -141,17 +147,32 @@ How it works:
 
 The GIFs next to the README's text on the settings (`docs/settings-TAB-X.Y.Z.gif`,
 `settings-TAB.LANG-X.Y.Z-dark.gif` and so on) show one tab each. They need the
-Windows VM and one Linux client called `ubuntu`, no Mac. `tabs.py` has all of
-it: one play of the six films in a row, which is cut into the six GIFs.
+Windows VM and one Linux client called `ubuntu`, no Mac. With the three
+programs built as above, on the PC that hosts the VM:
 
-1. Put `floe.exe` and `demo_input.exe` in the shared folder, and run the Linux
-   client against the VM's address and a port, with the secret in `tabs.py`.
-2. Drop the output of `tabs.py prep LANG THEME PORT` into the agent's queue, and
-   wait until the window's title says that `ubuntu` is connected.
-3. Start `cap.py DIR` in the VM's container, drop `tabs.py play LANG THEME` into
-   the queue, and stop `cap.py` (`touch DIR/stop`) when it has played.
-4. `tabs.py cut LANG THEME DIR OUT` writes the GIFs (`VERSION` in `tabs.py`
-   is the version in their names).
+```sh
+KVM_CONTAINER=floe-kvm-win KVM_SHARED=$HOME/floe-kvm/shared \
+  ./record_tabs.sh floe.exe demo_input.exe floe-linux docs ko:light ko:dark
+```
+
+Without a `LANG:THEME` it films all eight, 48 GIFs. What it does:
+
+1. It starts a server and a settings window in the guest (`tabs.py prep`), in
+   folders of their own, and installs the Floe input helper from the same
+   `floe.exe` (`tabs.py helper`), so that the Program tab shows it on and
+   running.
+2. It runs the Linux client in the Ubuntu image: `start.sh` for the GNOME
+   session, `kvm/setup_kvm.sh HOST:PORT ubuntu` for `floe client`, and
+   `kvm/allow.py` for GNOME's permission dialog.
+3. For each take it opens the window again in that language and theme, waits
+   until its title says that `ubuntu` is connected, and films (`cap.py`) one
+   play of the six films in a row (`tabs.py play`).
+4. `tabs.py cut` cuts that into the six GIFs. `VERSION` in `tabs.py` is the
+   version in their names.
+
+The frames of a take are PPMs in the shared folder, deleted after the take.
+The places the films click are measured in `tabs.py` (`AT_LANG`) and `plan.py`
+(`SCREENS_TAB`): measure them again when the window's layout changes.
 
 "Up to date" in the Updates tab is a real answer: film with a build whose
 version is not older than the latest release.

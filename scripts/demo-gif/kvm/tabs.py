@@ -1,8 +1,11 @@
 # The settings window's tab GIFs: one short film of each tab, played in the
 # Windows VM (kvm/vm.md) by demo_input like the hero scene (plan.py).
+# record_tabs.sh runs all of it.
 #   tabs.py prep LANG THEME PORT        the PowerShell that opens the settings
 #                                    window at AT, with settings of its own
 #                                    that touch no running Floe
+#   tabs.py helper                   the PowerShell that installs the Floe input
+#                                    helper from prep's floe.exe and settings
 #   tabs.py play LANG THEME          the PowerShell that plays the film
 #   tabs.py cut LANG THEME DIR OUT   the GIFs OUT/settings-TAB-VERSION
 #                                    [.LANG][-dark].gif out of DIR (cap.py's
@@ -55,6 +58,14 @@ for ($demoI = 0; $demoI -lt 60; $demoI++) {{ $global:demoSlot = & {IN} find 'Flo
 if ($global:demoSlot -eq '0') {{ throw 'the settings window did not open' }}
 Start-Sleep -Seconds 2
 {write(EVENTS_FILE, events([(0, 4, *AT), (300, 3, AT[0] + 350, AT[1] + 700)]))}& {IN} play {EVENTS_FILE} $global:demoSlot
+"""
+
+
+# The Program tab shows the helper "On and running". RunAs asks nothing in a
+# guest set up as in vm.md.
+def helper():
+    return r"""$demoP = Start-Process C:\floe\floe.exe -ArgumentList 'service', 'install', '--from', 'C:\floe\iso\appdata\floe\floe.conf' -Verb RunAs -PassThru -Wait
+if ($demoP.ExitCode -eq 0) { 'helper installed' } else { "floe service install: exit $($demoP.ExitCode)" }
 """
 
 
@@ -192,8 +203,10 @@ def cut(lang, theme, d, out):
 
 
 if __name__ == "__main__":
-    what, lang, theme = sys.argv[1:4]
-    if what == "prep":
+    what, lang, theme = (sys.argv[1:4] + ["", ""])[:3]
+    if what == "helper":
+        sys.stdout.write(helper())
+    elif what == "prep":
         sys.stdout.write(prep(lang, theme, sys.argv[4]))
     elif what == "play":
         sys.stdout.write(play(lang, theme))
