@@ -3620,13 +3620,13 @@ const TITLE_SIZE: f32 = 15.0;
 const CANVAS_HEIGHT: f32 = 170.0;
 /// Corner radius of the monitor and client boxes in the layout box.
 const BOX_ROUNDING: u8 = 6;
-/// Corner radius of a field typed in and of a list's items.
+/// Corner radius of a card that opens over the window, less its margin.
 const CONTROL_ROUNDING: u8 = 10;
-/// Corner radius of what is pressed (buttons, lists, chips): as round as
-/// they are high.
-const PILL: u8 = 14;
+/// Corner radius of what is pressed or typed in (buttons, lists, chips,
+/// fields): as round as they are high.
+const PILL: u8 = 15;
 /// Room between two cards.
-const CARD_GAP: f32 = 14.0;
+const CARD_GAP: f32 = 12.0;
 
 /// The colours of the settings and info windows, named by what they are
 /// for: one set for the light theme and one for the dark, with the same
@@ -3911,18 +3911,21 @@ fn paint_back(ui: &egui::Ui) {
         .add(gradient_rect(ui.max_rect(), 0.0, top, bottom));
 }
 
-/// A central panel drawn over [`paint_back`]: no fill of its own.
-fn clear_panel(style: &egui::Style) -> egui::CentralPanel {
+/// A central panel drawn over [`paint_back`]: no fill of its own, and `side`
+/// left free at its left and right.
+fn clear_panel(style: &egui::Style, side: i8) -> egui::CentralPanel {
     egui::CentralPanel::default().frame(
         egui::Frame::central_panel(style)
             .fill(egui::Color32::TRANSPARENT)
-            .inner_margin(egui::Margin::same(12)),
+            .inner_margin(egui::Margin::symmetric(side, 12)),
     )
 }
 
 /// Room on both sides of what a window shows, one of them for the bar it
 /// scrolls with.
 const BESIDE_BAR: i8 = 14;
+/// Room between that and the edge of the window.
+const BESIDE_PANEL: i8 = 2;
 
 /// What `add` draws in a scrolled area, clear of the bar it scrolls with on
 /// the right and with room for the shade of the cards on every side.
@@ -4231,7 +4234,7 @@ fn style(ctx: &egui::Context) {
         let k = look(s.visuals.dark_mode);
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(11.0, 4.0);
-        s.spacing.interact_size.y = 34.0;
+        s.spacing.interact_size.y = glass::CONTROL_HEIGHT;
         s.spacing.menu_margin = egui::Margin::same(5);
         if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Small) {
             f.size = 12.0;
@@ -6747,16 +6750,16 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.fit_role(&ctx);
     app.keys(&ctx);
     paint_back(ui);
-    clear_panel(ui.style()).show(ui, |ui| {
+    clear_panel(ui.style(), BESIDE_PANEL).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.add_space(10.0);
+        ui.add_space(4.0);
         let beside = egui::Margin::symmetric(BESIDE_BAR, 0);
         egui::Frame::new().inner_margin(beside).show(ui, |ui| {
             app.draw_outside(ui);
             app.draw_mismatch(ui);
             app.draw_tabs(ui);
         });
-        ui.add_space(10.0);
+        ui.add_space(4.0);
         // What is on the tab scrolls between the tabs and the foot, which
         // stay where they are.
         let tab = app.tab();
@@ -6799,9 +6802,9 @@ impl eframe::App for SettingsApp {
 
 /// The size of the window, the same on every tab: what a tab shows more of
 /// scrolls.
-pub const WINDOW_SIZE: [f32; 2] = [700.0, 760.0];
+pub const WINDOW_SIZE: [f32; 2] = [680.0, 680.0];
 /// A client has no screens to lay out: a shorter window.
-pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 680.0];
+pub const CLIENT_WINDOW_SIZE: [f32; 2] = [680.0, 600.0];
 /// How long a change rests before it is saved.
 const SETTLE: Duration = Duration::from_millis(1500);
 
@@ -7075,23 +7078,19 @@ fn text_menu(
     {
         ctx.stop_dragging();
     }
-    // A field is a rounded box and not a pill, ringed in the accent while it
-    // has the focus.
-    let pills = ui.style().clone();
+    // A field is ringed in the accent while it has the focus.
+    let others = ui.style().clone();
     let k = look_of(ui);
     let w = &mut ui.style_mut().visuals.widgets;
-    for v in [&mut w.inactive, &mut w.hovered, &mut w.active] {
-        v.corner_radius = egui::CornerRadius::same(CONTROL_ROUNDING);
-    }
     w.inactive.bg_stroke = egui::Stroke::new(1.0, k.border_strong);
     w.hovered.bg_stroke = egui::Stroke::new(1.0, k.accent);
     let (out, text) = edit.password(password).show_returning_text(ui);
-    ui.set_style(pills);
+    ui.set_style(others);
     let mut r = out.response.response;
     if r.has_focus() {
         ui.painter().rect_stroke(
             r.rect,
-            CONTROL_ROUNDING,
+            PILL,
             egui::Stroke::new(2.0, k.accent_ring),
             egui::StrokeKind::Outside,
         );
@@ -7914,7 +7913,7 @@ impl eframe::App for InfoApp {
         };
         // What does not fit on the monitor scrolls.
         paint_back(ui);
-        let panel = clear_panel(ui.style()).show(ui, |ui| {
+        let panel = clear_panel(ui.style(), BESIDE_PANEL).show(ui, |ui| {
             let out = egui::ScrollArea::vertical()
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -8340,7 +8339,7 @@ fn ask_newer_ui(me: &mut AskNewerApp, ui: &mut egui::Ui) {
     let mut answer = None;
     let mut shown = 0.0;
     paint_back(ui);
-    clear_panel(ui.style()).show(ui, |ui| {
+    clear_panel(ui.style(), 12).show(ui, |ui| {
         // What it shows, measured on its own: the panel itself takes all of
         // the window.
         let what = ui.vertical(|ui| {
@@ -11424,8 +11423,8 @@ mod tests {
             hook(egui::ViewportBuilder::default().with_inner_size([w, h])).inner_size
         };
         assert_eq!(
-            opened(Role::Server, 640.0, 700.0),
-            Some(egui::vec2(560.0, 560.0))
+            opened(Role::Server, 640.0, 600.0),
+            Some(egui::vec2(560.0, 480.0))
         );
         assert_eq!(
             opened(Role::Client, 640.0, CLIENT_WINDOW_SIZE[1]),

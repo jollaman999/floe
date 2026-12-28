@@ -135,10 +135,10 @@ pub struct Tab<'a> {
     pub dot: Option<&'a str>,
 }
 
-const TABS_HEIGHT: f32 = 48.0;
-const CHOICE_HEIGHT: f32 = 40.0;
-const BUTTON_HEIGHT: f32 = 38.0;
-const SWITCH: Vec2 = vec2(54.0, 30.0);
+const TABS_HEIGHT: f32 = 38.0;
+/// How high a button, a choice, a field and a list are.
+pub const CONTROL_HEIGHT: f32 = 30.0;
+const SWITCH: Vec2 = vec2(44.0, 24.0);
 const CARD_ROUNDING: f32 = 16.0;
 const DOT: f32 = 4.0;
 
@@ -149,8 +149,8 @@ const LEAST_PAD: f32 = 4.0;
 /// The smallest letters before a word is cut short.
 const LEAST_TEXT: f32 = 10.0;
 
-/// The tabs, as wide as `ui`. The response is `changed()` when another tab
-/// was chosen.
+/// The tabs, as wide as `ui`. The drop does not leave their bar. The response
+/// is `changed()` when another tab was chosen.
 pub fn tabs(ui: &mut Ui, id: Id, tabs: &[Tab<'_>], selected: &mut usize) -> Response {
     let size = vec2(ui.available_width(), TABS_HEIGHT);
     let words = Words::fit(
@@ -169,7 +169,7 @@ pub fn segmented(ui: &mut Ui, id: Id, labels: &[&str], selected: &mut usize) -> 
     let rim = 2.0 * CHOICE.inset;
     let words = Words::fit(ui, labels.iter().copied(), room(ui) - rim, PAD);
     let width = words.boxes.last().map_or(0.0, |b| b.1) + rim;
-    let (_, rect) = ui.allocate_space(vec2(width, CHOICE_HEIGHT));
+    let (_, rect) = ui.allocate_space(vec2(width, CONTROL_HEIGHT));
     strip(ui, id, rect, &CHOICE, words, &[], selected)
 }
 
@@ -215,7 +215,7 @@ pub fn button(ui: &mut Ui, text: &str, main: bool) -> Response {
     let k = Look::of(ui);
     let font = TextStyle::Button.resolve(ui.style());
     let galley = line(ui, text, font, room(ui) - 2.0 * PAD);
-    let size = vec2(galley.size().x + 2.0 * PAD, BUTTON_HEIGHT);
+    let size = vec2(galley.size().x + 2.0 * PAD, CONTROL_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, text));
@@ -504,10 +504,10 @@ fn strip(
     }
     let (enabled, role) = (
         ui.is_enabled(),
-        if how.walls {
-            Role::RadioButton
-        } else {
+        if how.bar {
             Role::Tab
+        } else {
+            Role::RadioButton
         },
     );
     for (i, response) in parts.iter().enumerate() {
@@ -534,14 +534,14 @@ fn strip(
     let k = Look::of(ui);
     let radius = rect.height() / 2.0;
     let painter = ui.painter();
-    if how.walls {
-        let edge = Stroke::new(1.0, k.line);
-        painter.rect(rect, radius, k.sunken, edge, StrokeKind::Inside);
-    } else {
+    if how.bar {
         painter.add(shadow(rect, radius, 6.0, 18.0, k.cast));
         painter.rect_filled(rect, radius, k.bar);
         painter.add(inner_shadow(rect, radius, 1.0, 3.0, k.cast));
         painter.rect_stroke(rect, radius, Stroke::new(1.0, k.edge), StrokeKind::Inside);
+    } else {
+        let edge = Stroke::new(1.0, k.line);
+        painter.rect(rect, radius, k.sunken, edge, StrokeKind::Inside);
     }
     let body = water.body(rect.size(), how);
     painter.add(body.mesh(rect.min, pixel(ui), k.water, k.glow, 0.25));
@@ -611,8 +611,8 @@ struct How {
     gain: f32,
     /// How much it grows while it is held.
     lift: f32,
-    /// Whether it flattens at the ends of its track instead of leaving it.
-    walls: bool,
+    /// Whether its track is the bar of the tabs, which lies on the page.
+    bar: bool,
     /// How far the pointer moves before it drags.
     slack: f32,
     /// Whether it can be dragged from anywhere on the track.
@@ -623,20 +623,20 @@ const TAB: How = How {
     inset: 4.0,
     gain: 1.0,
     lift: 0.1,
-    walls: false,
+    bar: true,
     slack: 5.0,
     anywhere: false,
 };
 const CHOICE: How = How {
     inset: 3.0,
-    walls: true,
+    bar: false,
     ..TAB
 };
 const KNOB: How = How {
     inset: 3.0,
     gain: 1.5,
     lift: 0.16,
-    walls: true,
+    bar: false,
     slack: 3.0,
     anywhere: true,
 };
@@ -835,26 +835,22 @@ impl Water {
         let mut a = self.w.x / 2.0 * (1.0 + e) + high * how.lift / 2.0 * up;
         let mut cx = self.p.x - t * e.max(0.0) * self.w.x * 0.16;
         let round = size.y / 2.0 - 1.0;
-        if how.walls {
-            // Pressed against the end of its track it flattens there.
-            let least = (self.w.x * 0.74).min(size.x - 2.0);
-            let (mut l, mut r) = ((cx - a).max(1.0), (cx + a).min(size.x - 1.0));
-            if r - l < least {
-                if cx < size.x / 2.0 {
-                    r = l + least
-                } else {
-                    l = r - least
-                }
+        // Pressed against the end of its track it flattens there.
+        let least = (self.w.x * 0.74).min(size.x - 2.0);
+        let (mut l, mut r) = ((cx - a).max(1.0), (cx + a).min(size.x - 1.0));
+        if r - l < least {
+            if cx < size.x / 2.0 {
+                r = l + least
+            } else {
+                l = r - least
             }
-            (l, r) = (l.max(1.0), r.min(size.x - 1.0));
-            (cx, a) = ((l + r) / 2.0, (r - l) / 2.0);
-            b = b.min(round);
         }
+        (l, r) = (l.max(1.0), r.min(size.x - 1.0));
+        (cx, a) = ((l + r) / 2.0, (r - l) / 2.0);
+        b = b.min(round);
         let wall = |x: f32| {
             let far = (x - 1.0).min(size.x - 1.0 - x);
-            if !how.walls {
-                f32::INFINITY
-            } else if far >= round {
+            if far >= round {
                 round
             } else {
                 (round * round - (round - far).powi(2)).max(0.0).sqrt()
@@ -1306,12 +1302,15 @@ mod tests {
 
     #[test]
     fn a_drop_on_its_way_stays_on_its_track_and_comes_to_rest_where_it_should() {
-        let choice = vec2(220.0, CHOICE_HEIGHT);
+        let choice = vec2(220.0, CONTROL_HEIGHT);
+        let tabs = vec2(600.0, TABS_HEIGHT);
         for (how, track, from, to) in [
             (&KNOB, SWITCH, knob_place(false), knob_place(true)),
             (&KNOB, SWITCH, knob_place(true), knob_place(false)),
             (&CHOICE, choice, (3.0, 60.0), (150.0, 217.0)),
             (&CHOICE, choice, (150.0, 217.0), (3.0, 60.0)),
+            (&TAB, tabs, (4.0, 94.0), (506.0, 596.0)),
+            (&TAB, tabs, (506.0, 596.0), (4.0, 94.0)),
         ] {
             for dt in [0.001, DT, 0.032] {
                 let mut water = Water::at(from);
@@ -1330,9 +1329,10 @@ mod tests {
     fn a_drop_pulled_past_the_end_of_its_track_does_not_leave_it() {
         for (how, track, place) in [
             (&KNOB, SWITCH, knob_place(true)),
-            (&CHOICE, vec2(220.0, CHOICE_HEIGHT), (3.0, 60.0)),
+            (&CHOICE, vec2(220.0, CONTROL_HEIGHT), (3.0, 60.0)),
+            (&TAB, vec2(600.0, TABS_HEIGHT), (4.0, 94.0)),
         ] {
-            for x in [-400.0, 600.0] {
+            for x in [-400.0, 1000.0] {
                 let mut water = Water::at(place);
                 let hand = Hand {
                     x,

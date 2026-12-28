@@ -11,7 +11,7 @@ use crate::glass;
 use proto::{Combo, Mods};
 
 /// Room above and under a row's text and control.
-const ROW_PAD: f32 = 9.0;
+const ROW_PAD: f32 = 7.0;
 /// Room between a row's text and its control.
 const BESIDE: f32 = 16.0;
 /// The least room a row's text gets beside its control: with less, the
@@ -314,7 +314,9 @@ fn choice<V: Copy + PartialEq>(
 fn field(text: &mut String, width: f32) -> egui::TextEdit<'_> {
     egui::TextEdit::singleline(text)
         .id_salt("field")
-        .margin(egui::Margin::symmetric(10, 9))
+        .margin(egui::Margin::symmetric(12, 4))
+        .min_size(vec2(0.0, glass::CONTROL_HEIGHT))
+        .align(egui::Align2::LEFT_CENTER)
         .desired_width(width)
 }
 
@@ -477,8 +479,6 @@ impl SettingsApp {
         let [show, new, copy] = [show, T::New, copy].map(t);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            // As high as the buttons, for the rest to be level with them.
-            ui.spacing_mut().interact_size.y = 38.0;
             ui.label(key_label("secret", lang));
             // The field takes what the buttons after it leave of the line,
             // so that they stay beside it and end where the other rows do.
