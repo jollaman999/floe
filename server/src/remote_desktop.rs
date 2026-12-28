@@ -1,8 +1,9 @@
 //! One RemoteDesktop portal session with the keyboard and the pointer
 //! (GNOME, KDE Plasma), for what the server puts in on its own desktop:
 //! Escape to end KWin's drag of files that crossed to a client
-//! (`drag_escape`), and the button press that starts a drag of files that
-//! came over from a client (`sink`, see `dnd::sink_wayland`).
+//! (`drag_escape`), the button press that starts a drag of files that came
+//! over from a client (`sink`, see `dnd::sink_wayland`), and the push against
+//! an edge that starts a capture for the hotkey (`linux`).
 //!
 //! It is opened once, on a thread of its own, right after the input
 //! capture's session ([`open`]), so its dialog comes next to the input
@@ -19,8 +20,8 @@
 //! at most once until a client connects or a session has run for a while,
 //! and never after the user refused (see [`Retry`]).
 //!
-//! The keys and buttons go in through `NotifyKeyboardKeycode` and
-//! `NotifyPointerButton`, in the order asked for.
+//! They go in through `NotifyKeyboardKeycode`, `NotifyPointerButton` and
+//! `NotifyPointerMotion`, in the order asked for.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,6 +72,8 @@ enum Req {
         down: bool,
         told: Option<Told>,
     },
+    /// The pointer by these steps, asked for at that time.
+    Push(Instant, Vec<(i32, i32)>),
     /// The session will be needed: see [`need`].
     Need,
     /// See [`may_ask`].
@@ -187,6 +190,14 @@ pub(crate) fn button(button: u8, down: bool) -> Result<(), String> {
 pub(crate) fn let_go(button: u8) {
     if let Some(w) = WORKER.get() {
         w.let_go(button);
+    }
+}
+
+/// Moves the pointer by each of `steps` in turn, unless more than [`STALE`]
+/// passed by the time they go.
+pub(crate) fn push(steps: Vec<(i32, i32)>) {
+    if let Some(w) = WORKER.get() {
+        w.send(Req::Push(Instant::now(), steps));
     }
 }
 
@@ -425,6 +436,8 @@ trait Inputs {
     fn escape(&self) -> Result<(), String>;
     /// Puts the button with evdev `code` in.
     fn button(&self, code: u32, down: bool) -> Result<(), String>;
+    /// Moves the pointer by (dx, dy) pixels.
+    fn motion(&self, dx: i32, dy: i32) -> Result<(), String>;
 }
 
 /// Opens session number `0`; its end is told as [`Req::Over`]. Returns it
@@ -540,6 +553,16 @@ impl Worker {
                 }
                 if over.is_some() {
                     drop(over);
+                    self.reopen();
+                }
+            }
+            Req::Push(at, steps) => {
+                let Some(s) = &self.session else { return };
+                if self.granted & POINTER == 0 || !fresh(at.elapsed()) {
+                    return;
+                }
+                if let Err(e) = steps.iter().try_for_each(|(dx, dy)| s.motion(*dx, *dy)) {
+                    drop(self.ended(&e));
                     self.reopen();
                 }
             }
@@ -762,6 +785,20 @@ impl Inputs for Session {
             )
             .map(|_| ())
             .map_err(portal::call_err("NotifyPointerButton"))
+    }
+
+    fn motion(&self, dx: i32, dy: i32) -> Result<(), String> {
+        let none: HashMap<&str, Variant> = HashMap::new();
+        self.conn
+            .call_method(
+                Some(PORTAL),
+                PORTAL_PATH,
+                Some(REMOTE_DESKTOP),
+                "NotifyPointerMotion",
+                &(&self.path, none, f64::from(dx), f64::from(dy)),
+            )
+            .map(|_| ())
+            .map_err(portal::call_err("NotifyPointerMotion"))
     }
 }
 
@@ -1280,6 +1317,9 @@ mod tests {
         struct Slow;
         impl Inputs for Slow {
             fn escape(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn motion(&self, _: i32, _: i32) -> Result<(), String> {
                 Ok(())
             }
             fn button(&self, _: u32, down: bool) -> Result<(), String> {

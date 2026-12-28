@@ -22,6 +22,15 @@
 //! sink tells when its drag is over (`ServerSink::on_release`), and the
 //! engine gets the release then.
 //!
+//! No program sees the keys of another here. Whether the keys are held that
+//! the cursor crosses with ([`Cross::Held`]) KWin tells as a capture starts,
+//! by the modifiers (`ei_keyboard.modifiers`); without them the capture is
+//! let go of at once. Mutter tells nothing, and no desktop tells of other
+//! keys: then the barriers are off, and the cursor stays. The hotkey to the
+//! next screen comes from the portal while the cursor is here ([`Shortcut`]).
+//! A capture starts at a barrier alone, so the pointer is pushed against one
+//! for it, through the RemoteDesktop session.
+//!
 //! The capture thread sleeps in `poll` on the libei socket and on a [`Wake`]
 //! that the portal's signals and the commands from other threads use, so it
 //! does not wake up while nothing happens.
@@ -40,7 +49,8 @@ use proto::bus::Connection;
 use proto::status::Status;
 use proto::wake::Wake;
 use proto::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Msg, SUBPIXELS,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Cross, Crossing, Mods,
+    Msg, SUBPIXELS,
 };
 use reis::PendingRequestResult;
 use reis::ei;
@@ -48,10 +58,12 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use zbus::OwnedObjectPath;
 
 use crate::edge::Rect;
-use crate::engine::{Engine, Out};
+use crate::engine::{Engine, LeaveReason, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::source_size;
 use crate::portal::{self, Attempt, Barrier, Portal, Signal};
+use crate::remote_desktop::{self, Grant};
+use crate::shortcut::Shortcut;
 use crate::{
     CAPTURE_ASKING, Capture, CaptureEnd, CaptureParams, Event, MotionOut, ServerConfig,
     ServerError, Side, SinkSlot, serve, start_time,
@@ -59,6 +71,18 @@ use crate::{
 
 /// How long input that arrives before the portal's `Activated` waits for it.
 const ACTIVATION_WAIT: Duration = Duration::from_millis(50);
+/// How long the modifiers held may come after a capture started: KWin sends
+/// them with it.
+const MODIFIERS_WAIT: Duration = Duration::from_millis(50);
+/// How long a push of the pointer may take to start a capture, before one
+/// from elsewhere on the screen is tried.
+const PUSH_WAIT: Duration = Duration::from_millis(200);
+/// The pointer goes this far at once by a push alone, for as long as one may
+/// take: Mutter hands the move that starts a capture on to it as well.
+const PUSH_LEAST: f32 = 200.0;
+/// The hotkey took the cursor back here with its keys still down: the desktop
+/// may tell of it for this long, and again as they repeat.
+const ECHO: Duration = Duration::from_millis(600);
 /// Smooth scrolling (touchpads) in libei units per wheel notch.
 const SCROLL_PER_NOTCH: f32 = 10.0;
 const WHEEL_NOTCH: i32 = proto::WHEEL_DELTA;
@@ -547,8 +571,20 @@ struct Active {
     roots: Vec<Root>,
     zones: Vec<Rect>,
     barriers: Vec<Barrier>,
+    /// Whether the barriers are up.
+    enabled: bool,
     /// The capture the portal reported last, while the engine is remote.
     activation: Option<u32>,
+    /// The modifiers held, as told since the last capture ended.
+    mods: Option<Mods>,
+    /// A capture that waits for them.
+    reached: Option<Reached>,
+    /// The pointer is pushed against a barrier for the hotkey.
+    push: Option<Push>,
+    /// When a push started a capture: its own move is not the user's.
+    pushed: Option<Instant>,
+    /// When a capture was let go of at once: input of it may still come.
+    refused: Option<Instant>,
     moves: Accum,
     scroll: Accum,
     /// The current libei frame had a discrete scroll; its smooth scroll is
@@ -559,6 +595,78 @@ struct Active {
     sink: SinkSlot,
     /// The buttons that hold a drag of the sink.
     sunk: Sunk,
+}
+
+/// A capture that started at `pt` on the edge of the monitor `zone`.
+struct Reached {
+    id: Option<u32>,
+    pt: (i32, i32),
+    zone: Rect,
+    /// How long it waits for the modifiers.
+    until: Instant,
+}
+
+/// The pushes of the pointer against a barrier (see [`push_steps`]).
+struct Push {
+    /// The hotkey is still down.
+    held: bool,
+    tried: usize,
+    /// When the next one goes, or it is given up on.
+    until: Instant,
+}
+
+/// The moves for the push number `tried` against the edge on `side` of the
+/// desktop `desk`; none after the last. Where the pointer is nobody tells,
+/// and not all of an edge may be next to it where monitors differ in size: it
+/// goes straight to the edge first, then along either end of it.
+fn push_steps(side: Side, desk: Rect, tried: usize) -> Option<Vec<(i32, i32)>> {
+    let (w, h) = (2 * desk.width(), 2 * desk.height());
+    let (out, along) = match side {
+        Side::Left => ((-w, 0), (0, h)),
+        Side::Right => ((w, 0), (0, h)),
+        Side::Top => ((0, -h), (w, 0)),
+        Side::Bottom => ((0, h), (w, 0)),
+    };
+    Some(match tried {
+        0 => vec![out],
+        1 => vec![along, out],
+        2 => vec![(-along.0, -along.1), out],
+        _ => return None,
+    })
+}
+
+/// Whether the barriers are to be up for crossing as `c` says, without the
+/// hotkey: with keys held only where the desktop tells them, `blind` when it
+/// does not.
+fn edges_open(c: Crossing, blind: bool) -> bool {
+    match c.cross {
+        Cross::Free => true,
+        Cross::Held(keys) => !blind && keys.key.is_none(),
+        Cross::HotkeyOnly => false,
+    }
+}
+
+/// The modifiers in the xkb mask `bits`.
+fn mods_of_xkb(bits: u32) -> Mods {
+    [
+        (1, Mods::SHIFT),
+        (1 << 2, Mods::CTRL),
+        (1 << 3, Mods::ALT),
+        (1 << 6, Mods::META),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| bits & bit != 0)
+    .fold(Mods::NONE, |mods, (_, m)| mods.with(m))
+}
+
+/// The bounding box of `zones` and `z`.
+fn desk_of(z: Rect, zones: &[Rect]) -> Rect {
+    zones.iter().fold(z, |d, m| Rect {
+        left: d.left.min(m.left),
+        top: d.top.min(m.top),
+        right: d.right.max(m.right),
+        bottom: d.bottom.max(m.bottom),
+    })
 }
 
 /// The buttons that hold a drag of the sink, whose release the capture does
@@ -617,6 +725,13 @@ struct Capturer {
     /// and where the sink tells it.
     released: Receiver<(u64, bool)>,
     released_tx: Sender<(u64, bool)>,
+    shortcut: Shortcut,
+    /// How the cursor crosses, as last acted on ([`Capturer::follow_crossing`]).
+    crossing: Option<Crossing>,
+    /// The desktop did not tell the modifiers held.
+    blind: bool,
+    /// When the hotkey took the cursor back here (see [`ECHO`]).
+    hopped: Option<Instant>,
 }
 
 impl Capturer {
@@ -627,6 +742,9 @@ impl Capturer {
         refresh: Arc<Mutex<Option<Refresh>>>,
     ) -> Capturer {
         let (released_tx, released) = mpsc::channel();
+        let wake = portal.waker();
+        let shortcut = Shortcut::new(wake.clone());
+        crate::crossing::on_change(Box::new(move || wake.wake()));
         Capturer {
             portal,
             ctx,
@@ -634,6 +752,10 @@ impl Capturer {
             refresh,
             released,
             released_tx,
+            shortcut,
+            crossing: None,
+            blind: false,
+            hopped: None,
             active: None,
             out: Vec::new(),
             stats: Stats::default(),
@@ -676,6 +798,20 @@ impl Capturer {
             if let Err(why) = self.read_ei() {
                 return self.fail(why);
             }
+            while let Some(down) = self.shortcut.told() {
+                if down {
+                    self.hotkey();
+                } else if let Some(a) = &mut self.active {
+                    a.engine.hotkey_told_up();
+                    if let Some(p) = &mut a.push {
+                        p.held = false;
+                    }
+                }
+            }
+            self.look_at_waits();
+            if let Err(why) = self.follow_crossing() {
+                return self.fail(why);
+            }
             // The newest position goes out once the input read so far is handled.
             if let Some(a) = &mut self.active {
                 a.motion.flush();
@@ -683,6 +819,7 @@ impl Capturer {
             self.log_stats();
             let timeout = (!self.stats.is_empty() && proto::status::verbose())
                 .then(|| STATS_EVERY.saturating_sub(self.stats_at.elapsed()));
+            let timeout = [timeout, self.due_in()].into_iter().flatten().min();
             if let Err(e) = wake.wait(self.ctx.as_fd(), timeout) {
                 return self.fail(format!("libei poll: {e}"));
             }
@@ -713,21 +850,219 @@ impl Capturer {
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
+            enabled: true,
             activation: None,
+            mods: None,
+            reached: None,
+            push: None,
+            pushed: None,
+            refused: None,
             moves: Accum::default(),
             scroll: Accum::default(),
             frame_discrete: false,
             frame_scroll: (0.0, 0.0),
         };
-        (a.zones, a.barriers) = self.place_barriers(&a.roots)?;
+        (a.zones, a.barriers) = self.place_barriers(&a.roots, true)?;
+        a.engine.set_monitors(&a.zones);
         log!("input capture started");
         self.active = Some(a);
+        // Asked for again if the desktop ended it, or acted on for the first
+        // time.
+        self.crossing = None;
         Ok(())
+    }
+
+    /// Acts on a change of how the cursor crosses: the hotkey the desktop
+    /// tells of, and whether the barriers are up.
+    fn follow_crossing(&mut self) -> Result<(), String> {
+        let Some(a) = &mut self.active else {
+            return Ok(());
+        };
+        let now = a.engine.crossing();
+        if self.crossing != Some(now) {
+            self.crossing = Some(now);
+            self.shortcut.set(now.next_screen);
+            if let Cross::Held(keys) = now.cross
+                && !edges_open(now, self.blind)
+            {
+                log!(
+                    "this desktop does not tell Floe whether {keys} is held: the cursor does \
+                     not leave at the edges"
+                );
+            }
+        }
+        let wanted = edges_open(now, self.blind)
+            || a.push.is_some()
+            || a.reached.is_some()
+            || a.engine.is_remote();
+        if wanted == a.enabled {
+            return Ok(());
+        }
+        a.enabled = wanted;
+        if wanted {
+            return self.replace_barriers(false);
+        }
+        if let Err(e) = self.portal.disable() {
+            log!("disabling the input capture: {e}");
+        }
+        Ok(())
+    }
+
+    /// Places the barriers again, on the monitors as they are now.
+    fn replace_barriers(&mut self, tell: bool) -> Result<(), String> {
+        let Some(a) = &self.active else {
+            return Ok(());
+        };
+        let roots = a.roots.clone();
+        let (zones, barriers) = match self.place_barriers(&roots, tell) {
+            Ok(placed) => placed,
+            Err(why) => {
+                // The session is kept, unless it is what ended: the hub
+                // starts a capture on it again with no dialog.
+                let why = self.fail(why);
+                return if why == portal::CLOSED {
+                    Err(why)
+                } else {
+                    log!("placing the barriers: {why}");
+                    Ok(())
+                };
+            }
+        };
+        if let Some(a) = &mut self.active {
+            a.engine.set_monitors(&zones);
+            a.zones = zones;
+            a.barriers = barriers;
+        }
+        Ok(())
+    }
+
+    /// The desktop says that the hotkey was pressed. On a client its keys come
+    /// with the rest, and the engine acts on them.
+    fn hotkey(&mut self) {
+        let now = Instant::now();
+        let Some(a) = &mut self.active else {
+            return;
+        };
+        if a.engine.is_remote() || a.push.is_some() {
+            return;
+        }
+        if self.hopped.is_some_and(|t| now < t + ECHO) {
+            self.hopped = Some(now);
+            return;
+        }
+        if !a.engine.may_leave_by_hotkey(&mut self.out) {
+            return;
+        }
+        if remote_desktop::pointer() != Grant::Yes {
+            log!(
+                "the hotkey needs the remote desktop permission of your desktop, to bring the \
+                 pointer to the edge"
+            );
+            remote_desktop::need();
+            return;
+        }
+        a.push = Some(Push {
+            held: true,
+            tried: 0,
+            until: now,
+        });
+        // The barriers go up first (`follow_crossing`), then the pointer.
+    }
+
+    /// Goes on with what waited long enough: the next push for the hotkey, or
+    /// a capture whose modifiers nobody told.
+    fn look_at_waits(&mut self) {
+        let now = Instant::now();
+        let Some(a) = &mut self.active else {
+            return;
+        };
+        if a.reached.as_ref().is_some_and(|r| now >= r.until) {
+            self.blind = true;
+            // Said, and the barriers taken down, by `follow_crossing`.
+            self.crossing = None;
+            self.refuse();
+            return;
+        }
+        if !a.enabled {
+            return;
+        }
+        let Some(push) = a.push.as_mut().filter(|p| now >= p.until) else {
+            return;
+        };
+        let steps = (a.barriers.first()).and_then(|b| {
+            let side = (a.roots.iter().map(|r| r.side)).find(|s| {
+                portal::barriers_for(*s, &a.zones)
+                    .iter()
+                    .any(|o| o.position == b.position)
+            })?;
+            push_steps(side, desk_of(b.zone, &a.zones), push.tried)
+        });
+        push.tried += 1;
+        push.until = now + PUSH_WAIT;
+        match steps {
+            Some(steps) => remote_desktop::push(steps),
+            None => {
+                a.push = None;
+                log!("the hotkey did not start a capture: the pointer reached no edge");
+            }
+        }
+    }
+
+    /// How long until [`Capturer::look_at_waits`] has something to do.
+    fn due_in(&self) -> Option<Duration> {
+        let a = self.active.as_ref()?;
+        let reached = a.reached.as_ref().map(|r| r.until);
+        let push = a.push.as_ref().map(|p| p.until);
+        let due = [reached, push].into_iter().flatten().min()?;
+        Some(due.saturating_duration_since(Instant::now()))
+    }
+
+    /// Lets go of the capture that waits for the modifiers, the pointer where
+    /// it is.
+    fn refuse(&mut self) {
+        if let Some(a) = &mut self.active
+            && let Some(r) = a.reached.take()
+        {
+            a.mods = None;
+            a.refused = Some(Instant::now());
+            let _ = self.portal.release(r.id, None);
+        }
+    }
+
+    /// The capture `r` goes on to a client if the engine lets it.
+    fn enter(&mut self, r: Reached) {
+        let Some(a) = &mut self.active else {
+            return;
+        };
+        if let Some(mods) = a.mods.take() {
+            a.engine.sync_mods(mods);
+        }
+        let entered = if let Some(push) = a.push.take() {
+            a.pushed = Some(Instant::now());
+            a.engine.hotkey_told(push.held, &mut self.out)
+        } else {
+            let desk = desk_of(r.zone, &a.zones);
+            let hits = layout::probe(&a.roots, r.pt, desk, &a.zones, || Some(r.zone));
+            a.engine.on_local_move(&hits, &mut self.out)
+        };
+        if entered {
+            a.activation = r.id;
+            self.flush();
+        } else {
+            self.out.clear();
+            a.reached = Some(r);
+            self.refuse();
+        }
     }
 
     /// Puts barriers on the desktop edges the clients in `roots` are next to
     /// and enables the capture. Returns the zones and the barriers placed.
-    fn place_barriers(&mut self, roots: &[Root]) -> Result<(Vec<Rect>, Vec<Barrier>), String> {
+    /// `tell` logs them.
+    fn place_barriers(
+        &mut self,
+        roots: &[Root],
+        tell: bool,
+    ) -> Result<(Vec<Rect>, Vec<Barrier>), String> {
         let (zones, zone_set) = self.portal.zones()?;
         let mut sides: Vec<Side> = roots.iter().map(|r| r.side).collect();
         sides.dedup();
@@ -749,7 +1084,7 @@ impl Capturer {
         if barriers.is_empty() {
             return Err(format!("the portal refused every barrier ({failed:?})"));
         }
-        for z in &zones {
+        for z in zones.iter().filter(|_| tell) {
             log!(
                 "monitor ({}, {}) {}x{}",
                 z.left,
@@ -758,7 +1093,7 @@ impl Capturer {
                 z.height()
             );
         }
-        for b in &barriers {
+        for b in barriers.iter().filter(|_| tell) {
             log!("barrier {} at {:?}", b.id, b.position);
         }
         if !failed.is_empty() {
@@ -876,24 +1211,23 @@ impl Capturer {
                 // Onto the edge of the barrier's monitor, where the probe
                 // looks for a border with a client next to it.
                 let z = b.zone;
-                let pt = (x.clamp(z.left, z.right - 1), y.clamp(z.top, z.bottom - 1));
-                let desk = a.zones.iter().fold(z, |d, m| Rect {
-                    left: d.left.min(m.left),
-                    top: d.top.min(m.top),
-                    right: d.right.max(m.right),
-                    bottom: d.bottom.max(m.bottom),
-                });
-                let hits = layout::probe(&a.roots, pt, desk, &a.zones, || Some(z));
-                let entered = a.engine.on_local_move(&hits, &mut self.out);
-                if entered {
-                    a.activation = id;
-                    self.flush();
+                let reached = Reached {
+                    id,
+                    pt: (x.clamp(z.left, z.right - 1), y.clamp(z.top, z.bottom - 1)),
+                    zone: z,
+                    until: Instant::now() + MODIFIERS_WAIT,
+                };
+                let held = matches!(a.engine.crossing().cross, Cross::Held(_));
+                if held && a.push.is_none() && a.mods.is_none() {
+                    a.reached = Some(reached);
                 } else {
-                    self.out.clear();
-                    let _ = self.portal.release(id, None);
+                    self.enter(reached);
                 }
             }
             Signal::Deactivated { id } => {
+                if a.reached.as_ref().is_some_and(|r| r.id == id) {
+                    a.reached = None;
+                }
                 if a.engine.is_remote() && (id.is_none() || id == a.activation) {
                     // The compositor ended the capture on its own.
                     a.activation = None;
@@ -902,31 +1236,19 @@ impl Capturer {
                     self.flush();
                 }
             }
+            // KWin says so of barriers taken down here too.
+            Signal::Disabled if !a.enabled => {}
             Signal::Disabled | Signal::ZonesChanged => {
                 log!("{s:?}: placing the barriers again");
-                let roots = a.roots.clone();
                 if a.engine.is_remote() {
                     a.engine.release(&mut self.out);
                     self.flush();
                 }
-                let (zones, barriers) = match self.place_barriers(&roots) {
-                    Ok(placed) => placed,
-                    Err(why) => {
-                        // The session is kept, unless it is what ended: the
-                        // hub starts a capture on it again with no dialog.
-                        let why = self.fail(why);
-                        return if why == portal::CLOSED {
-                            Err(why)
-                        } else {
-                            log!("placing the barriers: {why}");
-                            Ok(())
-                        };
-                    }
-                };
                 if let Some(a) = &mut self.active {
-                    a.zones = zones;
-                    a.barriers = barriers;
+                    a.reached = None;
+                    a.enabled = true;
                 }
+                self.replace_barriers(true)?;
             }
             Signal::Closed => return Err(portal::CLOSED.into()),
         }
@@ -1007,6 +1329,10 @@ impl Capturer {
                     }
                 }
                 Out::Left { reason, warp } => {
+                    a.mods = None;
+                    if reason == LeaveReason::Hotkey {
+                        self.hopped = Some(Instant::now());
+                    }
                     let _ = a.events.send(Event::Send(Msg::Leave));
                     log!(
                         "leave ({reason:?}): server cursor at ({}, {})",
@@ -1076,13 +1402,17 @@ impl Capturer {
     /// Input that comes before the portal's `Activated` was seen waits a
     /// little for it, so the first moves of a capture are not lost.
     fn await_activation(&mut self) -> Result<(), String> {
-        let waiting = self.active.as_ref().is_some_and(|a| !a.engine.is_remote());
+        let waiting = self.active.as_ref().is_some_and(|a| {
+            !a.engine.is_remote()
+                && a.reached.is_none()
+                && a.refused.is_none_or(|t| t.elapsed() >= ACTIVATION_WAIT)
+        });
         if !waiting {
             return Ok(());
         }
         self.stats.early += 1;
         let deadline = Instant::now() + ACTIVATION_WAIT;
-        while self.active.as_ref().is_some_and(|a| !a.engine.is_remote()) {
+        while (self.active.as_ref()).is_some_and(|a| !a.engine.is_remote() && a.reached.is_none()) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -1145,6 +1475,13 @@ impl Capturer {
             }
             EiEvent::PointerMotion(m) => {
                 if let Some(a) = &mut self.active {
+                    if let Some(at) = a.pushed {
+                        if at.elapsed() >= PUSH_WAIT {
+                            a.pushed = None;
+                        } else if m.dx.abs().max(m.dy.abs()) >= PUSH_LEAST {
+                            return Ok(());
+                        }
+                    }
                     let (dx, dy) = a.moves.take(m.dx, m.dy, 1.0 / SUBPIXELS as f32);
                     if dx != 0 || dy != 0 {
                         self.stats.moves += 1;
@@ -1187,6 +1524,19 @@ impl Capturer {
                     }
                 }
             }
+            EiEvent::KeyboardModifiers(m) => {
+                if let Some(a) = &mut self.active {
+                    let mods = mods_of_xkb(m.depressed);
+                    if a.engine.is_remote() {
+                        a.engine.sync_mods(mods);
+                    } else {
+                        a.mods = Some(mods);
+                        if let Some(r) = a.reached.take() {
+                            self.enter(r);
+                        }
+                    }
+                }
+            }
             EiEvent::KeyboardKey(k) => {
                 if let Some(a) = &mut self.active {
                     self.stats.keys += 1;
@@ -1222,6 +1572,53 @@ impl Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_barriers_are_up_only_where_the_cursor_may_cross_them() {
+        let of = |cross| Crossing {
+            cross,
+            next_screen: None,
+        };
+        let held = |keys: &str| of(Cross::Held(keys.parse().unwrap()));
+        assert!(edges_open(of(Cross::Free), true));
+        assert!(!edges_open(of(Cross::HotkeyOnly), false));
+        assert!(edges_open(held("ctrl"), false));
+        assert!(!edges_open(held("ctrl"), true));
+        // Only modifiers are told.
+        assert!(!edges_open(held("ctrl+space"), false));
+    }
+
+    #[test]
+    fn the_pointer_is_pushed_out_from_wherever_it_is() {
+        let desk = Rect {
+            left: -1920,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let of = |side, tried| push_steps(side, desk, tried);
+        assert_eq!(of(Side::Right, 0), Some(vec![(7680, 0)]));
+        assert_eq!(of(Side::Right, 1), Some(vec![(0, 2160), (7680, 0)]));
+        assert_eq!(of(Side::Right, 2), Some(vec![(0, -2160), (7680, 0)]));
+        assert_eq!(of(Side::Right, 3), None);
+        assert_eq!(of(Side::Top, 0), Some(vec![(0, -2160)]));
+        assert_eq!(of(Side::Left, 0), Some(vec![(-7680, 0)]));
+        assert_eq!(of(Side::Bottom, 1), Some(vec![(7680, 0), (0, 2160)]));
+    }
+
+    #[test]
+    fn the_modifiers_are_read_from_the_xkb_mask() {
+        assert_eq!(mods_of_xkb(0), Mods::NONE);
+        // Caps Lock and Num Lock count for nothing.
+        assert_eq!(mods_of_xkb(0x02 | 0x10), Mods::NONE);
+        assert_eq!(
+            mods_of_xkb(0x01 | 0x04 | 0x08 | 0x40),
+            Mods::SHIFT
+                .with(Mods::CTRL)
+                .with(Mods::ALT)
+                .with(Mods::META)
+        );
+    }
 
     #[test]
     fn a_drag_told_as_over_late_leaves_the_buttons_of_a_newer_one() {

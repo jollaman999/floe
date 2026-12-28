@@ -3,6 +3,8 @@
 //! desktop here allows.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Mutex, OnceLock};
 
 use proto::{Combo, Cross, Crossing, Mods};
 
@@ -12,7 +14,79 @@ pub(crate) static CROSSING: AtomicU64 = AtomicU64::new(0);
 /// How the cursor goes from screen to screen from now on, also in a capture
 /// that runs.
 pub fn set_crossing(to: Crossing) {
-    CROSSING.store(pack(to), Ordering::Relaxed);
+    let to = pack(to);
+    let changed = CROSSING.swap(to, Ordering::Relaxed) != to;
+    #[cfg(target_os = "linux")]
+    if changed && let Some(f) = &*crate::lock(&CHANGED) {
+        f();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = changed;
+}
+
+/// Told of a change: a capture that has to act on one before any input.
+#[cfg(target_os = "linux")]
+static CHANGED: Mutex<Option<Box<dyn Fn() + Send>>> = Mutex::new(None);
+
+/// Calls `f` when [`CROSSING`] changes, in place of what was given before.
+#[cfg(target_os = "linux")]
+pub(crate) fn on_change(f: Box<dyn Fn() + Send>) {
+    *crate::lock(&CHANGED) = Some(f);
+}
+
+/// What of a [`Crossing`] the desktop here allows. What it does not leaves
+/// the cursor on the server: the edges stay shut, and the hotkey works while
+/// the cursor is on a client only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrossingSupport {
+    /// `Cross::Held` with modifiers alone.
+    pub held: bool,
+    /// `Cross::Held` with another key too.
+    pub held_key: bool,
+    /// `next_screen` while the cursor is on the server.
+    pub hotkey: bool,
+}
+
+/// What of a [`Crossing`] the desktop here allows. In a Wayland session it
+/// asks the desktop portal the first time, which may take seconds when that
+/// has to start: not to be called where that matters.
+pub fn crossing_support() -> CrossingSupport {
+    const ALL: CrossingSupport = CrossingSupport {
+        held: true,
+        held_key: true,
+        hotkey: true,
+    };
+    #[cfg(target_os = "linux")]
+    {
+        static FOUND: OnceLock<CrossingSupport> = OnceLock::new();
+        if crate::x11::x11_session() {
+            return ALL;
+        }
+        *FOUND.get_or_init(|| {
+            if crate::wlr::without_portal() {
+                return CrossingSupport {
+                    hotkey: false,
+                    ..ALL
+                };
+            }
+            let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+            through_portal(&desktop, crate::shortcut::available())
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    ALL
+}
+
+/// [`crossing_support`] where the input comes through the desktop portal, on
+/// `desktop` (`XDG_CURRENT_DESKTOP`): KWin tells the modifiers as a capture
+/// starts, Mutter nothing of the keys.
+#[cfg(target_os = "linux")]
+fn through_portal(desktop: &str, hotkey: bool) -> CrossingSupport {
+    CrossingSupport {
+        held: desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")),
+        held_key: false,
+        hotkey,
+    }
 }
 
 const KINDS: [Mods; 4] = [Mods::CTRL, Mods::ALT, Mods::SHIFT, Mods::META];
@@ -99,6 +173,21 @@ mod tests {
         let both = of(Cross::Held(combo("ctrl+a")), Some(combo("ctrl+alt+right")));
         assert!(watches(both, a) && watches(both, right));
         assert!(!watches(both, 31));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_kwin_tells_the_modifiers_through_the_portal() {
+        for (desktop, held) in [
+            ("KDE", true),
+            ("ubuntu:GNOME", false),
+            ("GNOME", false),
+            ("", false),
+        ] {
+            let s = through_portal(desktop, true);
+            assert_eq!((s.held, s.held_key, s.hotkey), (held, false, true));
+        }
+        assert!(!through_portal("KDE", false).hotkey);
     }
 
     #[test]

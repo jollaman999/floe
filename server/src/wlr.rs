@@ -150,6 +150,11 @@ pub(crate) fn backend() -> Backend {
     backend
 }
 
+/// Whether [`backend`] is the wlroots protocols alone.
+pub(crate) fn without_portal() -> bool {
+    choose(input_capture_portal(), &missing_globals()) == Backend::Wlr
+}
+
 /// The backend for a desktop whose portal has InputCapture (`portal`) and
 /// whose compositor lacks the `missing` ones of [`REQUIRED`]: the portal when
 /// there is one, with the wlroots protocols behind it when the compositor
@@ -672,10 +677,10 @@ impl Look {
 /// The keys of `wl_keyboard.enter`, an array of evdev codes, one bit for each
 /// (`engine::key_bit`).
 fn keys_of(array: &[u8]) -> u128 {
-    array
-        .chunks_exact(4)
-        .filter_map(|c| Some(u32::from_ne_bytes(c.try_into().ok()?)))
-        .fold(0, |keys, code| keys | key_bit(code))
+    let (codes, _) = array.as_chunks::<4>();
+    codes
+        .iter()
+        .fold(0, |keys, c| keys | key_bit(u32::from_ne_bytes(*c)))
 }
 
 /// When the strips are placed again after a change at `changed`, last placed

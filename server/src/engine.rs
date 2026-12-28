@@ -606,17 +606,55 @@ impl Engine {
         Some(true)
     }
 
+    /// Whether [`Engine::next_screen`] would take the cursor off the server
+    /// now, before the capture that takes is started.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn may_leave_by_hotkey(&mut self, out: &mut Vec<Out>) -> bool {
+        self.check_live(out);
+        !self.is_remote() && self.may_go_on() && self.seen.1.iter().any(Option::is_some)
+    }
+
+    /// [`Engine::next_screen`] for a hotkey the system told of, whose keys were
+    /// not seen going down here. `held` when they are still down.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn hotkey_told(&mut self, held: bool, out: &mut Vec<Out>) -> bool {
+        let keys = self.crossing().next_screen.filter(|_| held);
+        self.sync_mods(keys.map_or(Mods::NONE, |k| k.mods));
+        let went = self.next_screen(out);
+        if went && let Some(key) = keys.and_then(|k| k.key) {
+            self.down |= key_bit(key);
+            self.hot = Some(key);
+        }
+        went
+    }
+
+    /// The system told that the hotkey is let go of. When that was not seen
+    /// here, it was before the capture: its modifiers may be up as well, and
+    /// count as that, or its key alone would be the hotkey.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn hotkey_told_up(&mut self) {
+        if self.hot.take().is_some() {
+            self.down = 0;
+            self.muted = 0;
+        }
+    }
+
+    /// Not while a button is held, files are dragged or the server's session
+    /// is locked.
+    fn may_go_on(&self) -> bool {
+        let dragging = self.drag.as_ref().is_some_and(|d| d.file_drag());
+        !self.locked()
+            && (self.local_buttons | self.held_buttons | self.orphan_buttons) == 0
+            && !dragging
+    }
+
     /// Takes the cursor to the middle of the next connected client's screen,
     /// in the order they are placed, and from the last one to the middle of
     /// the server's. Not while a button is held or the server's session is
     /// locked. Returns whether it went.
     pub fn next_screen(&mut self, out: &mut Vec<Out>) -> bool {
         self.check_live(out);
-        let dragging = self.drag.as_ref().is_some_and(|d| d.file_drag());
-        if self.locked()
-            || (self.local_buttons | self.held_buttons | self.orphan_buttons) != 0
-            || dragging
-        {
+        if !self.may_go_on() {
             return false;
         }
         let from = match self.mode {
@@ -5098,6 +5136,35 @@ pub(crate) mod tests {
         assert!(!e.is_remote() && out.is_empty());
         assert!(e.on_evdev_key(RIGHT_KEY, true, &mut out), "pressed again");
         assert!(e.is_remote());
+    }
+
+    #[test]
+    fn a_hotkey_told_by_the_system_goes_once_however_long_it_is_held() {
+        let mut e = single(RIGHT, CLIENT);
+        cross_by(&mut e, hotkey(Cross::HotkeyOnly));
+        let mut out = Vec::new();
+        assert!(e.hotkey_told(true, &mut out));
+        out.clear();
+        // It repeats, and goes up.
+        for down in [true, true, false] {
+            assert!(e.on_evdev_key(RIGHT_KEY, down, &mut out));
+        }
+        assert!(e.is_remote() && keys_sent(&out).is_empty());
+        // Pressed again with the modifiers kept down.
+        e.on_evdev_key(RIGHT_KEY, true, &mut out);
+        assert!(!e.is_remote());
+
+        // Let go of before the capture saw anything.
+        for told_late in [true, false] {
+            assert!(e.hotkey_told(told_late, &mut out));
+            e.hotkey_told_up();
+            out.clear();
+            e.on_evdev_key(RIGHT_KEY, true, &mut out);
+            e.on_evdev_key(RIGHT_KEY, false, &mut out);
+            assert!(e.is_remote());
+            assert_eq!(keys_sent(&out).len(), 2);
+            e.release(&mut out);
+        }
     }
 
     #[test]

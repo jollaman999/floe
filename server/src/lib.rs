@@ -72,6 +72,8 @@ mod portal;
 #[cfg(target_os = "linux")]
 mod remote_desktop;
 mod session_lock;
+#[cfg(target_os = "linux")]
+mod shortcut;
 mod sink;
 #[cfg(windows)]
 mod win;
@@ -83,7 +85,7 @@ mod x11;
 #[cfg(target_os = "macos")]
 pub use dnd::source_mac::pump_main;
 
-pub use crossing::set_crossing;
+pub use crossing::{CrossingSupport, crossing_support, set_crossing};
 pub use dnd::Side;
 pub use edge::Align;
 pub use layout::Placement;
