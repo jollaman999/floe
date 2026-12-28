@@ -456,6 +456,9 @@ key given twice or a bad value.
 | `update_check_every` | how often it looks: `6h` (default), or hours, days or weeks, such as `1h`, `1d` or `1w` |
 | `swap_control_command` | on a macOS client, `on` or `off` (default): the server's Ctrl keys act as Command and its Windows keys as Control, so Ctrl+C and Ctrl+V copy and paste |
 | `reverse_wheel` | on a client, `on` or `off` (default): the wheel scrolls the other way, up and down and left and right |
+| `cross` | on a server, how the cursor leaves its screen at an edge: `free` (default), `held`, only while the `cross_keys` are held, or `hotkey`, not at the edges at all, only with `next_screen_hotkey`. With `held` it comes back to the server without any key |
+| `cross_keys` | on a server, the keys to hold with `cross = held`: `ctrl` (default), `alt`, `shift`, `meta` (the Windows or Command key) or several, such as `ctrl+shift` or `ctrl+space`. What is held to cross is not typed on the client |
+| `next_screen_hotkey` | on a server, takes the cursor to the middle of the next connected screen, and from the last one back to the server: such as `ctrl+alt+n`, or `off` (default). It works with any `cross` |
 
 Layout profiles are kept in `profiles.conf` in the same folder. `profile` is
 the name of the one in use (`default` when not given), and
@@ -482,6 +485,13 @@ in the process list, where other users of the computer may see it.
   sent.
 - Files dragged from a client cannot be dropped on a server on a wlroots
   desktop.
+- On a Wayland server, `cross = held` and `next_screen_hotkey` reach as far as
+  the desktop lets them. On GNOME `held` does not work, as it does not tell
+  which keys are held: the cursor then does not leave at the edges. On KDE
+  Plasma it works with Ctrl, Alt, Shift and Meta alone. The hotkey needs
+  GNOME 48+ or KDE Plasma, which ask once whether to allow it, and a
+  combination the desktop does not use itself (GNOME has Ctrl+Alt+Right). On
+  wlroots desktops it works only while the cursor is on a client.
 - On Linux, a desktop shared as it is (GNOME Remote Desktop, KRdp, KRFB) is
   not seen as a remote session, so input still passes while it is shared.
 
@@ -531,7 +541,9 @@ in the process list, where other users of the computer may see it.
   Klipper's history, as the folder goes away once read.
 - **Windows input helper.** On a server it reads the mouse and keyboard only
   while a window run as administrator is in front and the cursor is on a
-  client. It hands them only to a window of the same program and version, in
+  client. With `cross = held` or `next_screen_hotkey` set, it also reads the
+  modifier keys and the keys of those combinations, and no others, while the
+  cursor is on the server and such a window is in front. It hands them only to a window of the same program and version, in
   the console session. A program running under your account can still start
   Floe, put its own code in it, and so read what is typed into such windows.
 - **Locked server.** On Windows the cursor comes back as the server locks; on

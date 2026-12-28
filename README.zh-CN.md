@@ -379,6 +379,9 @@ Deskflow 的商业构建。
 | `update_check_every` | 检查间隔：`6h`（默认），或 `1h`、`1d`、`1w` 这样以小时、天、周为单位的值 |
 | `swap_control_command` | macOS 客户端上为 `on` 或 `off`（默认）：服务端的 Ctrl 键作为 Command、Windows 键作为 Control，Ctrl+C 和 Ctrl+V 即可复制和粘贴 |
 | `reverse_wheel` | 客户端上为 `on` 或 `off`（默认）：滚轮的上下和左右方向都反过来 |
+| `cross` | 服务端上光标越过屏幕边缘的方式：`free`（默认）直接越过；`held` 仅在按住 `cross_keys` 时越过；`hotkey` 不从边缘越过，只用 `next_screen_hotkey` 切换。使用 `held` 时，回到服务端也不需要按键 |
+| `cross_keys` | 服务端上 `cross = held` 时要按住的键：`ctrl`（默认）、`alt`、`shift`、`meta`（Windows 键或 Command 键），或 `ctrl+shift`、`ctrl+space` 这样的组合。为越过边缘而按住的键不会输入到客户端 |
+| `next_screen_hotkey` | 服务端上把光标移到下一个已连接屏幕中央的快捷键，最后一个屏幕之后回到服务端：如 `ctrl+alt+n`，或 `off`（默认）。与 `cross` 的取值无关，都可使用 |
 
 布局方案存放在同一文件夹的 `profiles.conf` 里。`profile` 是正在用的方案名称（不写时为
 `default`），`profile.NAME.KEY` 是其他方案的布局键，如 `profile.Home.side`、
@@ -399,6 +402,11 @@ Deskflow 的商业构建。
   Floe 清空的剪贴板。
 - macOS 上 Chrome 无痕窗口中复制的内容没有标记，会被发送。
 - wlroots 桌面上的服务端不能放下从客户端拖来的文件。
+- 服务端为 Wayland 时，`cross = held` 和 `next_screen_hotkey` 只能在桌面允许的范围内工作。
+  GNOME 不告知哪些键被按住，因此不能使用 `held`，此时光标不会越过边缘。KDE Plasma 上只能用
+  Ctrl、Alt、Shift、Meta。快捷键可在 GNOME 48 及以上和 KDE Plasma 上使用，桌面会询问一次是否
+  允许；桌面自己占用的组合（如 GNOME 的 Ctrl+Alt+右方向键）不能使用。在 wlroots 桌面上，
+  快捷键仅在光标位于客户端时有效。
 - Linux 上直接共享正在使用的桌面（GNOME 远程桌面、KRdp、KRFB）时，无法识别为远程会话，
   共享期间输入仍会传递。
 
@@ -433,7 +441,9 @@ Deskflow 的商业构建。
   `cp` 读了 1 MiB 及以上后中止，3 秒后接收也会取消。这个文件夹读完后会消失，所以不留在
   Klipper 历史里。
 - **Windows 输入助手。** 在服务端上，只在以管理员身份运行的窗口在前台、且光标位于客户端时
-  读取鼠标和键盘，并且只交给控制台会话中同一程序、同一版本的窗口。即便如此，以此账户运行
+  读取鼠标和键盘。启用 `cross = held` 或 `next_screen_hotkey` 后，光标位于服务端、且这样的
+  窗口在前台时，也会读取修饰键和这些组合中的键，不读取其他键。读到的内容只交给控制台会话中
+  同一程序、同一版本的窗口。即便如此，以此账户运行
   的程序仍可以启动 Floe 并注入自己的代码，从而读取在管理员窗口中输入的内容。
 - **服务端锁定。** Windows 上锁定时光标立即回来；Linux（会通知 logind 的 GNOME 和 KDE
   Plasma）和 macOS 上在服务端下一次移动鼠标或按键时回来。

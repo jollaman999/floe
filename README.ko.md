@@ -427,6 +427,9 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 | `update_check_every` | 확인 주기. `6h`(기본값), 또는 `1h`, `1d`, `1w`처럼 시간·일·주 단위 |
 | `swap_control_command` | macOS 클라이언트에서 `on` 또는 `off`(기본값). 서버의 Ctrl 키를 Command 로, Windows 키를 Control 로 넣어 Ctrl+C, Ctrl+V 로 복사·붙여넣기 |
 | `reverse_wheel` | 클라이언트에서 `on` 또는 `off`(기본값). 휠 방향을 위아래·좌우 모두 반대로 |
+| `cross` | 서버에서 커서가 화면 가장자리를 넘는 방식. `free`(기본값)는 바로, `held`는 `cross_keys`를 누르고 있을 때만 넘어가고, `hotkey`는 가장자리로는 넘지 않고 `next_screen_hotkey`로만 옮긴다. `held`여도 서버로 돌아올 때는 키가 필요 없다 |
+| `cross_keys` | 서버에서 `cross = held`일 때 누르고 있을 키. `ctrl`(기본값), `alt`, `shift`, `meta`(Windows 키나 Command 키), 또는 `ctrl+shift`, `ctrl+space`처럼 여러 개. 넘어가려고 누른 키는 클라이언트에 입력되지 않는다 |
+| `next_screen_hotkey` | 서버에서 커서를 연결된 다음 화면 가운데로 옮기는 단축키. 마지막 화면 다음은 서버로 돌아온다. `ctrl+alt+n`처럼 쓰거나 `off`(기본값). `cross` 값과 상관없이 쓸 수 있다 |
 
 배치 프로필은 같은 폴더의 `profiles.conf`에 들어 있습니다. `profile`은 쓰고 있는
 프로필의 이름이고(없으면 `default`), `profile.NAME.KEY`는 다른 프로필의 배치
@@ -449,6 +452,12 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   남습니다. GNOME도 Floe가 비운 클립보드를 되돌려 놓습니다.
 - macOS의 Chrome 시크릿 창에서 한 복사는 표시가 없어 보냅니다.
 - wlroots 데스크톱의 서버에는 클라이언트에서 끌어 온 파일을 놓을 수 없습니다.
+- 서버가 Wayland면 `cross = held`와 `next_screen_hotkey`는 데스크톱이 허용하는 만큼만
+  동작합니다. GNOME은 어떤 키가 눌려 있는지 알려 주지 않아 `held`를 쓸 수 없고, 이때
+  커서는 가장자리를 넘지 않습니다. KDE Plasma에서는 Ctrl, Alt, Shift, Meta로만 됩니다.
+  단축키는 GNOME 48 이상과 KDE Plasma에서 되며, 데스크톱이 허용할지 한 번 묻습니다.
+  데스크톱이 이미 쓰는 조합(GNOME의 Ctrl+Alt+오른쪽 화살표 등)은 쓸 수 없습니다.
+  wlroots 데스크톱에서는 커서가 클라이언트에 있을 때만 됩니다.
 - Linux에서 쓰고 있는 데스크톱을 그대로 공유하면(GNOME 원격 데스크톱, KRdp,
   KRFB) 원격 세션으로 알아채지 못해 입력이 계속 넘어갑니다.
 
@@ -488,7 +497,9 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   `cp`하면 받는 대로 복사됩니다. `cp`가 1 MiB 이상 읽은 뒤 멈추면 3초 뒤에 받기도
   취소됩니다. 이 폴더는 다 읽으면 사라지므로 Klipper 기록에 남기지 않습니다.
 - **Windows 입력 도우미.** 서버에서는 관리자 권한 창이 앞에 있고 커서가
-  클라이언트에 있을 때만 마우스와 키보드를 읽습니다. 같은 프로그램, 같은 버전의 창이
+  클라이언트에 있을 때만 마우스와 키보드를 읽습니다. `cross = held`나
+  `next_screen_hotkey`를 쓰면 커서가 서버에 있어도 그런 창이 앞에 있는 동안 수식키와 그
+  조합에 든 키만 읽습니다. 같은 프로그램, 같은 버전의 창이
   콘솔 세션에 있을 때만 넘깁니다. 그래도 이 계정으로 실행되는 프로그램은 Floe를 띄워
   자기 코드를 넣는 식으로 관리자 권한 창에 치는 입력을 읽을 수 있습니다.
 - **잠긴 서버.** Windows에서는 잠기는 즉시, Linux(logind에 알리는 GNOME과 KDE
