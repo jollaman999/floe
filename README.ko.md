@@ -392,6 +392,12 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 
 - **연결**: 서버나 클라이언트, 페어링 시크릿, 주소. 서버와 클라이언트 모두 그 포트에서 TCP와 UDP를 씁니다.
   서버에서는 들어오는 연결을, 클라이언트에서는 나가는 연결을 허용하세요.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.ko-0.4.0-dark.gif" />
+    <img src="docs/settings-connection.ko-0.4.0.gif" alt="연결 탭: 페어링 시크릿을 보고, 복사하고, 다시 숨깁니다" width="480" />
+  </picture>
+
 - 서버의 **화면**: 서버의 모니터가 하나하나 나오고, 클라이언트를 그 둘레나 다른
   클라이언트 옆에 끌어다 놓습니다. 한 번 접속한 클라이언트는 실제 모니터 모양대로
   그리고, 모니터마다 번호와 해상도를 적습니다. 지금 연결되지 않은 클라이언트는
@@ -404,15 +410,44 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   그 위의 프로필 목록에서 배치를 고르면 서버가 바로 그 배치를 씁니다. **추가**는
   보이는 배치로 새 프로필을 만들고, **이름 수정**은 이름을 고치고, **삭제**는
   지웁니다(마지막 하나는 남습니다). 20개까지 만들 수 있습니다.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.ko-0.4.0-dark.gif" />
+    <img src="docs/settings-screens.ko-0.4.0.gif" alt="화면 탭: 이 컴퓨터 오른쪽에 있던 Ubuntu 화면을 왼쪽으로 끌어다 놓고, macos라는 클라이언트를 추가합니다" width="480" />
+  </picture>
+
 - 서버의 **커서 전환**: 커서를 화면 끝에서 바로 넘길지, 키(Ctrl, Alt, Shift 또는
   직접 지정한 조합)를 누른 채일 때만 넘길지, 핫키로만 넘길지 고르고, 다음 화면으로
   가는 핫키를 정합니다. 조합은 버튼을 클릭하고 키를 누르면 들어가고, Esc는
   취소입니다.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.ko-0.4.0-dark.gif" />
+    <img src="docs/settings-switching.ko-0.4.0.gif" alt="커서 전환 탭: 키를 누른 채로 넘어가게 하고 Shift를 고른 다음, 핫키로만 넘어가게 바꾸고 핫키를 Ctrl+Alt+N으로 정합니다" width="480" />
+  </picture>
+
 - **파일**(클라이언트에서는 **입력·파일**): 알림과 한 번에 받을 최대 크기,
   클라이언트에서는 마우스 휠 방향도.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.ko-0.4.0-dark.gif" />
+    <img src="docs/settings-files.ko-0.4.0.gif" alt="파일 탭: 알림을 껐다 켜고, 한 번에 받을 최대 크기를 8G로 정합니다" width="480" />
+  </picture>
+
 - **프로그램**: 언어, 테마(밝게, 어둡게, 시스템 설정 따름), 설치, 로그인할 때 시작,
   Windows의 입력 도우미.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.ko-0.4.0-dark.gif" />
+    <img src="docs/settings-program.ko-0.4.0.gif" alt="프로그램 탭: 언어 목록을 열어 보고, 테마를 바꿨다가 되돌립니다" width="480" />
+  </picture>
+
 - **업데이트**: 버전, 새 버전에서 바뀐 내용과 설치 버튼, 확인 주기.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.ko-0.4.0-dark.gif" />
+    <img src="docs/settings-updates.ko-0.4.0.gif" alt="업데이트 탭: 새 버전이 있는지 확인하고, 자동 확인을 껐다 켜고, 확인 간격 목록을 엽니다" width="480" />
+  </picture>
 
 ### 설정 파일
 

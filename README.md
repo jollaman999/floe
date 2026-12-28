@@ -419,6 +419,12 @@ version.
 - **Connection**: server or client, the pairing secret and the address. The
   server and client both use TCP and UDP on the port: allow incoming traffic
   on the server, and outgoing traffic on the client.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection-0.4.0-dark.gif" />
+    <img src="docs/settings-connection-0.4.0.gif" alt="The Connection tab: the pairing secret is shown, copied and hidden again" width="480" />
+  </picture>
+
 - **Screens**, on a server: each of the server's monitors, with the
   clients dragged around them or beside each other. A client that has
   connected once is drawn as its monitors are, each with its number and size;
@@ -433,16 +439,45 @@ version.
   the one picked at once. **Add** makes one from the layout shown, **Edit
   name** renames the one in use, and **Remove** deletes it (the last one
   stays). Up to twenty.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens-0.4.0-dark.gif" />
+    <img src="docs/settings-screens-0.4.0.gif" alt="The Screens tab: the Ubuntu screen is dragged from the right of this computer to its left, and a client named macos is added" width="480" />
+  </picture>
+
 - **Switching**, on a server: whether the cursor crosses at an edge right
   away, only while a key is held (Ctrl, Alt, Shift or a combination of your
   own) or only by hotkey, and the hotkey to the next screen. To set a
   combination, click it and press the keys; Esc cancels.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching-0.4.0-dark.gif" />
+    <img src="docs/settings-switching-0.4.0.gif" alt="The Switching tab: the cursor crosses with a key held, Shift is picked, then by hotkey only, and Ctrl+Alt+N is set as the hotkey" width="480" />
+  </picture>
+
 - **Files**, on a client **Input & files**: notifications and the largest copy
   to receive, and on a client the direction of the wheel.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files-0.4.0-dark.gif" />
+    <img src="docs/settings-files-0.4.0.gif" alt="The Files tab: notifications are turned off and on, and the largest copy to receive is set to 8G" width="480" />
+  </picture>
+
 - **Program**: language, theme (light, dark or as the system has it),
   installing, start at login and the input helper on Windows.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program-0.4.0-dark.gif" />
+    <img src="docs/settings-program-0.4.0.gif" alt="The Program tab: the list of languages opens, and the theme is switched and put back" width="480" />
+  </picture>
+
 - **Updates**: the version, what changed in a new one and the button to
   install it, and how often to check.
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates-0.4.0-dark.gif" />
+    <img src="docs/settings-updates-0.4.0.gif" alt="The Updates tab: Floe checks for a new version, the automatic check is turned off and on, and the list of how often to check opens" width="480" />
+  </picture>
 
 ### The settings file
 

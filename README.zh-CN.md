@@ -347,6 +347,12 @@ Deskflow 的商业构建。
 
 - **连接**：服务端或客户端、配对密钥和地址。服务端和客户端都在该端口上使用 TCP 和 UDP：请在服务端放行入站连接，
   在客户端放行出站连接。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.zh-CN-0.4.0-dark.gif" />
+    <img src="docs/settings-connection.zh-CN-0.4.0.gif" alt="连接标签页：显示配对密钥，复制后再隐藏" width="480" />
+  </picture>
+
 - 服务端的**屏幕**：逐一显示服务端的每台显示器，把客户端拖到它们周围或另一台客户端
   旁边。连接过一次的客户端按实际显示器的形状绘制，每台显示器标出编号和分辨率；当前未连
   接的客户端按最后一次看到的显示器形状淡色绘制，并标出“未连接”。右键点击客户端，可以把
@@ -355,12 +361,41 @@ Deskflow 的商业构建。
   的显示器或空白处，即可在那里添加客户端。
   在上方的方案列表里选一个，服务端立即改用它。**添加**用当前布局新建方案，**编辑名称**
   改名，**删除**删掉它（最后一个会保留）。最多 20 个。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.zh-CN-0.4.0-dark.gif" />
+    <img src="docs/settings-screens.zh-CN-0.4.0.gif" alt="屏幕标签页：把本机右侧的 Ubuntu 屏幕拖到左侧，再添加名为 macos 的客户端" width="480" />
+  </picture>
+
 - 服务端的**光标切换**：光标到屏幕边缘时直接过去、只在按住按键（Ctrl、Alt、Shift 或自定
   义组合）时过去，还是仅用快捷键切换，以及切换到下一屏幕的快捷键。点击组合按钮后按下按
   键即可设置，按 Esc 取消。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.zh-CN-0.4.0-dark.gif" />
+    <img src="docs/settings-switching.zh-CN-0.4.0.gif" alt="光标切换标签页：改为按住按键时才越过边缘并选择 Shift，再改为仅用快捷键，把快捷键设为 Ctrl+Alt+N" width="480" />
+  </picture>
+
 - **文件**（客户端上为**输入与文件**）：通知和一次接收的最大大小，客户端上还有滚轮方向。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.zh-CN-0.4.0-dark.gif" />
+    <img src="docs/settings-files.zh-CN-0.4.0.gif" alt="文件标签页：关闭通知再打开，把单次接收的上限设为 8G" width="480" />
+  </picture>
+
 - **程序**：语言、主题（浅色、深色或跟随系统）、安装、登录时启动，以及 Windows 的输入助手。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.zh-CN-0.4.0-dark.gif" />
+    <img src="docs/settings-program.zh-CN-0.4.0.gif" alt="程序标签页：打开语言列表，切换主题后再切回" width="480" />
+  </picture>
+
 - **更新**：版本、新版本的更新内容和安装按钮，以及检查间隔。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.zh-CN-0.4.0-dark.gif" />
+    <img src="docs/settings-updates.zh-CN-0.4.0.gif" alt="更新标签页：检查新版本，关闭自动检查再打开，并打开检查间隔列表" width="480" />
+  </picture>
 
 ### 设置文件
 

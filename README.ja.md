@@ -415,6 +415,12 @@ X11 セッションでは何も尋ねられません。
 
 - **接続**: サーバーかクライアントか、ペアリングの秘密、アドレス。サーバーもクライアントも、そのポートで TCP と UDP を
   使います。サーバーでは受信を、クライアントでは送信を許可してください。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-connection.ja-0.4.0-dark.gif" />
+    <img src="docs/settings-connection.ja-0.4.0.gif" alt="接続タブ: ペアリングのシークレットを表示し、コピーして、また隠します" width="480" />
+  </picture>
+
 - サーバーの**画面**: サーバーのモニターが 1 台ずつ表示され、クライアントをそ
   の周りや別のクライアントの隣へドラッグします。一度つないだクライアントは実際のモニ
   ターの形で描かれ、モニターごとに番号と解像度が出ます。いまつながっていないクライア
@@ -426,16 +432,45 @@ X11 セッションでは何も尋ねられません。
   その上のプロファイルの一覧で選ぶと、サーバーはすぐその配置を使います。**追加**は
   表示中の配置から新しく作り、**名前を編集**は名前を変え、**削除**は消します(最後の
   1 つは残ります)。20 個まで作れます。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-screens.ja-0.4.0-dark.gif" />
+    <img src="docs/settings-screens.ja-0.4.0.gif" alt="画面タブ: このコンピューターの右にある Ubuntu の画面を左へドラッグし、macos というクライアントを追加します" width="480" />
+  </picture>
+
 - サーバーの**カーソル移動**: カーソルが画面の端ですぐ移るか、キー(Ctrl、Alt、Shift
   または自分で決めた組み合わせ)を押しているときだけ移るか、ホットキーだけで移るかと、
   次の画面へ移るホットキー。組み合わせはボタンをクリックしてキーを押すと入り、Esc で
   取り消します。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-switching.ja-0.4.0-dark.gif" />
+    <img src="docs/settings-switching.ja-0.4.0.gif" alt="カーソル移動タブ: キーを押しながら移る設定にして Shift を選び、次にホットキーのみに変えて、ホットキーを Ctrl+Alt+N にします" width="480" />
+  </picture>
+
 - **ファイル**(クライアントでは**入力・ファイル**): 通知と一度に受け取る最大サイズ、
   クライアントではホイールの向きも。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-files.ja-0.4.0-dark.gif" />
+    <img src="docs/settings-files.ja-0.4.0.gif" alt="ファイルタブ: 通知をオフにしてからオンに戻し、一度に受け取る最大サイズを 8G にします" width="480" />
+  </picture>
+
 - **プログラム**: 言語、テーマ(ライト、ダーク、システムに合わせる)、インストール、
   ログイン時の起動、Windows の入力ヘルパー。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-program.ja-0.4.0-dark.gif" />
+    <img src="docs/settings-program.ja-0.4.0.gif" alt="プログラムタブ: 言語の一覧を開き、テーマを切り替えて元に戻します" width="480" />
+  </picture>
+
 - **アップデート**: バージョン、新しいバージョンの変更内容とインストールするボタン、
   確認の間隔。
+
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/settings-updates.ja-0.4.0-dark.gif" />
+    <img src="docs/settings-updates.ja-0.4.0.gif" alt="アップデートタブ: 新しいバージョンを確認し、自動確認をオフにしてからオンに戻し、確認の間隔の一覧を開きます" width="480" />
+  </picture>
 
 ### 設定ファイル
 
