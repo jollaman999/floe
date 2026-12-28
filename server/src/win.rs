@@ -60,7 +60,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::crossing;
 use crate::edge::Rect;
 use crate::engine::{Desktop, Engine, InputDesktop, Out};
-use crate::helper::{self, Answer, INJECTED, INJECTED_SINK};
+use crate::helper::{self, Answer, INJECTED, INJECTED_SINK, Relay};
 use crate::layout::{self, Entry, Plan, Root};
 use crate::pointer::{self, Anchor};
 use crate::session_lock;
@@ -272,7 +272,7 @@ struct Link {
     raised: bool,
     /// It was asked to hand on the input. It may have stopped by itself
     /// since: asked again each second (see [`helper::relay_post`]).
-    relay: bool,
+    relay: Relay,
     /// The keys it was last asked for as the cursor is on the server (see
     /// [`helper::COMBOS`]).
     combos: u64,
@@ -294,7 +294,7 @@ impl Link {
             answered: false,
             token: 0,
             raised: false,
-            relay: false,
+            relay: Relay::Nothing,
             combos: 0,
             polling: false,
             poll_last: None,
@@ -310,7 +310,7 @@ impl Link {
 
 /// Looks for the input helper's window if none is known, says hello
 /// to it until it answers, and forgets it once it is gone.
-fn look_for_helper(remote: bool) {
+fn look_for_helper() {
     let window = WINDOW.with(|w| w.get());
     if window.is_null() {
         return;
@@ -338,23 +338,24 @@ fn look_for_helper(remote: bool) {
         }
     });
     lines.into_iter().for_each(say);
-    follow_helper(remote, true);
 }
 
 /// Asks the helper to hand on the input or not, and looks for the cursor at
 /// a client's border or not, as [`helper::relay_wanted`] and
-/// [`helper::polls`] say for `remote`. `again`: asks for the input once more
-/// (see [`helper::relay_post`]).
-fn follow_helper(remote: bool, again: bool) {
+/// [`helper::polls`] say for `remote` and `held` (whether the keys to cross
+/// with are held, asked only when it matters). `again`: asks for the input
+/// once more (see [`helper::relay_post`]).
+fn follow_helper(remote: bool, held: impl FnOnce() -> bool, again: bool) {
     let window = WINDOW.with(|w| w.get());
     if window.is_null() {
         return;
     }
     let mut lines = Vec::new();
+    let (linked, raised) = LINK.with(|l| (l.borrow().linked(), l.borrow().raised));
+    // Not with LINK borrowed: `held` looks at it too ([`key_state`]).
+    let relay = helper::relay_wanted(linked, raised, remote, held);
     LINK.with(|l| {
         let mut l = l.borrow_mut();
-        let (linked, raised) = (l.linked(), l.raised);
-        let relay = helper::relay_wanted(linked, raised, remote);
         if let Some(on) = helper::relay_post(relay, l.relay, again)
             && !l.agent.is_null()
         {
@@ -366,12 +367,15 @@ fn follow_helper(remote: bool, again: bool) {
             unsafe { PostMessageW(l.agent, helper::COMBOS, l.token, combos as LPARAM) };
         }
         if relay != l.relay {
+            let was_all = l.relay == Relay::All;
             l.relay = relay;
-            lines.push(if relay {
+            if was_all || relay == Relay::All {
+                lines.push(if relay == Relay::All {
                 "a window above this process's integrity level is in front: the input helper hands on the input while the cursor is on the client".to_string()
             } else {
                 "the input helper no longer hands on the input".to_string()
             });
+            }
         }
         let poll = helper::polls(linked, raised, remote);
         if poll != l.polling {
@@ -394,7 +398,7 @@ fn let_go_of_helper() {
     let window = WINDOW.with(|w| w.get());
     LINK.with(|l| {
         let mut l = l.borrow_mut();
-        if l.relay && !l.agent.is_null() {
+        if l.relay != Relay::Nothing && !l.agent.is_null() {
             unsafe { PostMessageW(l.agent, helper::RELAY, l.token, 0) };
         }
         if l.combos != 0 && !l.agent.is_null() {
@@ -637,8 +641,14 @@ impl Ctx {
                 Out::SinkUp(button) => queue_sink(&mut self.sink_out, SinkCall::Up(button)),
             }
         }
-        follow_helper(self.engine.is_remote(), false);
+        self.follow_helper(false);
         warp
+    }
+
+    /// [`follow_helper`] as the engine has the cursor and the keys now.
+    fn follow_helper(&mut self, again: bool) {
+        let engine = &mut self.engine;
+        follow_helper(engine.is_remote(), || engine.holds_to_cross(), again);
     }
 
     /// With a window above this process's integrity level in front, where
@@ -1591,7 +1601,8 @@ unsafe extern "system" fn wnd_proc(
                 rehook_keyboard();
             }
             follow_desktop(false);
-            look_for_helper(remote == Some(true));
+            look_for_helper();
+            with_ctx(|c| c.follow_helper(true));
             return 0;
         }
         WM_TIMER if wparam == POLL_TIMER => {
@@ -1613,7 +1624,7 @@ unsafe extern "system" fn wnd_proc(
                     "the input helper says no window above this process's integrity level is in front".into()
                 });
             }
-            follow_helper(with_ctx(|c| c.engine.is_remote()) == Some(true), false);
+            with_ctx(|c| c.follow_helper(false));
             return 0;
         }
         helper::MOUSE => {

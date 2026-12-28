@@ -550,6 +550,12 @@ impl Engine {
         }
     }
 
+    /// Whether the keys to hold for the cursor to go over are held now.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn holds_to_cross(&mut self) -> bool {
+        matches!(self.crossing().cross, Cross::Held(_)) && self.may_cross()
+    }
+
     /// The cursor went over from the server with `keys` held for it.
     fn mute(&mut self, keys: Option<Combo>) {
         self.muted = keys.map_or(0, |c| self.down & combo_bits(c));

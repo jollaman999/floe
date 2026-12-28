@@ -543,9 +543,11 @@ in the process list, where other users of the computer may see it.
   while a window run as administrator is in front and the cursor is on a
   client. With `cross = held` or `next_screen_hotkey` set, it also reads the
   modifier keys and the keys of those combinations, and no others, while the
-  cursor is on the server and such a window is in front. It hands them only to a window of the same program and version, in
-  the console session. A program running under your account can still start
-  Floe, put its own code in it, and so read what is typed into such windows.
+  cursor is on the server and such a window is in front, and the mouse while
+  the `cross_keys` are held. It hands them only to a window of the same
+  program and version, in the console session. A program running under your
+  account can still start Floe, put its own code in it, and so read what is
+  typed into such windows.
 - **Locked server.** On Windows the cursor comes back as the server locks; on
   Linux (GNOME and KDE Plasma, which tell logind) and macOS at the next move
   or key there.

@@ -46,7 +46,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_TIMER, WNDCLASSEXW,
 };
 
-use crate::helper::{self, Answer, Refused, Stop, Stops};
+use crate::helper::{self, Answer, Refused, Relay, Stop, Stops};
 use crate::{crossing, keymap};
 
 /// How often the window in front and the server's window are looked at, in
@@ -75,8 +75,8 @@ struct State {
     token: usize,
     /// The windows whose hello was refused (see [`trusted`]).
     refused: Refused,
-    /// The server asks for the input.
-    wants: bool,
+    /// What of the input the server asks for.
+    wants: Relay,
     /// How the cursor crosses (`helper::COMBOS`): the keys of it are handed
     /// on without `wants` too.
     combos: u64,
@@ -183,7 +183,7 @@ fn trusted(pid: u32, path: Option<PathBuf>) -> Result<(), String> {
 /// The keyboard alone while it asks for some keys only.
 fn apply(s: &mut State) {
     apply_input(s);
-    let want = !s.server.is_null() && s.raised && (s.wants || s.combos != 0);
+    let want = !s.server.is_null() && s.raised && (s.wants != Relay::Nothing || s.combos != 0);
     if want == !s.keys.is_null() {
         return;
     }
@@ -207,9 +207,9 @@ fn apply(s: &mut State) {
     }
 }
 
-/// The part of [`apply`] for all of the input.
+/// The part of [`apply`] for the mouse.
 fn apply_input(s: &mut State) {
-    let want = !s.server.is_null() && s.wants && s.raised;
+    let want = !s.server.is_null() && s.wants != Relay::Nothing && s.raised;
     let hooked = !s.mouse.is_null();
     if want == hooked {
         return;
@@ -236,10 +236,10 @@ fn apply_input(s: &mut State) {
                 }
                 s.mouse = null_mut();
                 s.keys = null_mut();
-                s.wants = false;
+                s.wants = Relay::Nothing;
                 s.combos = 0;
             } else {
-                if !s.stops.going_on() {
+                if !s.stops.going_on() && s.wants == Relay::All {
                     say(
                         "handing the server the input: a window above the user's integrity level is in front and the cursor is on a client",
                     );
@@ -265,7 +265,7 @@ fn look(s: &mut State) {
         say("the server's window is gone");
         s.server = null_mut();
         s.token = 0;
-        s.wants = false;
+        s.wants = Relay::Nothing;
         s.combos = 0;
     }
     let raised = (s.raised_now)();
@@ -348,7 +348,7 @@ unsafe extern "system" fn wnd_proc(
                     ));
                     s.server = from;
                     s.token = new_token();
-                    s.wants = false;
+                    s.wants = Relay::Nothing;
                     s.combos = 0;
                 }
                 // SAFETY: a plain call.
@@ -362,7 +362,7 @@ unsafe extern "system" fn wnd_proc(
         helper::RELAY => {
             with_state(|s| {
                 if !s.server.is_null() && helper::from_server(s.token, wparam) {
-                    s.wants = lparam != 0;
+                    s.wants = Relay::from_lparam(lparam);
                     apply(s);
                 }
             });
@@ -396,7 +396,7 @@ unsafe extern "system" fn wnd_proc(
                         helper::UNANSWERED_MAX
                     ));
                 }
-                s.wants = false;
+                s.wants = Relay::Nothing;
                 s.combos = 0;
                 apply(s);
             });
@@ -487,7 +487,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
 fn key_wanted(info: &KBDLLHOOKSTRUCT) -> bool {
     let extended = info.flags & LLKHF_EXTENDED != 0;
     with_state(|s| {
-        s.wants
+        s.wants == Relay::All
             || keymap::to_evdev(info.vkCode, info.scanCode, extended)
                 .is_some_and(|code| crossing::watches(s.combos, code))
     }) == Some(true)
@@ -571,7 +571,7 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             server: null_mut(),
             token: 0,
             refused: Refused::default(),
-            wants: false,
+            wants: Relay::Nothing,
             combos: 0,
             raised: false,
             mouse: null_mut(),

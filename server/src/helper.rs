@@ -14,7 +14,8 @@
 //! [`KEY`]), which answers whether to swallow it and where to put the
 //! cursor ([`Answer`]). While the cursor is on the server the helper reads
 //! nothing, but for the modifier keys and the keys of the combinations set
-//! to cross with or for the next screen, when there are any ([`COMBOS`]).
+//! to cross with or for the next screen, when there are any ([`COMBOS`]),
+//! and the mouse while the keys to cross with are held ([`Relay::Mouse`]).
 //! It reads nothing on another desktop than the user's (the UAC prompt,
 //! the lock and logon screens), where the server's own input reaches
 //! Windows as it is.
@@ -36,7 +37,7 @@ const WM_APP: u32 = 0x8000;
 /// program ([`same_program`]).
 pub const HELLO: u32 = WM_APP + 0x40;
 /// Server to helper (posted): wparam the server's token ([`RAISED`]),
-/// lparam 1 to hand it the input, 0 to stop. Asked again each second while
+/// lparam a [`Relay`]. Asked again each second while
 /// wanted ([`relay_post`]): the helper stops by itself when the server does
 /// not answer ([`UNANSWERED_MAX`]) or its hooks cannot be put in.
 pub const RELAY: u32 = WM_APP + 0x41;
@@ -169,19 +170,50 @@ impl Answer {
     }
 }
 
-/// Whether the server wants the helper to hand it the input: the helper is
-/// there, a window above the user's integrity level is in front, and the
-/// cursor is on a client. On the server the input stays unread.
-pub fn relay_wanted(linked: bool, raised: bool, remote: bool) -> bool {
-    linked && raised && remote
+/// What of the input the helper is to hand on, the lparam of [`RELAY`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Relay {
+    #[default]
+    Nothing = 0,
+    All = 1,
+    /// The mouse alone. A push against a client's border does not move the
+    /// cursor there already, so [`polls`] does not see it.
+    Mouse = 2,
+}
+
+impl Relay {
+    pub fn from_lparam(l: isize) -> Relay {
+        match l {
+            0 => Relay::Nothing,
+            2 => Relay::Mouse,
+            _ => Relay::All,
+        }
+    }
+}
+
+/// What the server wants the helper to hand it of the input when the helper
+/// is there and a window above the user's integrity level is in front: all
+/// of it while the cursor is on a client, and on the server the mouse while
+/// the keys set to cross with are `held`, else nothing.
+pub fn relay_wanted(
+    linked: bool,
+    raised: bool,
+    remote: bool,
+    held: impl FnOnce() -> bool,
+) -> Relay {
+    match linked && raised {
+        true if remote => Relay::All,
+        true if held() => Relay::Mouse,
+        _ => Relay::Nothing,
+    }
 }
 
 /// What the server posts to the helper as [`RELAY`], if anything: a change
 /// of `wanted` ([`relay_wanted`]) from what it last asked (`asked`), and at
 /// the server's timer (`again`) what is wanted once more, as the helper may
 /// have stopped by itself.
-pub fn relay_post(wanted: bool, asked: bool, again: bool) -> Option<bool> {
-    (wanted != asked || (wanted && again)).then_some(wanted)
+pub fn relay_post(wanted: Relay, asked: Relay, again: bool) -> Option<Relay> {
+    (wanted != asked || (wanted != Relay::Nothing && again)).then_some(wanted)
 }
 
 /// Why the helper stopped handing on the input by itself.
@@ -464,11 +496,20 @@ mod tests {
     }
 
     #[test]
-    fn the_input_is_handed_on_only_while_the_cursor_is_on_a_client() {
-        assert!(relay_wanted(true, true, true));
-        assert!(!relay_wanted(true, true, false), "on the server");
-        assert!(!relay_wanted(true, false, true), "nothing raised in front");
-        assert!(!relay_wanted(false, true, true), "no helper");
+    fn the_input_is_handed_on_while_the_cursor_is_on_a_client_or_the_keys_to_cross_are_held() {
+        for held in [false, true] {
+            let wanted = |l, r, remote| relay_wanted(l, r, remote, || held);
+            assert_eq!(wanted(true, true, true), Relay::All);
+            assert_eq!(wanted(true, false, true), Relay::Nothing, "nothing raised");
+            assert_eq!(wanted(false, true, true), Relay::Nothing, "no helper");
+            assert_eq!(wanted(true, false, false), Relay::Nothing);
+        }
+        let on_server = |held| relay_wanted(true, true, false, || held);
+        assert_eq!(on_server(false), Relay::Nothing);
+        assert_eq!(on_server(true), Relay::Mouse);
+        for r in [Relay::Nothing, Relay::All, Relay::Mouse] {
+            assert_eq!(Relay::from_lparam(r as isize), r);
+        }
         assert!(polls(true, true, false));
         assert!(!polls(true, true, true));
         assert!(!polls(true, false, false));
@@ -476,8 +517,9 @@ mod tests {
         for linked in [false, true] {
             for raised in [false, true] {
                 for remote in [false, true] {
+                    let all = relay_wanted(linked, raised, remote, || false) == Relay::All;
                     assert!(
-                        !(relay_wanted(linked, raised, remote) && polls(linked, raised, remote)),
+                        !(all && polls(linked, raised, remote)),
                         "{linked} {raised} {remote}"
                     );
                 }
@@ -487,14 +529,21 @@ mod tests {
 
     #[test]
     fn the_input_is_asked_for_again_while_it_is_wanted() {
-        assert_eq!(relay_post(true, false, false), Some(true));
-        assert_eq!(relay_post(false, true, false), Some(false));
-        assert_eq!(relay_post(true, true, false), None, "asked already");
-        // The helper may have stopped by itself since.
-        assert_eq!(relay_post(true, true, true), Some(true));
-        assert_eq!(relay_post(false, true, true), Some(false));
-        assert_eq!(relay_post(false, false, true), None);
-        assert_eq!(relay_post(false, false, false), None);
+        const NO: Relay = Relay::Nothing;
+        for on in [Relay::All, Relay::Mouse] {
+            assert_eq!(relay_post(on, NO, false), Some(on));
+            assert_eq!(relay_post(NO, on, false), Some(NO));
+            assert_eq!(relay_post(on, on, false), None, "asked already");
+            // The helper may have stopped by itself since.
+            assert_eq!(relay_post(on, on, true), Some(on));
+            assert_eq!(relay_post(NO, on, true), Some(NO));
+        }
+        assert_eq!(
+            relay_post(Relay::All, Relay::Mouse, false),
+            Some(Relay::All)
+        );
+        assert_eq!(relay_post(NO, NO, true), None);
+        assert_eq!(relay_post(NO, NO, false), None);
     }
 
     #[test]
