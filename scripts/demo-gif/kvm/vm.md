@@ -54,7 +54,8 @@ The install takes about 20 minutes and ends at the desktop. Then:
    (`mesa3d-VERSION-release-mingw.7z`, MIT licensed; the msvc build needs the
    VC++ runtime, which a fresh Windows lacks) in `$HOME/floe-kvm/shared`;
    `guest.py prep` copies them to `C:\floe`. This is only for the film, not
-   something Floe needs. Its window only appears with llvmpipe on one thread
+   something Floe needs, and a released `floe.exe` does not take it: it loads
+   its DLLs from System32 alone. Its window only appears with llvmpipe on one thread
    (`GALLIUM_DRIVER=llvmpipe`, `LP_NUM_THREADS=0`, set by `prep`).
 5. Notepad's "automatically saves" tip: `guest.py prep` clicks in Notepad
    and presses Esc to put it away before the film.

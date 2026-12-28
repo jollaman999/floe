@@ -178,6 +178,7 @@ release-check: $(RCODESIGN)
 		echo "RELEASE_NOTES names no file: give the release notes as make release RELEASE_NOTES=<file>" >&2; \
 		exit 1; \
 	fi; \
+	command -v python3 >/dev/null || { echo "python3 is needed for the Windows programs (scripts/release/system32.py)" >&2; exit 1; }; \
 	for t in dpkg-deb rpmbuild; do \
 		command -v $$t >/dev/null || { echo "$$t is needed to build the Linux packages" >&2; exit 1; }; \
 	done; \
@@ -276,7 +277,9 @@ sign-windows:
 	done
 
 # binaries builds the Linux and Windows programs, x86_64 and ARM64, into
-# $(DIST), and nothing else: no signing, no packages, no release.
+# $(DIST), and nothing else: no signing, no packages, no release. The Windows
+# ones are made to take the DLLs they are linked with from System32 alone
+# (app/src/system32.rs).
 binaries: image
 	rm -f $(addprefix $(DIST)/,$(BINARIES))
 	$(IN_LINUX_DOCKER) cargo build --release -p floe
@@ -287,6 +290,7 @@ binaries: image
 	cp target/release-docker-linux/aarch64-unknown-linux-gnu/release/floe $(DIST)/floe-linux-aarch64
 	cp target/release-docker/x86_64-pc-windows-gnu/release/floe.exe $(DIST)/floe-windows-x86_64.exe
 	cp target/release-docker/aarch64-pc-windows-gnullvm/release/floe.exe $(DIST)/floe-windows-aarch64.exe
+	python3 -I scripts/release/system32.py $(WINDOWS_PROGRAMS)
 
 # release builds the Linux and Windows programs (binaries), signs the Windows
 # ones (sign-windows) with the certificate it built them to look for, makes

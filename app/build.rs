@@ -57,6 +57,12 @@ fn main() {
         macos_icon(&out);
     } else if os == "windows" && env == "gnu" {
         windows_resources(&out, &info, &arch);
+        // Nothing refers to it, so the linker is told to keep it
+        // (src/system32.rs).
+        println!("cargo:rustc-link-arg-bins=-Wl,-u,_load_config_used");
+    } else if os == "windows" {
+        // LOAD_LIBRARY_SEARCH_SYSTEM32, as src/system32.rs has it.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 }
 

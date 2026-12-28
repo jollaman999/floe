@@ -33,6 +33,8 @@ mod peer_version;
 mod service;
 mod settings_ui;
 mod signer;
+#[cfg(all(windows, target_env = "gnu"))]
+mod system32;
 mod update;
 mod update_check;
 
