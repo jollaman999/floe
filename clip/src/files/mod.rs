@@ -3641,7 +3641,7 @@ pub(crate) mod tests {
             })
             .collect();
         assert!(failed.is_empty(), "{failed:?}");
-        assert!(!b.dir_of(old).exists());
+        assert!(gone(&b.dir_of(old)), "the thread let go of removes it");
     }
 
     #[test]
