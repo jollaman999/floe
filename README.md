@@ -122,6 +122,9 @@ is lowest at both the median and the 99th percentile.
 
 - Cross at the screen edge, and back. Scroll Lock on the server brings the
   cursor straight back (F14 on a Mac).
+- If the cursor crosses when you do not mean it to, have it cross only while a
+  key is held (Ctrl, Alt, Shift or a combination of your own), or only by
+  hotkey. A hotkey can also take the cursor to the next screen.
 - Lay out the screens as they sit on your desk: higher, lower, a different
   size or half off to the side. The cursor crosses where the edges line up.
 - Several clients at once, each beside the server or beside another client.
