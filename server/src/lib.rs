@@ -2349,14 +2349,23 @@ mod motion_tests {
         rx.socket()
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
-        let mut got = Vec::new();
-        while (got.len() as u64) < sent - before {
-            let (m, _) = rx.recv().unwrap();
-            got.push(m);
+        let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
+        let mut raw = Vec::new();
+        while (raw.len() as u64) < sent - before {
+            let n = rx.socket().recv(&mut buf).unwrap();
+            raw.push(buf[..n].to_vec());
         }
         rx.socket().set_read_timeout(wait).unwrap();
-        while let Ok((m, _)) = rx.recv() {
-            got.push(m);
+        raw.extend(datagrams(rx.socket()));
+        // Handed to `rx` one by one in the order they went out: it drops
+        // those a system turned around (see [`datagrams`]).
+        raw.sort_by_key(|d| d[..4].to_vec());
+        let to = rx.socket().local_addr().unwrap();
+        let hand = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut got = Vec::new();
+        for d in raw {
+            hand.send_to(&d, to).unwrap();
+            got.extend(rx.recv().map(|(m, _)| m));
         }
         got
     }
