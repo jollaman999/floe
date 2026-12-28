@@ -50,6 +50,7 @@ pub mod release_sums;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 /// Beside the settings file after an update: the running server or client
@@ -264,6 +265,8 @@ pub struct Release {
     /// Every file of the release, as where it is downloaded: its package
     /// for a Floe that a .deb or .rpm put in place is among them.
     urls: Vec<String>,
+    /// What changed in it, a line each, as its page says ([`changes`]).
+    pub notes: Vec<String>,
 }
 
 /// How long getting a file may take.
@@ -298,7 +301,40 @@ fn get(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Error> {
 
 /// [`get`] for a program or package, which takes long on a slow connection.
 fn download(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, Error> {
-    get_limited(agent, url, LIMIT, DOWNLOADING)
+    let got = get_limited(agent, url, LIMIT, DOWNLOADING);
+    TO_GET.store(0, Relaxed);
+    got
+}
+
+/// How much of the program or package being downloaded came, and its size: 0
+/// while none is, or it is not known.
+static GOT: AtomicU64 = AtomicU64::new(0);
+static TO_GET: AtomicU64 = AtomicU64::new(0);
+
+/// How many bytes of the program or package being downloaded came, and of how
+/// many; `None` while none is.
+pub fn downloaded() -> Option<(u64, u64)> {
+    let all = TO_GET.load(Relaxed);
+    (all > 0).then(|| (GOT.load(Relaxed).min(all), all))
+}
+
+/// Reads all of `from`, counting for [`downloaded`] what came.
+fn read_counted(mut from: impl std::io::Read, all: u64) -> std::io::Result<Vec<u8>> {
+    GOT.store(0, Relaxed);
+    TO_GET.store(all, Relaxed);
+    let mut bytes = Vec::new();
+    let mut part = vec![0; 64 * 1024];
+    loop {
+        match from.read(&mut part) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                bytes.extend_from_slice(&part[..n]);
+                GOT.store(bytes.len() as u64, Relaxed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn get_limited(
@@ -331,11 +367,17 @@ fn get_limited(
         )
         .call()
         .map_err(|e| Error::Get(url.into(), e.to_string()))?;
+    let failed = |e: String| Error::Read(url.into(), e);
+    if within.whole == DOWNLOADING.whole {
+        let all = resp.body().content_length().unwrap_or(0);
+        let body = resp.body_mut().with_config().limit(limit).reader();
+        return read_counted(body, all).map_err(|e| failed(e.to_string()));
+    }
     resp.body_mut()
         .with_config()
         .limit(limit)
         .read_to_vec()
-        .map_err(|e| Error::Read(url.into(), e.to_string()))
+        .map_err(|e| failed(e.to_string()))
 }
 
 /// The string values of `"key": "..."` in `json`, in order. Enough for
@@ -358,6 +400,111 @@ fn values<'a>(json: &'a str, key: &str) -> Vec<&'a str> {
         }
     }
     out
+}
+
+/// The first `"key": "..."` in `json`, its escapes read.
+fn text_of(json: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let after = json[json.find(&pat)? + pat.len()..].trim_start();
+    let mut chars = after
+        .strip_prefix(':')?
+        .trim_start()
+        .strip_prefix('"')?
+        .chars();
+    let mut units: Vec<u16> = Vec::new();
+    loop {
+        let c = match chars.next()? {
+            '"' => return Some(String::from_utf16_lossy(&units)),
+            '\\' => match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                'b' | 'f' => ' ',
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    units.push(u16::from_str_radix(&hex, 16).ok()?);
+                    continue;
+                }
+                c => c,
+            },
+            c => c,
+        };
+        units.extend_from_slice(c.encode_utf16(&mut [0; 2]));
+    }
+}
+
+/// Most changes of a release shown, and the longest one, in characters.
+const CHANGES: usize = 40;
+const CHANGE_LONG: usize = 400;
+
+/// What changed, from the text `page` of a release: the items of its lists
+/// down to the files, without their markup.
+fn changes(page: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let mut in_item = false;
+    for line in page.lines() {
+        let text = line.trim();
+        if let Some(title) = text.strip_prefix('#') {
+            in_item = false;
+            if title
+                .trim_start_matches('#')
+                .trim()
+                .eq_ignore_ascii_case("files")
+            {
+                break;
+            }
+        } else if let Some(item) = text.strip_prefix("- ").or(text.strip_prefix("* ")) {
+            items.push(item.trim().to_string());
+            in_item = true;
+        } else if text.is_empty() {
+            in_item = false;
+        } else if in_item && let Some(last) = items.last_mut() {
+            // An item goes on where its line was broken.
+            last.push(' ');
+            last.push_str(text);
+        }
+    }
+    items.truncate(CHANGES);
+    items
+        .iter()
+        .map(|i| match plain(i) {
+            t if t.chars().count() > CHANGE_LONG => {
+                let cut: String = t.chars().take(CHANGE_LONG).collect();
+                format!("{}\u{2026}", cut.trim_end())
+            }
+            t => t,
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// `text` without Markdown's marks for code and strong text, a link as what
+/// it says, and no control characters.
+fn plain(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find('[') {
+        let link = rest[i + 1..].split_once("](").and_then(|(said, after)| {
+            let (_, after) = after.split_once(')')?;
+            (!said.contains(['[', ']'])).then_some((said, after))
+        });
+        out.push_str(&rest[..i]);
+        match link {
+            Some((said, after)) => {
+                out.push_str(said);
+                rest = after;
+            }
+            None => {
+                out.push('[');
+                rest = &rest[i + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace("**", "")
+        .chars()
+        .filter(|c| *c != '`' && !c.is_control())
+        .collect()
 }
 
 /// `a.b.c` as numbers, for comparing versions.
@@ -409,6 +556,7 @@ pub fn check() -> Result<Option<Release>, Error> {
         program_url,
         sums_url,
         urls: urls.iter().map(|u| u.to_string()).collect(),
+        notes: text_of(&json, "body").map_or(Vec::new(), |b| changes(&b)),
     }))
 }
 
@@ -426,6 +574,7 @@ impl Release {
             sums_url: url("SHA256SUMS"),
             sig_url: None,
             urls: Vec::new(),
+            notes: Vec::new(),
         }
     }
 }
@@ -986,6 +1135,48 @@ fn move_into_bundle() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_changed_is_read_from_the_page_of_a_release() {
+        let json = r#"{"tag_name":"v9.0.0","body":"\u0023\u0023 Changes\r\n\r\n- The `cross` key says \"when\"\r\n  the cursor crosses\r\n* A **hotkey**, see [the page](https://example.invalid/a)\r\n- \ud83d\ude00 [not a link]\r\n\r\nWords between.\r\n\r\n### Files\r\n- `floe-linux-x86_64`\r\n","assets":[]}"#;
+        let body = text_of(json, "body").unwrap();
+        assert_eq!(
+            changes(&body),
+            [
+                "The cross key says \"when\" the cursor crosses",
+                "A hotkey, see the page",
+                "\u{1f600} [not a link]",
+            ]
+        );
+        assert_eq!(text_of(r#"{"body":null}"#, "body"), None);
+        assert_eq!(text_of(r#"{"body":"cut off"#, "body"), None);
+        assert!(changes("Only words.").is_empty());
+        // Not more than fits a window, and nothing that is no text.
+        let many = format!("- a\u{1b}[31m{}\n", "x".repeat(1000)).repeat(500);
+        let got = changes(&many);
+        assert_eq!(got.len(), CHANGES);
+        assert!(got.iter().all(|c| c.chars().count() == CHANGE_LONG + 1));
+        assert!(!got[0].contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_download_says_how_far_it_is() {
+        struct Slow(Vec<Option<(u64, u64)>>);
+        impl std::io::Read for &mut Slow {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                self.0.push(downloaded());
+                let n = if self.0.len() < 4 { 100 } else { 0 };
+                b[..n].fill(7);
+                Ok(n)
+            }
+        }
+        let mut from = Slow(Vec::new());
+        assert_eq!(read_counted(&mut from, 300).unwrap(), [7; 300]);
+        let said = [0, 100, 200, 300].map(|n| Some((n, 300)));
+        assert_eq!(from.0, said);
+        TO_GET.store(0, Relaxed);
+        assert_eq!(downloaded(), None);
+    }
 
     #[test]
     fn release_json_and_sums_are_read() {

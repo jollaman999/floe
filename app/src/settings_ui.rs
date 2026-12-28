@@ -6,6 +6,10 @@
 //! kept apart from the drawing code and tested on their own. Config keys and
 //! errors, which come from `config` and the command line too, stay in English.
 
+mod keys;
+mod tabs;
+mod watch;
+
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,10 +19,12 @@ use clip::files::list::composed;
 use eframe::egui;
 use server::{Align, Side};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, CrossMode};
 use crate::error_text::E;
 use crate::layout::{self, Of, Placement, Rect, Screen};
-use crate::layout_conf;
+use crate::{glass, layout_conf};
+use tabs::{Tab, section};
+use watch::{Around, Clock, LOOK_EVERY, Wants, Watch};
 
 /// How many screen layout profiles the settings window makes at most.
 pub const MAX_PROFILES: usize = 20;
@@ -36,13 +42,6 @@ const SAVED_FADE: Duration = Duration::from_millis(400);
 /// stays when it went, and when it failed: long enough to be read.
 const DONE_SHOWN: Duration = Duration::from_millis(2500);
 const FAILED_SHOWN: Duration = Duration::from_millis(6000);
-
-/// How often the settings and info windows look at the input helper.
-const HELPER_CHECK_EVERY: Duration = Duration::from_secs(2);
-
-/// How often the settings window of a server looks whether the macOS
-/// firewall blocks all incoming connections: it runs a program each time.
-const FIREWALL_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// Why the input helper was not turned on or off, given the settings
 /// or updated, in `lang`. What Windows itself said stays as it said it.
@@ -152,52 +151,6 @@ enum Ask {
     Update,
 }
 
-/// What is looked at now and then on a thread of its own, as it takes a
-/// program run and waited for: what it was last is shown meanwhile.
-#[derive(Default)]
-struct Looked<V> {
-    /// When it was last looked at.
-    at: Option<Instant>,
-    /// Looked at now.
-    coming: Option<std::sync::mpsc::Receiver<V>>,
-    was: Option<V>,
-}
-
-impl<V: Copy + Send + 'static> Looked<V> {
-    /// What `look` said last, `None` before it first did; run again `every`
-    /// so often, and not while it still runs. `ctx` is drawn again once it
-    /// said.
-    fn every(
-        &mut self,
-        every: Duration,
-        ctx: &egui::Context,
-        look: impl FnOnce() -> V + Send + 'static,
-    ) -> Option<V> {
-        use std::sync::mpsc::TryRecvError;
-        if let Some(coming) = &self.coming {
-            match coming.try_recv() {
-                Err(TryRecvError::Empty) => return self.was,
-                Ok(v) => self.was = Some(v),
-                Err(TryRecvError::Disconnected) => {}
-            }
-            self.coming = None;
-        }
-        if self.at.is_none_or(|at| at.elapsed() >= every) {
-            self.at = Some(Instant::now());
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = ctx.clone();
-            let started = std::thread::Builder::new()
-                .name("look".into())
-                .spawn(move || {
-                    let _ = tx.send(look());
-                    ctx.request_repaint();
-                });
-            self.coming = started.is_ok().then_some(rx);
-        }
-        self.was
-    }
-}
-
 /// What a thread of its own ([`SettingsApp::start_job`]) did for a button
 /// that waits: for administrator approval, or for the running one to quit.
 enum Did {
@@ -231,35 +184,31 @@ enum ProfileEdit {
 /// `Some(false)` for Cancel, `None` until one is.
 fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: &str, yes: &str) -> Option<bool> {
     let mut answer = None;
-    egui::Area::new(egui::Id::NULL.with("floe-copies-cut"))
-        .order(egui::Order::Foreground)
-        .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
-        .show(ctx, |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
-                let text = if n > 0 {
-                    format!("{}\n{question}", copies_cut_text(n, lang))
-                } else {
-                    question.to_string()
-                };
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(text)
-                            .color(ui.visuals().warn_fg_color)
-                            .strong(),
-                    )
-                    .wrap(),
-                );
-                ui.horizontal(|ui| {
-                    if ui.button(yes).clicked() {
-                        answer = Some(true);
-                    }
-                    if ui.button(T::Cancel.text(lang)).clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
+    let shown = egui::Modal::new(egui::Id::NULL.with("floe-copies-cut")).show(ctx, |ui| {
+        ui.set_max_width((ctx.content_rect().width() - 80.0).clamp(120.0, 440.0));
+        let text = if n > 0 {
+            format!("{}\n{question}", copies_cut_text(n, lang))
+        } else {
+            question.to_string()
+        };
+        ui.add(egui::Label::new(egui::RichText::new(text).strong()).wrap());
+        ui.add_space(8.0);
+        button_row(ui, |ui| {
+            if glass::button(ui, T::Cancel.text(lang), false).clicked() {
+                answer = Some(false);
+            }
+            if glass::button(ui, yes, true).clicked() {
+                answer = Some(true);
+            }
         });
+    });
+    // Esc calls it off, and does not close the window under it.
+    if answer.is_none()
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        answer = Some(false);
+    }
+    drop(shown);
     answer
 }
 
@@ -436,10 +385,8 @@ enum T {
     NotifyOn,
     NotifySummary,
     MaxCopySummary,
-    SectionKeyboard,
     SwapControlCommand,
     SwapControlCommandSummary,
-    SectionMouse,
     ReverseWheel,
     ReverseWheelSummary,
     ServerChanged,
@@ -505,6 +452,45 @@ enum T {
     ProfileTaken,
     ProfileNameMade,
     ProfilesFull,
+    TabScreens,
+    TabCross,
+    TabFiles,
+    TabInput,
+    TabUpdates,
+    NeedsALook,
+    ServerAddress,
+    ClientName,
+    SectionSelected,
+    AtTheEdge,
+    CrossHow,
+    CrossFree,
+    CrossHeld,
+    CrossHotkey,
+    HeldKey,
+    HeldNote,
+    OwnKeys,
+    OwnCombo,
+    SectionHotkey,
+    NextScreen,
+    NextScreenNote,
+    NoHotkey,
+    Clear,
+    PressKeys,
+    HoldAModifier,
+    HotkeyMissing,
+    HeldUnknown,
+    HeldModifiersOnly,
+    HotkeyOnClientOnly,
+    HotkeyAsks,
+    SectionInput,
+    MaxCopy,
+    SectionWindow,
+    ThemeSystem,
+    CheckNow,
+    PleaseWait,
+    InstallNew,
+    Downloading,
+    CheckEvery,
 }
 
 impl T {
@@ -755,13 +741,11 @@ impl T {
                 "Largest copy taken from the other computer, such as 64G. Empty: as much as the disk has room for, keeping 1 GiB or 5 % free.",
                 "상대 컴퓨터에서 받을 가장 큰 복사 크기, 예: 64G. 비우면 디스크 여유만큼 받고 1 GiB 또는 5 %는 남겨 둡니다.",
             ),
-            SectionKeyboard => ("Keyboard", "키보드"),
             SwapControlCommand => ("Swap Control and Command", "Control 과 Command 바꾸기"),
             SwapControlCommandSummary => (
                 "The server's Ctrl keys act as Command here and its Windows keys as Control, so Ctrl+C and Ctrl+V copy and paste.",
                 "서버의 Ctrl 키가 여기서 Command 로, Windows 키가 Control 로 동작해 Ctrl+C, Ctrl+V 로 복사하고 붙여 넣습니다.",
             ),
-            SectionMouse => ("Mouse", "마우스"),
             ReverseWheel => ("Turn the wheel the other way", "마우스 휠 방향 반대로"),
             ReverseWheelSummary => (
                 "The server's wheel scrolls the other way here, up and down and left and right.",
@@ -944,6 +928,69 @@ impl T {
                 "There are {max} profiles, the most there can be: remove one to add another",
                 "프로필은 {max}개까지 만들 수 있습니다. 하나를 삭제하면 다시 추가할 수 있습니다",
             ),
+            TabScreens => ("Screens", "화면"),
+            TabCross => ("Switching", "커서 전환"),
+            TabFiles => ("Files", "파일"),
+            TabInput => ("Input & files", "입력·파일"),
+            TabUpdates => ("Updates", "업데이트"),
+            NeedsALook => ("Needs your attention", "확인할 것이 있습니다"),
+            ServerAddress => ("Server address", "서버 주소"),
+            ClientName => ("Name of this computer", "이 컴퓨터의 이름"),
+            SectionSelected => ("Selected screen", "선택한 화면"),
+            AtTheEdge => ("At the edge of the screen", "화면 끝에서"),
+            CrossHow => ("Move the cursor over", "커서 넘기기"),
+            CrossFree => ("Right away", "바로"),
+            CrossHeld => ("With a key held", "키를 누른 채"),
+            CrossHotkey => ("By hotkey only", "핫키로만"),
+            HeldKey => ("Key to hold", "누르고 있을 키"),
+            HeldNote => ("Coming back needs no key", "돌아올 때는 키 없이 넘어옵니다"),
+            OwnKeys => ("Custom", "직접 지정"),
+            OwnCombo => ("Custom combination", "직접 지정한 조합"),
+            SectionHotkey => ("Hotkey", "핫키"),
+            NextScreen => ("To the next screen", "다음 화면으로"),
+            NextScreenNote => (
+                "Each press takes the cursor to the middle of the next screen; after the last one comes this computer",
+                "누를 때마다 다음 화면 가운데로 옮기고, 마지막 화면 다음은 이 컴퓨터입니다",
+            ),
+            NoHotkey => ("Not set", "지정 안 함"),
+            Clear => ("Clear", "지우기"),
+            PressKeys => ("Press the keys, Esc cancels", "키를 누르세요, Esc는 취소"),
+            HoldAModifier => (
+                "Press it together with {keys}",
+                "{keys} 중 하나와 함께 누르세요",
+            ),
+            HotkeyMissing => (
+                "Without a hotkey the cursor stays on this computer: set one here",
+                "핫키를 지정해야 다른 화면으로 넘어갈 수 있습니다",
+            ),
+            HeldUnknown => (
+                "Crossing while keys are held is not possible: this desktop does not tell which keys are held",
+                "이 데스크톱은 눌린 키를 알려 주지 않아 키를 누른 채 넘길 수 없습니다",
+            ),
+            HeldModifiersOnly => (
+                "On this desktop, only {keys} can be held to cross",
+                "이 데스크톱에서는 {keys} 키만 쓸 수 있습니다",
+            ),
+            HotkeyOnClientOnly => (
+                "On this desktop, it works only while the cursor is on a client",
+                "이 데스크톱에서는 커서가 클라이언트에 있을 때만 됩니다",
+            ),
+            HotkeyAsks => (
+                "The desktop asks once whether to allow the hotkey",
+                "처음 한 번 데스크톱이 핫키를 허용할지 묻습니다",
+            ),
+            SectionInput => ("Keyboard and mouse", "키보드와 마우스"),
+            MaxCopy => ("Largest copy to receive", "한 번에 받을 최대 크기"),
+            SectionWindow => ("This window", "이 창"),
+            ThemeSystem => ("System", "시스템"),
+            CheckNow => ("Check now", "지금 확인"),
+            PleaseWait => ("Please wait", "잠시만 기다려 주세요"),
+            InstallNew => ("Install {version}", "{version} 설치"),
+            Downloading => (
+                "Downloading {done} / {all} MB",
+                "내려받는 중 {done} / {all} MB",
+            ),
+            CheckEvery => ("Check every", "확인 간격"),
         };
         match lang {
             Lang::En => en,
@@ -1862,14 +1909,6 @@ impl T {
                 "Plus grosse copie acceptée de l'autre ordinateur, par exemple 64G. Vide : autant que le disque peut contenir, en gardant 1 Gio ou 5 % libres.",
                 "Copia más grande que se acepta del otro equipo, por ejemplo 64G. Vacío: tanto como quepa en el disco, dejando libres 1 GiB o un 5 %.",
             ],
-            SectionKeyboard => [
-                "キーボード",
-                "键盘",
-                "鍵盤",
-                "Tastatur",
-                "Clavier",
-                "Teclado",
-            ],
             SwapControlCommand => [
                 "Control と Command を入れ替える",
                 "交换 Control 和 Command",
@@ -1886,7 +1925,6 @@ impl T {
                 "Les touches Ctrl du serveur agissent ici comme Commande et ses touches Windows comme Contrôle : Ctrl+C et Ctrl+V copient et collent.",
                 "Las teclas Ctrl del servidor actúan aquí como Comando y sus teclas Windows como Control, así que Ctrl+C y Ctrl+V copian y pegan.",
             ],
-            SectionMouse => ["マウス", "鼠标", "滑鼠", "Maus", "Souris", "Ratón"],
             ReverseWheel => [
                 "ホイールの向きを逆にする",
                 "反转滚轮方向",
@@ -2386,6 +2424,290 @@ impl T {
                 "Il y a déjà {max} profils, le maximum : supprimez-en un pour en ajouter un autre",
                 "Ya hay {max} perfiles, el máximo: quite uno para añadir otro",
             ],
+            TabScreens => ["画面", "屏幕", "螢幕", "Bildschirme", "Écrans", "Pantallas"],
+            TabCross => [
+                "カーソル移動",
+                "光标切换",
+                "游標切換",
+                "Zeigerwechsel",
+                "Curseur",
+                "Cursor",
+            ],
+            TabFiles => [
+                "ファイル",
+                "文件",
+                "檔案",
+                "Dateien",
+                "Fichiers",
+                "Archivos",
+            ],
+            TabInput => [
+                "入力・ファイル",
+                "输入与文件",
+                "輸入與檔案",
+                "Eingabe & Dateien",
+                "Saisie et fichiers",
+                "Entrada y archivos",
+            ],
+            TabUpdates => [
+                "アップデート",
+                "更新",
+                "更新",
+                "Updates",
+                "Mises à jour",
+                "Actualizaciones",
+            ],
+            NeedsALook => [
+                "確認が必要です",
+                "有需要查看的内容",
+                "有需要查看的內容",
+                "Hier gibt es etwas zu prüfen",
+                "Quelque chose demande votre attention",
+                "Hay algo que revisar",
+            ],
+            ServerAddress => [
+                "サーバーのアドレス",
+                "服务器地址",
+                "伺服器位址",
+                "Serveradresse",
+                "Adresse du serveur",
+                "Dirección del servidor",
+            ],
+            ClientName => [
+                "このコンピューターの名前",
+                "本机名称",
+                "本機名稱",
+                "Name dieses Computers",
+                "Nom de cet ordinateur",
+                "Nombre de este equipo",
+            ],
+            SectionSelected => [
+                "選択した画面",
+                "选中的屏幕",
+                "選取的螢幕",
+                "Ausgewählter Bildschirm",
+                "Écran sélectionné",
+                "Pantalla seleccionada",
+            ],
+            AtTheEdge => [
+                "画面の端で",
+                "在屏幕边缘",
+                "在螢幕邊緣",
+                "Am Bildschirmrand",
+                "Au bord de l'écran",
+                "En el borde de la pantalla",
+            ],
+            CrossHow => [
+                "カーソルを隣へ移す",
+                "光标越过边缘",
+                "游標越過邊緣",
+                "Zeiger hinüberlassen",
+                "Laisser passer le curseur",
+                "Pasar el cursor",
+            ],
+            CrossFree => [
+                "すぐに",
+                "直接",
+                "直接",
+                "Sofort",
+                "Directement",
+                "Directamente",
+            ],
+            CrossHeld => [
+                "キーを押しながら",
+                "按住按键时",
+                "按住按鍵時",
+                "Mit gehaltener Taste",
+                "Touche maintenue",
+                "Con una tecla pulsada",
+            ],
+            CrossHotkey => [
+                "ホットキーのみ",
+                "仅用快捷键",
+                "僅用快速鍵",
+                "Nur per Tastenkürzel",
+                "Par raccourci seulement",
+                "Solo con el atajo",
+            ],
+            HeldKey => [
+                "押しておくキー",
+                "要按住的键",
+                "要按住的鍵",
+                "Taste zum Halten",
+                "Touche à maintenir",
+                "Tecla que se mantiene",
+            ],
+            HeldNote => [
+                "戻るときはキーを押さなくてもかまいません",
+                "返回时无需按键",
+                "返回時不必按鍵",
+                "Zurück geht es ohne Taste",
+                "Le retour se fait sans touche",
+                "Para volver no hace falta ninguna tecla",
+            ],
+            OwnKeys => ["カスタム", "自定义", "自訂", "Eigene", "Autre", "Otra"],
+            OwnCombo => [
+                "カスタムの組み合わせ",
+                "自定义组合键",
+                "自訂組合鍵",
+                "Eigene Kombination",
+                "Combinaison choisie",
+                "Combinación propia",
+            ],
+            SectionHotkey => [
+                "ホットキー",
+                "快捷键",
+                "快速鍵",
+                "Tastenkürzel",
+                "Raccourci",
+                "Atajo de teclado",
+            ],
+            NextScreen => [
+                "次の画面へ",
+                "切换到下一屏幕",
+                "切換到下一個螢幕",
+                "Zum nächsten Bildschirm",
+                "Vers l'écran suivant",
+                "A la pantalla siguiente",
+            ],
+            NextScreenNote => [
+                "押すたびに次の画面の中央へ移り、最後の画面の次はこのコンピューターに戻ります",
+                "每按一次，光标移到下一个屏幕中央；最后一个屏幕之后回到本机",
+                "每按一次，游標移到下一個螢幕中央；最後一個螢幕之後回到本機",
+                "Jeder Druck bringt den Zeiger in die Mitte des nächsten Bildschirms; nach dem letzten kommt dieser Computer",
+                "Chaque appui amène le curseur au milieu de l'écran suivant ; après le dernier, il revient sur cet ordinateur",
+                "Cada pulsación lleva el cursor al centro de la pantalla siguiente; tras la última vuelve a este equipo",
+            ],
+            NoHotkey => [
+                "未設定",
+                "未设置",
+                "未設定",
+                "Nicht festgelegt",
+                "Non défini",
+                "Sin definir",
+            ],
+            Clear => ["クリア", "清除", "清除", "Löschen", "Effacer", "Borrar"],
+            PressKeys => [
+                "キーを押してください（Esc で取り消し）",
+                "请按下按键，Esc 取消",
+                "請按下按鍵，Esc 取消",
+                "Tasten drücken, Esc bricht ab",
+                "Appuyez sur les touches, Échap annule",
+                "Pulse las teclas, Esc cancela",
+            ],
+            HoldAModifier => [
+                "{keys} のどれかと一緒に押してください",
+                "请与 {keys} 之一同时按下",
+                "請與 {keys} 之一同時按下",
+                "Zusammen mit {keys} drücken",
+                "Appuyez en même temps sur {keys}",
+                "Púlsela junto con {keys}",
+            ],
+            HotkeyMissing => [
+                "ホットキーを設定しないと、ほかの画面へ移れません",
+                "需要设置快捷键，光标才能移到其他屏幕",
+                "需要設定快速鍵，游標才能移到其他螢幕",
+                "Ohne Tastenkürzel bleibt der Zeiger auf diesem Computer: hier eines festlegen",
+                "Sans raccourci, le curseur reste sur cet ordinateur : définissez-en un ici",
+                "Sin un atajo, el cursor se queda en este equipo: defina uno aquí",
+            ],
+            HeldUnknown => [
+                "このデスクトップは押されているキーを知らせないため、キーを押したままの移動は使えません",
+                "此桌面不提供按键状态，无法使用按住按键切换",
+                "此桌面不提供按鍵狀態，無法使用按住按鍵切換",
+                "Wechsel mit gedrückter Taste geht hier nicht: Diese Desktopumgebung meldet gedrückte Tasten nicht",
+                "Ce bureau n'indique pas les touches enfoncées : le passage avec une touche maintenue est impossible",
+                "Este escritorio no indica qué teclas están pulsadas: no se puede cruzar manteniendo una tecla",
+            ],
+            HeldModifiersOnly => [
+                "このデスクトップで使えるのは {keys} だけです",
+                "在此桌面上只能使用 {keys}",
+                "在此桌面上只能使用 {keys}",
+                "In dieser Desktopumgebung gehen nur {keys}",
+                "Sur ce bureau, seules les touches {keys} sont possibles",
+                "En este escritorio solo se pueden usar {keys}",
+            ],
+            HotkeyOnClientOnly => [
+                "このデスクトップでは、カーソルがクライアントにあるときだけ使えます",
+                "在此桌面上，仅当光标位于客户端时有效",
+                "在此桌面上，僅當游標位於用戶端時有效",
+                "In dieser Desktopumgebung nur, solange der Zeiger auf einem Client ist",
+                "Sur ce bureau, ne fonctionne que lorsque le curseur est sur un client",
+                "En este escritorio solo funciona mientras el cursor está en un cliente",
+            ],
+            HotkeyAsks => [
+                "最初に一度だけ、ホットキーを許可するかデスクトップが確認します",
+                "桌面会在首次使用时询问是否允许该快捷键",
+                "桌面會在首次使用時詢問是否允許該快速鍵",
+                "Die Desktopumgebung fragt einmal, ob das Tastenkürzel erlaubt ist",
+                "Le bureau demande une seule fois s'il faut autoriser le raccourci",
+                "El escritorio pregunta una vez si se permite el atajo",
+            ],
+            SectionInput => [
+                "キーボードとマウス",
+                "键盘和鼠标",
+                "鍵盤和滑鼠",
+                "Tastatur und Maus",
+                "Clavier et souris",
+                "Teclado y ratón",
+            ],
+            MaxCopy => [
+                "一度に受け取る最大サイズ",
+                "单次接收的最大大小",
+                "單次接收的大小上限",
+                "Größte Kopie beim Empfang",
+                "Taille maximale reçue",
+                "Tamaño máximo por recepción",
+            ],
+            SectionWindow => [
+                "このウィンドウ",
+                "此窗口",
+                "此視窗",
+                "Dieses Fenster",
+                "Cette fenêtre",
+                "Esta ventana",
+            ],
+            ThemeSystem => ["システム", "系统", "系統", "System", "Système", "Sistema"],
+            CheckNow => [
+                "今すぐ確認",
+                "立即检查",
+                "立即檢查",
+                "Jetzt prüfen",
+                "Vérifier maintenant",
+                "Comprobar ahora",
+            ],
+            PleaseWait => [
+                "お待ちください",
+                "请稍候",
+                "請稍候",
+                "Bitte warten",
+                "Veuillez patienter",
+                "Espere un momento",
+            ],
+            InstallNew => [
+                "{version} をインストール",
+                "安装 {version}",
+                "安裝 {version}",
+                "{version} installieren",
+                "Installer {version}",
+                "Instalar {version}",
+            ],
+            Downloading => [
+                "ダウンロード中 {done} / {all} MB",
+                "正在下载 {done} / {all} MB",
+                "正在下載 {done} / {all} MB",
+                "Wird heruntergeladen: {done} / {all} MB",
+                "Téléchargement : {done} / {all} Mo",
+                "Descargando {done} / {all} MB",
+            ],
+            CheckEvery => [
+                "確認の間隔",
+                "检查间隔",
+                "檢查間隔",
+                "Prüfintervall",
+                "Fréquence de vérification",
+                "Frecuencia de comprobación",
+            ],
         };
         match lang {
             Lang::Ja => ja,
@@ -2473,7 +2795,7 @@ impl Theme {
 
     fn name(self, lang: Lang) -> &'static str {
         match self {
-            Theme::System => T::SystemLanguage.text(lang),
+            Theme::System => T::ThemeSystem.text(lang),
             Theme::Light => T::ThemeLight.text(lang),
             Theme::Dark => T::ThemeDark.text(lang),
         }
@@ -2497,6 +2819,12 @@ pub struct Form {
     /// edits the port.
     pub listen_ip: IpAddr,
     pub port: String,
+    /// How the cursor leaves a server's screen at an edge (`cross`), the
+    /// keys held for that (`cross_keys`), and the hotkey that takes it to
+    /// the next one (`next_screen_hotkey`).
+    pub cross: CrossMode,
+    pub cross_keys: proto::Combo,
+    pub next_screen: Option<proto::Combo>,
     /// The client screens next to this server.
     pub screens: Vec<Screen>,
     /// The name of the profile in use, whose layout `screens` is.
@@ -2568,6 +2896,9 @@ impl Form {
             theme: Theme::of(cfg.theme.as_deref()),
             listen_ip: listen.ip(),
             port: listen.port().to_string(),
+            cross: cfg.cross.unwrap_or_default(),
+            cross_keys: cfg.cross_keys.unwrap_or(config::CROSS_KEYS),
+            next_screen: cfg.next_screen_hotkey,
             screens,
             profile,
             profiles,
@@ -2643,6 +2974,19 @@ impl Form {
                 out.push((
                     "listen".to_string(),
                     Some(SocketAddr::new(self.listen_ip, port).to_string()),
+                ));
+                // The defaults are left out of the file.
+                out.push((
+                    "cross".to_string(),
+                    (self.cross != CrossMode::default()).then(|| self.cross.as_str().to_string()),
+                ));
+                out.push((
+                    "cross_keys".to_string(),
+                    (self.cross_keys != config::CROSS_KEYS).then(|| self.cross_keys.to_string()),
+                ));
+                out.push((
+                    "next_screen_hotkey".to_string(),
+                    self.next_screen.map(|c| c.to_string()),
                 ));
                 out.extend(layout_conf::changes(&self.screens).ok_or(FormError::NoScreen)?);
             }
@@ -3264,36 +3608,24 @@ mod win {
     }
 }
 
-/// Width of the column of key names, the same in every section.
-const LABEL_WIDTH: f32 = 110.0;
 /// Width of every text field and list.
 const INPUT_WIDTH: f32 = 220.0;
+/// Width of those for a name or a size.
+const NAME_WIDTH: f32 = 160.0;
 /// Width of the profile list beside the layout card's title.
 const PROFILE_PICK_WIDTH: f32 = 150.0;
-const COLUMN_GAP: f32 = 14.0;
-/// Room between the rows of a section.
-const ROW_GAP: f32 = 10.0;
 /// Size of the section titles, above the 14 of the rows.
 const TITLE_SIZE: f32 = 15.0;
 const CANVAS_HEIGHT: f32 = 170.0;
 /// Corner radius of the monitor and client boxes in the layout box.
 const BOX_ROUNDING: u8 = 6;
-/// Corner radius of what is a surface: a card, and the layout box.
-const SURFACE_ROUNDING: u8 = 22;
 /// Corner radius of a field typed in and of a list's items.
 const CONTROL_ROUNDING: u8 = 10;
 /// Corner radius of what is pressed (buttons, lists, chips): as round as
 /// they are high.
 const PILL: u8 = 14;
-/// Room inside a card, around what it holds.
-const CARD_MARGIN: egui::Margin = egui::Margin {
-    left: 16,
-    right: 16,
-    top: 13,
-    bottom: 14,
-};
 /// Room between two cards.
-const CARD_GAP: f32 = 12.0;
+const CARD_GAP: f32 = 14.0;
 
 /// The colours of the settings and info windows, named by what they are
 /// for: one set for the light theme and one for the dark, with the same
@@ -3302,20 +3634,15 @@ const CARD_GAP: f32 = 12.0;
 /// see-through fill lighter at its top, a lit rim and the shade it casts.
 #[derive(Debug, Clone, Copy)]
 struct Look {
-    /// The window's background, from its top to its bottom.
-    page: (egui::Color32, egui::Color32),
-    /// A card, from its top to its bottom, its rim and its shade.
-    card: (egui::Color32, egui::Color32),
-    card_edge: egui::Color32,
-    card_cast: egui::Color32,
+    /// The window before anything is drawn on it.
+    page: egui::Color32,
     /// Text, from what is read first down to what is only glanced at.
     text: egui::Color32,
-    text_muted: egui::Color32,
     text_dim: egui::Color32,
     text_on_accent: egui::Color32,
     /// The line around a list's open menu and what parts two rows.
     border: egui::Color32,
-    /// What frames a box that is not ticked.
+    /// What frames a field typed in.
     border_strong: egui::Color32,
     /// The inside of a field typed in.
     sunken: egui::Color32,
@@ -3323,21 +3650,11 @@ struct Look {
     accent: egui::Color32,
     /// Around the field that has the focus.
     accent_ring: egui::Color32,
-    /// The main button, from its top to its bottom, hovered and pressed,
-    /// and the shade it casts.
-    accent_fill: (egui::Color32, egui::Color32),
-    accent_fill_hover: (egui::Color32, egui::Color32),
-    accent_fill_active: (egui::Color32, egui::Color32),
-    accent_cast: egui::Color32,
     /// Every other button, list and chip: a tint of the accent.
     control: egui::Color32,
     control_hover: egui::Color32,
     control_active: egui::Color32,
     control_edge: egui::Color32,
-    /// A ticked box and a switch that is on.
-    control_tick: egui::Color32,
-    /// The track of a switch that is off.
-    track_off: egui::Color32,
     /// The item of an open list under the pointer.
     row_hover: egui::Color32,
     /// An open list and a notice over the window, and their shade.
@@ -3380,12 +3697,8 @@ fn look(dark: bool) -> Look {
     let picked = rgb(245, 158, 11);
     if dark {
         Look {
-            page: (rgb(25, 23, 34), rgb(16, 22, 32)),
-            card: (rgba(46, 50, 66, 0.78), rgba(34, 38, 51, 0.62)),
-            card_edge: rgba(255, 255, 255, 0.11),
-            card_cast: rgba(0, 0, 0, 0.45),
+            page: rgb(25, 23, 34),
             text: rgb(232, 234, 237),
-            text_muted: rgb(182, 188, 198),
             text_dim: rgb(155, 161, 172),
             text_on_accent: rgb(17, 21, 26),
             border: rgb(52, 58, 67),
@@ -3393,16 +3706,10 @@ fn look(dark: bool) -> Look {
             sunken: rgba(14, 16, 23, 0.55),
             accent: rgb(182, 160, 251),
             accent_ring: rgb(111, 82, 224),
-            accent_fill: (rgb(195, 173, 253), rgb(144, 119, 244)),
-            accent_fill_hover: (rgb(207, 189, 254), rgb(161, 137, 247)),
-            accent_fill_active: (rgb(219, 206, 254), rgb(178, 156, 249)),
-            accent_cast: rgba(144, 119, 244, 0.34),
             control: rgba(182, 160, 251, 0.12),
             control_hover: rgba(182, 160, 251, 0.2),
             control_active: rgba(182, 160, 251, 0.3),
             control_edge: rgba(182, 160, 251, 0.3),
-            control_tick: rgb(141, 114, 242),
-            track_off: rgb(70, 77, 88),
             row_hover: rgba(182, 160, 251, 0.14),
             popup: rgb(34, 38, 44),
             popup_cast: rgba(0, 0, 0, 0.5),
@@ -3436,12 +3743,8 @@ fn look(dark: bool) -> Look {
         }
     } else {
         Look {
-            page: (rgb(238, 240, 246), rgb(232, 232, 242)),
-            card: (rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.66)),
-            card_edge: rgba(255, 255, 255, 0.9),
-            card_cast: rgba(86, 74, 130, 0.16),
+            page: rgb(238, 240, 246),
             text: rgb(28, 28, 28),
-            text_muted: rgb(74, 79, 87),
             text_dim: rgb(100, 105, 113),
             text_on_accent: C::WHITE,
             border: rgb(220, 223, 228),
@@ -3449,16 +3752,10 @@ fn look(dark: bool) -> Look {
             sunken: rgb(243, 244, 248),
             accent: rgb(111, 82, 224),
             accent_ring: rgb(205, 189, 251),
-            accent_fill: (rgb(128, 88, 230), rgb(97, 65, 214)),
-            accent_fill_hover: (rgb(116, 74, 224), rgb(85, 54, 201)),
-            accent_fill_active: (rgb(102, 60, 212), rgb(72, 43, 178)),
-            accent_cast: rgba(111, 82, 224, 0.32),
             control: rgba(111, 82, 224, 0.09),
             control_hover: rgba(111, 82, 224, 0.16),
             control_active: rgba(111, 82, 224, 0.24),
             control_edge: rgba(111, 82, 224, 0.26),
-            control_tick: rgb(97, 65, 214),
-            track_off: rgb(198, 203, 210),
             row_hover: rgba(111, 82, 224, 0.11),
             popup: C::WHITE,
             popup_cast: rgba(28, 28, 28, 0.2),
@@ -3510,25 +3807,38 @@ enum Tone {
 /// A small rounded badge: a dot and `text`, in the colours of `tone`.
 fn badge(ui: &mut egui::Ui, text: &str, tone: Tone) {
     let k = look_of(ui);
-    let s = match tone {
-        Tone::Ok => k.ok,
-        Tone::Off => k.off,
-        Tone::Warn => k.warn,
+    let g = glass::Look::of(ui);
+    let (ink, fill) = match tone {
+        Tone::Ok => g.ok,
+        Tone::Off => (k.off.text, k.off.fill),
+        Tone::Warn => g.warn,
     };
-    chip_frame(s.fill, s.edge).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.horizontal(|ui| {
-            let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-            if tone == Tone::Off {
-                ui.painter()
-                    .circle_stroke(dot.center(), 3.0, egui::Stroke::new(1.2, s.text));
-            } else {
-                ui.painter().circle_filled(dot.center(), 3.5, s.text);
-            }
-            let text = egui::RichText::new(text).color(s.text).small().strong();
-            ui.add(egui::Label::new(text).wrap());
-        });
-    });
+    // Laid out here: in a row from the right, a frame would turn it around.
+    let pad = egui::vec2(10.0, 4.0);
+    let dot = 13.0;
+    let line = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    };
+    let galley = egui::WidgetText::from(egui::RichText::new(text).small().strong()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        (line - 2.0 * pad.x - dot).max(40.0),
+        egui::TextStyle::Small,
+    );
+    let size = galley.size() + egui::vec2(dot, 0.0) + 2.0 * pad;
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::hover());
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
+    let painter = ui.painter();
+    painter.rect_filled(rect, PILL, fill);
+    let c = egui::pos2(rect.left() + pad.x + 4.0, rect.center().y);
+    if tone == Tone::Off {
+        painter.circle_stroke(c, 3.0, egui::Stroke::new(1.2, ink));
+    } else {
+        painter.circle_filled(c, 3.5, ink);
+    }
+    painter.galley(rect.min + pad + egui::vec2(dot, 0.0), galley, ink);
 }
 
 /// `a` turned `t` (0 to 1) of the way to `b`.
@@ -3592,12 +3902,12 @@ fn gradient_rect(
     egui::Shape::mesh(mesh)
 }
 
-/// The window's background, from [`Look::page`]'s top colour to its bottom
+/// The window's background, from [`glass::Look::page`]'s top colour to its bottom
 /// one.
 fn paint_back(ui: &egui::Ui) {
-    let k = look_of(ui);
+    let (top, bottom) = glass::Look::of(ui).page;
     ui.painter()
-        .add(gradient_rect(ui.max_rect(), 0.0, k.page.0, k.page.1));
+        .add(gradient_rect(ui.max_rect(), 0.0, top, bottom));
 }
 
 /// A central panel drawn over [`paint_back`]: no fill of its own.
@@ -3609,206 +3919,26 @@ fn clear_panel(style: &egui::Style) -> egui::CentralPanel {
     )
 }
 
+/// Room on both sides of what a window shows, one of them for the bar it
+/// scrolls with.
+const BESIDE_BAR: i8 = 14;
+
 /// What `add` draws in a scrolled area, clear of the bar it scrolls with on
 /// the right and with room for the shade of the cards on every side.
 fn beside_bar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .inner_margin(egui::Margin {
-            left: 4,
-            right: 14,
+            left: BESIDE_BAR,
+            right: BESIDE_BAR,
             top: 4,
             bottom: 4,
         })
         .show(ui, add);
 }
 
-/// A glass card as wide as `ui` holding what `add` draws.
-fn glass_card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let k = look_of(ui);
-    // The card goes under what it holds, which is drawn before its size is
-    // known.
-    let under = ui.painter().add(egui::Shape::Noop);
-    let rect = egui::Frame::new()
-        .inner_margin(CARD_MARGIN)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            add(ui);
-        })
-        .response
-        .rect;
-    let radius = f32::from(SURFACE_ROUNDING);
-    let shadow = egui::Shadow {
-        offset: [0, 6],
-        blur: 18,
-        spread: 0,
-        color: k.card_cast,
-    };
-    let card = vec![
-        shadow.as_shape(rect, SURFACE_ROUNDING).into(),
-        gradient_rect(rect, radius, k.card.0, k.card.1),
-        egui::Shape::rect_stroke(
-            rect,
-            SURFACE_ROUNDING,
-            egui::Stroke::new(1.0, k.card_edge),
-            egui::StrokeKind::Inside,
-        ),
-    ];
-    ui.painter().set(under, egui::Shape::Vec(card));
-}
-
-/// The title of a section, at the top of its card.
-fn section_title(ui: &mut egui::Ui, title: &str) {
-    let text = egui::RichText::new(title)
-        .size(TITLE_SIZE)
-        .strong()
-        .color(look_of(ui).text);
-    ui.add(egui::Label::new(text).selectable(false));
-    ui.add_space(6.0);
-}
-
 /// A line that says what a section is for or what to know about it.
 fn note(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).weak().small()).wrap());
-}
-
-/// The frame of a badge or switch chip, filled with `fill` inside `edge`.
-fn chip_frame(fill: egui::Color32, edge: egui::Color32) -> egui::Frame {
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(egui::Stroke::new(1.0, edge))
-        .corner_radius(PILL)
-        .inner_margin(egui::Margin::symmetric(9, 2))
-}
-
-/// A chip with `text` and a switch, which turns `on` over when it is
-/// clicked anywhere: a checkbox that sits in a row of badges.
-fn toggle_chip(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
-    let k = look_of(ui);
-    let id = ui.next_auto_id().with("toggle chip");
-    let hovered = ui.ctx().read_response(id).is_some_and(|r| r.hovered());
-    let fill = if hovered { k.control_hover } else { k.control };
-    let shown = egui::Frame {
-        inner_margin: egui::Margin {
-            left: 9,
-            right: 4,
-            top: 2,
-            bottom: 2,
-        },
-        ..chip_frame(fill, k.control_edge)
-    }
-    .show(ui, |ui| {
-        ui.spacing_mut().item_spacing.x = 7.0;
-        ui.horizontal(|ui| {
-            let label = egui::RichText::new(text).color(k.text).small();
-            ui.add(egui::Label::new(label).selectable(false));
-            ui.allocate_exact_size(egui::vec2(28.0, 16.0), egui::Sense::hover())
-                .0
-        })
-        .inner
-    });
-    let mut r = ui.interact(shown.response.rect, id, egui::Sense::click());
-    if r.clicked() {
-        *on = !*on;
-        r.mark_changed();
-    }
-    let enabled = ui.is_enabled();
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, text));
-    if r.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let how_on = ui.ctx().animate_bool_responsive(id, *on);
-    let track = shown.inner;
-    let knob_r = track.height() / 2.0 - 2.0;
-    let x = egui::lerp(
-        (track.left() + knob_r + 2.0)..=(track.right() - knob_r - 2.0),
-        how_on,
-    );
-    let painter = ui.painter();
-    painter.rect_filled(
-        track,
-        track.height() / 2.0,
-        mix(k.track_off, k.control_tick, how_on),
-    );
-    let knob = egui::pos2(x, track.center().y);
-    painter.circle_filled(
-        knob + egui::vec2(0.0, 0.5),
-        knob_r + 0.5,
-        egui::Color32::from_black_alpha(40),
-    );
-    painter.circle_filled(knob, knob_r, egui::Color32::WHITE);
-    if r.has_focus() {
-        painter.rect_stroke(
-            track.expand(2.0),
-            track.height() / 2.0 + 2.0,
-            egui::Stroke::new(2.0, k.accent_ring),
-            egui::StrokeKind::Outside,
-        );
-    }
-    r
-}
-
-/// A box ticked or not by a click on it or on `text` beside it, which
-/// turns `on` over: filled with the accent and ticked in white while on.
-fn check_box(ui: &mut egui::Ui, on: &mut bool, text: &str) -> egui::Response {
-    const SIDE: f32 = 17.0;
-    const GAP: f32 = 8.0;
-    let k = look_of(ui);
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font, k.text);
-    let size = egui::vec2(
-        SIDE + GAP + galley.size().x,
-        ui.spacing().interact_size.y.max(galley.size().y),
-    );
-    let (rect, mut r) = ui.allocate_exact_size(size, egui::Sense::click());
-    if r.clicked() {
-        *on = !*on;
-        r.mark_changed();
-    }
-    let enabled = ui.is_enabled();
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, *on, text));
-    let how_on = ui.ctx().animate_bool_responsive(r.id, *on);
-    let b = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + SIDE / 2.0, rect.center().y),
-        egui::vec2(SIDE, SIDE),
-    );
-    let edge = if how_on > 0.5 {
-        k.control_tick
-    } else if r.hovered() {
-        k.accent
-    } else {
-        k.border_strong
-    };
-    let painter = ui.painter();
-    painter.rect(
-        b,
-        5,
-        mix(k.sunken, k.control_tick, how_on),
-        egui::Stroke::new(1.0, edge),
-        egui::StrokeKind::Inside,
-    );
-    if how_on > 0.0 {
-        let tick = [
-            b.left_top() + egui::vec2(0.25, 0.52) * SIDE,
-            b.left_top() + egui::vec2(0.43, 0.7) * SIDE,
-            b.left_top() + egui::vec2(0.76, 0.32) * SIDE,
-        ];
-        let white = egui::Color32::WHITE.gamma_multiply(how_on);
-        painter.add(egui::Shape::line(
-            tick.to_vec(),
-            egui::Stroke::new(2.0, white),
-        ));
-    }
-    if r.has_focus() {
-        painter.rect_stroke(
-            b.expand(1.0),
-            6,
-            egui::Stroke::new(2.0, k.accent_ring),
-            egui::StrokeKind::Outside,
-        );
-    }
-    let at = egui::pos2(b.right() + GAP, rect.center().y - galley.size().y / 2.0);
-    painter.galley(at, galley, k.text);
-    r
 }
 
 /// A list picked from, `id` among the others: a pill with a chevron, which
@@ -3848,46 +3978,6 @@ fn pick<'a>(id: &str) -> egui::ComboBox<'a> {
             })
             .into(),
         )
-}
-
-/// The main button of a card: a pill filled with the accent, which casts
-/// its colour on what is under it.
-fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let k = look_of(ui);
-    let under = ui.painter().add(egui::Shape::Noop);
-    let text = egui::RichText::new(label).color(k.text_on_accent).strong();
-    let r = ui.add(
-        egui::Button::new(text)
-            .fill(egui::Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE),
-    );
-    let fill = if r.is_pointer_button_down_on() {
-        k.accent_fill_active
-    } else if r.hovered() {
-        k.accent_fill_hover
-    } else {
-        k.accent_fill
-    };
-    let shadow = egui::Shadow {
-        offset: [0, 4],
-        blur: 14,
-        spread: 0,
-        color: k.accent_cast,
-    };
-    let mut shapes = vec![
-        shadow.as_shape(r.rect, PILL).into(),
-        gradient_rect(r.rect, r.rect.height() / 2.0, fill.0, fill.1),
-    ];
-    if r.has_focus() {
-        shapes.push(egui::Shape::rect_stroke(
-            r.rect.expand(1.0),
-            PILL,
-            egui::Stroke::new(2.0, k.accent_ring),
-            egui::StrokeKind::Outside,
-        ));
-    }
-    ui.painter().set(under, egui::Shape::Vec(shapes));
-    r
 }
 
 /// A notice over the window no wider than `width`: `text` after a tick in
@@ -3973,40 +4063,6 @@ fn unless<R>(ui: &mut egui::Ui, busy: bool, add: impl FnOnce(&mut egui::Ui) -> R
     } else {
         add(ui)
     }
-}
-
-/// The button of what cannot be taken back with another click: its text and
-/// edge in the colour of what failed, filled with it under the pointer.
-fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let k = look_of(ui);
-    let hovered = ui
-        .ctx()
-        .read_response(ui.next_auto_id())
-        .is_some_and(|r| r.hovered());
-    let (text, fill) = if hovered {
-        (k.text_on_accent, k.danger.text)
-    } else {
-        (k.danger.text, k.danger.fill)
-    };
-    ui.add(
-        egui::Button::new(egui::RichText::new(label).color(text))
-            .fill(fill)
-            .stroke(egui::Stroke::new(1.0, k.danger.edge)),
-    )
-}
-
-/// `text` as the key of a row outside a grid, as wide as the grid's column
-/// of keys and as far from what follows.
-fn key_cell(ui: &mut egui::Ui, text: &str) {
-    let width = LABEL_WIDTH + COLUMN_GAP - ui.spacing().item_spacing.x;
-    ui.allocate_ui_with_layout(
-        egui::vec2(width, ui.spacing().interact_size.y),
-        egui::Layout::left_to_right(egui::Align::Center),
-        |ui| {
-            ui.set_width(width);
-            ui.label(egui::RichText::new(text).color(look_of(ui).text_muted));
-        },
-    );
 }
 
 /// What the install section shows: a badge of the installed Floe and one of
@@ -4174,10 +4230,15 @@ fn style(ctx: &egui::Context) {
         let k = look(s.visuals.dark_mode);
         s.spacing.item_spacing = egui::vec2(8.0, 6.0);
         s.spacing.button_padding = egui::vec2(11.0, 4.0);
-        s.spacing.interact_size.y = 26.0;
+        s.spacing.interact_size.y = 34.0;
         s.spacing.menu_margin = egui::Margin::same(5);
         if let Some(f) = s.text_styles.get_mut(&egui::TextStyle::Small) {
             f.size = 12.0;
+        }
+        for style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+            if let Some(f) = s.text_styles.get_mut(&style) {
+                f.size = 15.0;
+            }
         }
         let v = &mut s.visuals;
         v.weak_text_color = Some(k.text_dim);
@@ -4187,7 +4248,7 @@ fn style(ctx: &egui::Context) {
         v.text_edit_bg_color = Some(k.sunken);
         v.extreme_bg_color = k.sunken;
         v.faint_bg_color = k.control;
-        v.panel_fill = k.page.0;
+        v.panel_fill = k.page;
         v.window_fill = k.popup;
         v.window_stroke = egui::Stroke::new(1.0, k.border);
         v.window_corner_radius = egui::CornerRadius::same(CONTROL_ROUNDING + 4);
@@ -4220,54 +4281,6 @@ fn style(ctx: &egui::Context) {
             state.expansion = 0.0;
         }
     });
-}
-
-/// A glass card as wide as `ui`, `title` at its top and under it what `add`
-/// draws.
-fn group(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
-    card(ui, |ui| {
-        section_title(ui, title);
-        add(ui);
-    });
-}
-
-/// A glass card as wide as `ui` holding what `add` draws, its title too.
-fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    glass_card(ui, add);
-    ui.add_space(CARD_GAP);
-}
-
-/// A small square button with a pencil on it, for editing a name.
-fn pencil_button(ui: &mut egui::Ui) -> egui::Response {
-    let side = ui.spacing().interact_size.y;
-    let r = ui.add(egui::Button::new("").min_size(egui::vec2(side, side)));
-    let k = look_of(ui);
-    let color = if r.hovered() || r.has_focus() {
-        k.accent
-    } else {
-        k.text
-    };
-    let c = r.rect.center();
-    let painter = ui.painter();
-    painter.line_segment(
-        [c + egui::vec2(4.5, -4.5), c + egui::vec2(-2.5, 2.5)],
-        egui::Stroke::new(2.6, color),
-    );
-    painter.line_segment(
-        [c + egui::vec2(-2.5, 2.5), c + egui::vec2(-4.6, 4.6)],
-        egui::Stroke::new(1.2, color),
-    );
-    r
-}
-
-/// Rows of key, widget and summary. `add` gets the width of the third column.
-fn grid(ui: &mut egui::Ui, id: &str, add: impl FnOnce(&mut egui::Ui, f32)) {
-    let width = ui.available_width() - LABEL_WIDTH - INPUT_WIDTH - 2.0 * COLUMN_GAP;
-    egui::Grid::new(id)
-        .num_columns(3)
-        .min_col_width(LABEL_WIDTH)
-        .spacing([COLUMN_GAP, ROW_GAP])
-        .show(ui, |ui| add(ui, width));
 }
 
 /// A row: the key, its widget, and beside that `summary` or the error about
@@ -4406,6 +4419,10 @@ const MENU_FIELD_W: f32 = 150.0;
 /// Gives the menu in `ui` its entries' room (see [`MENU_PAD`]).
 fn menu_look(ui: &mut egui::Ui) {
     ui.spacing_mut().button_padding = MENU_PAD;
+    ui.spacing_mut().interact_size.y = 26.0;
+    if let Some(f) = ui.style_mut().text_styles.get_mut(&egui::TextStyle::Button) {
+        f.size = 14.0;
+    }
     ui.spacing_mut().item_spacing.y = 2.0;
 }
 
@@ -4825,28 +4842,6 @@ thread_local! {
     static ROW_LANG: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::En) };
 }
 
-fn row(
-    ui: &mut egui::Ui,
-    width: f32,
-    key: &str,
-    summary: &str,
-    error: Option<&str>,
-    widget: impl FnOnce(&mut egui::Ui),
-) {
-    let key = key_label(key, ROW_LANG.with(|l| l.get()));
-    ui.label(egui::RichText::new(key).color(look_of(ui).text_muted));
-    as_tall_as_drawn(ui, INPUT_WIDTH, widget);
-    ui.horizontal(|ui| {
-        ui.set_width(width.max(60.0));
-        let text = match error {
-            Some(e) => egui::RichText::new(e).color(ui.visuals().error_fg_color),
-            None => egui::RichText::new(summary).weak(),
-        };
-        ui.add(egui::Label::new(text.small()).wrap());
-    });
-    ui.end_row();
-}
-
 /// A grid cell `width` wide holding what `add` draws left to right, as tall
 /// as it was drawn the frame before: laid out one line high, a cell whose
 /// text wraps to more lines would run into the row below.
@@ -4882,19 +4877,6 @@ fn measured(ui: &mut egui::Ui, salt: &str, add: impl FnOnce(&mut egui::Ui)) -> f
     m.min_rect().width()
 }
 
-/// Width of a name field `needed` wide at least, in the input column with
-/// buttons `buttons` wide after it: the room beside them when it fits there,
-/// else the whole column, the buttons then wrapping below. Either way the
-/// line ends where the other fields do.
-fn name_width(needed: f32, buttons: f32, gap: f32) -> f32 {
-    let beside = (INPUT_WIDTH - gap - buttons).floor();
-    if needed <= beside {
-        beside
-    } else {
-        INPUT_WIDTH
-    }
-}
-
 /// Width of a field on a line `room` wide with `count` buttons `buttons`
 /// wide in all after it, `gap` apart: what they leave of the line, but no
 /// narrower than [`FIELD_LEAST`], the buttons then wrapping below.
@@ -4907,34 +4889,6 @@ fn field_beside(room: f32, buttons: f32, count: u8, gap: f32) -> f32 {
 /// The narrowest a field with buttons beside it is made: a pairing secret
 /// still shows a good part of itself.
 const FIELD_LEAST: f32 = 160.0;
-
-/// [`name_width`] for the field `field` draws as wide as its text, with
-/// `buttons` after it.
-fn name_field_width(
-    ui: &mut egui::Ui,
-    salt: &str,
-    field: impl FnOnce(&mut egui::Ui),
-    buttons: &[&str],
-) -> f32 {
-    let needed = measured(ui, &format!("{salt}.field"), field);
-    let taken = measured(ui, &format!("{salt}.buttons"), |ui| {
-        for b in buttons {
-            let _ = ui.button(*b);
-        }
-    });
-    name_width(needed, taken, ui.spacing().item_spacing.x)
-}
-
-/// A one-line field holding `text` (or `hint` while empty) as wide as that,
-/// to measure.
-fn natural_edit(ui: &mut egui::Ui, text: &str, hint: &str) {
-    let mut text = text.to_string();
-    let edit = egui::TextEdit::singleline(&mut text)
-        .hint_text(hint)
-        .clip_text(false)
-        .desired_width(0.0);
-    ui.add(edit);
-}
 
 /// The name of `align` as the window shows it for a client on `side`.
 fn align_label(align: Align, side: Side, lang: Lang) -> &'static str {
@@ -4973,8 +4927,6 @@ pub struct SettingsApp {
     /// as this window last read or wrote them (empty when there was none);
     /// `None` when they could not be read.
     seen: Option<String>,
-    /// When the file was last looked at for a change made outside.
-    looked_at: Option<Instant>,
     /// The file changed outside this window while the form had changes not
     /// saved: nothing is saved over it until the user says which to keep.
     outside: bool,
@@ -4985,21 +4937,30 @@ pub struct SettingsApp {
     /// When the form was last saved, to show and fade the notice.
     saved_at: Option<Instant>,
     copied_at: Option<Instant>,
-    /// The running one's status line, read once a second.
-    live: Option<(Instant, Option<String>)>,
-    /// The role (`server` or `client`) of the one running here, read with
-    /// `live`.
-    running_now: Option<String>,
-    /// What the running one knows of the other side's Floe, read with `live`.
-    versions: crate::live::Versions,
+    /// The tab chosen last.
+    tab: Tab,
+    /// The field that waits for a combination of keys.
+    listening: Option<keys::Listening>,
+    /// What there is outside the window, as last looked at, what looks at it
+    /// (none in tests), and what that is to look at.
+    around: Around,
+    /// How the cursor can cross here: all of it until the desktop said.
+    crossing: server::CrossingSupport,
+    /// Where the desktop's answer to that comes, once asked.
+    crossing_said: Option<std::sync::mpsc::Receiver<server::CrossingSupport>>,
+    watch: Option<Watch<Around>>,
+    wants: std::sync::Arc<std::sync::Mutex<Wants>>,
+    looked: bool,
+    /// Counts what this window did that shows only once looked at again.
+    looks: u32,
+    /// The settings file changed while it could not be read again.
+    file_changed: bool,
     /// The title last given to the window.
     title: Option<String>,
-    /// Height of everything the window shows, and the one it was fitted to.
-    content_h: f32,
-    fitted_for: Option<(Role, usize)>,
-    last_h: f32,
-    same_frames: u32,
-    fit_tries: u32,
+    /// How high the part under the tabs was drawn.
+    foot_h: f32,
+    /// How often the size of the monitor was waited for.
+    waited: u32,
     /// The form as last drawn, and when it last changed.
     last_form: Form,
     changed_at: Option<Instant>,
@@ -5008,14 +4969,10 @@ pub struct SettingsApp {
     /// True while `monitors` is that stand-in.
     monitors_as_one: bool,
     monitors_read: bool,
-    monitors_checked_at: Option<Instant>,
     /// Role the window was last sized for.
     sized_for: Option<Role>,
     /// Whether Floe starts at login, as the checkbox shows it.
     autostart: bool,
-    /// When Floe was last looked at being installed, whether it is, and the
-    /// version its version file says.
-    installed: Option<(Instant, bool, Option<String>)>,
     /// What Install, Uninstall or the checkboxes did last when it failed,
     /// kept in its card; what they did, failed or not, over the window.
     install_note: Option<String>,
@@ -5026,11 +4983,6 @@ pub struct SettingsApp {
     job: Option<std::sync::mpsc::Receiver<Did>>,
     /// The window was closed during `job`, and closes once that is done.
     close_after_job: bool,
-    /// The input helper as last looked at (Windows client).
-    helper: Option<(Instant, crate::service::State)>,
-    /// Whether the macOS firewall blocks all incoming connections, looked
-    /// at for a server.
-    walled: Looked<bool>,
     /// What waits for the user's word, as it would cut off this many file
     /// copies in progress.
     asking: Option<(Ask, usize)>,
@@ -5039,6 +4991,7 @@ pub struct SettingsApp {
     /// Held while the window is open: another `floe settings` connects to
     /// bring this one to the front instead of opening a second window.
     single: Option<Single>,
+    answering: Option<Watch<()>>,
     show_secret: bool,
     /// The screen whose settings the rows below the layout box show.
     selected: usize,
@@ -5170,10 +5123,6 @@ fn with_profiles(mut cfg: Config, profiles: Config) -> Config {
     cfg
 }
 
-/// How often the settings window looks at its file for a change made
-/// outside it.
-const FILE_LOOK_EVERY: Duration = Duration::from_secs(1);
-
 impl SettingsApp {
     #[cfg(test)]
     pub fn new(path: Option<PathBuf>) -> Self {
@@ -5186,44 +5135,50 @@ impl SettingsApp {
         let seen = path.as_deref().and_then(|p| read_files(p).ok());
         let (form, loaded, error) = read_form(path.as_deref(), running.clone());
         let last_form = form.clone();
-        SettingsApp {
+        let wants = Wants {
+            path: path.clone(),
+            lang: Lang::En,
+            role: form.role,
+            looks: 0,
+        };
+        let mut app = SettingsApp {
             path,
             loaded,
             unedited: form.clone(),
             running,
             seen,
-            looked_at: None,
             outside: false,
             form,
             error,
             failed: None,
             saved_at: None,
             copied_at: None,
-            live: None,
-            running_now: None,
-            versions: Default::default(),
+            tab: Tab::Connection,
+            listening: None,
+            around: Around::default(),
+            crossing: tabs::ALL_CROSSING,
+            crossing_said: None,
+            watch: None,
+            wants: std::sync::Arc::new(std::sync::Mutex::new(wants)),
+            looked: false,
+            looks: 0,
+            file_changed: false,
             title: None,
             last_form,
             changed_at: None,
-            content_h: 0.0,
-            fitted_for: None,
-            last_h: 0.0,
-            same_frames: 0,
-            fit_tries: 0,
+            foot_h: 0.0,
+            waited: 0,
             monitors: Vec::new(),
             monitors_as_one: false,
             monitors_read: false,
-            monitors_checked_at: None,
             sized_for: None,
             single: None,
+            answering: None,
             autostart: crate::install::autostart_enabled(),
-            installed: None,
             install_note: None,
             toast: None,
             job: None,
             close_after_job: false,
-            helper: None,
-            walled: Looked::default(),
             asking: None,
             cut_ok: false,
             show_secret: false,
@@ -5259,7 +5214,9 @@ impl SettingsApp {
             update: Default::default(),
             update_helper_note: Default::default(),
             asking_update: None,
-        }
+        };
+        app.go_to_error();
+        app
     }
 
     #[cfg(test)]
@@ -5274,9 +5231,6 @@ impl SettingsApp {
     pub fn with_monitors(mut self, monitors: Vec<Monitor>) -> Self {
         self.monitors = monitors;
         self.monitors_read = true;
-        // The list given stays: the system's is not read over it, which on a
-        // computer that can list its monitors (macOS, Windows) it would be.
-        self.monitors_checked_at = Instant::now().checked_add(Duration::from_secs(365 * 24 * 3600));
         self
     }
 
@@ -5435,6 +5389,7 @@ impl SettingsApp {
                 self.error = Some(e);
                 self.failed = Some(self.form.clone());
                 self.saved_at = None;
+                self.go_to_error();
                 false
             }
         }
@@ -5466,17 +5421,84 @@ impl SettingsApp {
         }
     }
 
-    /// [`Self::look_at_file`] once every [`FILE_LOOK_EVERY`].
-    fn follow_file(&mut self, ctx: &egui::Context) {
-        if self.job.is_none()
-            && self
-                .looked_at
-                .is_none_or(|t| t.elapsed() >= FILE_LOOK_EVERY)
+    /// Looks at what is outside the window: the first time here, and from
+    /// then on on a thread of its own, which has the window drawn again when
+    /// something changed.
+    fn look_around(&mut self, ctx: &egui::Context) {
+        let wants = Wants {
+            path: self.path.clone(),
+            lang: self.lang,
+            role: self.form.role,
+            looks: self.looks,
+        };
+        let changed = {
+            let mut w = self.wants.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = *w != wants;
+            *w = wants.clone();
+            changed
+        };
+        if !self.looked {
+            self.looked = true;
+            let mut clock = Clock::default();
+            let now = Around::look(&wants, &Around::default(), &mut clock);
+            // Tests look when they say so.
+            if !cfg!(test) {
+                let wants = self.wants.clone();
+                self.watch = Watch::start(ctx, LOOK_EVERY, now.clone(), move |was| {
+                    let wants = wants.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    Around::look(&wants, was, &mut clock)
+                });
+            }
+            self.take_around(now);
+        } else if changed {
+            match &self.watch {
+                Some(w) => w.now(),
+                None => {
+                    let now = Around::look(&wants, &self.around, &mut Clock::default());
+                    self.take_around(now);
+                }
+            }
+        }
+        if self.form.role == Role::Server && !cfg!(test) {
+            self.ask_crossing(ctx);
+        }
+        // Not while a button is held: nothing but the drag happens then.
+        if !ctx.input(|i| i.pointer.any_down())
+            && let Some(now) = self.watch.as_ref().and_then(Watch::take)
         {
-            self.looked_at = Some(Instant::now());
+            self.take_around(now);
+        }
+        if self.file_changed && self.job.is_none() {
+            self.file_changed = false;
             self.look_at_file();
         }
-        ctx.request_repaint_after(FILE_LOOK_EVERY);
+        // The running one's state and other end in the title bar.
+        let state = self
+            .around
+            .running
+            .as_ref()
+            .map(|(_, title)| title.as_str());
+        let state = state.unwrap_or(T::NotRunning.text(self.lang));
+        let title = format!("{} \u{b7} {state}", T::WindowTitle.text(self.lang));
+        if self.title.as_deref() != Some(title.as_str()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = Some(title);
+        }
+    }
+
+    /// Takes what was seen outside the window.
+    fn take_around(&mut self, now: Around) {
+        self.file_changed |= now.files.is_some() && now.files != self.seen;
+        if !self.shapes_given {
+            // The peers of a running server are its clients.
+            let server = now.running.as_ref().is_some_and(|(r, _)| r == "server");
+            let connected: Vec<String> = match server {
+                true => now.versions.peers.iter().map(|(n, _)| n.clone()).collect(),
+                false => Vec::new(),
+            };
+            self.take_shapes(now.shapes.clone(), connected);
+        }
+        self.around = now;
     }
 
     /// Takes the settings file as it is now into the form, dropping what
@@ -5495,6 +5517,8 @@ impl SettingsApp {
         self.failed = None;
         self.changed_at = None;
         self.outside = false;
+        self.listening = None;
+        self.go_to_error();
         self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
         self.drag = None;
         self.renaming = None;
@@ -5524,38 +5548,22 @@ impl SettingsApp {
         self.monitors.iter().map(|m| m.rect).collect()
     }
 
-    /// Reads the monitors once the window is up: on Windows the coordinates
-    /// are those of a DPI aware process only then. Where the system's list
-    /// cannot be read, one monitor of the size of the one the window is on
-    /// stands for all.
+    /// The monitors as last looked at. Where the system's list cannot be
+    /// read, one monitor of the size of the one the window is on stands for
+    /// all.
     fn read_monitors(&mut self, ctx: &egui::Context) {
-        // The system's list is read again now and then, so a monitor plugged
-        // in or out shows at once.
-        let due = self
-            .monitors_checked_at
-            .is_none_or(|t| t.elapsed() >= MONITOR_CHECK_EVERY);
-        if self.monitors_read {
-            if self.monitors_as_one {
-                return;
-            }
-            if due {
-                self.monitors_checked_at = Some(Instant::now());
-                if let Some(list) = system_monitors()
-                    && list != self.monitors
-                {
-                    self.monitors = list;
-                }
-            }
-            ctx.request_repaint_after(MONITOR_CHECK_EVERY);
+        if cfg!(test) && self.monitors_read {
             return;
         }
-        if let Some(list) = system_monitors() {
-            self.monitors_checked_at = Some(Instant::now());
-            if list != self.monitors {
-                self.monitors = list;
+        if let Some(list) = &self.around.monitors {
+            if *list != self.monitors {
+                self.monitors = list.clone();
             }
+            self.monitors_as_one = false;
             self.monitors_read = true;
-            ctx.request_repaint_after(MONITOR_CHECK_EVERY);
+            return;
+        }
+        if self.monitors_read {
             return;
         }
         let (size, ppp) = ctx.input(|i| (i.viewport().monitor_size, i.pixels_per_point));
@@ -5573,48 +5581,6 @@ impl SettingsApp {
         self.monitors_read = size.is_some();
     }
 
-    /// The running server's or client's state and other end in the title bar,
-    /// read once a second, and not while a button is held (resizing or
-    /// dragging), so nothing but the drag happens then.
-    fn show_live(&mut self, ctx: &egui::Context) {
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        let busy = ctx.input(|i| i.pointer.any_down());
-        if !busy
-            && self
-                .live
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
-        {
-            self.versions = crate::live::versions();
-            let running = crate::live::read_running(self.lang);
-            if !self.shapes_given {
-                // The peers of a running server are its clients.
-                let server = running.as_ref().is_some_and(|r| r.role == "server");
-                let connected: Vec<String> = match server {
-                    true => self.versions.peers.iter().map(|(n, _)| n.clone()).collect(),
-                    false => Vec::new(),
-                };
-                self.take_shapes(crate::live::client_screens(), connected);
-            }
-            self.running_now = running.as_ref().map(|r| r.role.clone());
-            // State and the other end only: the rate changes every second, and
-            // a title changing that often makes the window stutter while resized.
-            self.live = Some((Instant::now(), running.map(|r| r.title)));
-        }
-        let live = self
-            .live
-            .as_ref()
-            .and_then(|(_, l)| l.clone())
-            .unwrap_or_else(|| t(T::NotRunning).to_string());
-        let title = format!("{} \u{b7} {live}", t(T::WindowTitle));
-        if self.title.as_deref() != Some(title.as_str()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
-            self.title = Some(title);
-        }
-        ctx.request_repaint_after(Duration::from_secs(1));
-    }
-
     /// Saves a change on its own once nothing changed for a while (see
     /// [`settled`]): there is no Save button. A form that would not save
     /// shows why at its field instead.
@@ -5629,8 +5595,13 @@ impl SettingsApp {
         if self.outside || self.job.is_some() {
             return;
         }
+        let rest = if self.esc_taken {
+            SETTLE_TYPING
+        } else {
+            SETTLE
+        };
         if !settled(at.elapsed(), self.esc_taken) {
-            ctx.request_repaint_after(Duration::from_millis(200));
+            ctx.request_repaint_after(rest.saturating_sub(at.elapsed()));
             return;
         }
         self.changed_at = None;
@@ -5697,8 +5668,12 @@ impl SettingsApp {
             return;
         }
         let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
-            // Not known on the very first frame on some systems: next frame.
-            ctx.request_repaint();
+            // Not known on the very first frames on some systems, and never on
+            // others.
+            if self.waited < MONITOR_WAITS {
+                self.waited += 1;
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             return;
         };
         let h = window_size(role)[1];
@@ -5717,88 +5692,28 @@ impl SettingsApp {
         self.sized_for = Some(role);
     }
 
-    /// Makes the window as tall as what it shows, within its monitor, when
-    /// that height changed (on open, a screen added, the role switched), and
-    /// keeps it on the screen. Afterwards it only grows, within the monitor,
-    /// when what it shows grew (a note under Install, say). Not while the
-    /// user resizes: the height of wrapped text changes with the width, and
-    /// asking for a size then fights the drag.
-    fn fit_content(&mut self, ctx: &egui::Context) {
-        let h = self.content_h;
-        let key = (self.form.role, self.form.screens.len());
-        if h <= 0.0 {
-            return;
-        }
-        // The size from the viewport, not `inner_rect`: Wayland tells no
-        // window position, and without one there is no `inner_rect`.
-        let (monitor, inner, outer) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.monitor_size, i.viewport_rect().size(), v.outer_rect)
-        });
-        let Some(monitor) = monitor else {
-            ctx.request_repaint();
+    /// Gives the field that waits for a combination of keys what the
+    /// keyboard did, before anything else in the window sees it.
+    fn hear_keys(&mut self, ctx: &egui::Context) {
+        let Some(l) = &mut self.listening else {
             return;
         };
-        // Room for the title bar and a task bar or panel, as in `fit_role`;
-        // the central panel's margins around the scrolled content.
-        let most = tallest(monitor.y);
-        let want = (h + 16.0).min(most);
-        // The width `fit_role` asked for: the window may not have taken it yet.
-        let w = widest(self.form.role, monitor.x);
-        if self.fitted_for == Some(key) {
-            // Grown since: the content scrolls while there is room for it.
-            if want > inner.y + 2.0 {
-                self.ask_height(ctx, w, want, outer);
+        // Tab and the arrows would go on to another one.
+        ctx.memory_mut(|m| {
+            if let Some(id) = m.focused() {
+                m.surrender_focus(id);
             }
+        });
+        let Some(taken) = ctx.input_mut(|i| l.hear(&mut i.events)) else {
             return;
-        }
-        // Fitted again until the height stays the same a few frames (fonts
-        // and the layout settle after the window opens), then left alone.
-        if (h - self.last_h).abs() < 1.0 {
-            self.same_frames += 1;
-        } else {
-            self.same_frames = 0;
-            self.last_h = h;
-        }
-        // At most a few tries: on a screen too short for it all, the
-        // scrollbar coming and going changes the wrapping, and the height
-        // would swing back and forth, the window flickering.
-        self.fit_tries += 1;
-        ctx.request_repaint();
-        if (inner.y - want).abs() > 2.0 {
-            self.ask_height(ctx, w, want, outer);
-        }
-        if self.same_frames >= 5 || self.fit_tries >= 20 {
-            self.fitted_for = Some(key);
-            self.same_frames = 0;
-            self.fit_tries = 0;
-        }
-    }
-
-    /// Asks for an inner height of `h`, moving the window up when its bottom
-    /// would leave the monitor.
-    fn ask_height(&self, ctx: &egui::Context, w: f32, h: f32, outer: Option<egui::Rect>) {
-        set_inner_size(ctx, egui::vec2(w, h));
-        let monitor = ctx.input(|i| i.viewport().monitor_size);
-        if let (Some(outer), Some(monitor)) = (outer, monitor) {
-            // Moved up to TOP_GAP when its bottom would come within
-            // BOTTOM_ROOM of the monitor's: at most FIT_SHARE of the
-            // monitor high, it fits there, clear of a task bar.
-            if outer.top() + h + BOTTOM_ROOM > monitor.y {
-                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                    outer.left(),
-                    TOP_GAP,
-                )));
+        };
+        if let keys::Taken::Keys(c) = taken {
+            match l.slot {
+                keys::Slot::Held => self.form.cross_keys = c,
+                keys::Slot::Next => self.form.next_screen = Some(c),
             }
         }
-    }
-
-    /// Brings the window to the front when another `floe settings` asked.
-    fn answer_others(&mut self, ctx: &egui::Context) {
-        if let Some(l) = &self.single {
-            answer(l, ctx);
-        }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        self.listening = None;
     }
 
     /// Gives the window the fonts of its language, when that changed.
@@ -5809,10 +5724,7 @@ impl SettingsApp {
         }
         self.fonts_for = Some(want);
         self.lang = crate::font::install_fonts(ctx, want).shown;
-        // The title is given again, in the new language, by `show_live`,
-        // and the state in it read again to be said in it.
         self.title = None;
-        self.live = None;
         ctx.request_repaint();
     }
 
@@ -5826,6 +5738,7 @@ impl SettingsApp {
             self.save();
         }
         if !self.esc_taken
+            && self.asking.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -6473,765 +6386,6 @@ impl SettingsApp {
         Ok(config::with_key(secret, &id.fingerprint()))
     }
 
-    fn draw_form(&mut self, ui: &mut egui::Ui) {
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        let error = self.error.clone();
-        let error_of = |key: &str| {
-            error
-                .as_ref()
-                .filter(|e| e.row() == Some(key))
-                .map(|e| e.text(lang))
-        };
-        let mut typing = false;
-
-        group(ui, t(T::SectionRole), |ui| {
-            grid(ui, "role", |ui, w| {
-                let form = &mut self.form;
-                row(ui, w, "role", t(T::RoleSummary), None, |ui| {
-                    let name = |r: Role| match r {
-                        Role::Server => t(T::RoleServer),
-                        Role::Client => t(T::RoleClient),
-                    };
-                    pick("role")
-                        .width(INPUT_WIDTH)
-                        .selected_text(name(form.role))
-                        .show_ui(ui, |ui| {
-                            for r in [Role::Server, Role::Client] {
-                                ui.selectable_value(&mut form.role, r, name(r));
-                            }
-                        });
-                });
-                row(ui, w, "language", t(T::LanguageSummary), None, |ui| {
-                    let system = t(T::SystemLanguage);
-                    let name = |l: Option<Lang>| l.map_or(system, Lang::native_name);
-                    pick("language")
-                        .width(INPUT_WIDTH)
-                        .selected_text(name(form.language))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut form.language, None, system);
-                            for l in Lang::ALL {
-                                ui.selectable_value(&mut form.language, Some(l), l.native_name());
-                            }
-                        });
-                });
-                row(ui, w, "theme", t(T::ThemeSummary), None, |ui| {
-                    pick("theme")
-                        .width(INPUT_WIDTH)
-                        .selected_text(form.theme.name(lang))
-                        .show_ui(ui, |ui| {
-                            for theme in Theme::ALL {
-                                ui.selectable_value(&mut form.theme, theme, theme.name(lang));
-                            }
-                        });
-                });
-            });
-        });
-
-        group(ui, t(T::SectionConnection), |ui| {
-            let form = &mut self.form;
-            grid(ui, "connection", |ui, w| match form.role {
-                Role::Server => {
-                    let e = error_of("listen");
-                    row(ui, w, "listen", t(T::ListenSummary), e.as_deref(), |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.port)
-                            .hint_text(proto::DEFAULT_PORT.to_string())
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    });
-                }
-                Role::Client => {
-                    let e = error_of("server");
-                    row(ui, w, "server", t(T::ServerSummary), e.as_deref(), |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.server)
-                            .hint_text("HOST[:PORT]")
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    });
-                    let e = error_of("name");
-                    row(ui, w, "name", t(T::ClientNameSummary), e.as_deref(), |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.name)
-                            .hint_text(host_name())
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    });
-                }
-            });
-            ui.add_space(4.0);
-            note(ui, t(T::ConnectionNote));
-        });
-
-        group(ui, t(T::SectionPairing), |ui| {
-            note(ui, t(T::SecretSummary));
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                key_cell(ui, key_label("secret", lang));
-                // The field takes what the buttons after it leave of the
-                // line, so that they stay beside it and end where the other
-                // rows do.
-                let show = if self.show_secret {
-                    t(T::Hide)
-                } else {
-                    t(T::Show)
-                };
-                let copied = self
-                    .copied_at
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(2));
-                let copy_label = if copied { t(T::Copied) } else { t(T::Copy) };
-                let buttons = measured(ui, "secret.buttons", |ui| {
-                    for text in [show, t(T::New), copy_label] {
-                        let _ = ui.button(text);
-                    }
-                }) - 2.0 * ui.spacing().item_spacing.x;
-                let width = field_beside(
-                    ui.available_size_before_wrap().x,
-                    buttons,
-                    3,
-                    ui.spacing().item_spacing.x,
-                );
-                let edit = egui::TextEdit::singleline(&mut self.form.secret)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_width(width);
-                let hidden = !self.show_secret;
-                typing |=
-                    text_menu(ui, edit, hidden, [t(T::Cut), t(T::Copy), t(T::Paste)]).has_focus();
-                if ui.button(show).clicked() {
-                    self.show_secret = !self.show_secret;
-                }
-                if ui.button(t(T::New)).clicked() {
-                    // A server's names its key; a client's is a secret alone,
-                    // and the client takes the first server that holds it.
-                    let made = crate::new_secret()
-                        .map_err(|_| FormError::NoRandom)
-                        .and_then(|s| match self.form.role {
-                            Role::Server => self.pairing_of_this_server(&s),
-                            Role::Client => Ok(s),
-                        });
-                    match made {
-                        Ok(s) => {
-                            self.form.secret = s;
-                            self.show_secret = true;
-                        }
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-                let has = !self.form.secret.trim().is_empty();
-                // The button says Copied for a moment: no text beside it to
-                // be cut off at the edge of the window.
-                let label = copy_label;
-                if ui.add_enabled(has, egui::Button::new(label)).clicked() {
-                    let secret = self.form.secret.trim();
-                    // A server gives out its key with the secret, whatever
-                    // the field holds: pasted on a client, it pairs it with
-                    // this server only.
-                    let text = match self.form.role {
-                        Role::Server if config::check_secret(secret).is_ok() => {
-                            self.pairing_of_this_server(secret)
-                        }
-                        _ => Ok(secret.to_string()),
-                    };
-                    match text {
-                        Ok(text) => {
-                            ui.ctx().copy_text(text);
-                            self.copied_at = Some(Instant::now());
-                        }
-                        Err(e) => self.error = Some(e),
-                    }
-                }
-                if copied {
-                    ui.ctx().request_repaint_after(Duration::from_millis(200));
-                }
-            });
-            if let Some(e) = error_of("secret") {
-                ui.colored_label(ui.visuals().error_fg_color, e);
-            }
-        });
-
-        if self.form.role == Role::Server {
-            card(ui, |ui| {
-                self.draw_profile_bar(ui, &mut typing);
-                note(ui, t(T::LayoutHelp));
-                ui.add_space(2.0);
-                self.draw_canvas(ui);
-                let screens = &self.form.screens;
-                let unknown = (0..screens.len()).any(|i| {
-                    layout::shape_of(screens, i, &self.client_shapes)
-                        .is_none_or(|list| list.is_empty())
-                });
-                let mut notes = Vec::new();
-                if unknown {
-                    notes.push(t(T::ClientSizeNote));
-                }
-                if self.monitors_as_one {
-                    notes.push(t(T::MonitorsAsOneNote));
-                }
-                if !notes.is_empty() {
-                    self::note(ui, &notes.join(" "));
-                }
-                if let Some(e) = error_of("layout") {
-                    ui.colored_label(ui.visuals().error_fg_color, e);
-                }
-                ui.add_space(6.0);
-                self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
-                let mons = self.rects();
-                let monitors = self.monitors.clone();
-                let as_one = self.monitors_as_one;
-                let screens_now = self.form.screens.clone();
-                let shapes = self.client_shapes.clone();
-                let selected = &mut self.selected;
-                let new_name = &mut self.new_name;
-                let name_error = &mut self.name_error;
-                let renaming = &mut self.renaming;
-                let rename_error = &mut self.rename_error;
-                let form = &mut self.form;
-                grid(ui, "layout", |ui, w| {
-                    let shown_error = name_error.as_ref().map(|e| name_error_text(e, lang));
-                    row(
-                        ui,
-                        w,
-                        "screens",
-                        t(T::ScreensSummary),
-                        shown_error.as_deref(),
-                        |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let typed = new_name.clone();
-                                let w = name_field_width(
-                                    ui,
-                                    "new_name",
-                                    |ui| natural_edit(ui, &typed, t(T::NewName)),
-                                    &[t(T::Add)],
-                                );
-                                let edit = egui::TextEdit::singleline(new_name)
-                                    .hint_text(t(T::NewName))
-                                    .desired_width(w);
-                                let r = text_menu(
-                                    ui,
-                                    edit,
-                                    false,
-                                    [t(T::Cut), t(T::Copy), t(T::Paste)],
-                                );
-                                typing |= r.has_focus();
-                                let enter =
-                                    r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if ui.button(t(T::Add)).clicked() || enter {
-                                    match layout::check_name(&form.screens, new_name) {
-                                        Ok(name) => {
-                                            layout::add(&mons, &mut form.screens, name);
-                                            *selected = form.screens.len() - 1;
-                                            new_name.clear();
-                                            *name_error = None;
-                                        }
-                                        Err(e) => *name_error = Some(e),
-                                    }
-                                }
-                            });
-                        },
-                    );
-                    if form.screens.is_empty() {
-                        return;
-                    }
-                    // Another screen chosen: its name is not the one typed.
-                    if renaming.as_ref().is_some_and(|(i, _)| *i != *selected) {
-                        *renaming = None;
-                        *rename_error = None;
-                    }
-                    let shown_error = rename_error.as_ref().map(|e| name_error_text(e, lang));
-                    row(
-                        ui,
-                        w,
-                        "name",
-                        t(T::SelectedSummary),
-                        shown_error.as_deref(),
-                        |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                let name = form.screens[*selected].name.clone();
-                                let combo_w = name_field_width(
-                                    ui,
-                                    "selected",
-                                    |ui| {
-                                        pick("selected")
-                                            .width(0.0)
-                                            .selected_text(name.as_str())
-                                            .show_ui(ui, |_| {});
-                                    },
-                                    &[t(T::Rename), t(T::Remove)],
-                                );
-                                if let Some((_, text)) = renaming.as_mut() {
-                                    let typed = text.clone();
-                                    let w = name_field_width(
-                                        ui,
-                                        "renaming",
-                                        |ui| {
-                                            ui.set_min_width(combo_w);
-                                            natural_edit(ui, &typed, "");
-                                        },
-                                        &[t(T::RenameDone), t(T::Cancel)],
-                                    );
-                                    let edit = egui::TextEdit::singleline(text).desired_width(w);
-                                    let r = text_menu(
-                                        ui,
-                                        edit,
-                                        false,
-                                        [t(T::Cut), t(T::Copy), t(T::Paste)],
-                                    );
-                                    typing |= r.has_focus();
-                                    let enter = r.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let done = ui.button(t(T::RenameDone)).clicked() || enter;
-                                    let cancel = ui.button(t(T::Cancel)).clicked();
-                                    if done {
-                                        let typed = text.clone();
-                                        match layout::rename(&mut form.screens, *selected, &typed) {
-                                            Ok(()) => {
-                                                *renaming = None;
-                                                *rename_error = None;
-                                            }
-                                            Err(e) => *rename_error = Some(e),
-                                        }
-                                    } else if cancel {
-                                        *renaming = None;
-                                        *rename_error = None;
-                                    }
-                                    return;
-                                }
-                                pick("selected")
-                                    .width(combo_w)
-                                    .truncate()
-                                    .selected_text(name.as_str())
-                                    .show_ui(ui, |ui| {
-                                        for (i, s) in screens_now.iter().enumerate() {
-                                            ui.selectable_value(selected, i, s.name.as_str());
-                                        }
-                                    });
-                                if ui.button(t(T::Rename)).clicked() {
-                                    *renaming =
-                                        Some((*selected, form.screens[*selected].name.clone()));
-                                }
-                                if ui.button(t(T::Remove)).clicked() {
-                                    layout::remove(&mut form.screens, *selected);
-                                    *selected =
-                                        (*selected).min(form.screens.len().saturating_sub(1));
-                                }
-                            });
-                        },
-                    );
-                    if form.screens.is_empty() {
-                        return;
-                    }
-                    let i = *selected;
-                    let of_text = match &form.screens[i].of {
-                        Of::Server => t(T::ThisComputer).to_string(),
-                        Of::Client(n) => n.clone(),
-                    };
-                    row(ui, w, "of", t(T::OfSummary), None, |ui| {
-                        ui.label(of_text);
-                    });
-                    let to_server = form.screens[i].of == Of::Server;
-                    let p = &mut form.screens[i].placement;
-                    row(ui, w, "side", t(T::SideSummary), None, |ui| {
-                        pick("side")
-                            .width(INPUT_WIDTH)
-                            .selected_text(side_label(p.side, lang))
-                            .show_ui(ui, |ui| {
-                                for s in layout::SIDES {
-                                    let open = match p.server_monitor {
-                                        Some(n) if to_server && n < mons.len() => {
-                                            layout::open_side(&mons, n, s)
-                                        }
-                                        _ => true,
-                                    };
-                                    if open {
-                                        ui.selectable_value(&mut p.side, s, side_label(s, lang));
-                                    }
-                                }
-                            });
-                    });
-                    let mut align = p.align;
-                    let side = p.side;
-                    row(ui, w, "align", t(T::AlignSummary), None, |ui| {
-                        pick("align")
-                            .width(INPUT_WIDTH)
-                            .selected_text(align_label(align, side, lang))
-                            .show_ui(ui, |ui| {
-                                for a in [
-                                    Align::Proportional,
-                                    Align::Top,
-                                    Align::Center,
-                                    Align::Bottom,
-                                ] {
-                                    ui.selectable_value(&mut align, a, align_label(a, side, lang));
-                                }
-                            });
-                    });
-                    if align != p.align {
-                        *p = layout::with_align(&mons, &screens_now, i, align, &shapes);
-                    }
-                    let proportional = p.align == Align::Proportional;
-                    let summary = if proportional {
-                        t(T::OffsetUnused)
-                    } else {
-                        t(T::OffsetSummary)
-                    };
-                    row(ui, w, "offset", summary, None, |ui| {
-                        let mut v = if proportional { 0 } else { p.offset };
-                        let drag = egui::DragValue::new(&mut v).speed(1.0).suffix(" px");
-                        if ui.add_enabled(!proportional, drag).changed() {
-                            p.offset = v;
-                        }
-                    });
-                    if to_server && (monitors.len() > 1 || p.server_monitor.is_some()) {
-                        let name = |n: Option<usize>| match n {
-                            None => t(T::WholeDesktop).to_string(),
-                            Some(i) => {
-                                let mut s =
-                                    T::Monitor.text(lang).replace("{n}", &(i + 1).to_string());
-                                match monitors.get(i) {
-                                    Some(m) if m.primary => {
-                                        s = format!("{s} ({})", t(T::Primary));
-                                    }
-                                    Some(_) => {}
-                                    None if !as_one => s = format!("{s} ({})", t(T::NotHere)),
-                                    None => {}
-                                }
-                                s
-                            }
-                        };
-                        row(ui, w, "server_monitor", t(T::MonitorSummary), None, |ui| {
-                            let mut sel = p.server_monitor;
-                            pick("server_monitor")
-                                .width(INPUT_WIDTH)
-                                .truncate()
-                                .selected_text(name(sel))
-                                .show_ui(ui, |ui| {
-                                    let mut items: Vec<Option<usize>> = vec![None];
-                                    items.extend((0..monitors.len()).map(Some));
-                                    if let Some(n) = p.server_monitor
-                                        && n >= monitors.len()
-                                    {
-                                        items.push(Some(n));
-                                    }
-                                    for n in items {
-                                        ui.selectable_value(&mut sel, n, name(n));
-                                    }
-                                });
-                            if sel != p.server_monitor {
-                                *p = layout::on_monitor(&mons, *p, sel);
-                            }
-                        });
-                    }
-                    if to_server {
-                        let (choices, why) = split_choices(&mons, &screens_now, i, &shapes, lang);
-                        row(ui, w, "split", t(T::SplitSummary), None, |ui| {
-                            let mut now = split_now(p);
-                            let shown = choices
-                                .iter()
-                                .find(|(v, _)| *v == now)
-                                .map_or("", |(_, l)| l.as_str());
-                            pick("split")
-                                .width(INPUT_WIDTH)
-                                .truncate()
-                                .selected_text(shown)
-                                .show_ui(ui, |ui| {
-                                    for (v, label) in &choices {
-                                        ui.selectable_value(&mut now, *v, label.as_str());
-                                    }
-                                    if let Some(why) = &why {
-                                        ui.add_enabled(
-                                            false,
-                                            egui::Button::selectable(false, why.as_str()),
-                                        );
-                                    }
-                                });
-                            if now != split_now(p) {
-                                *p = split_to(*p, now);
-                            }
-                        });
-                    }
-                });
-            });
-        }
-
-        if form_shows_swap_control_command(self.form.role) {
-            group(ui, t(T::SectionKeyboard), |ui| {
-                let form = &mut self.form;
-                grid(ui, "keyboard", |ui, w| {
-                    row(
-                        ui,
-                        w,
-                        "swap_control_command",
-                        t(T::SwapControlCommandSummary),
-                        None,
-                        |ui| {
-                            check_box(ui, &mut form.swap_control_command, t(T::SwapControlCommand));
-                        },
-                    );
-                });
-            });
-        }
-
-        if self.form.role == Role::Client {
-            group(ui, t(T::SectionMouse), |ui| {
-                let form = &mut self.form;
-                grid(ui, "mouse", |ui, w| {
-                    row(
-                        ui,
-                        w,
-                        "reverse_wheel",
-                        t(T::ReverseWheelSummary),
-                        None,
-                        |ui| {
-                            check_box(ui, &mut form.reverse_wheel, t(T::ReverseWheel));
-                        },
-                    );
-                });
-            });
-        }
-
-        group(ui, t(T::SectionFiles), |ui| {
-            let form = &mut self.form;
-            grid(ui, "files", |ui, w| {
-                row(ui, w, "notify", t(T::NotifySummary), None, |ui| {
-                    check_box(ui, &mut form.notify, t(T::NotifyOn));
-                });
-                let e = error_of("max_copy_size");
-                row(
-                    ui,
-                    w,
-                    "max_copy_size",
-                    t(T::MaxCopySummary),
-                    e.as_deref(),
-                    |ui| {
-                        let edit = egui::TextEdit::singleline(&mut form.max_copy)
-                            .hint_text("64G")
-                            .desired_width(INPUT_WIDTH);
-                        typing |= text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)])
-                            .has_focus();
-                    },
-                );
-            });
-        });
-        if self
-            .installed
-            .as_ref()
-            .is_none_or(|(at, ..)| at.elapsed() >= HELPER_CHECK_EVERY)
-        {
-            self.installed = Some((
-                Instant::now(),
-                crate::install::installed(),
-                crate::install::installed_version(),
-            ));
-        }
-        let (installed, version) = self
-            .installed
-            .as_ref()
-            .map_or((false, None), |(_, i, v)| (*i, v.clone()));
-        // A Floe a package manager put in place is installed whether or
-        // not it starts at login: its switch does that.
-        let status = match kept_by() {
-            Some(k) => kept_status(
-                k,
-                crate::install::OWN_VERSION,
-                self.running_now.as_deref(),
-                self.form.role,
-                lang,
-            ),
-            None => install_status(
-                installed,
-                version.as_deref(),
-                crate::install::OWN_VERSION,
-                self.running_now.as_deref(),
-                self.form.role,
-                lang,
-            ),
-        };
-        let helper = crate::service::available();
-        let walled = cfg!(target_os = "macos")
-            && self.form.role == Role::Server
-            && self.walled.every(
-                FIREWALL_CHECK_EVERY,
-                ui.ctx(),
-                crate::install::mac_firewall_blocks_all,
-            ) == Some(true);
-        let busy = self.job.is_some();
-        let mut install = false;
-        let mut uninstall = false;
-        glass_card(ui, |ui| {
-            section_title(ui, t(T::SectionInstall));
-            chip_row(ui, |ui| {
-                let (text, tone) = &status.installed;
-                badge(ui, text, *tone);
-                let (text, tone) = status.running;
-                badge(ui, text, tone);
-                if unless(ui, busy, |ui| {
-                    toggle_chip(ui, &mut self.autostart, t(T::StartAtLogin)).changed()
-                }) && let Err(e) = crate::install::set_autostart(self.autostart)
-                {
-                    self.autostart = !self.autostart;
-                    let e = crate::error_text::install(&e, lang);
-                    self.report(E::AutostartFailed.fill(lang, &e, ""), true);
-                }
-            });
-            chip_row(ui, |ui| {
-                let form = &mut self.form;
-                toggle_chip(ui, &mut form.update_check, t(T::UpdateCheck));
-                ui.add_enabled_ui(form.update_check, |ui| {
-                    let shown = UPDATE_EVERY
-                        .iter()
-                        .find(|(h, _)| *h == form.update_every)
-                        .map_or_else(
-                            || config::every_value(form.update_every),
-                            |(_, k)| t(*k).to_string(),
-                        );
-                    pick("update_every").selected_text(shown).show_ui(ui, |ui| {
-                        for (h, k) in UPDATE_EVERY {
-                            ui.selectable_value(&mut form.update_every, h, t(k));
-                        }
-                    });
-                });
-            });
-            self.draw_update(ui);
-            if let Some(h) = &status.hint {
-                note(ui, h);
-            }
-            if walled {
-                note(ui, E::MacFirewallBlocksAll.text(lang));
-            }
-            if !helper && let Some(n) = &self.install_note {
-                note(ui, n);
-            }
-            // The buttons on a line of their own under the chips, the main
-            // one last; installing this version again and uninstalling
-            // only once it is installed.
-            if status.button.is_some() || installed {
-                button_row(ui, |ui| {
-                    if busy {
-                        ui.disable();
-                    }
-                    if let Some(b) = status.button {
-                        install |= primary_button(ui, t(b)).clicked();
-                    } else if status.again {
-                        install |= ui.button(t(T::InstallAgain)).clicked();
-                    }
-                    if installed {
-                        uninstall |= danger_button(ui, t(T::Uninstall)).clicked();
-                    }
-                });
-            }
-        });
-        ui.add_space(CARD_GAP);
-        if helper {
-            // Floe's update puts the helper in place too: the one of the
-            // installed copy, or of a newer release.
-            let floe_update = status.button == Some(T::Update)
-                || matches!(
-                    *self.update.lock().unwrap_or_else(|e| e.into_inner()),
-                    UpdateState::Available(_)
-                );
-            group(ui, t(T::Helper), |ui| {
-                self.draw_helper(ui, floe_update);
-                if let Some(n) = &self.install_note {
-                    note(ui, n);
-                }
-            });
-        }
-        // Installed already, the running one quits for the program put
-        // in place, and so it does to uninstall: asked first while it
-        // has copies going.
-        if install {
-            match crate::live::copies_going() {
-                n if installed && n > 0 => self.asking = Some((Ask::InstallAgain, n)),
-                _ => self.install_now(ui.ctx()),
-            }
-        }
-        if uninstall {
-            match crate::live::copies_going() {
-                0 => self.uninstall_now(ui.ctx()),
-                n => self.asking = Some((Ask::Uninstall, n)),
-            }
-        }
-        self.esc_taken = typing;
-    }
-
-    /// This Floe's version and what the update check found, as the info
-    /// window shows them: looked for once the window opens, and a newer
-    /// release installed from here with its Update button.
-    fn draw_update(&mut self, ui: &mut egui::Ui) {
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        let ctx = ui.ctx().clone();
-        if !self.update_checked {
-            self.update_checked = true;
-            check_update(&self.update, &ctx);
-        }
-        let state = self
-            .update
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut chosen = None;
-        let busy = self.job.is_some();
-        chip_row(ui, |ui| {
-            let version = format!("{} {}", t(T::Version), env!("CARGO_PKG_VERSION"));
-            badge(ui, &version, Tone::Off);
-            match &state {
-                UpdateState::Checking => {
-                    ui.label(egui::RichText::new(t(T::Checking)).weak());
-                }
-                UpdateState::UpToDate => badge(ui, t(T::UpToDate), Tone::Ok),
-                UpdateState::Available(r) => {
-                    let out = t(T::UpdateAvailable).replace("{version}", &r.version);
-                    badge(ui, &out, Tone::Warn);
-                    if unless(ui, busy, |ui| primary_button(ui, t(T::Update)).clicked()) {
-                        chosen = Some(r.clone());
-                    }
-                }
-                UpdateState::Installing => {
-                    ui.label(egui::RichText::new(t(T::Installing)).weak());
-                }
-                UpdateState::Done | UpdateState::CheckFailed(_) | UpdateState::Failed(_) => {}
-            }
-        });
-        match &state {
-            UpdateState::Done => {
-                // macOS asks again for the permissions of a program it does
-                // not know as the one before.
-                let done = if cfg!(target_os = "macos") {
-                    T::UpdatedMac
-                } else {
-                    T::Updated
-                };
-                ui.add(egui::Label::new(t(done)).wrap());
-            }
-            UpdateState::CheckFailed(e) => {
-                let e = crate::error_text::update(e, lang);
-                note(ui, &E::CheckFailed.fill(lang, &e, ""));
-            }
-            UpdateState::Failed(e) => {
-                let e = crate::error_text::update(e, lang);
-                let e = E::UpdateFailed.fill(lang, &e, "");
-                ui.add(
-                    egui::Label::new(egui::RichText::new(e).color(ui.visuals().warn_fg_color))
-                        .wrap(),
-                );
-            }
-            _ => {}
-        }
-        let helper = self
-            .update_helper_note
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if let Some(n) = helper {
-            note(ui, &n);
-        }
-        if let Some(r) = chosen {
-            self.choose_update(r, crate::live::copies_going(), &ctx);
-        }
-    }
-
     /// Installs release `r` now, or with `going` file copies in progress
     /// asks first: the running one starts again with it.
     fn choose_update(&mut self, r: crate::update::Release, going: usize, ctx: &egui::Context) {
@@ -7326,8 +6480,7 @@ impl SettingsApp {
             None => {}
         }
         self.autostart = crate::install::autostart_enabled();
-        self.installed = None;
-        self.helper = None;
+        self.looks += 1;
     }
 
     /// Installs as the role on the form; the first time, the input
@@ -7398,126 +6551,6 @@ impl SettingsApp {
         } else {
             self.install_note = None;
         }
-    }
-
-    /// The input helper's checkbox (service.rs), as the settings
-    /// want it; under it why the helper is not so, with a button that
-    /// mends it; and a button to give it the settings when they changed
-    /// since. While the Install card offers to update Floe (`floe_update`),
-    /// a helper on another version has no Update of its own: Floe's puts
-    /// it in place too.
-    fn draw_helper(&mut self, ui: &mut egui::Ui, floe_update: bool) {
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        if self
-            .helper
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= HELPER_CHECK_EVERY)
-        {
-            self.helper = Some((Instant::now(), crate::service::state()));
-        }
-        let state = self
-            .helper
-            .as_ref()
-            .map(|(_, s)| s.clone())
-            .unwrap_or_default();
-        let wanted = self.form.secure_desktop;
-        let mut on = wanted;
-        let (label, note) = match self.form.role {
-            Role::Client => (T::SecureDesktop, T::SecureDesktopNote),
-            Role::Server => (T::ServerHelper, T::ServerHelperNote),
-        };
-        // Not turned on by itself, a file without the key included: the
-        // user presses the button, which asks for administrator approval.
-        let gap = crate::service::gap(wanted, &state);
-        let with_floe = gap == Some(crate::service::Gap::OtherVersion)
-            && !updates_shown(floe_update.then_some(T::Update), gap).1;
-        let (status, tone, action) = match gap {
-            Some(g) => {
-                let (why, button) = gap_text(g, state.version.as_deref(), lang);
-                (Some(why), Tone::Warn, (!with_floe).then_some(button))
-            }
-            None if wanted && state.on => (
-                Some(t(T::HelperOn).to_string()),
-                Tone::Ok,
-                state.stale.then(|| t(T::HelperGive)),
-            ),
-            None => (None, Tone::Off, None),
-        };
-        let busy = self.job.is_some();
-        let mut pressed = false;
-        let mut turned = false;
-        chip_row(ui, |ui| {
-            turned = unless(ui, busy, |ui| toggle_chip(ui, &mut on, t(label)).changed());
-            if let Some(status) = &status {
-                badge(ui, status, tone);
-            }
-        });
-        self::note(ui, t(note));
-        if with_floe {
-            self::note(ui, t(T::HelperWithFloe));
-        }
-        if let Some(b) = action {
-            button_row(ui, |ui| {
-                if busy {
-                    ui.disable();
-                }
-                pressed = if gap == Some(crate::service::Gap::StillOn) {
-                    danger_button(ui, b).clicked()
-                } else {
-                    primary_button(ui, b).clicked()
-                };
-            });
-        }
-        if turned {
-            if on {
-                self.helper_on(ui.ctx(), state.on);
-            } else {
-                self.helper_off(ui.ctx(), state.on);
-            }
-        }
-        if pressed {
-            match gap {
-                Some(crate::service::Gap::StillOn) => self.helper_off(ui.ctx(), true),
-                Some(_) => self.helper_on(ui.ctx(), state.on),
-                None => self.start_job(ui.ctx(), || {
-                    Did::HelperGiven(crate::service::give_settings())
-                }),
-            }
-        }
-    }
-
-    /// The buttons and what saving did.
-    fn draw_actions(&mut self, ui: &mut egui::Ui) {
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        ui.add_space(8.0);
-        if let Some(m) = &self.versions.mismatch {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                crate::peer_version::mismatch_text(m, lang),
-            );
-            // The update is installed from the info window.
-            if m.newer() && ui.button(t(T::InfoTitle)).clicked() {
-                tray::open_info();
-            }
-            ui.add_space(4.0);
-        }
-        if let Some(e) = self.error.as_ref().filter(|e| e.row().is_none())
-            && self.failed.is_none()
-        {
-            ui.colored_label(ui.visuals().error_fg_color, e.text(lang));
-            ui.add_space(4.0);
-        }
-        self.save_when_settled(ui.ctx());
-        button_row(ui, |ui| {
-            if ui.button(t(T::Close)).on_hover_text("Esc").clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
-        ui.add_space(4.0);
-        self.show_live(ui.ctx());
-        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
     /// What the notice over the window says, whether it is an error, and how
@@ -7594,162 +6627,31 @@ impl SettingsApp {
     }
 
     /// While the file changed outside this window and the form has changes
-    /// not saved ([`Self::outside`]), says so at the top of the window and
-    /// asks which to keep.
-    fn draw_outside(&mut self, ctx: &egui::Context) {
+    /// not saved ([`Self::outside`]), says so over the tabs and asks which to
+    /// keep.
+    fn draw_outside(&mut self, ui: &mut egui::Ui) {
         if !self.outside || self.job.is_some() {
             return;
         }
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        let mut load = false;
-        let mut keep = false;
-        egui::Area::new(egui::Id::NULL.with("floe-file-changed"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 10.0])
-            .show(ctx, |ui| {
-                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.set_max_width((ctx.content_rect().width() - 60.0).clamp(120.0, 520.0));
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(t(T::FileChanged))
-                                .color(ui.visuals().warn_fg_color)
-                                .strong(),
-                        )
-                        .wrap(),
-                    );
-                    ui.horizontal(|ui| {
-                        load = ui.button(t(T::LoadFile)).clicked();
-                        keep = ui.button(t(T::KeepMine)).clicked();
-                    });
-                });
+        let t = |k: T| k.text(self.lang);
+        let (mut load, mut keep) = (false, false);
+        glass::card(ui, |ui| {
+            ui.add_space(8.0);
+            let text = egui::RichText::new(t(T::FileChanged)).color(ui.visuals().warn_fg_color);
+            ui.add(egui::Label::new(text).wrap());
+            ui.add_space(4.0);
+            chip_row(ui, |ui| {
+                load = glass::button(ui, t(T::LoadFile), false).clicked();
+                keep = glass::button(ui, t(T::KeepMine), false).clicked();
             });
+            ui.add_space(6.0);
+        });
+        ui.add_space(CARD_GAP);
         if load {
             self.reload();
         } else if keep {
             self.keep_mine();
         }
-    }
-
-    /// The layout card's title with, on its right, the profile list and
-    /// Edit name, Add and Remove; under it the name field of a profile
-    /// being added or renamed. Sets `typing` while that field has the
-    /// keyboard.
-    fn draw_profile_bar(&mut self, ui: &mut egui::Ui, typing: &mut bool) {
-        let lang = self.lang;
-        let t = |k: T| k.text(lang);
-        let mut chosen = None;
-        ui.horizontal(|ui| {
-            let title = egui::RichText::new(t(T::SectionLayout))
-                .size(TITLE_SIZE)
-                .strong()
-                .color(look_of(ui).text);
-            ui.add(egui::Label::new(title).selectable(false));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let can_remove = !self.form.profiles.is_empty();
-                let remove = ui
-                    .add_enabled_ui(can_remove, |ui| danger_button(ui, t(T::Remove)))
-                    .inner;
-                if remove.clicked() {
-                    self.profile_edit = None;
-                    self.profile_error = None;
-                    self.asking = Some((Ask::RemoveProfile, 0));
-                }
-                let can_add = self.form.can_add_profile();
-                let why = if can_add {
-                    t(T::ProfileAddHelp).to_string()
-                } else {
-                    t(T::ProfilesFull).replace("{max}", &MAX_PROFILES.to_string())
-                };
-                if ui
-                    .add_enabled(can_add, egui::Button::new(t(T::Add)))
-                    .on_hover_text(why.clone())
-                    .on_disabled_hover_text(why)
-                    .clicked()
-                {
-                    self.profile_edit = Some((ProfileEdit::Add, self.form.new_profile_name(lang)));
-                    self.profile_error = None;
-                    self.focus_profile_edit = true;
-                }
-                if pencil_button(ui).on_hover_text(t(T::Rename)).clicked() {
-                    let shown = profile_label(&self.form.profile, lang);
-                    self.profile_edit = Some((ProfileEdit::Rename, shown));
-                    self.profile_error = None;
-                    self.focus_profile_edit = true;
-                }
-                let names = self.form.profile_names();
-                let in_use = self.form.profile.clone();
-                pick("profile")
-                    .width(PROFILE_PICK_WIDTH)
-                    .truncate()
-                    .selected_text(profile_label(&in_use, lang))
-                    .show_ui(ui, |ui| {
-                        for n in names {
-                            let label = profile_label(&n, lang);
-                            if ui.selectable_label(n == in_use, label).clicked() && n != in_use {
-                                chosen = Some(n);
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text(t(T::ProfileHelp));
-                // Says what the list is: right to left, so it shows before it.
-                ui.label(t(T::Profile)).on_hover_text(t(T::ProfileHelp));
-            });
-        });
-        if let Some(n) = chosen {
-            self.form.use_profile(&n);
-            self.left_profile();
-        }
-        if let Some((kind, mut text)) = self.profile_edit.take() {
-            let mut done = false;
-            let mut cancel = false;
-            ui.horizontal_wrapped(|ui| {
-                let edit = egui::TextEdit::singleline(&mut text)
-                    .hint_text(t(T::ProfileName))
-                    .desired_width(PROFILE_PICK_WIDTH + 60.0);
-                let r = text_menu(ui, edit, false, [t(T::Cut), t(T::Copy), t(T::Paste)]);
-                if std::mem::take(&mut self.focus_profile_edit) {
-                    r.request_focus();
-                }
-                *typing |= r.has_focus();
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let ok = match kind {
-                    ProfileEdit::Add => T::Add,
-                    ProfileEdit::Rename => T::RenameDone,
-                };
-                done = ui.button(t(ok)).clicked() || enter;
-                cancel = ui.button(t(T::Cancel)).clicked();
-            });
-            if let Some(e) = &self.profile_error {
-                ui.colored_label(ui.visuals().error_fg_color, e.text(lang));
-            }
-            let unchanged = kind == ProfileEdit::Rename
-                && text.trim() == profile_label(&self.form.profile, lang);
-            if cancel || (done && unchanged) {
-                self.profile_error = None;
-            } else if done {
-                match self
-                    .form
-                    .check_profile_name(&text, lang, kind == ProfileEdit::Rename)
-                {
-                    Ok(name) => {
-                        match kind {
-                            ProfileEdit::Add => self.form.add_profile(name),
-                            ProfileEdit::Rename => self.form.rename_profile(name),
-                        }
-                        self.profile_error = None;
-                    }
-                    Err(e) => {
-                        self.profile_error = Some(e);
-                        self.profile_edit = Some((kind, text));
-                    }
-                }
-            } else {
-                self.profile_edit = Some((kind, text));
-            }
-        }
-        ui.add_space(6.0);
     }
 
     /// Forgets what the rows below the layout said of the screens of the
@@ -7828,34 +6730,64 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
         app.styled = true;
         ui.ctx().request_repaint();
     }
-    app.end_job(ui.ctx());
+    let ctx = ui.ctx().clone();
+    if app.answering.is_none()
+        && let Some(s) = &app.single
+    {
+        app.answering = s.answer_with(&ctx);
+    }
+    app.hear_keys(&ctx);
+    app.end_job(&ctx);
     app.forget_stale_error();
-    app.follow_file(ui.ctx());
-    app.follow_language(ui.ctx());
-    follow_theme(ui.ctx(), app.form.theme);
-    ROW_LANG.with(|l| l.set(app.lang));
-    app.read_monitors(ui.ctx());
-    app.fit_role(ui.ctx());
-    app.answer_others(ui.ctx());
-    app.keys(ui.ctx());
+    app.follow_language(&ctx);
+    app.look_around(&ctx);
+    follow_theme(&ctx, app.form.theme);
+    app.read_monitors(&ctx);
+    app.fit_role(&ctx);
+    app.keys(&ctx);
     paint_back(ui);
     clear_panel(ui.style()).show(ui, |ui| {
-        let out = egui::ScrollArea::both()
-            .auto_shrink([false, true])
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(10.0);
+        let beside = egui::Margin::symmetric(BESIDE_BAR, 0);
+        egui::Frame::new().inner_margin(beside).show(ui, |ui| {
+            app.draw_outside(ui);
+            app.draw_mismatch(ui);
+            app.draw_tabs(ui);
+        });
+        ui.add_space(10.0);
+        // What is on the tab scrolls between the tabs and the foot, which
+        // stay where they are.
+        let tab = app.tab();
+        let room = (ui.available_height() - app.foot_h).max(60.0);
+        egui::ScrollArea::both()
+            .id_salt(("tab", tab as u8))
+            .max_height(room)
+            .min_scrolled_height(room)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
                 beside_bar(ui, |ui| {
-                    app.draw_form(ui);
-                    app.draw_actions(ui);
+                    ui.add_space(4.0);
+                    app.draw_tab(ui);
                 });
             });
-        app.content_h = out.content_size.y;
+        let foot = egui::Frame::new().inner_margin(beside).show(ui, |ui| {
+            ui.add_space(6.0);
+            app.draw_foot(ui);
+            ui.add_space(4.0);
+        });
+        let h = foot.response.rect.height();
+        if (h - app.foot_h).abs() > 0.5 {
+            app.foot_h = h;
+            ctx.request_discard("the foot of the window has another height");
+            ctx.request_repaint();
+        }
     });
-    app.draw_notice(ui.ctx());
-    app.draw_outside(ui.ctx());
-    app.draw_asking(ui.ctx());
-    app.fit_content(ui.ctx());
-    app.esc_taken |= egui::Popup::is_any_open(ui.ctx());
-    app.save_before_close(ui.ctx());
+    app.save_when_settled(&ctx);
+    app.draw_notice(&ctx);
+    app.draw_asking(&ctx);
+    app.esc_taken |= egui::Popup::is_any_open(&ctx);
+    app.save_before_close(&ctx);
 }
 
 impl eframe::App for SettingsApp {
@@ -7864,9 +6796,11 @@ impl eframe::App for SettingsApp {
     }
 }
 
-pub const WINDOW_SIZE: [f32; 2] = [700.0, 900.0];
+/// The size of the window, the same on every tab: what a tab shows more of
+/// scrolls.
+pub const WINDOW_SIZE: [f32; 2] = [700.0, 760.0];
 /// A client has no screens to lay out: a shorter window.
-pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 520.0];
+pub const CLIENT_WINDOW_SIZE: [f32; 2] = [700.0, 680.0];
 /// How long a change rests before it is saved.
 const SETTLE: Duration = Duration::from_millis(1500);
 
@@ -7897,6 +6831,8 @@ fn tallest(monitor_h: f32) -> f32 {
 /// How far from the top of the monitor a window too tall for where it was
 /// is put.
 const TOP_GAP: f32 = 40.0;
+/// How many times the size of the monitor is waited for.
+const MONITOR_WAITS: u32 = 40;
 
 /// Where a window with its top at `top` goes to be `h` high on a monitor
 /// `monitor_h` high: up to [`TOP_GAP`] when its bottom would come within
@@ -7904,9 +6840,6 @@ const TOP_GAP: f32 = 40.0;
 fn top_to_fit(top: f32, h: f32, monitor_h: f32) -> Option<f32> {
     (top + h + BOTTOM_ROOM > monitor_h).then_some(TOP_GAP)
 }
-
-/// How often the system's monitors are read again.
-const MONITOR_CHECK_EVERY: Duration = Duration::from_secs(2);
 
 /// The window size for `role`.
 pub fn window_size(role: Role) -> [f32; 2] {
@@ -8076,10 +7009,8 @@ fn theme_of_color_scheme(n: u32) -> Option<egui::Theme> {
     }
 }
 
-/// Opens the settings window and returns when it closes.
-/// The Floe icon and name, centred at the top of the info window, and the
-/// line under them in `lang`.
-fn header(ui: &mut egui::Ui, lang: Lang) {
+/// The Floe icon, `size` points wide.
+fn floe_icon(ui: &mut egui::Ui, size: f32) {
     let id = egui::Id::NULL.with("floe-header-icon");
     let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id));
     let tex = tex.or_else(|| {
@@ -8094,13 +7025,19 @@ fn header(ui: &mut egui::Ui, lang: Lang) {
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         Some(t)
     });
+    if let Some(t) = &tex {
+        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(size, size)));
+    }
+}
+
+/// The Floe icon and name, centred at the top of the info window, and the
+/// line under them in `lang`.
+fn header(ui: &mut egui::Ui, lang: Lang) {
     // As at the top of the README: the icon large, the name and the line
     // under it.
     ui.vertical_centered(|ui| {
         ui.add_space(8.0);
-        if let Some(t) = &tex {
-            ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(128.0, 128.0)));
-        }
+        floe_icon(ui, 128.0);
         ui.label(egui::RichText::new("Floe").size(30.0).strong());
         ui.label(egui::RichText::new(T::Tagline.text(lang)).weak());
         ui.add_space(8.0);
@@ -8314,6 +7251,10 @@ const SETTINGS_WINDOW: &str = "floe-settings";
 /// The same of the info window.
 const INFO_WINDOW: &str = "floe-info";
 
+/// Where a window listens for other Floes, not blocking, and the key they
+/// send first.
+type Wake = std::sync::Arc<(std::net::TcpListener, String)>;
+
 /// Held while a settings or info window is open: its lock, `NAME.lock` in
 /// the user's own folder (`live::dir`), and the loopback port where another
 /// Floe of this user asks it to come to the front or close, or which
@@ -8325,8 +7266,20 @@ struct Single {
     /// `None` when there is no folder to keep it in.
     _lock: Option<crate::live::Held>,
     /// The listener, not blocking, and the key.
-    wake: Option<(std::net::TcpListener, String)>,
+    wake: Option<Wake>,
 }
+
+impl Single {
+    /// Answers other Floes ([`answer`]) on a thread of its own, for as long
+    /// as what it returns is kept.
+    fn answer_with(&self, ctx: &egui::Context) -> Option<Watch<()>> {
+        let (wake, window) = (self.wake.clone()?, ctx.clone());
+        Watch::start(ctx, ANSWER_EVERY, (), move |()| answer(&wake, &window))
+    }
+}
+
+/// How often a window looks whether another Floe asks something of it.
+const ANSWER_EVERY: Duration = Duration::from_millis(250);
 
 /// The windows this process opened ([`single_window`]).
 static OWN_WINDOWS: std::sync::Mutex<OpenWindows> = std::sync::Mutex::new(OpenWindows {
@@ -8393,7 +7346,7 @@ fn single_as(dir: &Path, name: &str, ours: &str) -> Option<Single> {
             &dir.join(format!("{name}.port")),
             format!("{port} {key}\n").as_bytes(),
         )?;
-        Ok::<_, std::io::Error>((l, key))
+        Ok::<_, std::io::Error>(std::sync::Arc::new((l, key)))
     })();
     let wake = wake
         .map_err(|e| eprintln!("floe: other Floes cannot reach this window: {e}"))
@@ -8408,7 +7361,7 @@ fn single_as(dir: &Path, name: &str, ours: &str) -> Option<Single> {
 /// version and commit.
 const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), " ", env!("FLOE_COMMIT"));
 /// How long a window is given to say which program it runs: it looks at
-/// its port on every frame, at least twice a second.
+/// its port four times a second ([`ANSWER_EVERY`]).
 const BUILD_WAIT: Duration = Duration::from_secs(2);
 /// How long a window that gives way is given to close and let go of its
 /// lock.
@@ -8480,8 +7433,8 @@ fn is_open(dir: &Path, name: &str) -> bool {
 /// did since the last look: the byte after the key ([`poke`]). `v` is
 /// answered here with the program the window runs ([`BUILD`]) and asks
 /// nothing more of it.
-fn heard(s: &Single) -> Option<u8> {
-    let (l, key) = s.wake.as_ref()?;
+fn heard(wake: &Wake) -> Option<u8> {
+    let (l, key) = &**wake;
     let (mut c, _) = l.accept().ok()?;
     let _ = c.set_nonblocking(false);
     let _ = c.set_read_timeout(Some(Duration::from_millis(200)));
@@ -8501,8 +7454,8 @@ fn heard(s: &Single) -> Option<u8> {
 
 /// What another Floe asks of an open window ([`heard`]): `q` (the server or
 /// client quit) closes it, anything else brings it to the front.
-fn answer(s: &Single, ctx: &egui::Context) {
-    match heard(s) {
+fn answer(wake: &Wake, ctx: &egui::Context) {
+    match heard(wake) {
         Some(b'q') => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
         Some(_) => {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -8767,26 +7720,52 @@ const NOT_GL: Option<eframe::Renderer> = None;
 /// read once a second.
 struct InfoApp {
     lang: Lang,
-    /// As the settings say, looked at with `live`.
-    theme: Theme,
     styled: bool,
     /// Whether the update check was started.
     checked: bool,
     single: Option<Single>,
-    live: Option<(Instant, Option<crate::live::Running>)>,
-    /// What the running one knows of the other side's Floe, read with `live`.
-    versions: crate::live::Versions,
+    answering: Option<Watch<()>>,
+    /// What the window shows of what is outside it, and what looks at it.
+    seen: InfoSeen,
+    watch: Option<Watch<InfoSeen>>,
     /// Height last asked for, and when.
     fitted_h: f32,
     asked_at: Option<Instant>,
     /// The update check or install running, and what it said last.
     update: std::sync::Arc<std::sync::Mutex<UpdateState>>,
-    /// The input helper as last looked at, and what updating it said.
-    helper: Option<(Instant, crate::service::State)>,
+    /// What updating the input helper said.
     helper_note: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// The release to install once the user says the file copies going,
     /// this many, may be cut off: the running one starts again.
     asking_update: Option<(crate::update::Release, usize)>,
+}
+
+/// What the info window shows of what is outside it.
+#[derive(Clone, Default, PartialEq)]
+struct InfoSeen {
+    running: Option<crate::live::Running>,
+    /// What the running one knows of the other side's Floe.
+    versions: crate::live::Versions,
+    threads: Option<(&'static str, String)>,
+    /// As the settings say.
+    theme: Theme,
+    helper: crate::service::State,
+}
+
+impl InfoSeen {
+    fn look(lang: Lang) -> InfoSeen {
+        InfoSeen {
+            running: crate::live::read_running(lang),
+            versions: crate::live::versions(),
+            threads: crate::live::input_threads(lang),
+            theme: theme_in_file(),
+            helper: if crate::service::available() {
+                crate::service::state()
+            } else {
+                Default::default()
+            },
+        }
+    }
 }
 
 /// What the info and settings windows know of updates.
@@ -8875,6 +7854,17 @@ fn run_update(
     })
 }
 
+/// [`section`] of lines to read, closer together than rows with a control.
+fn info_section(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+    section(ui, title, |ui| {
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.add_space(8.0);
+        add(ui);
+        ui.add_space(8.0);
+    });
+}
+
 impl eframe::App for InfoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -8890,33 +7880,22 @@ impl eframe::App for InfoApp {
             self.checked = true;
             check_update(&self.update, &ctx);
         }
-        if let Some(l) = &self.single {
-            answer(l, &ctx);
-        }
-        if self
-            .live
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(1))
+        if self.answering.is_none()
+            && let Some(s) = &self.single
         {
-            self.live = Some((Instant::now(), crate::live::read_running(self.lang)));
-            self.versions = crate::live::versions();
-            self.theme = theme_in_file();
+            self.answering = s.answer_with(&ctx);
         }
-        follow_theme(&ctx, self.theme);
-        if crate::service::available()
-            && self
-                .helper
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() >= HELPER_CHECK_EVERY)
-        {
-            self.helper = Some((Instant::now(), crate::service::state()));
+        let lang = self.lang;
+        match &self.watch {
+            None => {
+                self.seen = InfoSeen::look(lang);
+                let seen = self.seen.clone();
+                self.watch = Watch::start(&ctx, LOOK_EVERY, seen, move |_| InfoSeen::look(lang));
+            }
+            Some(w) => self.seen = w.take().unwrap_or(std::mem::take(&mut self.seen)),
         }
-        let helper = self
-            .helper
-            .as_ref()
-            .map(|(_, s)| s.clone())
-            .filter(|s| s.on);
-        ctx.request_repaint_after(Duration::from_secs(1));
+        follow_theme(&ctx, self.seen.theme);
+        let helper = Some(self.seen.helper.clone()).filter(|s| s.on);
         let t = |k: T| k.text(self.lang);
         let release_out = matches!(
             *self.update.lock().unwrap_or_else(|e| e.into_inner()),
@@ -8940,7 +7919,7 @@ impl eframe::App for InfoApp {
                 .show(ui, |ui| {
                     beside_bar(ui, |ui| {
                         header(ui, self.lang);
-                        group(ui, t(T::SectionProgram), |ui| {
+                        info_section(ui, t(T::SectionProgram), |ui| {
                             egui::Grid::new("program").num_columns(2).show(ui, |ui| {
                                 line(
                                     ui,
@@ -8985,7 +7964,7 @@ impl eframe::App for InfoApp {
                                                 );
                                             }
                                             None if h.other_version => {
-                                                if ui.button(t(T::Update)).clicked() {
+                                                if glass::button(ui, t(T::Update), true).clicked() {
                                                     *self
                                                         .helper_note
                                                         .lock()
@@ -9035,14 +8014,18 @@ impl eframe::App for InfoApp {
                                         // ASCII: egui's own font has no
                                         // arrow, and a system font may not
                                         // be loaded to draw one.
-                                        ui.label(format!(
-                                            "{} -> {}",
-                                            env!("CARGO_PKG_VERSION"),
-                                            r.version
-                                        ));
-                                        if ui.button(t(T::InstallVersion)).clicked() {
-                                            chosen = Some(r);
-                                        }
+                                        ui.horizontal(|ui| {
+                                            ui.label(format!(
+                                                "{} -> {}",
+                                                env!("CARGO_PKG_VERSION"),
+                                                r.version
+                                            ));
+                                            if glass::button(ui, t(T::InstallVersion), true)
+                                                .clicked()
+                                            {
+                                                chosen = Some(r);
+                                            }
+                                        });
                                     }
                                     UpdateState::Installing => {
                                         ui.label(t(T::Installing));
@@ -9083,8 +8066,8 @@ impl eframe::App for InfoApp {
                                 ui.end_row();
                             });
                         });
-                        group(ui, t(T::SectionRunning), |ui| {
-                            match self.live.as_ref().and_then(|(_, l)| l.as_ref()) {
+                        info_section(ui, t(T::SectionRunning), |ui| {
+                            match self.seen.running.as_ref() {
                                 Some(crate::live::Running {
                                     role,
                                     status,
@@ -9107,14 +8090,13 @@ impl eframe::App for InfoApp {
                                             line(ui, t(T::Details), d);
                                         }
                                         if let Some((k, v)) = crate::peer_version::peers_line(
-                                            &self.versions.peers,
+                                            &self.seen.versions.peers,
                                             self.lang,
                                         ) {
                                             line(ui, k, &v);
                                         }
-                                        if let Some((k, v)) = crate::live::input_threads(self.lang)
-                                        {
-                                            line(ui, k, &v);
+                                        if let Some((k, v)) = &self.seen.threads {
+                                            line(ui, k, v);
                                         }
                                     });
                                 }
@@ -9122,7 +8104,7 @@ impl eframe::App for InfoApp {
                                     ui.label(egui::RichText::new(t(T::NotRunning)).weak());
                                 }
                             }
-                            if let Some(m) = &self.versions.mismatch {
+                            if let Some(m) = &self.seen.versions.mismatch {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(crate::peer_version::mismatch_text(
@@ -9139,7 +8121,7 @@ impl eframe::App for InfoApp {
                                     .clone();
                                 if m.newer()
                                     && let UpdateState::Available(r) = state
-                                    && ui.button(t(T::InstallVersion)).clicked()
+                                    && glass::button(ui, t(T::InstallVersion), true).clicked()
                                 {
                                     chosen = Some(r);
                                 }
@@ -9221,16 +8203,15 @@ pub fn run_info(display: Display) -> ExitCode {
         .unwrap_or_else(crate::i18n::detect);
     let app = InfoApp {
         lang,
-        theme: theme_in_file(),
         styled: false,
         checked: false,
         single: Some(single),
-        live: None,
-        versions: Default::default(),
+        answering: None,
+        seen: InfoSeen::default(),
+        watch: None,
         fitted_h: 0.0,
         asked_at: None,
         update: Default::default(),
-        helper: None,
         helper_note: Default::default(),
         asking_update: None,
     };
@@ -9259,6 +8240,7 @@ pub fn run_info(display: Display) -> ExitCode {
         opened
     });
     if let Some(app) = kept.borrow_mut().as_mut() {
+        app.answering = None;
         finish_update(app.single.take());
     }
     closed(&display, drawn.get(), true, r)
@@ -9366,13 +8348,16 @@ fn ask_newer_ui(me: &mut AskNewerApp, ui: &mut egui::Ui) {
             ui.add_space(12.0);
             // The main one last, as in the settings window.
             button_row(ui, |ui| {
-                if primary_button(ui, t(T::Update)).clicked() {
+                if glass::button(ui, t(T::Update), true).clicked() {
                     answer = Some(Newer::Update);
                 }
-                if ui.button(t(T::RunOnce)).clicked() {
+                if glass::button(ui, t(T::RunOnce), false).clicked() {
                     answer = Some(Newer::RunOnce);
                 }
-                if ui.button(t(T::Cancel)).on_hover_text("Esc").clicked() {
+                if glass::button(ui, t(T::Cancel), false)
+                    .on_hover_text("Esc")
+                    .clicked()
+                {
                     answer = Some(Newer::Cancel);
                 }
             });
@@ -9608,6 +8593,7 @@ fn run_settings(args: &[String], display: Display, start_when_ready: bool) -> Ex
     });
     if let Some(app) = kept.borrow_mut().as_mut() {
         app.wait_for_job();
+        app.answering = None;
         finish_update(app.single.take());
     }
     closed(&display, drawn.get(), false, result)
@@ -10027,10 +9013,12 @@ impl Redrawn for SettingsApp {
         self.fonts_for = None;
         self.title = None;
         self.sized_for = None;
-        self.fitted_for = None;
-        self.last_h = 0.0;
-        self.same_frames = 0;
-        self.fit_tries = 0;
+        self.waited = 0;
+        // Those had the window drawn that is gone.
+        self.watch = None;
+        self.looked = false;
+        self.answering = None;
+        self.listening = None;
         self.drag = None;
         self.screen_boxes.clear();
         if self.monitors_as_one {
@@ -10043,6 +9031,8 @@ impl Redrawn for SettingsApp {
 impl Redrawn for InfoApp {
     fn for_new_window(&mut self) {
         self.styled = false;
+        self.watch = None;
+        self.answering = None;
         self.fitted_h = 0.0;
         self.asked_at = None;
     }
@@ -10080,8 +9070,6 @@ fn open_kept<A: Redrawn>(
             Box::new(|cc| {
                 #[cfg(target_os = "linux")]
                 system_theme::follow(cc.egui_ctx.clone());
-                #[cfg(not(target_os = "linux"))]
-                let _ = cc;
                 let Some(app) = slot.borrow_mut().take() else {
                     return Err("the window's app is gone".into());
                 };
@@ -10091,7 +9079,14 @@ fn open_kept<A: Redrawn>(
                     slot,
                     place,
                     again: &again,
-                    session: SessionWatch::new(Instant::now(), remote_session()),
+                    remote: remote_session(),
+                    // Only Windows has sessions that move.
+                    _session: cfg!(windows)
+                        .then(|| {
+                            let now = remote_session();
+                            Watch::start(&cc.egui_ctx, SESSION_LOOK, now, |_| remote_session())
+                        })
+                        .flatten(),
                 }))
             }),
         )
@@ -10116,7 +9111,12 @@ struct Kept<'a, A: Redrawn> {
     slot: &'a std::cell::RefCell<Option<A>>,
     place: &'a std::cell::Cell<Option<egui::Pos2>>,
     again: &'a std::cell::Cell<bool>,
-    session: SessionWatch,
+    /// Whether the window opened in a remote session: the graphics driver
+    /// changes when it moves, and OpenGL may stop drawing (Remote Desktop has
+    /// no OpenGL 2.0 of its own).
+    remote: bool,
+    /// Has the window drawn when the session moves.
+    _session: Option<Watch<bool>>,
 }
 
 impl<A: Redrawn> Kept<'_, A> {
@@ -10126,14 +9126,13 @@ impl<A: Redrawn> Kept<'_, A> {
         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
             self.place.set(Some(outer.min));
         }
-        if self.session.moved(Instant::now(), remote) {
+        if remote() != self.remote {
             eprintln!(
                 "floe: the session moved to or from a remote desktop; opening the window again"
             );
             self.again.set(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        ctx.request_repaint_after(SESSION_LOOK);
     }
 }
 
@@ -10157,34 +9156,6 @@ impl<A: Redrawn> Drop for Kept<'_, A> {
 
 /// How often a window looks whether the session moved.
 const SESSION_LOOK: Duration = Duration::from_secs(1);
-
-/// Whether the session a window runs in went from the console to a remote
-/// desktop or back since it opened: the graphics driver changes with it, and
-/// OpenGL may stop drawing (Remote Desktop has no OpenGL 2.0 of its own).
-struct SessionWatch {
-    remote: bool,
-    looked_at: Instant,
-}
-
-impl SessionWatch {
-    /// Opened at `now`, in a remote session or not.
-    fn new(now: Instant, remote: bool) -> SessionWatch {
-        SessionWatch {
-            remote,
-            looked_at: now,
-        }
-    }
-
-    /// Whether the session moved, looking (`remote`) once every
-    /// [`SESSION_LOOK`].
-    fn moved(&mut self, now: Instant, remote: impl FnOnce() -> bool) -> bool {
-        if now.saturating_duration_since(self.looked_at) < SESSION_LOOK {
-            return false;
-        }
-        self.looked_at = now;
-        remote() != self.remote
-    }
-}
 
 /// Whether this process runs in a remote desktop session.
 fn remote_session() -> bool {
@@ -10266,7 +9237,7 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
 
-    const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
+    pub(super) const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
 
     #[test]
     fn a_floe_a_package_manager_keeps_shows_installed_by_it_and_no_install_button() {
@@ -10470,6 +9441,9 @@ mod tests {
             theme: Theme::System,
             listen_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: "24900".into(),
+            cross: CrossMode::default(),
+            cross_keys: config::CROSS_KEYS,
+            next_screen: None,
             screens: vec![Screen {
                 name: layout_conf::DEFAULT_NAME.into(),
                 of: Of::Server,
@@ -10769,7 +9743,7 @@ mod tests {
 
     /// Each text `app` draws in a frame with `events`, in a window tall
     /// enough for all of it, and where.
-    fn drawn_texts(
+    pub(super) fn drawn_texts(
         ctx: &egui::Context,
         app: &mut SettingsApp,
         events: Vec<egui::Event>,
@@ -10801,15 +9775,16 @@ mod tests {
         all
     }
 
-    fn set_update(app: &SettingsApp, s: UpdateState) {
+    pub(super) fn set_update(app: &SettingsApp, s: UpdateState) {
         *app.update.lock().unwrap() = s;
     }
 
-    fn client_app_ko(path: &Path) -> (egui::Context, SettingsApp) {
+    pub(super) fn client_app_ko(path: &Path) -> (egui::Context, SettingsApp) {
         let mut app = SettingsApp::new(Some(path.to_path_buf()))
             .with_system_language(Lang::Ko)
             .with_monitors(two_monitors());
         app.form_mut().role = Role::Client;
+        app.tab = Tab::Updates;
         let ctx = egui::Context::default();
         drawn_texts(&ctx, &mut app, vec![]);
         // In Korean whether or not this system has a font for it: what is
@@ -10868,7 +9843,7 @@ mod tests {
         assert!(has(&checking, "확인하는 중…"), "{checking:?}");
         assert!(has(&up, "최신 버전입니다"), "{up:?}");
         assert!(has(&out, "9.9.9 버전이 나왔습니다"), "{out:?}");
-        assert!(has(&out, "업데이트"), "the button: {out:?}");
+        assert!(has(&out, "9.9.9 설치"), "the button: {out:?}");
         assert!(!has(&up, "9.9.9 버전이 나왔습니다"));
         assert!(has(&installing, "설치하는 중…"), "{installing:?}");
         assert!(
@@ -10907,12 +9882,12 @@ mod tests {
             .find(|(t, _)| t == "9.9.9 버전이 나왔습니다")
             .map(|(_, r)| *r)
             .expect("the release offered");
-        // The Update button beside it.
+        // The button under it.
         let at = texts
             .iter()
-            .find(|(t, r)| t == "업데이트" && (r.center().y - badge.center().y).abs() < 12.0)
+            .find(|(t, r)| t == "9.9.9 설치" && r.top() > badge.bottom())
             .map(|(_, r)| r.center())
-            .unwrap_or_else(|| panic!("no Update beside {badge:?}: {texts:?}"));
+            .unwrap_or_else(|| panic!("no button under {badge:?}: {texts:?}"));
         drawn_texts(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
         drawn_texts(&ctx, &mut app, vec![button(at, true)]);
         drawn_texts(&ctx, &mut app, vec![button(at, false)]);
@@ -10974,7 +9949,7 @@ mod tests {
 
     /// The commands a frame of `app` gives its window, asked to close when
     /// `close`.
-    fn window_commands(
+    pub(super) fn window_commands(
         ctx: &egui::Context,
         app: &mut SettingsApp,
         close: bool,
@@ -11031,7 +10006,7 @@ mod tests {
             .expect("the release offered");
         let at = texts
             .iter()
-            .find(|(t, r)| t == "업데이트" && (r.center().y - badge.center().y).abs() < 12.0)
+            .find(|(t, r)| t == "9.9.9 설치" && r.top() > badge.bottom())
             .map(|(_, r)| r.center())
             .expect("Update");
         drawn_texts(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
@@ -11120,30 +10095,6 @@ mod tests {
         remove(&path, &dir);
         assert_eq!(declined, (true, Some(true)));
         assert_eq!(off, (false, Some(false)));
-    }
-
-    #[test]
-    fn what_takes_a_while_to_look_at_is_not_waited_for() {
-        let ctx = egui::Context::default();
-        let mut l = Looked::default();
-        let (answer, answered) = std::sync::mpsc::channel::<()>();
-        let first = l.every(Duration::ZERO, &ctx, move || {
-            let _ = answered.recv();
-            1
-        });
-        // Not again while that goes on.
-        let second = l.every(Duration::ZERO, &ctx, || 2);
-        answer.send(()).unwrap();
-        let end = Instant::now() + Duration::from_secs(30);
-        let mut got = None;
-        while got.is_none() && Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(5));
-            got = l.every(Duration::from_secs(3600), &ctx, || 3);
-        }
-        // Nor before it is due.
-        let kept = l.every(Duration::from_secs(3600), &ctx, || 4);
-        assert_eq!((first, second, got, kept), (None, None, Some(1), Some(1)));
-        assert!(l.coming.is_none());
     }
 
     #[test]
@@ -11503,12 +10454,12 @@ mod tests {
         remove(&path, &dir);
     }
 
-    fn temp_conf(name: &str) -> (PathBuf, PathBuf) {
+    pub(super) fn temp_conf(name: &str) -> (PathBuf, PathBuf) {
         let dir = std::env::temp_dir().join(format!("floe-settings-{name}-{}", std::process::id()));
         (dir.join("floe").join("floe.conf"), dir)
     }
 
-    fn remove(path: &Path, dir: &Path) {
+    pub(super) fn remove(path: &Path, dir: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path.with_file_name(config::KEY_FILE));
         let _ = std::fs::remove_file(path.with_file_name(config::PROFILES_FILE));
@@ -11645,6 +10596,9 @@ mod tests {
         let want: Vec<(&str, Option<String>)> = vec![
             ("secret", Some(SECRET.into())),
             ("listen", Some("0.0.0.0:24900".into())),
+            ("cross", None),
+            ("cross_keys", None),
+            ("next_screen_hotkey", None),
             ("side", Some("left".into())),
             ("align", Some("center".into())),
             ("offset", Some("-40".into())),
@@ -12329,107 +11283,6 @@ mod tests {
     }
 
     #[test]
-    fn a_name_field_takes_the_room_its_buttons_leave_or_the_whole_column() {
-        assert_eq!(name_width(50.0, 100.0, 8.0), 112.0);
-        assert_eq!(name_width(112.0, 100.0, 8.0), 112.0);
-        assert_eq!(name_width(113.0, 100.0, 8.0), INPUT_WIDTH);
-        assert_eq!(name_width(300.0, 100.0, 8.0), INPUT_WIDTH);
-
-        let ctx = egui::Context::default();
-        style(&ctx);
-        let long = "desktop-livingroom-1a2b";
-        let mut got = Vec::new();
-        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let combo = |name: &str| {
-                let name = name.to_string();
-                move |ui: &mut egui::Ui| {
-                    egui::ComboBox::from_id_salt("c")
-                        .width(0.0)
-                        .selected_text(name)
-                        .show_ui(ui, |_| {});
-                }
-            };
-            let en = [T::Rename.text(Lang::En), T::Remove.text(Lang::En)];
-            let done = [T::RenameDone.text(Lang::De), T::Cancel.text(Lang::De)];
-            got.push(measured(ui, "long", combo(long)));
-            got.push(name_field_width(
-                ui,
-                "short.en",
-                |ui| natural_edit(ui, "", T::NewName.text(Lang::En)),
-                &[T::Add.text(Lang::En)],
-            ));
-            got.push(name_field_width(ui, "long.en", combo(long), &en));
-            got.push(name_field_width(ui, "pc", combo("pc"), &["Ok"]));
-            let combo_w = got[3];
-            for (salt, buttons) in [("edit.de", &done[..]), ("edit.ok", &["O"][..])] {
-                got.push(name_field_width(
-                    ui,
-                    salt,
-                    |ui| {
-                        ui.set_min_width(combo_w);
-                        natural_edit(ui, "pc", "");
-                    },
-                    buttons,
-                ));
-            }
-            got.push(measured(ui, "edit.long", |ui| natural_edit(ui, long, "")));
-        });
-        out.textures_delta.clear();
-        let [natural, short_en, long_en, pc, edit_de, edit_ok, edit_long] = got[..] else {
-            panic!("{got:?}");
-        };
-        // The whole of a usual computer name fits in the column.
-        assert!(natural <= INPUT_WIDTH, "{natural}");
-        assert!(edit_long <= INPUT_WIDTH, "{edit_long}");
-        assert!(edit_long > 100.0, "{edit_long}");
-        // A field with room beside its buttons keeps them on its line; a
-        // long name takes the column, the buttons going below.
-        assert!(short_en < INPUT_WIDTH && short_en > 60.0, "{short_en}");
-        assert_eq!(long_en, INPUT_WIDTH);
-        // The name being edited is never narrower than the list was.
-        assert!(pc < INPUT_WIDTH, "{pc}");
-        assert_eq!(edit_de, INPUT_WIDTH);
-        assert!(edit_ok >= pc && edit_ok < INPUT_WIDTH, "{edit_ok} {pc}");
-    }
-
-    #[test]
-    fn buttons_wrapped_below_a_name_stay_out_of_the_next_row() {
-        let ctx = egui::Context::default();
-        style(&ctx);
-        let mut last = egui::Rect::NOTHING;
-        let mut next = egui::Rect::NOTHING;
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(WINDOW_SIZE[0], WINDOW_SIZE[1]),
-                )),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(input, |ui| {
-                grid(ui, "wrapped", |ui, w| {
-                    row(ui, w, "name", "", None, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            let mut text = String::from("desktop-livingroom-1a2b");
-                            let edit =
-                                egui::TextEdit::singleline(&mut text).desired_width(INPUT_WIDTH);
-                            ui.add(edit);
-                            let _ = ui.button(T::RenameDone.text(Lang::Fr));
-                            last = ui.button(T::Cancel.text(Lang::Fr)).rect;
-                        });
-                    });
-                    row(ui, w, "of", "", None, |ui| {
-                        next = ui.label("x").rect;
-                    });
-                });
-            });
-            out.textures_delta.clear();
-        }
-        assert!(last.top() > 40.0, "wrapped twice: {last:?}");
-        assert!(next.top() >= last.bottom() + 8.0, "{last:?} {next:?}");
-    }
-
-    #[test]
     fn a_value_wrapped_to_more_lines_in_the_info_grid_stays_out_of_the_next_row() {
         let ctx = egui::Context::default();
         style(&ctx);
@@ -12467,7 +11320,7 @@ mod tests {
     }
 
     /// Runs one frame of `app` with `events` in a 680x760 window.
-    fn frame(ctx: &egui::Context, app: &mut SettingsApp, events: Vec<egui::Event>) {
+    pub(super) fn frame(ctx: &egui::Context, app: &mut SettingsApp, events: Vec<egui::Event>) {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -12481,7 +11334,7 @@ mod tests {
             .clear();
     }
 
-    fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    pub(super) fn button(pos: egui::Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -12570,8 +11423,8 @@ mod tests {
             hook(egui::ViewportBuilder::default().with_inner_size([w, h])).inner_size
         };
         assert_eq!(
-            opened(Role::Server, 640.0, 800.0),
-            Some(egui::vec2(560.0, 640.0))
+            opened(Role::Server, 640.0, 700.0),
+            Some(egui::vec2(560.0, 560.0))
         );
         assert_eq!(
             opened(Role::Client, 640.0, CLIENT_WINDOW_SIZE[1]),
@@ -12633,7 +11486,7 @@ mod tests {
         ]
     }
 
-    fn server_app(path: &Path) -> (egui::Context, SettingsApp) {
+    pub(super) fn server_app(path: &Path) -> (egui::Context, SettingsApp) {
         let mut app = SettingsApp::new(Some(path.to_path_buf()))
             .with_system_language(Lang::En)
             .with_monitors(two_monitors());
@@ -12646,6 +11499,7 @@ mod tests {
             server_monitor: Some(1),
             split: None,
         };
+        app.tab = Tab::Screens;
         // Set up here, not edited: no save waits for it to rest, which
         // on a slow or busy machine it would midway through a test, the
         // notice that it saved showing over the window.
@@ -12990,17 +11844,6 @@ mod tests {
     }
 
     #[test]
-    fn the_session_is_looked_at_once_a_second() {
-        let t = Instant::now();
-        let mut w = SessionWatch::new(t, false);
-        assert!(!w.moved(t + SESSION_LOOK / 2, || true), "looked too soon");
-        assert!(!w.moved(t + SESSION_LOOK, || false));
-        assert!(w.moved(t + SESSION_LOOK * 2, || true));
-        let mut remote = SessionWatch::new(t, true);
-        assert!(remote.moved(t + SESSION_LOOK, || false));
-    }
-
-    #[test]
     fn a_window_opened_again_keeps_what_was_typed_and_where_it_was() {
         use std::cell::{Cell, RefCell};
         let (path, dir) = temp_conf("kept");
@@ -13015,14 +11858,11 @@ mod tests {
             slot: &slot,
             place: &place,
             again: &again,
-            session: SessionWatch::new(Instant::now(), false),
+            remote: false,
+            _session: None,
         };
-        kept.after_frame(&ctx, || true);
-        assert!(!again.get(), "looked too soon");
-        kept.session = SessionWatch::new(Instant::now() - SESSION_LOOK, false);
         kept.after_frame(&ctx, || false);
         assert!(!again.get(), "the session did not move");
-        kept.session = SessionWatch::new(Instant::now() - SESSION_LOOK, false);
         kept.after_frame(&ctx, || true);
         assert!(again.get(), "the session moved: opened again");
         drop(kept);
@@ -13166,7 +12006,7 @@ mod tests {
     }
 
     /// Clicks `at` with the left button.
-    fn click(ctx: &egui::Context, app: &mut SettingsApp, at: egui::Pos2) {
+    pub(super) fn click(ctx: &egui::Context, app: &mut SettingsApp, at: egui::Pos2) {
         frame(ctx, app, vec![egui::Event::PointerMoved(at)]);
         frame(ctx, app, vec![button(at, true)]);
         frame(ctx, app, vec![button(at, false)]);
@@ -13236,7 +12076,7 @@ mod tests {
     }
 
     /// Types `text` where the keyboard is, then Enter.
-    fn type_in(ctx: &egui::Context, app: &mut SettingsApp, text: &str) {
+    pub(super) fn type_in(ctx: &egui::Context, app: &mut SettingsApp, text: &str) {
         frame(ctx, app, vec![egui::Event::Text(text.into())]);
         let enter = egui::Event::Key {
             key: egui::Key::Enter,
@@ -13494,6 +12334,7 @@ mod tests {
         let mut app = SettingsApp::new(Some(path.clone()))
             .with_system_language(Lang::En)
             .with_monitors(two_monitors());
+        app.tab = Tab::Screens;
         app.give_clients(Vec::new(), Vec::new());
         let ctx2 = egui::Context::default();
         frame(&ctx2, &mut app, vec![]);
@@ -13716,8 +12557,10 @@ mod tests {
         let texts = menu_texts(&ctx, &mut app);
         assert_eq!(texts_of(&texts)[0], "Add a client", "{texts:?}");
         // Another client's box: its menu, in place of the first one's.
+        // Where the first menu does not reach over it.
         right_click_screen(&ctx, &mut app, 0);
-        right_click_screen(&ctx, &mut app, 1);
+        let pc = app.screen_box(1).unwrap().left_center() + egui::vec2(12.0, 0.0);
+        right_click(&ctx, &mut app, pc);
         let texts = menu_texts(&ctx, &mut app);
         let said = texts_of(&texts);
         assert!(said.contains(&"pc"), "{said:?}");
@@ -14022,7 +12865,7 @@ mod tests {
             .join("own");
         let s = single_in(&dir, "w").unwrap();
         let started = std::time::Instant::now();
-        assert_eq!(heard(&s), None, "nobody asked");
+        assert_eq!(heard(s.wake.as_ref().unwrap()), None, "nobody asked");
         assert!(started.elapsed() < Duration::from_secs(1), "never blocks");
         assert!(is_open(&dir, "w"));
         assert!(!is_open(&dir, "other"));
@@ -14042,7 +12885,7 @@ mod tests {
         wrong.push(b'q');
         std::io::Write::write_all(&mut c, &wrong).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(heard(&s), None);
+        assert_eq!(heard(s.wake.as_ref().unwrap()), None);
         c.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
         let got = std::io::Read::read(&mut c, &mut [0u8; 1]);
         assert!(matches!(got, Ok(0)), "taken and closed: {got:?}");
@@ -14220,7 +13063,7 @@ mod tests {
                     if done.load(std::sync::atomic::Ordering::Acquire) {
                         more -= 1;
                     }
-                    if let Some(b) = heard(s) {
+                    if let Some(b) = s.wake.as_ref().and_then(heard) {
                         asked.push(b);
                     }
                     std::thread::sleep(Duration::from_millis(20));
@@ -14236,7 +13079,7 @@ mod tests {
     /// [`heard`] within five seconds.
     fn wait_heard_long(s: &Single) -> Option<u8> {
         for _ in 0..250 {
-            if let Some(b) = heard(s) {
+            if let Some(b) = heard(s.wake.as_ref()?) {
                 return Some(b);
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -14268,7 +13111,7 @@ mod tests {
     /// [`heard`] within a second.
     fn wait_heard(s: &Single) -> Option<u8> {
         for _ in 0..50 {
-            if let Some(b) = heard(s) {
+            if let Some(b) = heard(s.wake.as_ref()?) {
                 return Some(b);
             }
             std::thread::sleep(Duration::from_millis(20));
