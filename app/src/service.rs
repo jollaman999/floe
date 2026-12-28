@@ -40,7 +40,8 @@
 //! front, Windows keeps the mouse and keyboard from the user's server and
 //! its `SetCursorPos` fails, so the cursor stops at a client's border. The
 //! helper then puts the cursor where the server asks, and hands it the
-//! input while the cursor is on a client (see the server's `helper`). The
+//! input while the cursor is on a client, and the keys set to cross with
+//! while it is not (see the server's `helper`). The
 //! UAC prompt and the lock and logon screens are left alone: the server's
 //! own mouse and keyboard reach them as they are.
 //!
