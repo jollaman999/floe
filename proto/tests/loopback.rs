@@ -269,16 +269,16 @@ fn ten_thousand_motions_with_reorder_duplicates_and_tampering() {
     let total = wire.len() as u64;
     let recv_thread = thread::spawn(move || {
         let mut got: Vec<Motion> = Vec::new();
-        loop {
-            match receiver.recv() {
-                Ok((m, _)) => got.push(m),
-                Err(_) => break,
-            }
+        let mut came: Vec<Vec<u8>> = Vec::new();
+        let mut buf = [0u8; MOTION_PACKET_LEN + 1];
+        while let Ok(n) = receiver.socket().recv(&mut buf) {
+            came.push(buf[..n].to_vec());
+            got.extend(receiver.accept(&buf[..n]));
             if got.len() as u64 + receiver.dropped_stale() + receiver.dropped_bad() == total {
                 break;
             }
         }
-        (got, receiver.dropped_stale(), receiver.dropped_bad())
+        (got, came, receiver.dropped_stale(), receiver.dropped_bad())
     });
 
     let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -288,14 +288,16 @@ fn ten_thousand_motions_with_reorder_duplicates_and_tampering() {
             thread::sleep(Duration::from_millis(1));
         }
     }
-    let (got, stale, bad) = recv_thread.join().unwrap();
+    let (got, came, stale, bad) = recv_thread.join().unwrap();
 
     let lost = total - (got.len() as u64 + stale + bad);
-    if lost == 0 {
+    // Some systems (WSL 2) now and then turn two around even on loopback.
+    let as_sent = came.iter().zip(&wire).all(|(c, (p, _))| c[..] == p[..]);
+    if lost == 0 && as_sent {
         assert_eq!(bad, expected_bad);
         assert_eq!(got, expected_accepted);
     } else {
-        eprintln!("loopback dropped {lost} of {total} datagrams");
+        eprintln!("loopback dropped {lost} of {total} datagrams, in order: {as_sent}");
         assert!(bad <= tampered);
     }
     assert!(bad > 0);
@@ -333,6 +335,12 @@ fn motion_sender_to_receiver() {
     let mut wrong_dir = client.motion_sender(UdpSocket::bind("127.0.0.1:0").unwrap(), rx_addr);
     for _ in 0..10 {
         wrong_dir.send(1, 1).unwrap();
+    }
+    // All of them before the next good one, which could overtake some.
+    let mut buf = [0u8; MOTION_PACKET_LEN + 1];
+    for _ in 0..10 {
+        let n = receiver.socket().recv(&mut buf).unwrap();
+        assert!(receiver.accept(&buf[..n]).is_none());
     }
     sender.send(99, 99).unwrap();
     let (m, _) = receiver.recv().unwrap();

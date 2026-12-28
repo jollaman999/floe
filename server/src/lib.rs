@@ -2363,12 +2363,15 @@ mod motion_tests {
 
     /// The datagrams that come to `sock` until none comes for its read
     /// timeout, as they came.
+    /// In the order they went out: some systems (WSL 2) now and then turn
+    /// two around even on the way from the computer to itself.
     fn datagrams(sock: &UdpSocket) -> Vec<Vec<u8>> {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
         let mut got = Vec::new();
         while let Ok(n) = sock.recv(&mut buf) {
             got.push(buf[..n].to_vec());
         }
+        got.sort_by_key(|d| d[..4].to_vec());
         got
     }
 
@@ -2518,7 +2521,12 @@ mod motion_tests {
                     let Ok(n) = link.recv(&mut buf) else {
                         continue;
                     };
-                    let m = peek.open(&buf[..n]).unwrap();
+                    let m = match peek.open(&buf[..n]) {
+                        Ok(m) => m,
+                        // Came after a later one, see [`datagrams`].
+                        Err(proto::MotionDrop::Stale) => continue,
+                        Err(e) => panic!("{e:?}"),
+                    };
                     if (m.x, m.y) == (49, 7) && dropped == 0 {
                         dropped += 1;
                         continue;
@@ -2854,11 +2862,10 @@ mod motion_tests {
     fn taken(sock: &UdpSocket, client: &Conn, keep: impl Fn(&proto::Motion) -> bool) -> Vec<i32> {
         let mut peek = MotionFilter::new(client.udp_rx_key());
         let mut rx = MotionFilter::new(client.udp_rx_key());
-        let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
         let mut got = Vec::new();
-        while let Ok(n) = sock.recv(&mut buf) {
-            if keep(&peek.open(&buf[..n]).unwrap()) {
-                let m = rx.open(&buf[..n]).unwrap();
+        for d in datagrams(sock) {
+            if keep(&peek.open(&d).unwrap()) {
+                let m = rx.open(&d).unwrap();
                 assert!(m.held);
                 got.extend(rx.passed().iter().map(|m| (m.index, m.x)));
                 got.push((m.index, m.x));
@@ -6990,8 +6997,12 @@ mod tests {
         while got.len() < 40 {
             let n = sock.recv(&mut buf).expect("no motion reached the client");
             lens.push(n);
-            let m = filter.open(&buf[..n]).unwrap();
-            got.push((m.x, m.y, m.frac));
+            match filter.open(&buf[..n]) {
+                Ok(m) => got.push((m.x, m.y, m.frac)),
+                // Came after a later one, as they may.
+                Err(proto::MotionDrop::Stale) => {}
+                Err(e) => panic!("{e:?}"),
+            }
         }
         (lens, got)
     }
