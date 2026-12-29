@@ -433,8 +433,9 @@ version.
   its monitors, one part on each side of the server (left and right, or above
   and below: whichever way its monitors can be cut; **split** below the layout
   does the same), to rename it, to change the side it is on or the monitor it
-  is next to, or to remove it. Right-click one of this computer's monitors, or
-  an empty spot, to add a client there.
+  is next to, or to remove it. A way that has no room is shown faded, with
+  what is there. Right-click one of this computer's monitors, or an empty
+  spot, to add a client there.
   The list of layout profiles above it switches them, and the server takes
   the one picked at once. **Add** makes one from the layout shown, **Edit
   name** renames the one in use, and **Remove** deletes it (the last one

@@ -304,7 +304,12 @@ enum T {
     SplitTopBottom,
     SplitOneMonitor,
     SplitNoPlace,
-    SplitInTheWay,
+    SplitTaken,
+    InWayLeft,
+    InWayRight,
+    InWayAbove,
+    InWayBelow,
+    MonitorHere,
     NotConnected,
     AttachSide,
     NextToMonitor,
@@ -586,13 +591,15 @@ impl T {
                 "모니터가 한 대라 나눌 수 없습니다",
             ),
             SplitNoPlace => (
-                "Its monitors cannot be split here",
-                "여기서는 모니터를 나눌 수 없습니다",
+                "No place to cut without crossing a monitor",
+                "모니터를 가로지르지 않고 자를 곳이 없습니다",
             ),
-            SplitInTheWay => (
-                "No room: a monitor or another client is in the way",
-                "모니터나 다른 클라이언트가 자리에 있어 나눌 수 없습니다",
-            ),
+            SplitTaken => ("No room: {what}", "나눌 수 없습니다: {what}"),
+            InWayLeft => ("{what} on the left", "왼쪽에 {what} 있음"),
+            InWayRight => ("{what} on the right", "오른쪽에 {what} 있음"),
+            InWayAbove => ("{what} above", "위에 {what} 있음"),
+            InWayBelow => ("{what} below", "아래에 {what} 있음"),
+            MonitorHere => ("this computer's monitor {n}", "이 컴퓨터의 모니터 {n}"),
             NotConnected => ("not connected", "연결 안 됨"),
             AttachSide => ("Side", "붙는 쪽"),
             NextToMonitor => ("Next to monitor", "어느 모니터 옆"),
@@ -1307,20 +1314,60 @@ impl T {
                 "Un solo monitor: no se puede dividir",
             ],
             SplitNoPlace => [
-                "ここではモニターを分けられません",
-                "此处无法分开显示器",
-                "此處無法分開顯示器",
-                "Die Monitore lassen sich hier nicht teilen",
-                "Ses écrans ne peuvent pas être répartis ici",
-                "Sus monitores no se pueden dividir aquí",
+                "モニターを横切らずに分けられる場所がありません",
+                "没有不穿过显示器就能分开的位置",
+                "沒有不穿過顯示器就能分開的位置",
+                "Keine Stelle zum Teilen, ohne einen Monitor zu durchschneiden",
+                "Aucun endroit où couper sans traverser un écran",
+                "No hay dónde dividir sin cortar un monitor",
             ],
-            SplitInTheWay => [
-                "モニターか別のクライアントがあるため分けられません",
-                "显示器或其他客户端占着位置，无法分开",
-                "顯示器或其他用戶端佔著位置，無法分開",
-                "Kein Platz: ein Monitor oder ein anderer Client ist im Weg",
-                "Pas de place : un écran ou un autre client gêne",
-                "No hay sitio: un monitor u otro cliente estorba",
+            SplitTaken => [
+                "分けられません: {what}",
+                "无法分开：{what}",
+                "無法分開：{what}",
+                "Nicht teilbar: {what}",
+                "Impossible de répartir : {what}",
+                "No se puede dividir: {what}",
+            ],
+            InWayLeft => [
+                "左に {what} があります",
+                "左侧有 {what}",
+                "左側有 {what}",
+                "links im Weg: {what}",
+                "place prise à gauche : {what}",
+                "sitio ocupado a la izquierda: {what}",
+            ],
+            InWayRight => [
+                "右に {what} があります",
+                "右侧有 {what}",
+                "右側有 {what}",
+                "rechts im Weg: {what}",
+                "place prise à droite : {what}",
+                "sitio ocupado a la derecha: {what}",
+            ],
+            InWayAbove => [
+                "上に {what} があります",
+                "上方有 {what}",
+                "上方有 {what}",
+                "oben im Weg: {what}",
+                "place prise au-dessus : {what}",
+                "sitio ocupado arriba: {what}",
+            ],
+            InWayBelow => [
+                "下に {what} があります",
+                "下方有 {what}",
+                "下方有 {what}",
+                "unten im Weg: {what}",
+                "place prise en dessous : {what}",
+                "sitio ocupado abajo: {what}",
+            ],
+            MonitorHere => [
+                "このコンピューターのモニター {n}",
+                "本机的显示器 {n}",
+                "本機的顯示器 {n}",
+                "Monitor {n} dieses Computers",
+                "l'écran {n} de cet ordinateur",
+                "el monitor {n} de este equipo",
             ],
             NotConnected => [
                 "未接続",
@@ -4448,6 +4495,15 @@ fn menu_look(ui: &mut egui::Ui) {
 /// at (see `layout::Placement::split`).
 type SplitTo = Option<(Side, u8)>;
 
+/// A line of the split list: what it sets and what it says. One whose place
+/// is taken (`blocked`) cannot be picked and says what is in the way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SplitChoice {
+    to: SplitTo,
+    label: String,
+    blocked: bool,
+}
+
 /// Where screen `i` can be split (see `layout::Placement::split`), each
 /// with its label: not at all, then each place its client's monitors can
 /// be cut at, across (the parts left and right of this computer) and down
@@ -4455,41 +4511,51 @@ type SplitTo = Option<(Side, u8)>;
 /// sizes where there are just two (more would not fit in the menu); without
 /// them known, the first three places by number, on its side. The side of a
 /// place is the screen's own when that cuts the same way, else left or top.
-/// None where the server monitor it is next to has another monitor on
-/// either side of the cut (`monitors` in server pixels). The place it is
-/// split at now is among them. With no place to cut at, why not.
+/// Those with something in the way (see [`split_blocks`]) come last. The
+/// place it is split at now is among them. With no place to cut at, why not.
 fn split_choices(
     monitors: &[Rect],
     screens: &[Screen],
     i: usize,
     shapes: &layout::Shapes,
     lang: Lang,
-) -> (Vec<(SplitTo, String)>, Option<String>) {
-    let mut out: Vec<(SplitTo, String)> = vec![(None, T::SplitNone.text(lang).to_string())];
+) -> (Vec<SplitChoice>, Option<String>) {
+    let free = |to: SplitTo, label: String| SplitChoice {
+        to,
+        label,
+        blocked: false,
+    };
+    let mut out = vec![free(None, T::SplitNone.text(lang).to_string())];
     let at = |n: u8| T::SplitAt.text(lang).replace("{n}", &n.to_string());
     let Some(s) = screens.get(i) else {
         return (out, None);
     };
     let side = s.placement.side;
-    let open = |cut: Side| match s.placement.server_monitor {
-        Some(n) if n < monitors.len() => layout::split_sides(cut)
-            .iter()
-            .all(|&side| layout::open_side(monitors, n, side)),
-        _ => true,
-    };
-    let across = matches!(side, Side::Left | Side::Right);
-    let ways = [
-        (if across { side } else { Side::Left }, T::SplitLeftRight),
-        (if across { Side::Top } else { side }, T::SplitTopBottom),
-    ];
-    let ways = if across { ways } else { [ways[1], ways[0]] };
     let now = split_now(&s.placement);
-    // A place where a part would cover another client is not offered.
-    let free = |to: SplitTo| to == now || !split_covers(monitors, screens, i, to, shapes);
-    let mut blocked = false;
+    let choice = |cut: Side, n: u8, label: String| {
+        let to = Some((cut, n));
+        if to == now {
+            return free(to, label);
+        }
+        let blocks = split_blocks(monitors, screens, i, (cut, n), shapes, lang);
+        if blocks.is_empty() {
+            return free(to, label);
+        }
+        SplitChoice {
+            to,
+            label: format!("{label} ({})", blocks.join(", ")),
+            blocked: true,
+        }
+    };
     let mut why = None;
     match layout::shape_of(screens, i, shapes) {
         Some(shape) => {
+            let across = matches!(side, Side::Left | Side::Right);
+            let ways = [
+                (if across { side } else { Side::Left }, T::SplitLeftRight),
+                (if across { Side::Top } else { side }, T::SplitTopBottom),
+            ];
+            let ways = if across { ways } else { [ways[1], ways[0]] };
             let names = |list: &[usize]| {
                 list.iter()
                     .filter_map(|&k| {
@@ -4503,50 +4569,98 @@ fn split_choices(
                     .join(", ")
             };
             for (cut, text) in ways {
-                let places = layout::cut_places(shape, cut);
-                if !places.is_empty() && !open(cut) {
-                    blocked = true;
-                    continue;
-                }
-                for (n, (a, b)) in (1..).zip(&places) {
-                    if !free(Some((cut, n))) {
-                        blocked = true;
-                        continue;
-                    }
+                for (n, (a, b)) in (1..).zip(&layout::cut_places(shape, cut)) {
                     let label = text
                         .text(lang)
                         .replace("{a}", &names(a))
                         .replace("{b}", &names(b));
-                    out.push((Some((cut, n)), label));
+                    out.push(choice(cut, n, label));
                 }
             }
             if out.len() == 1 {
                 let one = shape.iter().filter(|m| m.w > 0 && m.h > 0).count() < 2;
-                let text = match (one, blocked) {
-                    (true, _) => T::SplitOneMonitor,
-                    (false, true) => T::SplitInTheWay,
-                    (false, false) => T::SplitNoPlace,
+                let text = if one {
+                    T::SplitOneMonitor
+                } else {
+                    T::SplitNoPlace
                 };
                 why = Some(text.text(lang).to_string());
             }
         }
+        // By number alone, the places would each say the same.
         None => {
-            if open(side) {
-                let places = (1..=3).filter(|&n| free(Some((side, n))));
-                out.extend(places.map(|n| (Some((side, n)), at(n))));
-            }
-            if out.len() == 1 {
-                why = Some(T::SplitInTheWay.text(lang).to_string());
+            out.extend(
+                (1..=3)
+                    .map(|n| choice(side, n, at(n)))
+                    .filter(|c| !c.blocked),
+            );
+            let blocks = split_blocks(monitors, screens, i, (side, 1), shapes, lang);
+            if out.len() == 1 && !blocks.is_empty() {
+                let text = T::SplitTaken.text(lang);
+                why = Some(text.replace("{what}", &blocks.join(", ")));
             }
         }
     }
     if let Some(n) = s.placement.split
-        && !out.iter().any(|(v, _)| *v == Some((side, n)))
+        && !out.iter().any(|c| c.to == now)
     {
-        out.push((Some((side, n)), at(n)));
+        out.push(free(now, at(n)));
         why = None;
     }
+    out.sort_by_key(|c| c.blocked);
     (out, why)
+}
+
+/// What is in the way of screen `i` split at `to`, on each side of this
+/// computer a part would go to: another monitor of this computer beyond the
+/// one it is next to (`monitors` in server pixels), else the clients the
+/// part would cover, but for those that hang off it.
+fn split_blocks(
+    monitors: &[Rect],
+    screens: &[Screen],
+    i: usize,
+    to: (Side, u8),
+    shapes: &layout::Shapes,
+    lang: Lang,
+) -> Vec<String> {
+    let mut split = screens.to_vec();
+    split[i].placement = split_to(split[i].placement, Some(to));
+    let parts = layout::screen_parts(monitors, &split, shapes);
+    let covered = |side: Side| {
+        let mine = parts[i].iter().filter(|p| p.side == side);
+        let mine: Vec<Rect> = mine.map(|p| p.rect).collect();
+        let names: Vec<&str> = (0..split.len())
+            .filter(|&j| j != i && !layout::hangs_off(&split, j, i))
+            .filter(|&j| {
+                let over = |o: &layout::Part| mine.iter().any(|m| layout::overlaps(*m, o.rect));
+                parts[j].iter().any(over)
+            })
+            .map(|j| split[j].name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    layout::split_sides(to.0)
+        .into_iter()
+        .filter_map(|side| {
+            let here = split[i]
+                .placement
+                .server_monitor
+                .and_then(|n| layout::beyond(monitors, n, side))
+                .map(|k| {
+                    T::MonitorHere
+                        .text(lang)
+                        .replace("{n}", &(k + 1).to_string())
+                });
+            let what = here.or_else(|| covered(side))?;
+            let text = match side {
+                Side::Left => T::InWayLeft,
+                Side::Right => T::InWayRight,
+                Side::Top => T::InWayAbove,
+                Side::Bottom => T::InWayBelow,
+            };
+            Some(text.text(lang).replace("{what}", &what))
+        })
+        .collect()
 }
 
 /// `p` split as `to` says (see [`split_choices`]): a new side starts again
@@ -4566,27 +4680,6 @@ fn split_to(p: Placement, to: SplitTo) -> Placement {
 /// The split choice `p` is at now.
 fn split_now(p: &Placement) -> SplitTo {
     p.split.map(|n| (p.side, n))
-}
-
-/// Whether screen `i` split as `to` would cover another screen, but for
-/// those that hang off it.
-fn split_covers(
-    monitors: &[Rect],
-    screens: &[Screen],
-    i: usize,
-    to: SplitTo,
-    shapes: &layout::Shapes,
-) -> bool {
-    let mut split = screens.to_vec();
-    split[i].placement = split_to(split[i].placement, to);
-    let parts = layout::screen_parts(monitors, &split, shapes);
-    let mine: Vec<Rect> = parts[i].iter().map(|p| p.rect).collect();
-    parts
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| *j != i && !layout::hangs_off(&split, *j, i))
-        .flat_map(|(_, p)| p.iter())
-        .any(|o| mine.iter().any(|m| layout::overlaps(*m, o.rect)))
 }
 
 /// `title` in `color` over `lines` in `weak`, each line centred in `r`
@@ -6223,14 +6316,16 @@ impl SettingsApp {
                     .max_height(room.clamp(MENU_REST_H / 2.0, MENU_SPLITS_H))
                     .show(ui, |ui| {
                         let opened = ui.is_sizing_pass();
-                        for (v, label) in &choices {
-                            let entry = ui.selectable_label(now == *v, label.as_str());
-                            if opened && now == *v {
+                        for c in &choices {
+                            let on = now == c.to;
+                            let entry = egui::Button::selectable(on, c.label.as_str());
+                            let entry = ui.add_enabled(!c.blocked, entry);
+                            if opened && on {
                                 entry.scroll_to_me(Some(egui::Align::Center));
                             }
                             if entry.clicked() {
                                 if let Some(x) = self.form.screens.get_mut(i) {
-                                    x.placement = split_to(x.placement, *v);
+                                    x.placement = split_to(x.placement, c.to);
                                 }
                                 ui.close();
                             }
@@ -12187,6 +12282,23 @@ mod tests {
         remove(&path, &dir);
     }
 
+    /// A split choice that can be picked.
+    fn pick_of(to: SplitTo, label: &str) -> SplitChoice {
+        SplitChoice {
+            to,
+            label: label.into(),
+            blocked: false,
+        }
+    }
+
+    /// One that cannot, its label saying why.
+    fn taken(to: SplitTo, label: &str) -> SplitChoice {
+        SplitChoice {
+            blocked: true,
+            ..pick_of(to, label)
+        }
+    }
+
     #[test]
     fn a_client_with_known_monitors_is_drawn_and_split_by_them() {
         let (path, dir) = temp_conf("split-known");
@@ -12220,14 +12332,14 @@ mod tests {
             split_choices(&mons, &screens, 0, &desk_shapes(), Lang::En),
             (
                 vec![
-                    (None, "Do not split".to_string()),
-                    (Some((Side::Left, 1)), across.to_string()),
+                    pick_of(None, "Do not split"),
+                    pick_of(Some((Side::Left, 1)), across),
                 ],
                 None
             )
         );
         assert_eq!(
-            split_choices(&mons, &screens, 0, &desk_shapes(), Lang::Ko).0[1].1,
+            split_choices(&mons, &screens, 0, &desk_shapes(), Lang::Ko).0[1].label,
             "왼쪽 모니터 1 (2560 \u{d7} 1440) | 오른쪽 모니터 2 (1512 \u{d7} 982)"
         );
         right_click_screen(&ctx, &mut app, 0);
@@ -12301,7 +12413,7 @@ mod tests {
     }
 
     #[test]
-    fn a_split_that_would_cover_another_client_is_not_offered() {
+    fn a_split_that_would_cover_another_client_says_which_and_cannot_be_picked() {
         let mons: Vec<Rect> = two_monitors().iter().map(|m| m.rect).collect();
         let shapes = vec![(
             "mac".to_string(),
@@ -12320,8 +12432,15 @@ mod tests {
         assert_eq!(
             split_choices(&mons, &screens, 0, &shapes, Lang::En),
             (
-                vec![(None, "Do not split".to_string())],
-                Some("No room: a monitor or another client is in the way".to_string())
+                vec![
+                    pick_of(None, "Do not split"),
+                    taken(
+                        Some((Side::Left, 1)),
+                        "Left Monitor 1 (2560 \u{d7} 1440) | right Monitor 2 (1512 \u{d7} 982) \
+                         (pc on the right)"
+                    ),
+                ],
+                None
             )
         );
         // Three in a row: each place names every monitor on each side.
@@ -12337,7 +12456,7 @@ mod tests {
             &[("mac".to_string(), row)],
             Lang::Ko,
         );
-        let said: Vec<&str> = choices.iter().map(|(_, l)| l.as_str()).collect();
+        let said: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(
             said[1..],
             [
@@ -12349,8 +12468,102 @@ mod tests {
         let screens = vec![at("mac", Side::Top), at("pc", Side::Bottom)];
         let (choices, why) = split_choices(&mons, &screens, 0, &shapes, Lang::En);
         assert_eq!(choices.len(), 2, "{choices:?}");
-        assert_eq!(choices[1].0, Some((Side::Left, 1)));
+        assert_eq!(
+            choices[1],
+            pick_of(Some((Side::Left, 1)), &choices[1].label)
+        );
         assert_eq!(why, None);
+        // On both sides: both are said, and nothing hangs in its own way.
+        let mut screens = vec![
+            at("mac", Side::Top),
+            at("pc", Side::Right),
+            at("tv", Side::Left),
+            at("pad", Side::Top),
+        ];
+        screens[3].of = Of::Client("mac".into());
+        let (choices, _) = split_choices(&mons, &screens, 0, &shapes, Lang::Ko);
+        assert!(choices[1].blocked);
+        let said = &choices[1].label;
+        assert!(
+            said.ends_with(" (왼쪽에 tv 있음, 오른쪽에 pc 있음)"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn the_ways_that_are_free_come_before_those_taken() {
+        let mons = [Rect::new(0, 0, 1920, 1080)];
+        let four = vec![
+            mon(0, 0, 1920, 1080),
+            mon(1920, 0, 1920, 1080),
+            mon(0, 1080, 1920, 1080),
+            mon(1920, 1080, 1920, 1080),
+        ];
+        let at = |name: &str, side| Screen {
+            name: name.into(),
+            of: Of::Server,
+            placement: Placement {
+                side,
+                ..Placement::default()
+            },
+        };
+        let screens = [at("mac", Side::Left), at("pc", Side::Right)];
+        let shapes = [("mac".to_string(), four)];
+        let (choices, why) = split_choices(&mons, &screens, 0, &shapes, Lang::Ko);
+        assert_eq!(why, None);
+        let said: Vec<&str> = choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(
+            said,
+            [
+                "나누지 않음",
+                "위 모니터 1, 모니터 2 | 아래 모니터 3, 모니터 4",
+                "왼쪽 모니터 1, 모니터 3 | 오른쪽 모니터 2, 모니터 4 (오른쪽에 pc 있음)",
+            ]
+        );
+        let blocked: Vec<bool> = choices.iter().map(|c| c.blocked).collect();
+        assert_eq!(blocked, [false, false, true]);
+        // No straight cut that misses every monitor: that is said.
+        let around = vec![
+            mon(0, 0, 2000, 1000),
+            mon(2000, 0, 1000, 2000),
+            mon(1000, 2000, 2000, 1000),
+            mon(0, 1000, 1000, 2000),
+            mon(1000, 1000, 1000, 1000),
+        ];
+        let shapes = [("mac".to_string(), around)];
+        let (choices, why) = split_choices(&mons, &screens[..1], 0, &shapes, Lang::En);
+        assert_eq!(choices, [pick_of(None, "Do not split")]);
+        assert_eq!(
+            why.as_deref(),
+            Some("No place to cut without crossing a monitor")
+        );
+    }
+
+    #[test]
+    fn a_taken_way_in_the_menu_does_nothing_when_clicked() {
+        let (path, dir) = temp_conf("split-taken");
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        app.form_mut().screens.push(Screen {
+            name: "pc".into(),
+            of: Of::Server,
+            placement: Placement {
+                side: Side::Right,
+                ..Placement::default()
+            },
+        });
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        right_click_screen(&ctx, &mut app, 0);
+        let texts = menu_texts(&ctx, &mut app);
+        let (said, r) = texts
+            .iter()
+            .find(|(t, _)| t.contains("pc on"))
+            .unwrap_or_else(|| panic!("{texts:?}"));
+        assert!(said.ends_with("(pc on the right)"), "{said}");
+        assert!(r.right() < WINDOW_SIZE[0], "{r:?}");
+        click(&ctx, &mut app, r.center());
+        assert_eq!(app.form().screens[0].placement.split, None);
+        remove(&path, &dir);
     }
 
     #[test]
@@ -12736,7 +12949,7 @@ mod tests {
     }
 
     #[test]
-    fn a_split_is_not_offered_where_a_server_monitor_lies_on_either_side() {
+    fn a_split_cannot_be_picked_where_a_server_monitor_lies_on_either_side() {
         let p = |side, server_monitor| Placement {
             side,
             server_monitor,
@@ -12751,41 +12964,23 @@ mod tests {
             }]
         };
         // Monitor 1 has monitor 0 on its left; top and bottom are open.
-        assert_eq!(
-            split_choices(&mons, &one(p(Side::Right, Some(1))), 0, &[], Lang::En)
-                .0
-                .len(),
-            1
-        );
-        assert_eq!(
-            split_choices(&mons, &one(p(Side::Top, Some(1))), 0, &[], Lang::En)
-                .0
-                .len(),
-            4
-        );
-        assert_eq!(
-            split_choices(&mons, &one(p(Side::Right, None)), 0, &[], Lang::En)
-                .0
-                .len(),
-            4
-        );
+        let free = |pl| {
+            let (choices, _) = split_choices(&mons, &one(pl), 0, &[], Lang::En);
+            choices.iter().filter(|c| !c.blocked).count()
+        };
+        assert_eq!(free(p(Side::Right, Some(1))), 1);
+        assert_eq!(free(p(Side::Top, Some(1))), 4);
+        assert_eq!(free(p(Side::Right, None)), 4);
         // One split where it cannot be shows still, by its number.
         let mut split = p(Side::Right, Some(1));
         split.split = Some(5);
-        assert_eq!(
-            split_choices(&mons, &one(split), 0, &[], Lang::En),
-            (
-                vec![
-                    (None, "Do not split".to_string()),
-                    (Some((Side::Right, 5)), "At place 5".to_string())
-                ],
-                None
-            )
-        );
-        // None at all: why not, as a line of its own.
+        let (choices, why) = split_choices(&mons, &one(split), 0, &[], Lang::En);
+        assert!(choices.contains(&pick_of(Some((Side::Right, 5)), "At place 5")));
+        assert_eq!(why, None);
+        // None at all: which monitor is in the way, as a line of its own.
         assert_eq!(
             split_choices(&mons, &one(p(Side::Right, Some(1))), 0, &[], Lang::En).1,
-            Some("No room: a monitor or another client is in the way".to_string())
+            Some("No room: this computer's monitor 1 on the left".to_string())
         );
     }
 

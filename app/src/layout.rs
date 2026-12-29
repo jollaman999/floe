@@ -470,10 +470,14 @@ pub fn hangs_off(screens: &[Screen], i: usize, k: usize) -> bool {
 /// to it: the cursor leaving there goes nowhere on the server, so the client
 /// can be put there.
 pub fn open_side(monitors: &[Rect], i: usize, side: Side) -> bool {
-    let Some(m) = monitors.get(i) else {
-        return false;
-    };
-    !monitors.iter().enumerate().any(|(j, o)| {
+    i < monitors.len() && beyond(monitors, i, side).is_none()
+}
+
+/// The first monitor that lies beyond the `side` edge of monitor `i`, next
+/// to it (see [`open_side`]).
+pub fn beyond(monitors: &[Rect], i: usize, side: Side) -> Option<usize> {
+    let m = monitors.get(i)?;
+    monitors.iter().enumerate().position(|(j, o)| {
         if j == i {
             return false;
         }

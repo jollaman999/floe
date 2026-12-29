@@ -944,8 +944,8 @@ impl SettingsApp {
                     let mut now = split_now(p);
                     let shown = choices
                         .iter()
-                        .find(|(v, _)| *v == now)
-                        .map_or("", |(_, l)| l.as_str());
+                        .find(|c| c.to == now)
+                        .map_or("", |c| c.label.as_str());
                     pick("split")
                         .width(INPUT_WIDTH)
                         .truncate()
@@ -957,7 +957,7 @@ impl SettingsApp {
                             let pad = ui.spacing().button_padding.x * 2.0 + 2.0;
                             let longest = choices
                                 .iter()
-                                .map(|(_, l)| l)
+                                .map(|c| &c.label)
                                 .chain(&why)
                                 .map(|l| {
                                     let color = egui::Color32::WHITE;
@@ -969,8 +969,11 @@ impl SettingsApp {
                             let room = ui.ctx().content_rect().width() - 40.0;
                             ui.set_max_width(longest.min(room));
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                            for (v, label) in &choices {
-                                ui.selectable_value(&mut now, *v, label.as_str());
+                            for c in &choices {
+                                let line = egui::Button::selectable(now == c.to, c.label.as_str());
+                                if ui.add_enabled(!c.blocked, line).clicked() {
+                                    now = c.to;
+                                }
                             }
                             if let Some(why) = &why {
                                 let why = egui::Button::selectable(false, why.as_str());
