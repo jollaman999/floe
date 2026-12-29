@@ -3553,12 +3553,17 @@ mod tests {
         use crate::cliplink::tests::{Boxed, FakeClipboard};
         use clip::files::Notice;
 
-        struct Sink;
+        struct Sink(mpsc::Sender<()>);
         impl dnd::sink::DragSink for Sink {
             fn begin(&mut self, _: Vec<std::path::PathBuf>) -> Result<(), String> {
                 Ok(())
             }
             fn cancel(&mut self) {}
+            fn taking(&self) -> Option<bool> {
+                // Asked as the button goes up and the drop waits.
+                let _ = self.0.send(());
+                None
+            }
         }
         const DRAG: u64 = 0x5e55_0001;
         const STUCK: u64 = 0x5e55_0002;
@@ -3616,7 +3621,8 @@ mod tests {
             helper: false,
             remote: &|| false,
         };
-        let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
+        let (up_tx, up_rx) = mpsc::channel();
+        let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink(up_tx))))).unwrap();
         let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut control, mut files) = server.join().unwrap();
 
@@ -3642,6 +3648,9 @@ mod tests {
             control.send(&m).unwrap();
         }
         while control.recv().unwrap() != (Msg::Pong { t_us: 3 }) {}
+        // The drag begins on a thread of its own, and only then takes its
+        // button-up.
+        up_rx.recv_timeout(wait).unwrap();
         let offer = |id, drag, name: &str| Msg::FileOffer {
             transfer_id: id,
             drag,
