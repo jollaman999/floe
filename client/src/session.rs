@@ -2899,18 +2899,26 @@ mod tests {
     /// The port the system picks for TCP may be taken for UDP (by another
     /// test process); then another one is tried.
     fn loopback_ports() -> (TcpListener, UdpSocket) {
-        for _ in 0..100 {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            match UdpSocket::bind(listener.local_addr().unwrap()) {
-                Ok(udp) => return (listener, udp),
-                // Windows also refuses a port in a range it keeps for
-                // itself (Hyper-V, WinNAT) with an access error.
+        for i in 0..100 {
+            // Windows gives out TCP ports in order and refuses one in a
+            // range it keeps for itself (Hyper-V, WinNAT) with an access
+            // error. Such a range of UDP can be longer than the tries, so
+            // every other try starts from a port UDP is given.
+            let both = if i % 2 == 0 {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                UdpSocket::bind(listener.local_addr().unwrap()).map(|udp| (listener, udp))
+            } else {
+                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                TcpListener::bind(udp.local_addr().unwrap()).map(|listener| (listener, udp))
+            };
+            match both {
+                Ok(both) => return both,
                 Err(e)
                     if matches!(
                         e.kind(),
                         io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
                     ) => {}
-                Err(e) => panic!("binding udp: {e}"),
+                Err(e) => panic!("binding the port of the other: {e}"),
             }
         }
         panic!("no loopback port free for both tcp and udp");
