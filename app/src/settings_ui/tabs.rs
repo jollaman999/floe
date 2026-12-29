@@ -544,6 +544,31 @@ impl SettingsApp {
         typing
     }
 
+    /// What the large window shows: the layout box as high as the window
+    /// leaves, and the field that adds a client.
+    pub(super) fn draw_big(&mut self, ui: &mut egui::Ui, big: &mut Big) {
+        let lang = self.lang;
+        let mut typing = false;
+        let card = glass::card(ui, |ui| {
+            words(ui, T::LayoutHelp.text(lang));
+            let height = (ui.available_height() - big.rest).max(80.0);
+            self.draw_canvas(ui, height);
+            if let Some(e) = self.error_of("layout") {
+                wrong(ui, &e);
+            }
+            ui.add_space(ROW_PAD);
+            self.draw_add_screen(ui, &mut typing);
+        });
+        let rest = card.response.rect.bottom() - self.canvas.bottom;
+        if (rest - big.rest).abs() > 0.5 {
+            big.rest = rest;
+            ui.ctx()
+                .request_discard("what is under the layout has another height");
+            ui.ctx().request_repaint();
+        }
+        big.esc_taken = typing;
+    }
+
     fn draw_screens(&mut self, ui: &mut egui::Ui) -> bool {
         let lang = self.lang;
         let t = |k: T| k.text(lang);
@@ -551,7 +576,7 @@ impl SettingsApp {
         section(ui, t(T::Profile), |ui| self.draw_profile(ui, &mut typing));
         section(ui, t(T::SectionLayout), |ui| {
             words(ui, t(T::LayoutHelp));
-            self.draw_canvas(ui);
+            self.draw_canvas(ui, CANVAS_HEIGHT);
             let screens = &self.form.screens;
             let unknown = (0..screens.len()).any(|i| {
                 layout::shape_of(screens, i, &self.client_shapes).is_none_or(|list| list.is_empty())
@@ -722,7 +747,9 @@ impl SettingsApp {
             ..says(t(T::AddClient), t(T::ScreensSummary))
         };
         let mut add = false;
-        item(ui, "add", says, |ui| {
+        // Each window has its own width, and so its own row.
+        let key = if self.canvas.big { "add large" } else { "add" };
+        item(ui, key, says, |ui| {
             in_order(ui, |ui, i| match i {
                 0 => {
                     let edit = field(&mut self.new_name, NAME_WIDTH).hint_text(t(T::NewName));

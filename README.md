@@ -428,9 +428,10 @@ version.
 - **Screens**, on a server: each of the server's monitors, with the
   clients dragged around them or beside each other. A client that has
   connected once is drawn as its monitors are, each with its number and size,
-  on one plate with the client's name;
-  while it is not connected, it is drawn faded with the monitors it had last
-  and marked "not connected". Right-click a client to put the server between
+  on one plate with the client's name; while it is not connected, it is drawn
+  faded with the monitors it had last and marked "not connected". With many
+  screens, the arrows at the corner of the layout open it in a larger window
+  of its own; what is moved in one window moves in the other. Right-click a client to put the server between
   its monitors, one part on each side of the server (left and right, or above
   and below: whichever way its monitors can be cut; **split** below the layout
   does the same), to rename it, to change the side it is on or the monitor it

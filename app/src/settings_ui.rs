@@ -269,6 +269,8 @@ enum T {
     Copied,
     SectionLayout,
     LayoutHelp,
+    BigOpen,
+    BigClose,
     ThisComputer,
     Monitor,
     Primary,
@@ -526,6 +528,8 @@ impl T {
                 "Drag the client next to the edge of this computer's screen the cursor leaves through.",
                 "클라이언트 칸을 끌어서, 커서가 넘어갈 이 컴퓨터 화면 가장자리 옆에 놓으세요.",
             ),
+            BigOpen => ("Larger view", "크게 보기"),
+            BigClose => ("Close the larger view", "큰 창 닫기"),
             ThisComputer => ("This computer", "이 컴퓨터"),
             Monitor => ("Monitor {n}", "모니터 {n}"),
             Primary => ("primary", "주 모니터"),
@@ -1096,6 +1100,22 @@ impl T {
                 "Den Client neben die Bildschirmkante ziehen, über die der Zeiger hinausgeht.",
                 "Faites glisser le client à côté du bord de l'écran par lequel le curseur sort.",
                 "Arrastra el cliente junto al borde de esta pantalla por donde sale el cursor.",
+            ],
+            BigOpen => [
+                "大きく表示",
+                "放大查看",
+                "放大檢視",
+                "Größer anzeigen",
+                "Afficher en grand",
+                "Ver en grande",
+            ],
+            BigClose => [
+                "大きい表示を閉じる",
+                "关闭大窗口",
+                "關閉大視窗",
+                "Große Ansicht schließen",
+                "Fermer la grande vue",
+                "Cerrar la vista grande",
             ],
             ThisComputer => [
                 "このコンピューター",
@@ -4567,6 +4587,137 @@ struct CanvasMenu {
     focus: bool,
 }
 
+/// What a layout box keeps from one frame to the next: there are two while
+/// the large window is open.
+#[derive(Debug, Default)]
+struct Canvas {
+    /// The one in the large window.
+    big: bool,
+    /// The bottom of it, in window points.
+    bottom: f32,
+    /// The right-click menu open on it now, whether it was shown in the last
+    /// frame, and whether one was on the other box.
+    menu: Option<CanvasMenu>,
+    menu_shown: bool,
+    menu_elsewhere: bool,
+    /// The layers the right-click menus (and their submenus) were drawn on
+    /// in the last frame.
+    #[cfg_attr(not(test), allow(dead_code))]
+    menu_layers: Vec<egui::LayerId>,
+    /// Where each screen's box was drawn in the last frame, in window points:
+    /// each part of a split one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    screen_boxes: Vec<(usize, egui::Rect)>,
+    /// The plate each part of each screen was drawn on in the last frame.
+    plates: Vec<(usize, usize, egui::Rect)>,
+    /// What those plates said in the last frame.
+    #[cfg_attr(not(test), allow(dead_code))]
+    screen_names: Vec<(usize, String)>,
+    /// What each screen's monitors said in the last frame: the title and
+    /// lines of each.
+    #[cfg_attr(not(test), allow(dead_code))]
+    screen_labels: Vec<(usize, String, Vec<String>)>,
+}
+
+/// A screen being dragged: which, which of its parts (see `layout::Part`),
+/// where that is now, in server pixels so that both layout boxes draw it
+/// there, and whether the pointer that has it is in the large window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Drag {
+    screen: usize,
+    part: usize,
+    at: Rect,
+    big: bool,
+}
+
+/// The large window with the layout box: a window of its own, drawn from
+/// the same settings as the one it was opened from.
+struct Big {
+    /// The layout box of the window not being drawn now.
+    canvas: Canvas,
+    /// The size it opens with, and where, if the desktop lets that be said.
+    size: egui::Vec2,
+    place: Option<egui::Pos2>,
+    icon: Option<std::sync::Arc<egui::IconData>>,
+    /// The height under the layout box.
+    rest: f32,
+    /// A text field had the keyboard in the last frame, or a menu was open:
+    /// Esc is theirs.
+    esc_taken: bool,
+}
+
+/// How much larger the letters in the layout box of the large window are.
+const BIG_ZOOM: f32 = 1.4;
+/// The smallest the large window is made by hand.
+const BIG_LEAST: egui::Vec2 = egui::vec2(560.0, 360.0);
+/// What is beside, and over and under, the layout box in the large window.
+const BIG_AROUND: egui::Vec2 = egui::vec2(66.0, 130.0);
+
+/// The size the large window opens with for a layout of the shape of `world`
+/// on a monitor of size `monitor`: as wide as the layout is for its height,
+/// and at most [`FIT_SHARE`] of the monitor.
+fn big_size(world: Rect, monitor: egui::Vec2) -> egui::Vec2 {
+    let most = monitor * FIT_SHARE;
+    let ratio = world.height().max(1) as f32 / world.width().max(1) as f32;
+    // A quarter more than the layout takes, for the names around it.
+    let h = (most.x - BIG_AROUND.x) * ratio * 1.25;
+    let h = h.max(380.0).min(most.y - BIG_AROUND.y);
+    let w = (h / ratio * 1.25 + BIG_AROUND.x).max(900.0).min(most.x);
+    egui::vec2(w, h + BIG_AROUND.y).max(BIG_LEAST).round()
+}
+
+/// Where the large window of `size` opens on `monitor` to leave as much as
+/// it can of the settings window at `beside` in sight: at its right or left,
+/// whichever covers less of it.
+fn big_place(beside: egui::Rect, monitor: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
+    const GAP: f32 = 8.0;
+    let right = (beside.right() + GAP).min(monitor.right() - size.x - GAP);
+    let left = (beside.left() - GAP - size.x).max(monitor.left() + GAP);
+    let covered_right = beside.right() - right;
+    let covered_left = left + size.x - beside.left();
+    let x = if covered_right <= covered_left {
+        right
+    } else {
+        left
+    };
+    let low = monitor.bottom() - size.y - BOTTOM_ROOM;
+    egui::pos2(x, beside.top().min(low).max(monitor.top()))
+}
+
+/// The part of the desktop a layout box shows: the monitors `mons` and the
+/// screens at `parts`, with half a monitor to spare on every side.
+fn shown_world(mons: &[Rect], parts: &[Vec<layout::Part>]) -> Rect {
+    let (cw, ch) = mons
+        .iter()
+        .fold((0, 0), |(w, h), m| (w.max(m.width()), h.max(m.height())));
+    let used = parts
+        .iter()
+        .flatten()
+        .map(|p| p.rect)
+        .fold(layout::desk(mons), Rect::union);
+    Rect {
+        left: used.left - cw / 2,
+        top: used.top - ch / 2,
+        right: used.right + cw / 2,
+        bottom: used.bottom + ch / 2,
+    }
+}
+
+/// Draws the arrows of the button that opens the large window in `r`: out to
+/// the four corners, or in from them where it closes it (`inward`).
+fn four_arrows(painter: &egui::Painter, r: egui::Rect, inward: bool, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.6, color);
+    let (tip, tail) = if inward { (2.4, 7.4) } else { (7.0, 2.4) };
+    let barb = if inward { 4.0 } else { -4.0 };
+    for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let way = egui::vec2(x, y);
+        let end = r.center() + way * tip;
+        painter.line_segment([r.center() + way * tail, end], stroke);
+        painter.line_segment([end, end + egui::vec2(x * barb, 0.0)], stroke);
+        painter.line_segment([end, end + egui::vec2(0.0, y * barb)], stroke);
+    }
+}
+
 /// Room around the text of a menu entry, inside its highlight.
 const MENU_PAD: egui::Vec2 = egui::vec2(12.0, 5.0);
 
@@ -4794,9 +4945,11 @@ fn split_now(p: &Placement) -> SplitTo {
 /// `title` in `color` over `lines` in `weak`, each line centred in `r`
 /// and made smaller or cut short by [`fitting_text`] to fit its width; the
 /// last of `lines` are left out while they do not fit under the others.
+/// The letters are `zoom` times their size.
 fn box_label(
     painter: &egui::Painter,
     r: egui::Rect,
+    zoom: f32,
     title: &str,
     lines: &[String],
     color: egui::Color32,
@@ -4808,8 +4961,8 @@ fn box_label(
         let (text, font) = fitting_text(painter, text, r.size(), &font);
         painter.layout_no_wrap(text, font, c)
     };
-    let mut rows = vec![fit(title, 13.0, color)];
-    rows.extend(lines.iter().map(|l| fit(l, 11.0, weak)));
+    let mut rows = vec![fit(title, 13.0 * zoom, color)];
+    rows.extend(lines.iter().map(|l| fit(l, 11.0 * zoom, weak)));
     let height = |rows: &[std::sync::Arc<egui::Galley>]| {
         rows.iter().map(|g| g.size().y + GAP).sum::<f32>() - GAP
     };
@@ -5245,27 +5398,14 @@ pub struct SettingsApp {
     show_secret: bool,
     /// The screen whose settings the rows below the layout box show.
     selected: usize,
-    /// The screen being dragged, which of its parts (see `layout::Part`),
-    /// and that box, in window points.
-    drag: Option<(usize, usize, egui::Rect)>,
+    /// The screen being dragged, in either layout box.
+    drag: Option<Drag>,
     /// Where in the dragged box the pointer took hold of it.
     grab: egui::Vec2,
-    /// Where each screen's box was drawn in the last frame, in window points:
-    /// each part of a split one.
-    screen_boxes: Vec<(usize, egui::Rect)>,
-    /// The plate each part of each screen was drawn on in the last frame.
-    plates: Vec<(usize, usize, egui::Rect)>,
-    /// What those plates said in the last frame.
-    #[cfg_attr(not(test), allow(dead_code))]
-    screen_names: Vec<(usize, String)>,
-    /// What each screen's monitors said in the last frame: the title and
-    /// lines of each.
-    #[cfg_attr(not(test), allow(dead_code))]
-    screen_labels: Vec<(usize, String, Vec<String>)>,
-    /// The layers the right-click menus of the layout box (and their
-    /// submenus) were drawn on in the last frame.
-    #[cfg_attr(not(test), allow(dead_code))]
-    menu_layers: Vec<egui::LayerId>,
+    /// The layout box of the window being drawn now, and the large window
+    /// with the other one while it is open.
+    canvas: Canvas,
+    big: Option<Big>,
     /// Each client's monitors as the running server last saw them, read
     /// with `live` unless given (tests), and the clients connected now.
     seen_shapes: Vec<(String, Vec<proto::Monitor>)>,
@@ -5279,10 +5419,6 @@ pub struct SettingsApp {
     /// those of a client not connected now.
     client_shapes: Vec<(String, Vec<proto::Monitor>)>,
     offline: Vec<usize>,
-    /// The right-click menu of the layout box open now, and whether it was
-    /// shown in the last frame.
-    menu: Option<CanvasMenu>,
-    menu_shown: bool,
     /// The name typed for a new screen, and why it was refused.
     new_name: String,
     name_error: Option<layout::NameError>,
@@ -5440,19 +5576,14 @@ impl SettingsApp {
             selected: 0,
             drag: None,
             grab: egui::Vec2::ZERO,
-            screen_boxes: Vec::new(),
-            plates: Vec::new(),
-            screen_names: Vec::new(),
-            screen_labels: Vec::new(),
-            menu_layers: Vec::new(),
+            canvas: Canvas::default(),
+            big: None,
             seen_shapes: Vec::new(),
             connected: Vec::new(),
             shapes_given: false,
             kept_shapes: Vec::new(),
             client_shapes: Vec::new(),
             offline: Vec::new(),
-            menu: None,
-            menu_shown: false,
             new_name: String::new(),
             name_error: None,
             renaming: None,
@@ -5510,7 +5641,8 @@ impl SettingsApp {
     #[cfg(test)]
     /// Where screen `i`'s box was drawn in the last frame, in window points.
     pub fn screen_box(&self, i: usize) -> Option<egui::Rect> {
-        self.screen_boxes
+        self.canvas
+            .screen_boxes
             .iter()
             .find(|(k, _)| *k == i)
             .map(|(_, r)| *r)
@@ -5519,7 +5651,8 @@ impl SettingsApp {
     #[cfg(test)]
     /// Where each part of screen `i` was drawn in the last frame.
     pub fn screen_parts_drawn(&self, i: usize) -> Vec<egui::Rect> {
-        self.screen_boxes
+        self.canvas
+            .screen_boxes
             .iter()
             .filter(|(k, _)| *k == i)
             .map(|(_, r)| *r)
@@ -5529,7 +5662,8 @@ impl SettingsApp {
     #[cfg(test)]
     /// What the plates of screen `i` said in the last frame.
     pub fn screen_names(&self, i: usize) -> Vec<&str> {
-        self.screen_names
+        self.canvas
+            .screen_names
             .iter()
             .filter(|(k, _)| *k == i)
             .map(|(_, t)| t.as_str())
@@ -5539,7 +5673,8 @@ impl SettingsApp {
     #[cfg(test)]
     /// What the monitors of screen `i` said in the last frame.
     pub fn screen_labels(&self, i: usize) -> Vec<(String, Vec<String>)> {
-        self.screen_labels
+        self.canvas
+            .screen_labels
             .iter()
             .filter(|(k, _, _)| *k == i)
             .map(|(_, t, l)| (t.clone(), l.clone()))
@@ -5731,6 +5866,7 @@ impl SettingsApp {
         }
         // Not while a button is held: nothing but the drag happens then.
         if !ctx.input(|i| i.pointer.any_down())
+            && self.drag.is_none()
             && let Some(now) = self.watch.as_ref().and_then(Watch::take)
         {
             self.take_around(now);
@@ -6012,15 +6148,136 @@ impl SettingsApp {
         }
     }
 
+    /// Opens the large window with the layout box beside the window of `ctx`.
+    fn open_big(&mut self, ctx: &egui::Context) {
+        let (outer, monitor, ppp) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.monitor_size, i.pixels_per_point)
+        });
+        // The monitors are in points on macOS already.
+        let ppp = if cfg!(target_os = "macos") { 1.0 } else { ppp };
+        let points = |r: &Rect| {
+            egui::Rect::from_min_max(
+                egui::pos2(r.left as f32, r.top as f32) / ppp,
+                egui::pos2(r.right as f32, r.bottom as f32) / ppp,
+            )
+        };
+        let mons = self.rects();
+        let on = outer.filter(|_| !self.monitors_as_one).and_then(|o| {
+            let on = mons.iter().map(points).find(|m| m.contains(o.center()));
+            on.map(|m| (o, m))
+        });
+        let monitor = on.map(|(_, m)| m.size()).or(monitor);
+        let monitor = monitor.unwrap_or(egui::vec2(1920.0, 1080.0));
+        self.shapes_for_screens();
+        let parts = layout::screen_parts(&mons, &self.form.screens, &self.client_shapes);
+        let size = big_size(shown_world(&mons, &parts), monitor);
+        self.big = Some(Big {
+            canvas: Canvas {
+                big: true,
+                ..Canvas::default()
+            },
+            size,
+            place: on.map(|(o, m)| big_place(o, m, size)),
+            icon: window_icon().map(std::sync::Arc::new),
+            rest: BIG_AROUND.y / 2.0,
+            esc_taken: false,
+        });
+    }
+
+    /// Closes the large window, letting go of a box dragged in it.
+    fn close_big(&mut self) {
+        self.big = None;
+        self.drag = self.drag.filter(|d| !d.big);
+    }
+
+    /// The large window while it is open, until it is closed by its own
+    /// close button, Esc, or the button that opened it.
+    fn show_big(&mut self, ctx: &egui::Context) {
+        if self.form.role != Role::Server {
+            self.close_big();
+        }
+        let Some(mut big) = self.big.take() else {
+            return;
+        };
+        let words = [T::SectionLayout, T::WindowTitle].map(|k| k.text(self.lang));
+        let mut builder = egui::ViewportBuilder::default()
+            .with_app_id(APP_ID)
+            .with_title(words.join(" \u{b7} "))
+            .with_inner_size(big.size)
+            .with_min_inner_size(BIG_LEAST);
+        if let Some(at) = big.place {
+            builder = builder.with_position(at);
+        }
+        if let Some(icon) = &big.icon {
+            builder = builder.with_icon(icon.clone());
+        }
+        let before = (self.drag, self.selected, self.form.screens.clone());
+        std::mem::swap(&mut self.canvas, &mut big.canvas);
+        self.canvas.menu_elsewhere = big.canvas.menu_shown;
+        let id = egui::ViewportId::from_hash_of("large layout");
+        let shut = ctx.show_viewport_immediate(id, builder, |ui, _| {
+            let esc = !big.esc_taken
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            paint_back(ui);
+            clear_panel(ui.style(), BESIDE_BAR + BESIDE_PANEL).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.draw_big(ui, &mut big);
+            });
+            big.esc_taken |= egui::Popup::is_any_open(ui.ctx());
+            esc || ui.input(|i| i.viewport().close_requested())
+        });
+        std::mem::swap(&mut self.canvas, &mut big.canvas);
+        self.canvas.menu_elsewhere = big.canvas.menu_shown;
+        if shut {
+            self.close_big();
+        } else {
+            self.big = Some(big);
+        }
+        // The settings window was drawn before what was done here.
+        if before != (self.drag, self.selected, self.form.screens.clone()) || shut {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Where the button that opens the large window is on the layout box.
+    fn big_button_at(canvas: egui::Rect) -> egui::Rect {
+        let size = egui::vec2(30.0, 30.0);
+        let corner = canvas.right_top() + egui::vec2(-8.0 - size.x, 8.0);
+        egui::Rect::from_min_size(corner, size)
+    }
+
+    /// The button on the layout box that opens it in a large window, and
+    /// closes that.
+    fn big_button(&mut self, ui: &mut egui::Ui, canvas: egui::Rect) {
+        let r = Self::big_button_at(canvas);
+        let open = self.big.is_some();
+        let resp = ui.interact(r, ui.make_persistent_id("large"), egui::Sense::click());
+        let words = if open { T::BigClose } else { T::BigOpen }.text(self.lang);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, words));
+        let color = glass::disc(ui, r, &resp);
+        four_arrows(ui.painter(), r, open, color);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.on_hover_text(words).clicked() {
+            if open {
+                self.close_big();
+            } else {
+                self.open_big(ui.ctx());
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
     /// The layout box: the server's monitors and the client boxes to drag.
-    fn draw_canvas(&mut self, ui: &mut egui::Ui) {
+    /// `height` points high.
+    fn draw_canvas(&mut self, ui: &mut egui::Ui, height: f32) {
         let lang = self.lang;
         self.shapes_for_screens();
         // egui closes a menu on a click outside it only: a press moved a
         // few points before it is let go, as a box is dragged, is none, and
         // it would stay open. Any press outside it closes it.
         let pressed_at = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
-        if self.menu_shown
+        if (self.canvas.menu_shown || self.canvas.menu_elsewhere)
             && let Some(Some(at)) = pressed_at
             && ui
                 .ctx()
@@ -6030,32 +6287,22 @@ impl SettingsApp {
             egui::Popup::close_all(ui.ctx());
         }
         let mut shown = false;
-        self.menu_layers.clear();
+        self.canvas.menu_layers.clear();
         let mons = self.rects();
         let screens = self.form.screens.clone();
         let shapes = self.client_shapes.clone();
         let parts = layout::screen_parts(&mons, &screens, &shapes);
         let rects = layout::screen_rects(&mons, &screens, &shapes);
-        let (cw, ch) = mons
-            .iter()
-            .fold((0, 0), |(w, h), m| (w.max(m.width()), h.max(m.height())));
-        let used = parts
-            .iter()
-            .flatten()
-            .map(|p| p.rect)
-            .fold(layout::desk(&mons), Rect::union);
-        let world = Rect {
-            left: used.left - cw / 2,
-            top: used.top - ch / 2,
-            right: used.right + cw / 2,
-            bottom: used.bottom + ch / 2,
-        };
+        let world = shown_world(&mons, &parts);
+        let big = self.canvas.big;
+        let zoom = if big { BIG_ZOOM } else { 1.0 };
         let (resp, painter) = ui.allocate_painter(
-            egui::vec2(ui.available_width(), CANVAS_HEIGHT),
+            egui::vec2(ui.available_width(), height),
             egui::Sense::click(),
         );
         let desk_resp = resp;
         let canvas = desk_resp.rect;
+        self.canvas.bottom = canvas.bottom();
         let visuals = ui.visuals().clone();
         let g = look(visuals.dark_mode);
         let radius = f32::from(CONTROL_ROUNDING + 4);
@@ -6076,7 +6323,7 @@ impl SettingsApp {
         // Monitors that say they have no size leave the world one: no
         // scale of infinity.
         let (world_w, world_h) = (world.width().max(1) as f32, world.height().max(1) as f32);
-        let scale = (canvas.width() / world_w).min((canvas.height() - NAMES_ROOM) / world_h);
+        let scale = (canvas.width() / world_w).min((canvas.height() - NAMES_ROOM * zoom) / world_h);
         let origin = canvas.center() - egui::vec2(world_w, world_h) * scale / 2.0;
         let to_screen = |r: Rect| {
             egui::Rect::from_min_max(
@@ -6131,7 +6378,7 @@ impl SettingsApp {
                 egui::Sense::click(),
             );
             if resp.secondary_clicked() {
-                open_menu(&mut self.menu, MenuOn::Monitor(i), String::new());
+                open_menu(&mut self.canvas.menu, MenuOn::Monitor(i), String::new());
             }
             shown |= canvas_menu(&resp, |ui| {
                 self.add_menu(ui, MenuOn::Monitor(i), &mons, &shapes);
@@ -6155,6 +6402,7 @@ impl SettingsApp {
             box_label(
                 &painter,
                 screen,
+                zoom,
                 T::ThisComputer.text(lang),
                 &lines,
                 egui::Color32::WHITE,
@@ -6168,9 +6416,9 @@ impl SettingsApp {
             for (k, part) in screen_parts.iter().enumerate() {
                 let placed = to_screen(part.rect);
                 let hit = match self.drag {
-                    Some((d, dk, at)) if d == i && dk == k => at,
+                    Some(d) if (d.screen, d.part) == (i, k) => to_screen(d.at),
                     // The name beside the monitors takes hold of them too.
-                    _ => (self.plates.iter())
+                    _ => (self.canvas.plates.iter())
                         .find(|(j, l, _)| (*j, *l) == (i, k))
                         .map_or(placed, |(_, _, all)| all.union(placed)),
                 };
@@ -6183,32 +6431,41 @@ impl SettingsApp {
                     self.selected = i;
                 }
                 if resp.secondary_clicked() {
-                    open_menu(&mut self.menu, MenuOn::Screen(i), screens[i].name.clone());
+                    open_menu(
+                        &mut self.canvas.menu,
+                        MenuOn::Screen(i),
+                        screens[i].name.clone(),
+                    );
                 }
                 if resp.drag_started() {
                     // A drag is not a click: the menu open would stay.
                     egui::Popup::close_all(ui.ctx());
-                    self.drag = Some((i, k, placed));
+                    self.drag = Some(Drag {
+                        screen: i,
+                        part: k,
+                        at: part.rect,
+                        big,
+                    });
                     let origin = ui.input(|inp| inp.pointer.press_origin());
                     self.grab = origin.map_or(placed.size() / 2.0, |o| o - placed.min);
                 }
-                if let Some((d, dk, at)) = self.drag.as_mut()
-                    && *d == i
-                    && *dk == k
+                if let Some(d) = self.drag.as_mut()
+                    && (d.screen, d.part, d.big) == (i, k, big)
                 {
                     // The box follows the pointer from where it was taken hold
                     // of, also over the distance moved before egui calls it a
                     // drag.
-                    match ui.input(|inp| inp.pointer.latest_pos()) {
-                        Some(pos) => *at = egui::Rect::from_min_size(pos - self.grab, at.size()),
-                        None => *at = at.translate(resp.drag_delta()),
-                    }
+                    let to = match ui.input(|inp| inp.pointer.latest_pos()) {
+                        Some(pos) => pos - self.grab,
+                        None => to_screen(d.at).min + resp.drag_delta(),
+                    };
+                    d.at = from_screen(egui::Rect::from_min_size(to, placed.size()));
                     if resp.drag_stopped() || !resp.dragged() {
                         let (of, p) = layout::snap(
                             &mons,
                             &screens,
                             i,
-                            from_screen(*at),
+                            d.at,
                             screens[i].placement.align,
                             &shapes,
                         );
@@ -6217,7 +6474,7 @@ impl SettingsApp {
                         self.drag = None;
                     }
                 }
-                if resp.hovered() || matches!(self.drag, Some((d, _, _)) if d == i) {
+                if resp.hovered() || self.drag.is_some_and(|d| d.screen == i) {
                     ui.ctx().set_cursor_icon(if self.drag.is_some() {
                         egui::CursorIcon::Grabbing
                     } else {
@@ -6236,19 +6493,17 @@ impl SettingsApp {
         let mut moved = egui::Vec2::ZERO;
         let mut dragged = None;
         let mut preview = None;
-        if let Some((d, dk, at)) = self.drag
-            && let Some(r) = parts.get(d).and_then(|p| p.get(dk))
+        if let Some(Drag {
+            screen: d,
+            part,
+            at,
+            ..
+        }) = self.drag
+            && let Some(r) = parts.get(d).and_then(|p| p.get(part))
         {
-            moved = at.min - to_screen(r.rect).min;
+            moved = to_screen(at).min - to_screen(r.rect).min;
             dragged = Some(d);
-            let (of, p) = layout::snap(
-                &mons,
-                &screens,
-                d,
-                from_screen(at),
-                screens[d].placement.align,
-                &shapes,
-            );
+            let (of, p) = layout::snap(&mons, &screens, d, at, screens[d].placement.align, &shapes);
             let mut snapped = screens.clone();
             snapped[d].of = of;
             snapped[d].placement = p;
@@ -6312,12 +6567,16 @@ impl SettingsApp {
             let dash = egui::Stroke::new(1.5, g.picked);
             painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
         }
-        self.screen_boxes.clear();
-        self.screen_names.clear();
-        self.screen_labels.clear();
-        self.plates.clear();
-        // What the names and stands of the plates drawn so far take.
-        let mut strips: Vec<egui::Rect> = Vec::new();
+        self.canvas.screen_boxes.clear();
+        self.canvas.screen_names.clear();
+        self.canvas.screen_labels.clear();
+        self.canvas.plates.clear();
+        // What the names and stands of the plates drawn so far take, and the
+        // button.
+        let mut strips = Vec::new();
+        if !big {
+            strips.push(Self::big_button_at(canvas));
+        }
         let others = boxes.clone();
         for (i, k, placed) in boxes {
             let follows = dragged.is_some_and(|d| layout::hangs_off(&screens, i, d));
@@ -6339,7 +6598,7 @@ impl SettingsApp {
                         .collect(),
                     _ => vec![(shown, None)],
                 };
-            let font = egui::FontId::proportional(13.0);
+            let font = egui::FontId::proportional(13.0 * zoom);
             let ink = visuals.text_color();
             let said = if offline {
                 format!("{name} \u{b7} {}", T::NotConnected.text(lang))
@@ -6347,7 +6606,7 @@ impl SettingsApp {
                 name.clone()
             };
             let wide = painter.layout_no_wrap(said.clone(), font.clone(), ink);
-            let room = egui::vec2(wide.size().x + 14.0, PLATE_NAME);
+            let room = egui::vec2(wide.size().x + 14.0, PLATE_NAME * zoom);
             let on = plate(shown, part.side, room, |r| {
                 let r = r.shrink(1.0);
                 let meets = |o: egui::Rect| o.shrink(1.0).intersects(r);
@@ -6364,7 +6623,7 @@ impl SettingsApp {
             if let Some(strip) = on.name {
                 let size = strip.size() + egui::vec2(0.0, 6.0);
                 let (said, font) = fitting_text(&painter, &said, size, &font);
-                self.screen_names.push((i, said.clone()));
+                self.canvas.screen_names.push((i, said.clone()));
                 let galley = painter.layout_no_wrap(said, font, ink);
                 let at = strip.center() - galley.size() / 2.0;
                 back.push(egui::Shape::galley(at, galley, ink));
@@ -6403,21 +6662,24 @@ impl SettingsApp {
                 if offline && named.is_some() {
                     lines.insert(0, T::NotConnected.text(lang).to_string());
                 }
-                box_label(&painter, screen, &title, &lines, color, weak);
-                self.screen_labels.push((i, title, lines));
+                box_label(&painter, screen, zoom, &title, &lines, color, weak);
+                self.canvas.screen_labels.push((i, title, lines));
             }
-            self.plates.push((i, k, on.all));
-            self.screen_boxes.push((i, shown));
+            self.canvas.plates.push((i, k, on.all));
+            self.canvas.screen_boxes.push((i, shown));
         }
         painter.set(plates_at, egui::Shape::Vec(plates));
         painter.set(stands_at, egui::Shape::Vec(stands));
+        if !big {
+            self.big_button(ui, canvas);
+        }
         if desk_resp.secondary_clicked() {
-            open_menu(&mut self.menu, MenuOn::Desk, String::new());
+            open_menu(&mut self.canvas.menu, MenuOn::Desk, String::new());
         }
         shown |= canvas_menu(&desk_resp, |ui| {
             self.add_menu(ui, MenuOn::Desk, &mons, &shapes);
         });
-        self.menu_shown = shown;
+        self.canvas.menu_shown = shown;
         let lost: Vec<&str> = screens
             .iter()
             .zip(&rects)
@@ -6444,7 +6706,7 @@ impl SettingsApp {
         shapes: &layout::Shapes,
     ) {
         let lang = self.lang;
-        self.menu_layers.push(ui.layer_id());
+        self.canvas.menu_layers.push(ui.layer_id());
         menu_look(ui);
         let Some(s) = screens.get(i).cloned() else {
             return;
@@ -6490,7 +6752,7 @@ impl SettingsApp {
         );
         ui.separator();
         ui.menu_button(T::AttachSide.text(lang), |ui| {
-            self.menu_layers.push(ui.layer_id());
+            self.canvas.menu_layers.push(ui.layer_id());
             menu_look(ui);
             for side in layout::SIDES {
                 let open = match s.placement.server_monitor {
@@ -6520,7 +6782,7 @@ impl SettingsApp {
         if self.monitors.len() > 1 {
             let monitors = self.monitors.clone();
             ui.menu_button(T::NextToMonitor.text(lang), |ui| {
-                self.menu_layers.push(ui.layer_id());
+                self.canvas.menu_layers.push(ui.layer_id());
                 menu_look(ui);
                 let items = std::iter::once(None).chain((0..monitors.len()).map(Some));
                 for n in items {
@@ -6558,7 +6820,7 @@ impl SettingsApp {
         if ui.button(T::Remove.text(lang)).clicked() {
             layout::remove(&mut self.form.screens, i);
             self.selected = self.selected.min(self.form.screens.len().saturating_sub(1));
-            self.menu = None;
+            self.canvas.menu = None;
             ui.close();
         }
     }
@@ -6568,7 +6830,7 @@ impl SettingsApp {
     /// or next to the server, where it comes closest to where the menu was
     /// opened.
     fn add_menu(&mut self, ui: &mut egui::Ui, on: MenuOn, mons: &[Rect], shapes: &layout::Shapes) {
-        self.menu_layers.push(ui.layer_id());
+        self.canvas.menu_layers.push(ui.layer_id());
         menu_look(ui);
         let title = match on {
             MenuOn::Monitor(_) => T::AddNextToThis,
@@ -6578,13 +6840,18 @@ impl SettingsApp {
             MenuOn::Monitor(n) => Some(n),
             _ => None,
         };
-        let at = self.menu.as_ref().filter(|m| m.on == on).map_or_else(
-            || {
-                let d = layout::desk(mons);
-                ((d.left + d.right) / 2, (d.top + d.bottom) / 2)
-            },
-            |m| m.at,
-        );
+        let at = self
+            .canvas
+            .menu
+            .as_ref()
+            .filter(|m| m.on == on)
+            .map_or_else(
+                || {
+                    let d = layout::desk(mons);
+                    ((d.left + d.right) / 2, (d.top + d.bottom) / 2)
+                },
+                |m| m.at,
+            );
         self.menu_name(ui, on, "", (title, T::Add), |app, typed| {
             let name = layout::check_name(&app.form.screens, &typed)?;
             layout::add_near(mons, &mut app.form.screens, name, at, only, shapes);
@@ -6605,8 +6872,8 @@ impl SettingsApp {
         done: impl FnOnce(&mut Self, String) -> Result<(), layout::NameError>,
     ) {
         let lang = self.lang;
-        if self.menu.as_ref().is_none_or(|m| m.on != on) {
-            self.menu = Some(CanvasMenu {
+        if self.canvas.menu.as_ref().is_none_or(|m| m.on != on) {
+            self.canvas.menu = Some(CanvasMenu {
                 on,
                 at: (0, 0),
                 name: name.to_string(),
@@ -6614,7 +6881,7 @@ impl SettingsApp {
                 focus: false,
             });
         }
-        let Some(menu) = self.menu.as_mut() else {
+        let Some(menu) = self.canvas.menu.as_mut() else {
             return;
         };
         ui.horizontal(|ui| {
@@ -6644,11 +6911,11 @@ impl SettingsApp {
             let typed = menu.name.clone();
             match done(self, typed) {
                 Ok(()) => {
-                    self.menu = None;
+                    self.canvas.menu = None;
                     ui.close();
                 }
                 Err(e) => {
-                    if let Some(m) = self.menu.as_mut() {
+                    if let Some(m) = self.canvas.menu.as_mut() {
                         m.error = Some(e);
                     }
                 }
@@ -7060,6 +7327,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
             ctx.request_repaint();
         }
     });
+    app.show_big(&ctx);
     app.save_when_settled(&ctx);
     app.draw_notice(&ctx);
     app.draw_asking(&ctx);
@@ -9293,7 +9561,8 @@ impl Redrawn for SettingsApp {
         self.answering = None;
         self.listening = None;
         self.drag = None;
-        self.screen_boxes.clear();
+        self.canvas = Canvas::default();
+        self.big = None;
         if self.monitors_as_one {
             self.monitors_as_one = false;
             self.monitors_read = false;
@@ -12315,7 +12584,7 @@ mod tests {
         // rested long enough, as on a slow or busy machine it does midway.
         let mut out = ctx.run_ui(input, |ui| {
             layout(app, ui);
-            let menus = app.menu_layers.clone();
+            let menus = app.canvas.menu_layers.clone();
             ui.ctx().graphics_mut(|g| {
                 for id in menus {
                     if let Some(list) = g.get_mut(id) {
@@ -13158,11 +13427,121 @@ mod tests {
             frame(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
         }
         let d = app.drag.expect("dragged");
-        assert_eq!(d.0, 0);
+        assert_eq!(d.screen, 0);
         frame(&ctx, &mut app, vec![button(to, false)]);
         frame(&ctx, &mut app, vec![]);
         assert!(app.drag.is_none());
         remove(&path, &dir);
+    }
+
+    /// [`left_app`] with the large window open: drawn as a window inside
+    /// the other one, as there is no desktop to open one on. Gives the box
+    /// of screen 0 in it.
+    fn with_big(path: &Path) -> (egui::Context, SettingsApp, egui::Rect) {
+        let (ctx, mut app) = left_app(path, desk_shapes());
+        app.open_big(&ctx);
+        let big = app.big.as_mut().expect("open");
+        // Within the frame the tests draw.
+        big.size = egui::vec2(600.0, 420.0);
+        for _ in 0..4 {
+            frame(&ctx, &mut app, vec![]);
+        }
+        let boxes = &app.big.as_ref().expect("open").canvas.screen_boxes;
+        let at = boxes[0].1;
+        (ctx, app, at)
+    }
+
+    #[test]
+    fn a_client_dragged_in_the_large_window_moves_in_both() {
+        let (path, dir) = temp_conf("big-drag");
+        let (ctx, mut app, at) = with_big(&path);
+        let small = app.screen_box(0).expect("small");
+        // Drawn at another scale.
+        assert!((at.width() - small.width()).abs() > 5.0, "{at:?} {small:?}");
+        let from = at.center();
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(from)]);
+        frame(&ctx, &mut app, vec![button(from, true)]);
+        // Over to the other side of this computer.
+        let to = from + egui::vec2(at.width() * 3.0, 0.0);
+        for p in [from + egui::vec2(20.0, 0.0), to] {
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
+        }
+        let d = app.drag.expect("dragged");
+        assert!(d.big);
+        frame(&ctx, &mut app, vec![]);
+        // The same way in the small box, for its scale.
+        let moved = app.screen_box(0).expect("small").left() - small.left();
+        let want = (to - from).x * small.width() / at.width();
+        assert!((moved - want).abs() < 2.0, "{moved} {want}");
+        assert_eq!(app.form().screens[0].placement.side, Side::Left);
+        frame(&ctx, &mut app, vec![button(to, false)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.drag.is_none());
+        assert_eq!(app.form().screens[0].placement.side, Side::Right);
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn the_large_window_lets_go_of_its_box_and_closes_for_a_client() {
+        let (path, dir) = temp_conf("big-close");
+        let (ctx, mut app, at) = with_big(&path);
+        // A menu open in it takes Esc.
+        right_click(&ctx, &mut app, at.center());
+        assert!(app.big.as_ref().is_some_and(|b| b.esc_taken));
+        // A box held in it is let go of as it closes.
+        app.drag = Some(Drag {
+            screen: 0,
+            part: 0,
+            at: Rect::new(0, 0, 10, 10),
+            big: true,
+        });
+        app.close_big();
+        assert!(app.big.is_none() && app.drag.is_none());
+        app.open_big(&ctx);
+        app.show_big(&ctx);
+        assert!(app.big.is_some());
+        // A client has no screens to lay out.
+        app.form_mut().role = Role::Client;
+        app.show_big(&ctx);
+        assert!(app.big.is_none());
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn the_large_window_fits_its_monitor_and_the_shape_of_the_layout() {
+        let hd = egui::vec2(1920.0, 1080.0);
+        let wide = big_size(Rect::new(0, 0, 16000, 2000), hd);
+        assert_eq!(wide.x, 1536.0);
+        assert!(wide.y < 600.0, "{wide:?}");
+        let high = big_size(Rect::new(0, 0, 4000, 6000), hd);
+        assert_eq!(high.y, 864.0);
+        assert!(high.x < 1000.0, "{high:?}");
+        // Neither past a small monitor nor below what it can be made.
+        let small = big_size(Rect::new(0, 0, 16000, 2000), egui::vec2(1024.0, 640.0));
+        assert!(small.x <= 820.0 && small.y <= 512.0, "{small:?}");
+        let tiny = big_size(Rect::new(0, 0, 0, 0), egui::vec2(300.0, 200.0));
+        assert_eq!(tiny, BIG_LEAST);
+    }
+
+    #[test]
+    fn the_large_window_opens_beside_the_settings_window() {
+        let rect = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        // On the right one of two monitors.
+        let on = rect(1920.0, 0.0, 1920.0, 1080.0);
+        let size = egui::vec2(1100.0, 700.0);
+        let at = big_place(rect(1950.0, 100.0, 680.0, 700.0), on, size);
+        assert_eq!(at, egui::pos2(2638.0, 100.0));
+        // Nearer its right edge: at the left.
+        let at = big_place(rect(3100.0, 100.0, 680.0, 700.0), on, size);
+        assert_eq!(at, egui::pos2(1992.0, 100.0));
+        // No room on either side: within the monitor, and not under its foot.
+        let big = egui::vec2(1536.0, 864.0);
+        let at = big_place(rect(2500.0, 300.0, 680.0, 700.0), on, big);
+        assert!(
+            on.contains_rect(egui::Rect::from_min_size(at, big)),
+            "{at:?}"
+        );
+        assert_eq!(at.y, 1080.0 - 864.0 - BOTTOM_ROOM);
     }
 
     #[test]

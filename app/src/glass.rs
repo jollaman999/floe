@@ -255,6 +255,18 @@ pub fn button(ui: &mut Ui, text: &str, main: bool) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// Draws the round face of a button with no words in `r`, lit while the
+/// pointer is over it (`response`). Gives the colour to draw on it with.
+pub fn disc(ui: &Ui, r: Rect, response: &Response) -> Color32 {
+    let k = Look::of(ui);
+    let light = if response.hovered() { 1.05 } else { 1.0 };
+    let radius = r.height() / 2.0;
+    ui.painter().add(shadow(r, radius, 2.0, 7.0, k.cast));
+    let colors = (lit(k.button.0, light), lit(k.button.1, light));
+    ui.painter().add(gradient(r, radius, colors, pixel(ui)));
+    k.button_text
+}
+
 /// A card as wide as `ui` around what `add` draws. The room between two
 /// cards is left to the caller.
 pub fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> InnerResponse<R> {
