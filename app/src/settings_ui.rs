@@ -4653,16 +4653,22 @@ const BIG_LEAST: egui::Vec2 = egui::vec2(560.0, 360.0);
 /// What is beside, and over and under, the layout box in the large window.
 const BIG_AROUND: egui::Vec2 = egui::vec2(66.0, 130.0);
 
-/// The size the large window opens with for a layout of the shape of `world`
-/// on a monitor of size `monitor`: as wide as the layout is for its height,
-/// and at most [`FIT_SHARE`] of the monitor.
-fn big_size(world: Rect, monitor: egui::Vec2) -> egui::Vec2 {
+/// The widest a monitor is drawn in the large window as it opens: a layout of
+/// a few does not need a window that hides the settings window.
+const BIG_MONITOR: f32 = 320.0;
+
+/// The size the large window opens with for a layout of the shape of `world`,
+/// the widest monitor in it `widest`, on a monitor of size `monitor`: as wide
+/// as the layout is for its height, and at most [`FIT_SHARE`] of the monitor.
+fn big_size(world: Rect, widest: i32, monitor: egui::Vec2) -> egui::Vec2 {
     let most = monitor * FIT_SHARE;
     let ratio = world.height().max(1) as f32 / world.width().max(1) as f32;
-    // A quarter more than the layout takes, for the names around it.
-    let h = (most.x - BIG_AROUND.x) * ratio * 1.25;
+    let full = world.width() as f32 * BIG_MONITOR / widest.max(1) as f32;
+    // A quarter more height than the layout takes, for the names around it.
+    const NAMES: f32 = 1.25;
+    let h = (most.x - BIG_AROUND.x).min(full) * ratio * NAMES;
     let h = h.max(380.0).min(most.y - BIG_AROUND.y);
-    let w = (h / ratio * 1.25 + BIG_AROUND.x).max(900.0).min(most.x);
+    let w = (h / ratio / NAMES + BIG_AROUND.x).max(900.0).min(most.x);
     egui::vec2(w, h + BIG_AROUND.y).max(BIG_LEAST).round()
 }
 
@@ -6171,7 +6177,8 @@ impl SettingsApp {
         let monitor = monitor.unwrap_or(egui::vec2(1920.0, 1080.0));
         self.shapes_for_screens();
         let parts = layout::screen_parts(&mons, &self.form.screens, &self.client_shapes);
-        let size = big_size(shown_world(&mons, &parts), monitor);
+        let widest = mons.iter().map(Rect::width).max().unwrap_or(0);
+        let size = big_size(shown_world(&mons, &parts), widest, monitor);
         self.big = Some(Big {
             canvas: Canvas {
                 big: true,
@@ -13510,16 +13517,23 @@ mod tests {
     #[test]
     fn the_large_window_fits_its_monitor_and_the_shape_of_the_layout() {
         let hd = egui::vec2(1920.0, 1080.0);
-        let wide = big_size(Rect::new(0, 0, 16000, 2000), hd);
+        let wide = big_size(Rect::new(0, 0, 16000, 2000), 1920, hd);
         assert_eq!(wide.x, 1536.0);
         assert!(wide.y < 600.0, "{wide:?}");
-        let high = big_size(Rect::new(0, 0, 4000, 6000), hd);
+        let high = big_size(Rect::new(0, 0, 4000, 6000), 1920, hd);
         assert_eq!(high.y, 864.0);
         assert!(high.x < 1000.0, "{high:?}");
+        // Two monitors side by side do not need all of that.
+        let two = big_size(Rect::new(0, 0, 5760, 2160), 1920, hd);
+        assert_eq!(two, egui::vec2(1026.0, 580.0));
         // Neither past a small monitor nor below what it can be made.
-        let small = big_size(Rect::new(0, 0, 16000, 2000), egui::vec2(1024.0, 640.0));
+        let small = big_size(
+            Rect::new(0, 0, 16000, 2000),
+            1920,
+            egui::vec2(1024.0, 640.0),
+        );
         assert!(small.x <= 820.0 && small.y <= 512.0, "{small:?}");
-        let tiny = big_size(Rect::new(0, 0, 0, 0), egui::vec2(300.0, 200.0));
+        let tiny = big_size(Rect::new(0, 0, 0, 0), 0, egui::vec2(300.0, 200.0));
         assert_eq!(tiny, BIG_LEAST);
     }
 
