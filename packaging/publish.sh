@@ -91,13 +91,15 @@ winget() {
     fi
     gh repo view "$fork" --json name --jq .name >/dev/null 2>&1 ||
         gh repo fork "$up" --clone=false --default-branch-only >/dev/null || return 1
-    gh repo sync "$fork" --source "$up" >/dev/null || return 1
     if gh api "repos/$up/contents/$dir" --silent 2>/dev/null; then
         title="Update: $pkg to $ver"
     else
         title="New package: $pkg version $ver"
     fi
-    base="$(gh api "repos/$up/git/ref/heads/master" --jq .object.sha)" || return 1
+    # The branch starts from the fork's own master, however old: the pull
+    # request only adds files, and bringing the fork up to date needs a token
+    # with the workflow scope whenever upstream changed one of its workflows.
+    base="$(gh api "repos/$fork/git/ref/heads/master" --jq .object.sha)" || return 1
     basetree="$(gh api "repos/$fork/git/commits/$base" --jq .tree.sha)" || return 1
     python3 -I - "$here/winget" "$dir/$ver" "$basetree" > "$tmp/tree.json" <<'EOF' || return 1
 import json, os, sys
