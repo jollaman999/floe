@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import plan
 from guest import EVENTS_FILE, IN, events, write
 
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 TABS = ("connection", "screens", "switching", "files", "program", "updates")
 SECRET = "abcde-fghjk-mnpqr-stuvw-xyz23-45678"
 AT = (600, 130)                                   # the window's top left corner
