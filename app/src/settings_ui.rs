@@ -3665,6 +3665,8 @@ const PROFILE_PICK_WIDTH: f32 = 150.0;
 /// Size of the section titles, above the 14 of the rows.
 const TITLE_SIZE: f32 = 15.0;
 const CANVAS_HEIGHT: f32 = 170.0;
+/// Height of the layout box left for the names over and under the screens.
+const NAMES_ROOM: f32 = 26.0;
 /// Corner radius of the monitor and client boxes in the layout box.
 const BOX_ROUNDING: u8 = 6;
 /// Corner radius of a card that opens over the window, less its margin.
@@ -3723,6 +3725,8 @@ struct Look {
     server_screen: (egui::Color32, egui::Color32),
     client_screen: (egui::Color32, egui::Color32),
     screen_weak_text: egui::Color32,
+    /// What a client's monitors lie on.
+    plate: egui::Color32,
     /// Edge of the selected box and the edge it is attached to.
     picked: egui::Color32,
 }
@@ -3787,6 +3791,7 @@ fn look(dark: bool) -> Look {
             server_screen,
             client_screen,
             screen_weak_text: rgba(255, 255, 255, 0.8),
+            plate: rgba(150, 120, 255, 0.18),
             picked,
         }
     } else {
@@ -3833,6 +3838,7 @@ fn look(dark: bool) -> Look {
             server_screen,
             client_screen,
             screen_weak_text: rgba(255, 255, 255, 0.8),
+            plate: rgba(112, 72, 225, 0.15),
             picked,
         }
     }
@@ -4384,35 +4390,138 @@ fn client_monitor_name(n: usize, m: &proto::Monitor, lang: Lang) -> String {
     format!("{name} ({} \u{d7} {})", m.w, m.h)
 }
 
-/// What monitor `n` of the client `name`, which has `count` of them, is
-/// labelled with in a box `h` points high: the client's name, then the
-/// monitor's number and size. Where the three lines do not fit, the only
-/// monitor goes without its number and others without their size; where
-/// just one does, the number is said after the name.
+/// A client's monitor as drawn in the layout box: its number in the client's
+/// list, how many there are, and itself.
+type OneOf = (usize, usize, proto::Monitor);
+
+/// Below this size of its letters a monitor's name gives way to its number.
+const NAME_LEAST: f32 = 9.0;
+
+/// What a client's monitor `m` is labelled with, `None` being a client whose
+/// monitors are not known: its number and size, the only one with its size
+/// alone, as the client's name is on the plate it lies on. Where the plate
+/// has no room for it (`name`), the name goes before the number; where both
+/// do not fit, the `first` monitor of the plate keeps the name and the
+/// others say their number. `fits` gives the size a text's letters get in
+/// the monitor's box, `None` where even the smallest are too wide.
 fn monitor_label(
-    name: &str,
-    n: usize,
-    count: usize,
-    m: &proto::Monitor,
-    h: f32,
+    m: Option<OneOf>,
+    name: Option<&str>,
+    first: bool,
     lang: Lang,
+    fits: impl Fn(&str) -> Option<f32>,
 ) -> (String, Vec<String>) {
-    let number = T::Monitor.text(lang).replace("{n}", &(n + 1).to_string());
+    let Some((n, count, m)) = m else {
+        return (name.unwrap_or_default().to_string(), Vec::new());
+    };
+    let number = (n + 1).to_string();
     let size = format!("{} \u{d7} {}", m.w, m.h);
-    if count < 2 && h < MONITOR_LABEL_H {
-        (name.to_string(), vec![size])
-    } else if h < MONITOR_LABEL_H2 && count > 1 {
-        (format!("{name} \u{b7} {}", n + 1), vec![size])
-    } else {
-        (name.to_string(), vec![number, size])
-    }
+    let title = match (name, count) {
+        (Some(name), ..=1) => name.to_string(),
+        (Some(name), _) => {
+            let both = format!("{name} \u{b7} {number}");
+            match (fits(&both), first) {
+                (Some(_), _) => both,
+                (None, true) => name.to_string(),
+                (None, false) => number,
+            }
+        }
+        (None, ..=1) => {
+            let size = fits(&size).map(|_| size);
+            return (size.unwrap_or_default(), Vec::new());
+        }
+        (None, _) => {
+            let words = T::Monitor.text(lang).replace("{n}", &number);
+            match fits(&words) {
+                Some(s) if s >= NAME_LEAST => words,
+                _ => number,
+            }
+        }
+    };
+    (title, vec![size])
 }
 
-/// The height a client monitor's box needs for its three lines.
-const MONITOR_LABEL_H: f32 = 48.0;
+/// Where each monitor of `shape` that lies in `area` of it (in the client's
+/// pixels) is in the box `shown` that `area` is drawn as.
+fn monitors_in(
+    shown: egui::Rect,
+    area: Rect,
+    shape: &[proto::Monitor],
+) -> Vec<(egui::Rect, OneOf)> {
+    let (sx, sy) = (
+        shown.width() / area.width().max(1) as f32,
+        shown.height() / area.height().max(1) as f32,
+    );
+    let at = |x: i32, y: i32| {
+        shown.min + egui::vec2((x - area.left) as f32 * sx, (y - area.top) as f32 * sy)
+    };
+    let mut out = Vec::new();
+    for (n, m) in shape.iter().enumerate() {
+        let Some(r) = layout::bounds(std::slice::from_ref(m)) else {
+            continue;
+        };
+        let inside = r.left >= area.left
+            && r.top >= area.top
+            && r.right <= area.right
+            && r.bottom <= area.bottom;
+        if inside {
+            let drawn = egui::Rect::from_min_max(at(r.left, r.top), at(r.right, r.bottom));
+            out.push((drawn, (n, shape.len(), *m)));
+        }
+    }
+    out
+}
 
-/// The height it needs for two of them.
-const MONITOR_LABEL_H2: f32 = 34.0;
+/// The faint plate a client's monitors lie on: all of it, and the parts of
+/// it beyond the monitors that nothing else may take, a strip for their
+/// stands (`feet`) and one for the client's name (`name`), each where there
+/// was room.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Plate {
+    all: egui::Rect,
+    feet: Option<egui::Rect>,
+    name: Option<egui::Rect>,
+}
+
+/// How high the strip of a plate for the stands is.
+const PLATE_FEET: f32 = 11.0;
+/// How high the strip for the name over or under the monitors is.
+const PLATE_NAME: f32 = 19.0;
+
+/// The plate under the monitors drawn in `shown` of a client on `side` of
+/// what it is next to, its name `room` in size. The name goes over them for
+/// one at the left or right, and beside them for one above or below, where
+/// what is stacked over and under it would cover it; else where `free` says
+/// that nothing is.
+fn plate(
+    shown: egui::Rect,
+    side: Side,
+    room: egui::Vec2,
+    free: impl Fn(egui::Rect) -> bool,
+) -> Plate {
+    let under = |r: egui::Rect, h: f32| {
+        egui::Rect::from_min_size(r.left_bottom(), egui::vec2(r.width(), h))
+    };
+    let feet = Some(under(shown, PLATE_FEET)).filter(|r| free(*r));
+    let stood = feet.map_or(shown, |f| shown.union(f));
+    let over = shown.min - egui::vec2(0.0, room.y);
+    let before = stood.min - egui::vec2(room.x, 0.0);
+    let beside = egui::vec2(room.x, stood.height());
+    let top = egui::Rect::from_min_size(over, egui::vec2(shown.width(), room.y));
+    let bottom = under(stood, room.y);
+    let right = egui::Rect::from_min_size(stood.right_top(), beside);
+    let left = egui::Rect::from_min_size(before, beside);
+    let order = match side {
+        Side::Left | Side::Right => [top, bottom, right, left],
+        Side::Top | Side::Bottom => [right, left, top, bottom],
+    };
+    let name = order.into_iter().find(|r| free(*r));
+    Plate {
+        all: name.map_or(stood, |n| stood.union(n)),
+        feet,
+        name,
+    }
+}
 
 /// The client of `list` screen `i` is the screen of: the one of its name,
 /// or for the only screen, kept in the single-client keys that any client
@@ -4751,6 +4860,29 @@ fn paint_monitor(
     shine.add_triangle(0, 1, 2);
     painter.add(egui::Shape::mesh(shine));
     screen
+}
+
+/// The plate a client's monitors lie on, in `r`: faint, with the edge of a
+/// `selected` one lit.
+fn plate_shapes(r: egui::Rect, selected: bool, g: &Look) -> Vec<egui::Shape> {
+    let r = r.shrink2(egui::vec2(1.0, 0.0));
+    let round = BOX_ROUNDING + 2;
+    let mut out = vec![egui::Shape::rect_filled(r, round, g.plate)];
+    let edge = if selected {
+        let glow = egui::Stroke::new(3.0, g.picked.gamma_multiply(0.35));
+        out.push(egui::Shape::rect_stroke(
+            r.expand(1.0),
+            round + 1,
+            glow,
+            egui::StrokeKind::Outside,
+        ));
+        egui::Stroke::new(2.0, g.picked)
+    } else {
+        egui::Stroke::new(1.0, g.plate.gamma_multiply(2.0))
+    };
+    let inside = egui::StrokeKind::Inside;
+    out.push(egui::Shape::rect_stroke(r, round, edge, inside));
+    out
 }
 
 /// The stand under a monitor drawn in `r`: a neck and a foot.
@@ -5121,7 +5253,12 @@ pub struct SettingsApp {
     /// Where each screen's box was drawn in the last frame, in window points:
     /// each part of a split one.
     screen_boxes: Vec<(usize, egui::Rect)>,
-    /// What each screen's boxes said in the last frame: the title and
+    /// The plate each part of each screen was drawn on in the last frame.
+    plates: Vec<(usize, usize, egui::Rect)>,
+    /// What those plates said in the last frame.
+    #[cfg_attr(not(test), allow(dead_code))]
+    screen_names: Vec<(usize, String)>,
+    /// What each screen's monitors said in the last frame: the title and
     /// lines of each.
     #[cfg_attr(not(test), allow(dead_code))]
     screen_labels: Vec<(usize, String, Vec<String>)>,
@@ -5304,6 +5441,8 @@ impl SettingsApp {
             drag: None,
             grab: egui::Vec2::ZERO,
             screen_boxes: Vec::new(),
+            plates: Vec::new(),
+            screen_names: Vec::new(),
             screen_labels: Vec::new(),
             menu_layers: Vec::new(),
             seen_shapes: Vec::new(),
@@ -5388,7 +5527,17 @@ impl SettingsApp {
     }
 
     #[cfg(test)]
-    /// What the boxes of screen `i` said in the last frame.
+    /// What the plates of screen `i` said in the last frame.
+    pub fn screen_names(&self, i: usize) -> Vec<&str> {
+        self.screen_names
+            .iter()
+            .filter(|(k, _)| *k == i)
+            .map(|(_, t)| t.as_str())
+            .collect()
+    }
+
+    #[cfg(test)]
+    /// What the monitors of screen `i` said in the last frame.
     pub fn screen_labels(&self, i: usize) -> Vec<(String, Vec<String>)> {
         self.screen_labels
             .iter()
@@ -5919,13 +6068,15 @@ impl SettingsApp {
         );
         let painter = painter.with_clip_rect(canvas);
         // The stands go under every screen, those of the clients too, whose
-        // place is known only further down.
+        // place is known only further down, and the plates of those under them.
+        let plates_at = painter.add(egui::Shape::Noop);
+        let mut plates = Vec::new();
         let stands_at = painter.add(egui::Shape::Noop);
         let mut stands = Vec::new();
         // Monitors that say they have no size leave the world one: no
         // scale of infinity.
         let (world_w, world_h) = (world.width().max(1) as f32, world.height().max(1) as f32);
-        let scale = (canvas.width() / world_w).min(canvas.height() / world_h);
+        let scale = (canvas.width() / world_w).min((canvas.height() - NAMES_ROOM) / world_h);
         let origin = canvas.center() - egui::vec2(world_w, world_h) * scale / 2.0;
         let to_screen = |r: Rect| {
             egui::Rect::from_min_max(
@@ -6018,7 +6169,10 @@ impl SettingsApp {
                 let placed = to_screen(part.rect);
                 let hit = match self.drag {
                     Some((d, dk, at)) if d == i && dk == k => at,
-                    _ => placed,
+                    // The name beside the monitors takes hold of them too.
+                    _ => (self.plates.iter())
+                        .find(|(j, l, _)| (*j, *l) == (i, k))
+                        .map_or(placed, |(_, _, all)| all.union(placed)),
                 };
                 let resp = ui.interact(
                     hit,
@@ -6159,7 +6313,12 @@ impl SettingsApp {
             painter.extend(egui::Shape::dashed_line(&pts, dash, 6.0, 4.0));
         }
         self.screen_boxes.clear();
+        self.screen_names.clear();
         self.screen_labels.clear();
+        self.plates.clear();
+        // What the names and stands of the plates drawn so far take.
+        let mut strips: Vec<egui::Rect> = Vec::new();
+        let others = boxes.clone();
         for (i, k, placed) in boxes {
             let follows = dragged.is_some_and(|d| layout::hangs_off(&screens, i, d));
             let shown = if follows {
@@ -6168,104 +6327,89 @@ impl SettingsApp {
                 placed
             };
             let selected = i == self.selected;
-            let boxed = shown.shrink(1.5);
-            stands.push(monitor_stand(boxed, &g));
-            painter.add(shadow.as_shape(boxed, BOX_ROUNDING));
-            if selected {
-                painter.rect_stroke(
-                    boxed.expand(2.0),
-                    BOX_ROUNDING + 2,
-                    egui::Stroke::new(3.0, g.picked.gamma_multiply(0.35)),
-                    egui::StrokeKind::Outside,
-                );
-            }
-            let screen = paint_monitor(&painter, boxed, g.client_screen, &g);
-            // Drawn with the monitors of a client not connected now: faded.
-            let offline = self.offline.contains(&i);
-            let (color, weak) = if offline {
-                painter.rect_filled(screen, 2, g.desk.0.gamma_multiply(0.6));
-                (
-                    egui::Color32::WHITE.gamma_multiply(0.7),
-                    g.screen_weak_text.gamma_multiply(0.8),
-                )
-            } else {
-                (egui::Color32::WHITE, g.screen_weak_text)
-            };
-            if selected {
-                painter.rect_stroke(
-                    boxed,
-                    BOX_ROUNDING,
-                    egui::Stroke::new(2.0, g.picked),
-                    egui::StrokeKind::Inside,
-                );
-            }
             let name = &screens[i].name;
             let part = parts[i][k];
-            match (part.area, layout::shape_of(&screens, i, &shapes)) {
-                (Some(area), Some(shape)) => {
-                    // Each of the client's monitors in this part, where it
-                    // lies in it, with its number and size.
-                    let (sx, sy) = (
-                        screen.width() / area.width().max(1) as f32,
-                        screen.height() / area.height().max(1) as f32,
-                    );
-                    for (n, m) in shape.iter().enumerate() {
-                        let Some(r) = layout::bounds(std::slice::from_ref(m)) else {
-                            continue;
-                        };
-                        let inside = r.left >= area.left
-                            && r.top >= area.top
-                            && r.right <= area.right
-                            && r.bottom <= area.bottom;
-                        if !inside {
-                            continue;
-                        }
-                        let mon = egui::Rect::from_min_max(
-                            screen.min
-                                + egui::vec2(
-                                    (r.left - area.left) as f32 * sx,
-                                    (r.top - area.top) as f32 * sy,
-                                ),
-                            screen.min
-                                + egui::vec2(
-                                    (r.right - area.left) as f32 * sx,
-                                    (r.bottom - area.top) as f32 * sy,
-                                ),
-                        );
-                        if shape.len() > 1 {
-                            painter.rect_stroke(
-                                mon.shrink(1.0),
-                                2,
-                                egui::Stroke::new(1.0, g.bezel_edge),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        let (title, mut lines) =
-                            monitor_label(name, n, shape.len(), m, mon.height(), lang);
-                        // Said before the size, which goes first where
-                        // there is no room.
-                        if offline {
-                            let at = lines.len().saturating_sub(1);
-                            lines.insert(at, T::NotConnected.text(lang).to_string());
-                        }
-                        box_label(&painter, mon, &title, &lines, color, weak);
-                        self.screen_labels.push((i, title, lines));
-                    }
-                }
-                _ => {
-                    box_label(
-                        &painter,
-                        screen,
-                        name,
-                        &[],
-                        egui::Color32::WHITE,
-                        g.screen_weak_text,
-                    );
-                    self.screen_labels.push((i, name.clone(), Vec::new()));
-                }
+            // Drawn with the monitors of a client not connected now: faded.
+            let offline = self.offline.contains(&i);
+            let each: Vec<(egui::Rect, Option<OneOf>)> =
+                match (part.area, layout::shape_of(&screens, i, &shapes)) {
+                    (Some(area), Some(shape)) => monitors_in(shown, area, shape)
+                        .into_iter()
+                        .map(|(r, m)| (r, Some(m)))
+                        .collect(),
+                    _ => vec![(shown, None)],
+                };
+            let font = egui::FontId::proportional(13.0);
+            let ink = visuals.text_color();
+            let said = if offline {
+                format!("{name} \u{b7} {}", T::NotConnected.text(lang))
+            } else {
+                name.clone()
+            };
+            let wide = painter.layout_no_wrap(said.clone(), font.clone(), ink);
+            let room = egui::vec2(wide.size().x + 14.0, PLATE_NAME);
+            let on = plate(shown, part.side, room, |r| {
+                let r = r.shrink(1.0);
+                let meets = |o: egui::Rect| o.shrink(1.0).intersects(r);
+                canvas.contains_rect(r)
+                    && !strips.iter().any(|s| s.intersects(r))
+                    && !mons.iter().any(|m| meets(to_screen(*m)))
+                    && !others
+                        .iter()
+                        .any(|(j, l, o)| (*j, *l) != (i, k) && meets(*o))
+            });
+            strips.extend(on.name);
+            strips.extend(on.feet);
+            let mut back = plate_shapes(on.all, selected, &g);
+            if let Some(strip) = on.name {
+                let size = strip.size() + egui::vec2(0.0, 6.0);
+                let (said, font) = fitting_text(&painter, &said, size, &font);
+                self.screen_names.push((i, said.clone()));
+                let galley = painter.layout_no_wrap(said, font, ink);
+                let at = strip.center() - galley.size() / 2.0;
+                back.push(egui::Shape::galley(at, galley, ink));
             }
+            let feet = each.iter().map(|(r, _)| monitor_stand(r.shrink(2.5), &g));
+            // One that is being moved goes over the others.
+            if follows {
+                painter.extend(back);
+                painter.extend(feet);
+            } else {
+                plates.extend(back);
+                stands.extend(feet);
+            }
+            for (r, _) in &each {
+                painter.add(shadow.as_shape(r.shrink(2.5), BOX_ROUNDING));
+            }
+            for (at, (r, m)) in each.into_iter().enumerate() {
+                let screen = paint_monitor(&painter, r.shrink(2.5), g.client_screen, &g);
+                let (color, weak) = if offline {
+                    painter.rect_filled(screen, 2, g.desk.0.gamma_multiply(0.6));
+                    (
+                        egui::Color32::WHITE.gamma_multiply(0.7),
+                        g.screen_weak_text.gamma_multiply(0.8),
+                    )
+                } else {
+                    (egui::Color32::WHITE, g.screen_weak_text)
+                };
+                let fits = |text: &str| {
+                    let (cut, f) = fitting_text(&painter, text, screen.size(), &font);
+                    (cut == text).then_some(f.size)
+                };
+                let named = on.name.is_none().then_some(name.as_str());
+                let (title, mut lines) = monitor_label(m, named, at == 0, lang, fits);
+                // Said before the size, which goes first where there is no
+                // room.
+                if offline && named.is_some() {
+                    lines.insert(0, T::NotConnected.text(lang).to_string());
+                }
+                box_label(&painter, screen, &title, &lines, color, weak);
+                self.screen_labels.push((i, title, lines));
+            }
+            self.plates.push((i, k, on.all));
             self.screen_boxes.push((i, shown));
         }
+        painter.set(plates_at, egui::Shape::Vec(plates));
         painter.set(stands_at, egui::Shape::Vec(stands));
         if desk_resp.secondary_clicked() {
             open_menu(&mut self.menu, MenuOn::Desk, String::new());
@@ -12240,10 +12384,8 @@ mod tests {
         let (ctx, mut app) = left_app(&path, Vec::new());
         let whole = app.screen_parts_drawn(0);
         assert_eq!(whole.len(), 1);
-        assert_eq!(
-            app.screen_labels(0),
-            [(layout_conf::DEFAULT_NAME.to_string(), Vec::new())]
-        );
+        assert_eq!(app.screen_names(0), [layout_conf::DEFAULT_NAME]);
+        assert_eq!(app.screen_labels(0), [(String::new(), Vec::new())]);
         // Do not split, at place 1, 2, 3, under no heading.
         right_click_screen(&ctx, &mut app, 0);
         let texts = menu_texts(&ctx, &mut app);
@@ -12322,7 +12464,7 @@ mod tests {
         assert!(said(&["Monitor 1", "2560 \u{d7} 1440"]), "{labels:?}");
         assert!(said(&["Monitor 2", "1512 \u{d7} 982"]), "{labels:?}");
         // Connected: not faded, nothing said of it.
-        assert!(!said(&["not connected"]), "{labels:?}");
+        assert_eq!(app.screen_names(0), [layout_conf::DEFAULT_NAME]);
         // The menu names the one place to cut by its monitors: side by side
         // as they are, there is none above and below each other.
         let screens = app.form().screens.clone();
@@ -12625,11 +12767,8 @@ mod tests {
         frame(&ctx2, &mut app, vec![]);
         frame(&ctx2, &mut app, vec![]);
         drop(ctx);
-        let labels = app.screen_labels(0);
-        assert_eq!(labels.len(), 2, "{labels:?}");
-        for (_, lines) in &labels {
-            assert!(lines.contains(&"not connected".to_string()), "{labels:?}");
-        }
+        assert_eq!(app.screen_labels(0).len(), 2);
+        assert_eq!(app.screen_names(0), ["client \u{b7} not connected"]);
         // And split by those monitors.
         right_click_screen(&ctx2, &mut app, 0);
         let across = "Left Monitor 1 (2560 \u{d7} 1440) | right Monitor 2 (1512 \u{d7} 982)";
@@ -12641,18 +12780,11 @@ mod tests {
         // Seen by the running server but gone: faded too.
         app.give_clients(mac.clone(), Vec::new());
         frame(&ctx2, &mut app, vec![]);
-        assert!(
-            app.screen_labels(0)[0]
-                .1
-                .contains(&"not connected".to_string())
-        );
+        let gone = |app: &SettingsApp| app.screen_names(0)[0].contains("not connected");
+        assert!(gone(&app));
         app.give_clients(mac, vec!["MAC".into()]);
         frame(&ctx2, &mut app, vec![]);
-        assert!(
-            !app.screen_labels(0)[0]
-                .1
-                .contains(&"not connected".to_string())
-        );
+        assert!(!gone(&app));
         remove(&path, &dir);
     }
 
@@ -12741,8 +12873,8 @@ mod tests {
     fn the_empty_layout_and_a_monitor_add_a_client_where_their_menu_opened() {
         let (path, dir) = temp_conf("menu-add");
         let (ctx, mut app) = server_app(&path);
-        // Under the client right of monitor 1: there is nothing.
-        let at = layout_point(&app, RIGHT_OF_1, (5440, 1300));
+        // Under the client right of monitor 1, clear of its stand: nothing.
+        let at = layout_point(&app, RIGHT_OF_1, (5440, 1500));
         right_click(&ctx, &mut app, at);
         let texts = menu_texts(&ctx, &mut app);
         assert_eq!(texts_of(&texts)[0], "Add a client", "{texts:?}");
@@ -12911,41 +13043,126 @@ mod tests {
     }
 
     #[test]
-    fn a_monitor_label_keeps_the_client_name_where_not_all_of_it_fits() {
-        let m = proto::Monitor {
-            x: 0,
-            y: 0,
-            w: 2560,
-            h: 1440,
+    fn a_client_monitor_says_its_number_and_the_name_where_the_plate_has_no_room() {
+        let m = mon(0, 0, 2560, 1440);
+        let size = "2560 \u{d7} 1440".to_string();
+        // Letters 8 wide at 13, down to 7, in a box `w` wide.
+        let fits = |w: f32| {
+            move |text: &str| {
+                let s = 13.0 * w / (text.chars().count() as f32 * 8.0);
+                (s >= 7.0).then_some(s.min(13.0))
+            }
         };
+        let said = |m, name, first, w| monitor_label(m, name, first, Lang::En, fits(w));
+        let two = |s: &str| (s.to_string(), vec![size.clone()]);
+        let one = |s: &str| (s.to_string(), Vec::new());
+        // The name is on the plate.
+        assert_eq!(said(Some((1, 2, m)), None, false, 100.0), two("Monitor 2"));
+        assert_eq!(said(Some((1, 2, m)), None, false, 45.0), two("2"));
+        assert_eq!(said(Some((0, 1, m)), None, true, 100.0), one(&size));
+        assert_eq!(said(Some((0, 1, m)), None, true, 40.0), one(""));
+        assert_eq!(said(None, None, true, 100.0), one(""));
+        // It is not.
+        let mac = Some("mac");
         assert_eq!(
-            monitor_label("mac", 0, 1, &m, MONITOR_LABEL_H, Lang::En),
-            (
-                "mac".to_string(),
-                vec!["Monitor 1".to_string(), "2560 \u{d7} 1440".to_string()]
-            )
+            said(Some((1, 2, m)), mac, false, 100.0),
+            two("mac \u{b7} 2")
         );
-        assert_eq!(
-            monitor_label("mac", 0, 1, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
-            ("mac".to_string(), vec!["2560 \u{d7} 1440".to_string()])
-        );
-        // One of several says which, too: the size goes first.
-        assert_eq!(
-            monitor_label("mac", 1, 2, &m, MONITOR_LABEL_H - 1.0, Lang::Ko),
-            (
-                "mac".to_string(),
-                vec!["모니터 2".to_string(), "2560 \u{d7} 1440".to_string()]
-            )
-        );
-        assert_eq!(
-            monitor_label("mac", 1, 2, &m, MONITOR_LABEL_H2 - 1.0, Lang::Ko).0,
-            "mac \u{b7} 2"
-        );
+        assert_eq!(said(Some((1, 2, m)), mac, false, 25.0), two("2"));
+        assert_eq!(said(Some((0, 2, m)), mac, true, 25.0), two("mac"));
+        assert_eq!(said(Some((0, 1, m)), mac, true, 100.0), two("mac"));
+        assert_eq!(said(None, mac, true, 100.0), one("mac"));
         for lang in Lang::ALL {
-            let (t, l) = monitor_label("mac", 3, 4, &m, MONITOR_LABEL_H, lang);
-            assert_eq!(t, "mac");
-            assert!(l[0].contains('4'), "{lang:?}: {l:?}");
+            let (title, _) = monitor_label(Some((3, 4, m)), None, true, lang, fits(400.0));
+            assert!(title.contains('4') && title.len() > 1, "{lang:?}: {title}");
         }
+    }
+
+    #[test]
+    fn the_name_on_a_plate_goes_where_nothing_covers_it() {
+        let rect = |x, y, w, h| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+        let shown = rect(100.0, 100.0, 80.0, 40.0);
+        let room = egui::vec2(50.0, 20.0);
+        let with = |side, taken: &[egui::Rect]| {
+            plate(shown, side, room, |r| {
+                !taken.iter().any(|t| t.shrink(1.0).intersects(r))
+            })
+        };
+        let (top, bottom) = (
+            rect(100.0, 60.0, 80.0, 40.0),
+            rect(100.0, 140.0, 80.0, 40.0),
+        );
+        let (left, right) = (
+            rect(20.0, 100.0, 80.0, 40.0),
+            rect(180.0, 100.0, 80.0, 40.0),
+        );
+        // Left or right of this computer: over the monitors.
+        let p = with(Side::Left, &[right]);
+        assert_eq!(p.name, Some(rect(100.0, 80.0, 80.0, 20.0)));
+        assert_eq!(p.feet, Some(rect(100.0, 140.0, 80.0, PLATE_FEET)));
+        assert_eq!(p.all, rect(100.0, 80.0, 80.0, 60.0 + PLATE_FEET));
+        // In a stack: beside them, and no feet over the one below.
+        let p = with(Side::Bottom, &[top, bottom]);
+        assert_eq!(p.name, Some(rect(180.0, 100.0, 50.0, 40.0)));
+        assert_eq!(p.feet, None);
+        // That side taken, the other; both, under or over them.
+        let p = with(Side::Bottom, &[top, right]);
+        assert_eq!(p.name.map(|n| n.right()), Some(100.0));
+        let p = with(Side::Left, &[top, left, right]);
+        assert_eq!(p.name.map(|n| n.top()), Some(140.0 + PLATE_FEET));
+        // Shut in: no name on it, and just the monitors.
+        let p = with(Side::Right, &[top, bottom, left, right]);
+        assert_eq!((p.name, p.feet, p.all), (None, None, shown));
+    }
+
+    #[test]
+    fn a_client_shut_in_by_others_says_its_name_in_its_monitors() {
+        let (path, dir) = temp_conf("shut-in");
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        let next = |name: &str, side| Screen {
+            name: name.into(),
+            of: Of::Client("mac".into()),
+            placement: Placement {
+                side,
+                ..Placement::default()
+            },
+        };
+        let screens = &mut app.form_mut().screens;
+        screens[0].name = "mac".into();
+        screens.push(next("pc", Side::Top));
+        screens.push(next("pad", Side::Bottom));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        // Left of this computer, one over and one under it: the left is free.
+        assert_eq!(app.screen_names(0), ["mac"]);
+        app.form_mut().screens.push(next("tv", Side::Left));
+        frame(&ctx, &mut app, vec![]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.screen_names(0).is_empty());
+        assert!(app.screen_labels(0)[0].0.starts_with("mac"));
+        for (i, name) in [(1, "pc"), (2, "pad"), (3, "tv")] {
+            assert_eq!(app.screen_names(i), [name]);
+        }
+        remove(&path, &dir);
+    }
+
+    #[test]
+    fn a_client_is_dragged_by_the_name_on_its_plate() {
+        let (path, dir) = temp_conf("by-name");
+        let (ctx, mut app) = left_app(&path, desk_shapes());
+        let at = app.screen_box(0).expect("box").center_top() - egui::vec2(0.0, 8.0);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(at)]);
+        frame(&ctx, &mut app, vec![button(at, true)]);
+        let to = at - egui::vec2(0.0, 30.0);
+        for p in [at - egui::vec2(0.0, 12.0), to] {
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(p)]);
+        }
+        let d = app.drag.expect("dragged");
+        assert_eq!(d.0, 0);
+        frame(&ctx, &mut app, vec![button(to, false)]);
+        frame(&ctx, &mut app, vec![]);
+        assert!(app.drag.is_none());
+        remove(&path, &dir);
     }
 
     #[test]
