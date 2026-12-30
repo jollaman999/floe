@@ -1613,6 +1613,9 @@ impl MotionOut {
         self.spot = None;
         self.line = lock(&self.targets.lines).get(&id).cloned();
         let mut p = lock(&self.shared.pending);
+        // Those that could not go out at once are let go: they would come
+        // after the cursor went elsewhere, and take it back there.
+        p.queue.clear();
         p.selection += 1;
         p.line = self.line.clone();
         p.buttons = 0;
@@ -3161,6 +3164,30 @@ mod motion_tests {
         lock(&out.targets.targets).get_mut(&1).unwrap().full = false;
         out.send(5, 7, (0, 0));
         assert_eq!(sent_now(&out), 1);
+    }
+
+    #[test]
+    fn positions_still_waiting_do_not_follow_the_cursor_to_where_it_went() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        out.send(1, 7, (0, 0));
+        out.flush();
+        let targets = out.targets.clone();
+        let held = lock(&targets.targets);
+        for x in 2..=40 {
+            out.send(x, 7, (0, 0));
+        }
+        out.flush();
+        // Home, and back to the same client elsewhere.
+        out.select(1);
+        drop(held);
+        out.send(900, 7, (0, 0));
+        out.flush();
+        let got = xs(&arrivals(&mut rx, &out, 0));
+        // The thread may have had one in hand.
+        assert!(got.len() <= 3 && got.last() == Some(&900), "{got:?}");
     }
 
     #[test]
