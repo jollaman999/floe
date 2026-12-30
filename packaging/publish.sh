@@ -31,6 +31,7 @@ origin="$(git -C "$root" remote get-url origin)"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 failed=()
+skipped=()
 
 step() { printf '\n== %s\n' "$1"; }
 fail() { echo "FAILED: $1" >&2; failed+=("$1"); }
@@ -41,9 +42,12 @@ if "$here/bump.sh" "$ver"; then
     manifests=(packaging/winget packaging/scoop packaging/aur packaging/homebrew)
     if [ -n "$(git -C "$root" status --porcelain -- "${manifests[@]}")" ]; then
         git -C "$root" add -- "${manifests[@]}" &&
-            commit_as -C "$root" commit -q -m "build: update the winget, Scoop, AUR and Homebrew manifests to v$ver" &&
+            commit_as -C "$root" commit -q -m "build: update the winget, Scoop, AUR and Homebrew manifests to v$ver" -- "${manifests[@]}" &&
             git -C "$root" push -q origin HEAD &&
             echo "committed and pushed" || fail "manifest commit"
+    elif [ -n "$(git -C "$root" log --format=%h "origin/$(git -C "$root" rev-parse --abbrev-ref HEAD)..HEAD" -- "${manifests[@]}")" ]; then
+        # Committed by a run before this one, whose push failed.
+        git -C "$root" push -q origin HEAD && echo "pushed the commit made before" || fail "manifest commit"
     else
         echo "already at $ver"
     fi
@@ -73,6 +77,7 @@ if grep -q "/download/v$ver/" "$here/homebrew/floe.rb"; then
     push_copy homebrew-floe "$here/homebrew/floe.rb" Formula/floe.rb || fail "Homebrew tap"
 else
     echo "skipped: the macOS programs are not in the release yet; run this again once they are"
+    skipped+=("Homebrew tap")
 fi
 
 step "Scoop bucket"
@@ -168,8 +173,13 @@ winget || fail "winget"
 
 aur() {
     local dir="$tmp/aur" msg
-    if ! timeout 20 ssh -n -o BatchMode=yes -o ConnectTimeout=10 aur@aur.archlinux.org help >/dev/null 2>&1; then
-        echo "skipped: the AUR does not take this machine's SSH key (add it to an AUR account)"
+    if ! timeout 20 ssh -n -o BatchMode=yes -o ConnectTimeout=10 aur@aur.archlinux.org help >/dev/null 2>"$tmp/aur.err"; then
+        skipped+=("AUR")
+        if grep -q "Permission denied" "$tmp/aur.err"; then
+            echo "skipped: the AUR does not take this machine's SSH key (add it to an AUR account)"
+        else
+            echo "skipped: the AUR does not answer; run this again once it does: $(tail -n 1 "$tmp/aur.err")"
+        fi
         return 0
     fi
     git clone -q ssh://aur@aur.archlinux.org/floe-kvm-bin.git "$dir" || return 1
@@ -191,5 +201,9 @@ aur || fail "AUR"
 if [ ${#failed[@]} -gt 0 ]; then
     printf '\nfailed: %s\nrun packaging/publish.sh %s again after fixing them\n' "${failed[*]}" "$ver" >&2
     exit 1
+fi
+if [ ${#skipped[@]} -gt 0 ]; then
+    (IFS=,; printf '\nskipped, for the reasons above: %s\nthe others are at %s\n' "${skipped[*]}" "$ver")
+    exit 0
 fi
 printf '\nall package managers are at %s\n' "$ver"

@@ -75,7 +75,7 @@ echo "ok: a signed release is taken"
 # Only these programs are on the PATH of publish.sh.
 only="$tmp/only"
 mkdir -p "$only" "$tmp/home"
-for t in awk bash cat cp cut dirname grep head mkdir mktemp openssl python3 rm rmdir sed sha256sum timeout tr; do
+for t in awk bash cat cp cut dirname grep head mkdir mktemp openssl python3 rm rmdir sed sha256sum tail timeout tr; do
     ln -s "$(command -v "$t")" "$only/$t"
 done
 cp "$tmp/bin/curl" "$only/curl"
@@ -85,7 +85,9 @@ echo "git $*" >> "$CALLS"
 case " $* " in
     *" config user."*) echo tester ;;
     *" remote get-url "*) echo git@host.invalid:owner/floe.git ;;
-    *" status --porcelain "*) echo " M file" ;;
+    *" status --porcelain "*) [ -n "${COMMITTED:-}" ] || echo " M file" ;;
+    *" rev-parse --abbrev-ref "*) echo main ;;
+    *" log "*) echo "${COMMITTED:-}" ;;
     *" clone "*) mkdir -p "${@: -1}" ;;
 esac
 GIT
@@ -95,19 +97,23 @@ echo "gh $*" >> "$CALLS"
 case "$*" in
     "auth token"*) echo token ;;
     *"/contents/"* | *"/git/ref/heads/jollaman999"*) exit 1 ;;
-    "pr list"*) ;;
+    "pr list"*) echo "[]" ;;
     "pr create"*) echo https://host.invalid/pr/1 ;;
     *) echo made-up ;;
 esac
 GH
-printf '#!/usr/bin/env bash\necho "ssh $*" >> "$CALLS"\n' > "$only/ssh"
+cat > "$only/ssh" <<'SSH'
+#!/usr/bin/env bash
+echo "ssh $*" >> "$CALLS"
+[ -z "${SSH_SAYS:-}" ] || { echo "$SSH_SAYS" >&2; exit 255; }
+SSH
 chmod +x "$only/git" "$only/gh" "$only/ssh"
 for t in git gh ssh curl; do
     [ "$(PATH="$only" command -v "$t")" = "$only/$t" ] || fail "the stand-in for $t is not the one found"
 done
 publish() {
     : > "$tmp/calls"
-    env -i PATH="$only" HOME="$tmp/home" RELEASE="$rel" CALLS="$tmp/calls" \
+    env -i "$@" PATH="$only" HOME="$tmp/home" RELEASE="$rel" CALLS="$tmp/calls" \
         "$only/bash" "$tmp/repo/packaging/publish.sh" 99.1.2 > "$tmp/out" 2>&1
 }
 
@@ -126,3 +132,19 @@ for call in "git -C $tmp/repo push " "/homebrew-floe push " "/scoop-floe push " 
     grep -qF -- "$call" "$tmp/calls" || fail "publish.sh made no call \"$call\""
 done
 echo "ok: publish.sh goes on to every package manager after bump.sh"
+grep -qE "^git .* commit .* -- packaging/" "$tmp/calls" || fail "publish.sh commits what else is staged"
+grep -q "^all package managers are at 99.1.2" "$tmp/out" || fail "publish.sh does not say it is done"
+
+publish COMMITTED=abc1234 || fail "publish.sh after a push that failed"
+grep -qF -- "git -C $tmp/repo push " "$tmp/calls" || fail "the manifests committed before were not pushed"
+echo "ok: publish.sh pushes the commit whose push failed before"
+
+for says in "Permission denied (publickey)." "ssh: connect to host aur: Connection timed out"; do
+    publish SSH_SAYS="$says" || fail "publish.sh without the AUR"
+    grep -q "^skipped, for the reasons above: AUR$" "$tmp/out" || fail "publish.sh does not say the AUR was skipped"
+    case "$says" in
+        Permission*) grep -q "does not take this machine's SSH key" "$tmp/out" ;;
+        *) grep -qF "does not answer; run this again once it does: $says" "$tmp/out" ;;
+    esac || fail "publish.sh gives another reason: $says"
+done
+echo "ok: publish.sh says which package managers it skipped, and why"
