@@ -14,7 +14,14 @@
 //! in a row, not counting the first. Writes go faster than the link while
 //! the socket's buffer grows, mostly at first, so a single window, or the
 //! first ones, would take more than the link carries for its speed. Until
-//! then the pieces go unpaced.
+//! then the pieces go as fast as the link takes them.
+//!
+//! Known or not, while the cursor is on the other side a piece also waits
+//! for those before it to get through, once there are more of them on their
+//! way than keep the link busy ([`Way`]). So the queue stays short also
+//! before the speed is found, while it is tried higher and when something
+//! else takes part of the link. That wait counts as held up by the channel,
+//! so the speed is found the same.
 //!
 //! Paced windows tell the speed only when the link carries less than the
 //! pace (something else takes part of it): sending is then held up, and
@@ -51,6 +58,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use proto::sock::Backlog;
+
 use super::lock;
 
 /// How long the speed of the channel is measured over.
@@ -62,6 +71,19 @@ pub const SETTLE: usize = 5;
 pub const SHARE: f64 = 0.75;
 /// Most bytes sent at once after a pause while paced.
 pub const BURST: f64 = 128.0 * 1024.0;
+/// Bytes on their way that no piece waits for, whatever the way holds.
+pub const AHEAD: f64 = 64.0 * 1024.0;
+/// How much longer than its round trip a way is kept busy for: a piece that
+/// waits sees late that those before it got through.
+const SLACK: Duration = Duration::from_millis(1);
+/// How long what a way takes is measured over, or its round trip when that
+/// is longer.
+const SAMPLE: Duration = Duration::from_millis(50);
+/// Share of the most a way took that is left after each [`SAMPLE`] in which
+/// it took less.
+const KEEP: f64 = 0.95;
+/// How often a piece that waits for those before it looks again.
+pub const LOOK: Duration = Duration::from_micros(500);
 /// A paced window whose speed is under this share of the pace fell short.
 const SHORT: f64 = 0.9;
 /// Paced windows kept up with in a row before the speed is tried higher,
@@ -82,6 +104,51 @@ pub const UP: f64 = 2.0;
 pub const PROVE: usize = 2;
 /// Share of the pace told last it moves by before it is told again.
 const TELL: f64 = 0.3;
+
+/// The way of a channel to its peer, as the system counts what is on it: on
+/// a link that carries `best` bytes a second, no more than that times the
+/// round trip fits on the way itself, and the rest queues.
+pub struct Way {
+    /// The shortest round trip.
+    trip: Duration,
+    /// The most the peer acknowledged lately, bytes a second.
+    best: f64,
+    sent: u64,
+    /// Since when it is measured, and the bytes acknowledged by then.
+    since: Option<(Instant, u64)>,
+}
+
+impl Way {
+    pub fn new() -> Way {
+        Way {
+            trip: Duration::MAX,
+            best: 0.0,
+            sent: 0,
+            since: None,
+        }
+    }
+
+    /// `n` bytes more were written.
+    pub fn sent(&mut self, n: u64) {
+        self.sent += n;
+    }
+
+    /// Whether `b`, on its way at `at`, is more than keeps the link busy, so
+    /// that a paced piece waits.
+    pub fn full(&mut self, b: &Backlog, at: Instant) -> bool {
+        self.trip = self.trip.min(b.min_rtt);
+        let through = self.sent.saturating_sub(b.bytes);
+        let (since, before) = *self.since.get_or_insert((at, through));
+        let dt = at.saturating_duration_since(since);
+        if dt >= SAMPLE.max(self.trip) {
+            let speed = through.saturating_sub(before) as f64 / dt.as_secs_f64();
+            self.best = speed.max(self.best * KEEP);
+            self.since = Some((at, through));
+        }
+        let holds = self.best * (self.trip.as_secs_f64() + SLACK.as_secs_f64());
+        b.bytes as f64 > AHEAD + holds
+    }
+}
 
 pub struct Pacer {
     /// Bytes a second the channel carries, when found.
@@ -747,6 +814,73 @@ mod tests {
         }
         assert!((1..=5).contains(&tries), "{tries}");
         assert_eq!(p.speed(), Some(100.0 * MB));
+    }
+
+    /// Sends 64 KiB pieces for `secs` as `send_all` does, paced from the
+    /// start, over a link of `link` bytes a second behind a queue as long as
+    /// it gets, `trip` there and back; the socket takes all it is given up
+    /// to 4 MB. Returns the longest the queue was, in seconds, and the bytes
+    /// sent.
+    fn queued(link: f64, trip: Duration, secs: f64) -> (f64, u64) {
+        let piece = 64 * 1024u64;
+        let t = Instant::now();
+        let (mut p, mut way) = (Pacer::new(t), Way::new());
+        // When each piece on its way is acknowledged.
+        let mut out: VecDeque<Instant> = VecDeque::new();
+        let (mut now, mut free, mut longest, mut sent) = (t, t, 0.0f64, 0);
+        while now < t + Duration::from_secs_f64(secs) {
+            if let Some(w) = p.wait(true, now) {
+                now += w;
+                continue;
+            }
+            let from = now;
+            loop {
+                while out.front().is_some_and(|&a| a <= now) {
+                    out.pop_front();
+                }
+                let b = Backlog {
+                    bytes: out.len() as u64 * piece,
+                    min_rtt: trip,
+                };
+                if !way.full(&b, now) && b.bytes < 4 << 20 {
+                    break;
+                }
+                now += LOOK;
+            }
+            free = free.max(now) + Duration::from_secs_f64(piece as f64 / link);
+            out.push_back(free + trip);
+            longest = longest.max((free - now).as_secs_f64());
+            sent += piece;
+            way.sent(piece);
+            p.sent(piece, now - from, now);
+            // Reading and sealing the next one.
+            now += Duration::from_micros(50);
+        }
+        (longest, sent)
+    }
+
+    #[test]
+    fn the_queue_stays_short_before_the_speed_is_found() {
+        let ms = Duration::from_millis;
+        for (link, trip) in [(20.0, ms(1)), (110.0, ms(1)), (12.0, ms(30))] {
+            let (longest, sent) = queued(link * MB, trip, 1.2);
+            // What may be ahead, the piece itself and a piece less than
+            // counted, and the slack.
+            let most = (AHEAD + 2.0 * 65536.0) / (link * MB) + 2.0 * SLACK.as_secs_f64();
+            assert!(longest <= most, "{link} MB/s: {longest} s, not {most}");
+            // Without going much slower for it.
+            let speed = sent as f64 / 1.2 / MB;
+            assert!(speed > 0.85 * link, "{link} MB/s: {speed}");
+        }
+    }
+
+    #[test]
+    fn the_speed_is_found_with_the_queue_kept_short() {
+        let (longest, sent) = queued(20.0 * MB, Duration::from_millis(1), 10.0);
+        assert!(longest < 0.015, "{longest}");
+        let speed = sent as f64 / 10.0;
+        assert!(speed > 0.7 * 20.0 * MB, "{speed}");
+        assert!(speed < 0.85 * 20.0 * MB, "{speed}");
     }
 
     #[test]

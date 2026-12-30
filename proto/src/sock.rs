@@ -1,6 +1,6 @@
 //! Copies of sockets that the programs started later do not inherit,
-//! datagrams sent from a local address of the sender's choosing, and the
-//! DSCP mark of the motion sockets.
+//! datagrams sent from a local address of the sender's choosing, the DSCP
+//! mark of the motion sockets, and what a TCP connection has on its way.
 //!
 //! On Windows `try_clone` makes the copy from the socket's protocol info, and
 //! that copy is inheritable although std makes the socket itself not so. A
@@ -10,6 +10,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::time::Duration;
 
 /// `try_clone`, with a copy that the programs started later do not inherit.
 pub trait PrivateClone: Sized {
@@ -393,6 +394,116 @@ fn set_tos_os(_: &UdpSocket, _: Level, _: u8) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// What a TCP connection has on its way to the peer ([`backlog`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Backlog {
+    /// Bytes the peer did not acknowledge yet. On Windows without those
+    /// still in the socket's buffer.
+    pub bytes: u64,
+    /// The shortest round trip seen, which waited in no queue. On macOS,
+    /// which does not tell it, the one now, smoothed.
+    pub min_rtt: Duration,
+}
+
+/// What `socket` has on its way, as the system counts it. An error once either
+/// side shut it down.
+#[cfg(target_os = "linux")]
+pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
+    // `struct tcp_info` as far as `tcpi_min_rtt`, in words: libc's ends
+    // before it.
+    let mut info = [0u32; 38];
+    tcp_option(socket, libc::TCP_INFO, &mut info)?;
+    established(info[0].to_ne_bytes()[0] == 1)?;
+    let [mss, unacked, notsent, min_rtt] = [4, 6, 36, 37].map(|i| info[i]);
+    Ok(Backlog {
+        bytes: u64::from(unacked) * u64::from(mss) + u64::from(notsent),
+        min_rtt: Duration::from_micros(min_rtt.into()),
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
+    // SAFETY: the struct is integers only.
+    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    tcp_option(socket, libc::TCP_CONNECTION_INFO, &mut info)?;
+    // TCPS_ESTABLISHED
+    established(info.tcpi_state == 4)?;
+    Ok(Backlog {
+        bytes: info.tcpi_snd_sbbytes.into(),
+        min_rtt: Duration::from_millis(info.tcpi_srtt.into()),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn established(is: bool) -> io::Result<()> {
+    is.then_some(())
+        .ok_or_else(|| io::ErrorKind::NotConnected.into())
+}
+
+/// Reads the TCP option `name` of `socket` into `value`, whole.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn tcp_option<T: Copy>(socket: &TcpStream, name: libc::c_int, value: &mut T) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut len = size_of::<T>() as libc::socklen_t;
+    // SAFETY: the system writes at most `len` bytes, the size of `value`,
+    // which holds integers only.
+    let r = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            name,
+            (&raw mut *value).cast(),
+            &mut len,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (len as usize) < size_of::<T>() {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_TCP_INFO, TCP_INFO_v0, TCPSTATE_ESTABLISHED, WSAGetLastError, WSAIoctl,
+    };
+    let version = 0u32;
+    let mut info = TCP_INFO_v0::default();
+    let mut len = 0u32;
+    // SAFETY: the buffers are of the sizes given and outlive the call, which
+    // is not overlapped.
+    let r = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_TCP_INFO,
+            (&raw const version).cast(),
+            size_of::<u32>() as u32,
+            (&raw mut info).cast(),
+            size_of::<TCP_INFO_v0>() as u32,
+            &mut len,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    established(info.State == TCPSTATE_ESTABLISHED)?;
+    Ok(Backlog {
+        bytes: info.BytesInFlight.into(),
+        min_rtt: Duration::from_micros(info.MinRttUs.into()),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn backlog(_: &TcpStream) -> io::Result<Backlog> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// Calls off what is pending on the socket handle `socket` (Windows): a read
 /// blocked in it ends with an error, as a shutdown from another handle of the
 /// socket does not end it there. The handle must stay open until the thread
@@ -615,6 +726,38 @@ pub(crate) mod tests {
         let (level, kind, tos) =
             unsafe { ((*cm).cmsg_level, (*cm).cmsg_type, *libc::CMSG_DATA(cm)) };
         assert_eq!((level, kind, tos), (libc::IPPROTO_IP, libc::IP_TOS, 0xb8));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn the_backlog_is_what_the_peer_did_not_take_yet() {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut tx = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut rx, _) = l.accept().unwrap();
+        assert_eq!(backlog(&tx).unwrap().bytes, 0);
+        // Written until neither the peer's buffer nor this one takes more.
+        tx.set_nonblocking(true).unwrap();
+        let piece = [0u8; 64 * 1024];
+        let mut wrote = 0u64;
+        while let Ok(n) = tx.write(&piece) {
+            wrote += n as u64;
+        }
+        let b = backlog(&tx).unwrap();
+        // Windows leaves out what is still in the socket's buffer.
+        #[cfg(not(windows))]
+        assert!(b.bytes > 0, "{b:?} of {wrote}");
+        // Counted in whole segments, some of which are not full.
+        assert!(b.bytes < wrote * 2, "{b:?} of {wrote}");
+        assert!(b.min_rtt < Duration::from_secs(1), "{b:?}");
+        rx.read_exact(&mut vec![0; wrote as usize]).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while backlog(&tx).unwrap().bytes > 0 {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        tx.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(backlog(&tx).is_err());
     }
 
     #[cfg(windows)]

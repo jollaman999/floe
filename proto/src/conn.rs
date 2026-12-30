@@ -15,7 +15,7 @@ use crate::error::ProtoError;
 use crate::identity::{Fingerprint, Identity, PUBLIC_LEN, SIGNATURE_LEN, ServerKey};
 use crate::motion::{MotionKey, MotionReceiver, MotionSender};
 use crate::msg::Msg;
-use crate::sock::PrivateClone;
+use crate::sock::{self, PrivateClone};
 use crate::{MAX_FRAME_LEN, PROTOCOL_VERSION};
 
 const MAGIC: [u8; 4] = *b"FLOE";
@@ -646,6 +646,11 @@ impl ConnWriter {
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> Result<(), ProtoError> {
         self.stream.set_write_timeout(timeout)?;
         Ok(())
+    }
+
+    /// What this half sent that is still on its way (see [`sock::backlog`]).
+    pub fn backlog(&self) -> io::Result<sock::Backlog> {
+        sock::backlog(&self.stream)
     }
 
     /// Shuts the socket down in both directions, which also wakes a blocked `recv`.

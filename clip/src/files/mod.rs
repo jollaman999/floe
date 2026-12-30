@@ -1565,9 +1565,10 @@ impl Files {
     }
 
     /// While `paced`, the copies sent go at most [`pace::SHARE`] of the
-    /// speed the channel was found to carry, so they do not fill the queue
-    /// the cursor and keys wait in on their way to the peer (see [`pace`]);
-    /// as fast as they can otherwise.
+    /// speed the channel was found to carry, and wait once they queue on
+    /// their way ([`pace::Way`]), so they do not fill the queue the
+    /// cursor and keys wait in on their way to the peer (see [`pace`]); as
+    /// fast as they can otherwise.
     pub fn set_paced(&self, paced: bool) {
         self.shared.paced.store(paced, Ordering::Release);
     }
@@ -2836,6 +2837,7 @@ fn send_all(
     let mut turn = 0;
     let mut slots = Slots::new(Instant::now());
     let mut pacer = pace::Pacer::new(Instant::now());
+    let mut way = pace::Way::new();
     let link = lock(&s.link).clone();
     let part = link.as_ref().map_or(0, |l| l.part());
     let mut paced_logged = None;
@@ -2981,6 +2983,13 @@ fn send_all(
                 thread::sleep(Duration::from_millis(1));
             }
             let t = Instant::now();
+            // Until the socket is shut down, as a send held up.
+            while writer.backlog().is_ok_and(|b| way.full(&b, Instant::now()))
+                && s.paced.load(Ordering::Acquire)
+                && !stop.load(Ordering::Acquire)
+            {
+                thread::sleep(pace::LOOK);
+            }
             let r = writer.send(m).map_err(|e| e.to_string());
             blocked += t.elapsed();
             r
@@ -2990,6 +2999,7 @@ fn send_all(
         }
         let n = g.out.sent() - before;
         slots.sent(n, blocked);
+        way.sent(n);
         let at = Instant::now();
         pacer.sent(n, blocked, at);
         if let Some(l) = &link {
@@ -3482,6 +3492,55 @@ pub(crate) mod tests {
         let far = s.try_clone().unwrap();
         let _client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
         (server.join().unwrap(), far)
+    }
+
+    /// The far end takes nothing: what a paced copy, whose speed is not known
+    /// yet, puts on its way stays short of what the socket would take.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paced_copy_keeps_little_on_its_way() {
+        let t = TempDir::new("paced-way");
+        let big = t.path().join("big.bin");
+        fs::File::create(&big).unwrap().set_len(64 << 20).unwrap();
+        let on_the_way = |paced: bool| {
+            let ((conn, socket), _far) = channel();
+            let sees = socket.try_clone().unwrap();
+            let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+            f.set_paced(paced);
+            f.attach(conn, socket).unwrap();
+            f.send(vec![big.clone()]).unwrap();
+            let mut most = 0;
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(10));
+                most = most.max(proto::sock::backlog(&sees).unwrap().bytes);
+            }
+            most
+        };
+        let (paced, free) = (on_the_way(true), on_the_way(false));
+        assert!(paced < 768 * 1024, "{paced} against {free}");
+        assert!(free > 2 * paced, "{paced} against {free}");
+    }
+
+    /// A paced copy that waits for the far end to take what is on its way
+    /// ends with the channel.
+    #[test]
+    fn a_paced_copy_held_up_ends_with_its_channel() {
+        let t = TempDir::new("paced-end");
+        let big = t.path().join("big.bin");
+        fs::File::create(&big).unwrap().set_len(64 << 20).unwrap();
+        let ((conn, socket), far) = channel();
+        let f = Files::new(t.path().join("in"), Box::new(|_| {}));
+        f.set_paced(true);
+        f.attach(conn, socket).unwrap();
+        let id = f.send(vec![big]).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(f.sending(id).is_some());
+        far.shutdown(Shutdown::Both).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while f.sending(id).is_some() {
+            assert!(Instant::now() < until, "still sending");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Whether `far` still sees its channel open after `wait`.
