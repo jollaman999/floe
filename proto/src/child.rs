@@ -55,6 +55,9 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    // Not on macOS, where some versions kill a copy of a program of the
+    // system as it starts.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_program_still_held_by_its_writer_is_started_once_it_is_let_go_of() {
         let at = std::env::temp_dir().join(format!("floe-child-busy-{}", std::process::id()));
