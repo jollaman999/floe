@@ -214,11 +214,12 @@ impl Rules {
         }
     }
 
-    fn fits(self, part: &str) -> bool {
+    /// How much of [`PART_MAX`] `text` takes.
+    fn size(self, text: &str) -> usize {
         if self.utf16 {
-            part.encode_utf16().count() <= PART_MAX
+            text.encode_utf16().count()
         } else {
-            part.len() <= PART_MAX
+            text.len()
         }
     }
 
@@ -267,28 +268,32 @@ fn numbered(part: &str, n: usize, rules: Rules) -> String {
         Some(i) if i > 0 && part.len() - i <= 16 => part.split_at(i),
         _ => (part, ""),
     };
-    let mut stem = stem.to_owned();
-    loop {
-        let s = if stem.is_empty() {
-            format!("_{tag}{ext}")
+    let room = PART_MAX.saturating_sub(rules.size(&tag) + rules.size(ext));
+    let mut over = rules.size(stem).saturating_sub(room);
+    let mut stem = stem;
+    while over > 0
+        && let Some((i, c)) = stem.char_indices().next_back()
+    {
+        let cut = stem[..i].trim_end_matches(['.', ' ']);
+        let took = if rules.utf16 {
+            c.len_utf16()
         } else {
-            format!("{stem}{tag}{ext}")
+            c.len_utf8()
         };
-        if rules.fits(&s) || stem.is_empty() {
-            return s;
-        }
-        stem.pop();
-        while stem.ends_with(['.', ' ']) {
-            stem.pop();
-        }
+        over = over.saturating_sub(took + i - cut.len());
+        stem = cut;
     }
+    let stem = if stem.is_empty() { "_" } else { stem };
+    format!("{stem}{tag}{ext}")
 }
 
 /// The names given in one folder, told apart by [`Rules`].
 pub struct Names {
     rules: Rules,
     taken: HashSet<String>,
-    /// The number the next ` (n)` of a name tries, once one was needed.
+    /// The number the next ` (n)` tries, once one was needed: by the name
+    /// with the first number of as many digits. Names cut short to the same
+    /// one there go on from each other's, else each would try all of them.
     next: HashMap<String, usize>,
 }
 
@@ -308,21 +313,25 @@ impl Names {
     pub fn unique(&mut self, part: &str) -> String {
         let swapped = self.rules.swapped(part);
         let part = swapped.as_ref();
-        let base = self.rules.key(part);
-        let mut n = self.next.get(&base).copied().unwrap_or(1);
+        let rules = self.rules;
+        let taken = &mut self.taken;
+        let mut free = |name: &str| check_name(name).is_ok() && taken.insert(rules.key(name));
+        let name = numbered(part, 1, rules);
+        if free(&name) {
+            return name;
+        }
+        let (mut first, mut end) = (2, 10);
         loop {
-            let name = if n == 1 && self.rules.fits(part) {
-                part.to_owned()
-            } else {
-                numbered(part, n, self.rules)
-            };
-            n += 1;
-            if check_name(&name).is_ok() && self.taken.insert(self.rules.key(&name)) {
-                if n > 2 {
-                    self.next.insert(base, n);
+            let alike = rules.key(&numbered(part, first, rules));
+            let n = self.next.entry(alike).or_insert(first);
+            while *n < end {
+                let name = numbered(part, *n, rules);
+                *n += 1;
+                if free(&name) {
+                    return name;
                 }
-                return name;
             }
+            (first, end) = (end, end * 10);
         }
     }
 }
@@ -1279,6 +1288,60 @@ mod tests {
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    /// Thousands of names that are the same once cut short, each of which
+    /// tried the numbers of all before it: minutes for a list of 1.5 MB.
+    #[test]
+    fn many_names_cut_short_to_the_same_one_are_told_apart_in_time() {
+        let begun = std::time::Instant::now();
+        let head = "\u{d55c}".repeat(245);
+        let files: Vec<_> = (0..4000).map(|i| (format!("{head}{i:05}"), 0)).collect();
+        let (got, renamed) = from_wire(&files, Rules::LINUX).unwrap();
+        assert_eq!(renamed, files.len());
+        let apart: HashSet<&str> = got.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(apart.len(), files.len());
+        assert!(apart.iter().all(|n| n.len() <= PART_MAX));
+
+        // The same when each first name is another, and only those with a
+        // number after it are the same.
+        let head = "n".repeat(PART_MAX - 1);
+        let mut names = Names::new(Rules::LINUX);
+        let mut apart = HashSet::new();
+        for c in (0..4000).filter_map(|i| char::from_u32(0x4e00 + i)) {
+            for tail in ["", "a", "b"] {
+                assert!(apart.insert(names.unique(&format!("{head}{c}{tail}"))));
+            }
+        }
+        for c in 'a'..='z' {
+            for _ in 0..200 {
+                let given = names.unique(&format!("{}{c}", &head[1..]));
+                assert!(apart.insert(given));
+            }
+        }
+        let took = begun.elapsed();
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    }
+
+    #[test]
+    fn a_name_cut_short_is_the_longest_that_fits() {
+        for rules in [Rules::LINUX, Rules::WINDOWS_MACOS] {
+            for c in ["n", "\u{d55c}", "\u{1f600}"] {
+                for ext in ["", ".txt"] {
+                    for n in [1, 2, 10, 12345] {
+                        let part = format!("{}{ext}", c.repeat(PART_MAX));
+                        let cut = numbered(&part, n, rules);
+                        assert!(cut.ends_with(ext) && rules.size(&cut) <= PART_MAX, "{cut}");
+                        assert!(rules.size(&cut) + rules.size(c) > PART_MAX, "{cut}");
+                    }
+                }
+            }
+            assert_eq!(numbered("a.txt", 1, rules), "a.txt");
+            assert_eq!(numbered("a.txt", 2, rules), "a (2).txt");
+            // No space is left at the end of a stem that was cut.
+            let spaces = format!("a{}b", " ".repeat(PART_MAX));
+            assert_eq!(numbered(&spaces, 2, rules), "a (2)");
+        }
     }
 
     #[test]
