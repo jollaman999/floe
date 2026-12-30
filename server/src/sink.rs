@@ -109,6 +109,14 @@ pub(crate) trait ServerSink: SinkFiles {
         let _ = released;
     }
 
+    /// Whether the sink's drag holds the pointer now, which the capture then
+    /// cannot grab: it lets go of it once its button is up, or soon after
+    /// [`ServerSink::leave`]. False by default.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn holds_pointer(&self) -> bool {
+        false
+    }
+
     /// Whether drags can be dropped here: false once what the sink needs
     /// of the system was refused (the RemoteDesktop pointer). True by
     /// default.
@@ -187,12 +195,20 @@ pub(crate) fn open_server_sink(
                 return None;
             }
         };
-        let sink = Box::new(dnd::sink_x11::X11Sink::grabbing(log));
-        queued(
-            Dropper::new(sink, host, clip::files::incoming_root(), sinking)
-                .map(|d| d.telling(called_off, landed).carrying(carried_on)),
-            log,
-        )
+        let sink = dnd::sink_x11::X11Sink::grabbing(log);
+        let held = sink.pointer_held();
+        let d = Dropper::new(Box::new(sink), host, clip::files::incoming_root(), sinking)
+            .map(|d| d.telling(called_off, landed).carrying(carried_on));
+        match d.and_then(|d| Queued::start(d, None)) {
+            Ok(mut q) => {
+                q.held = held;
+                Some(Arc::new(q))
+            }
+            Err(e) => {
+                log(format_args!("file drag from a client: off: {e}"));
+                None
+            }
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -373,6 +389,10 @@ impl DragSink for Tracked {
         self.inner.press_after_begin()
     }
 
+    fn pressed(&mut self, button: u8) {
+        self.inner.pressed(button);
+    }
+
     fn files_in(&mut self) {
         self.inner.files_in();
     }
@@ -383,6 +403,10 @@ impl DragSink for Tracked {
 
     fn landing(&mut self, landing: Landing) {
         self.inner.landing(landing);
+    }
+
+    fn keep(&mut self, lease: dnd::sink::Lease) {
+        self.inner.keep(lease);
     }
 }
 
@@ -756,6 +780,9 @@ struct Queued {
     released: Option<ReleaseSlot>,
     /// See [`ServerSink::drops`].
     drops: fn() -> bool,
+    /// See [`ServerSink::holds_pointer`].
+    #[cfg(target_os = "linux")]
+    held: dnd::sink_x11::PointerHeld,
 }
 
 impl Queued {
@@ -785,6 +812,8 @@ impl Queued {
             calls: Mutex::new(tx),
             released,
             drops: || true,
+            #[cfg(target_os = "linux")]
+            held: Default::default(),
         })
     }
 
@@ -832,6 +861,11 @@ impl ServerSink for Queued {
         if let Some(slot) = &self.released {
             *lock(slot) = Some(released);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn holds_pointer(&self) -> bool {
+        self.held.now()
     }
 
     fn drops(&self) -> bool {
@@ -1944,13 +1978,18 @@ mod tests {
             true
         }
 
+        fn pressed(&mut self, button: u8) {
+            assert_eq!(button, BUTTON_LEFT);
+            lock(&self.0).push("down");
+        }
+
         fn files_in(&mut self) {
             lock(&self.0).push("in");
         }
     }
 
     #[test]
-    fn the_sink_hears_the_files_are_in_before_the_release() {
+    fn the_sink_hears_of_the_press_and_that_the_files_are_in_before_the_release() {
         let in_rig = || {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let (tx, put) = mpsc::channel();
@@ -1963,22 +2002,25 @@ mod tests {
         let (mut d, calls, put) = in_rig();
         d.start(42, names(), LEFT);
         d.files(7, Vec::new());
-        assert_eq!(*lock(&calls), ["begin"], "another copy");
+        assert_eq!(*lock(&calls), ["begin", "down"], "another copy");
         d.files(42, paths());
-        assert_eq!(*lock(&calls), ["begin", "in"]);
+        assert_eq!(*lock(&calls), ["begin", "down", "in"]);
         d.up(BUTTON_LEFT);
-        assert_eq!(*lock(&calls), ["begin", "in", "dropped"]);
+        assert_eq!(*lock(&calls), ["begin", "down", "in", "dropped"]);
         assert_eq!(put.try_iter().collect::<Vec<_>>(), [DOWN, UP]);
 
         // In before the drag came: told once it began.
         let (mut d, calls, _) = in_rig();
         d.files(42, paths());
         d.start(42, names(), LEFT);
-        assert_eq!(*lock(&calls), ["begin", "in"]);
+        assert_eq!(*lock(&calls), ["begin", "down", "in"]);
         // Once: a later drag of the same copy is not told again.
         d.up(BUTTON_LEFT);
         d.start(42, names(), LEFT);
-        assert_eq!(*lock(&calls), ["begin", "in", "dropped", "begin"]);
+        assert_eq!(
+            *lock(&calls),
+            ["begin", "down", "in", "dropped", "begin", "down"]
+        );
 
         // A drag that did not begin is not told.
         let (mut d, calls, _) = in_rig();

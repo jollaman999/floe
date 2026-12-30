@@ -86,6 +86,9 @@ const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
 const DRIFT: i32 = 64;
 /// How long after a failed grab the edges are not looked at.
 const GRAB_RETRY: Duration = Duration::from_secs(1);
+/// Longest wait for the sink's drag to let go of the pointer it holds, for a
+/// crossing to grab it.
+const SINK_LETS_GO: Duration = Duration::from_millis(200);
 /// X key codes are evdev key codes plus this.
 const KEYCODE_OFFSET: u8 = 8;
 /// Evdev code of Escape.
@@ -1033,6 +1036,9 @@ struct Ctx {
     held: Option<(i32, i32)>,
     /// When the last grab failed.
     grab_failed: Option<Instant>,
+    /// The cursor goes over to a client, which the sink is not told yet: it
+    /// calls off a drop that waits for its files, and the crossing may fail.
+    leaving: bool,
     /// Remote without the pointer grab, while a file manager drags.
     ungrabbed: Option<Ungrabbed>,
     order: ButtonOrder,
@@ -1306,6 +1312,7 @@ impl Ctx {
                         self.moves = Accum::default();
                         self.grab_failed = None;
                         self.sync_keys();
+                        self.sink_leaves();
                     }
                     Err(e) if hold_without_grab(&e, true) => {
                         let keyboard = self.x.hold_ungrabbed(edge);
@@ -1317,6 +1324,7 @@ impl Ctx {
                             tried: None,
                         });
                         self.moves = Accum::default();
+                        self.sink_leaves();
                         log!(
                             "file drag: a drag holds the pointer; remote without the \
                              pointer grab{}, cursor kept at ({}, {})",
@@ -1334,21 +1342,25 @@ impl Ctx {
                             log!("cannot grab {e} (another program holds it), staying here");
                         }
                         self.grab_failed = Some(Instant::now());
+                        self.leaving = false;
                         self.engine.release(&mut self.out);
                     }
                 },
-                CursorAction::Hold(at) => match self.x.grab(at) {
+                CursorAction::Hold(at) => match self.grab_from_sink(at) {
                     Ok(()) => {
                         self.held = Some(at);
                         self.moves = Accum::default();
                         self.grab_failed = None;
                         self.sync_keys();
+                        self.sink_leaves();
                     }
                     Err(e) => {
                         if self.grab_failed.is_none() {
                             log!("cannot grab {e} (another program holds it), staying here");
                         }
                         self.grab_failed = Some(Instant::now());
+                        // The cursor stays: a drop here goes on waiting.
+                        self.leaving = false;
                         self.engine.release(&mut self.out);
                     }
                 },
@@ -1361,12 +1373,44 @@ impl Ctx {
         }
     }
 
+    /// [`X::grab`] for a crossing, also while the sink's drag, its button up
+    /// or about to be, still holds the pointer: called off, it lets go of it
+    /// in a moment.
+    fn grab_from_sink(&mut self, at: (i32, i32)) -> Result<(), GrabError> {
+        let sink = crate::lock(&self.sink).clone();
+        // Asked before the grab: one let go of in between is not taken for
+        // another program's.
+        let held = sink.is_some_and(|s| s.holds_pointer());
+        let mut grabbed = self.x.grab(at);
+        if held && matches!(grabbed, Err(GrabError::Pointer(_))) {
+            self.sink_leaves();
+            let until = Instant::now() + SINK_LETS_GO;
+            while matches!(grabbed, Err(GrabError::Pointer(_))) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+                grabbed = self.x.grab(at);
+            }
+        }
+        grabbed
+    }
+
+    /// Tells the sink that the cursor left, if it is not told yet: a drop it
+    /// still holds would land on the server wherever the cursor is when its
+    /// files come.
+    fn sink_leaves(&mut self) {
+        if std::mem::take(&mut self.leaving)
+            && let Some(sink) = crate::lock(&self.sink).clone()
+        {
+            sink.leave();
+        }
+    }
+
     /// Carries out queued outputs; returns what to do with the cursor.
     fn flush(&mut self) -> Option<CursorAction> {
         let mut action = None;
         let mut edge = None;
         let mut carrying = false;
-        for out in self.out.drain(..) {
+        let mut outs = std::mem::take(&mut self.out);
+        for out in outs.drain(..) {
             if !matches!(out, Out::Motion(..)) {
                 // Motion so far goes out before what follows it.
                 self.motion.flush();
@@ -1401,11 +1445,7 @@ impl Ctx {
                     );
                     action = Some(CursorAction::Hold(at));
                     edge = Some(server);
-                    // A drop the sink still holds would land on the server
-                    // wherever the cursor is when its files come.
-                    if let Some(sink) = crate::lock(&self.sink).clone() {
-                        sink.leave();
-                    }
+                    self.leaving = true;
                 }
                 Out::Left { reason, warp } => {
                     let _ = self.events.send(Event::Send(Msg::Leave));
@@ -1414,6 +1454,7 @@ impl Ctx {
                         warp.0,
                         warp.1
                     );
+                    self.sink_leaves();
                     action = Some(CursorAction::Release(warp));
                 }
                 // Queued: the sink's drag grabs the pointer once the
@@ -1427,12 +1468,16 @@ impl Ctx {
                     // Gone over to a client with the button of the sink's
                     // drag held: that drag may hold the pointer still.
                     carrying |= self.engine.is_remote();
+                    // Off first, or handed on: its button-up is no drop.
+                    self.sink_leaves();
                     if let Some(sink) = crate::lock(&self.sink).clone() {
                         sink.up(button);
                     }
                 }
             }
         }
+        // Kept for its room: moves come by the thousand.
+        self.out = outs;
         match (action, edge) {
             (Some(CursorAction::Hold(at)), Some(edge)) if carrying => {
                 Some(CursorAction::HoldDrag(at, edge))
@@ -1583,6 +1628,7 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
         spare: Spare::default(),
         held: None,
         grab_failed: None,
+        leaving: false,
         ungrabbed: None,
         order: ButtonOrder::default(),
         hotkey: None,
@@ -1636,6 +1682,7 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU32;
 
     fn v(integral: i32, frac: u32) -> xinput::Fp3232 {
         xinput::Fp3232 { integral, frac }
@@ -2124,6 +2171,148 @@ mod tests {
         capture.stop();
     }
 
+    /// Holds the pointer as a sink's drag does (`ours`) or as another
+    /// program, and counts the times it is told that the cursor left.
+    struct Holds {
+        conn: RustConnection,
+        ours: bool,
+        held: AtomicBool,
+        left: AtomicU32,
+    }
+
+    impl Holds {
+        fn open(ours: bool) -> Arc<Holds> {
+            let (conn, screen) = RustConnection::connect(None).unwrap();
+            let root = conn.setup().roots[screen].root;
+            let grab = conn.grab_pointer(
+                false,
+                root,
+                xproto::EventMask::NO_EVENT,
+                xproto::GrabMode::ASYNC,
+                xproto::GrabMode::ASYNC,
+                x11rb::NONE,
+                x11rb::NONE,
+                x11rb::CURRENT_TIME,
+            );
+            let status = grab.unwrap().reply().unwrap().status;
+            assert_eq!(status, xproto::GrabStatus::SUCCESS);
+            Arc::new(Holds {
+                conn,
+                ours,
+                held: AtomicBool::new(true),
+                left: AtomicU32::new(0),
+            })
+        }
+
+        fn let_go(&self) {
+            self.conn.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+            self.conn.get_input_focus().unwrap().reply().unwrap();
+            self.held.store(false, Ordering::SeqCst);
+        }
+
+        fn left(&self) -> u32 {
+            self.left.load(Ordering::SeqCst)
+        }
+    }
+
+    impl crate::SinkFiles for Arc<Holds> {
+        fn files(&self, _: u64, _: Vec<std::path::PathBuf>) {}
+        fn coming(&self, _: clip::files::Finished) {}
+        fn cancel(&self, _: u64) {}
+    }
+
+    impl crate::sink::ServerSink for Arc<Holds> {
+        fn start(&self, _: u64, _: Vec<String>, _: u32) {}
+        fn up(&self, _: u8) {}
+        fn leave(&self) {
+            self.left.fetch_add(1, Ordering::SeqCst);
+            if self.ours {
+                // A little later, as the sink's thread does.
+                let me = self.clone();
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(3));
+                    me.let_go();
+                });
+            }
+        }
+        fn holds_pointer(&self) -> bool {
+            self.ours && self.held.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Starts an X server of its own, as the test above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_a_crossing_waits_for_the_sinks_own_drag_only() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        for ours in [true, false] {
+            let (mut server, _alone) = x_server();
+            let holds = Holds::open(ours);
+            let plan =
+                layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
+            let live = Arc::new(layout::Live::new(plan.len()));
+            live.set(
+                0,
+                Some(layout::Present {
+                    id: 7,
+                    size: crate::edge::Size { w: 800, h: 600 },
+                    scale_pct: 100,
+                    monitors: layout::Monitors::default(),
+                }),
+            );
+            let (events, rx) = mpsc::channel();
+            let capture = start_capture(CaptureParams {
+                engine: Engine::new(layout::Shared {
+                    plan: Arc::new(plan),
+                    live,
+                }),
+                motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+                events: events.clone(),
+                sink: Arc::new(std::sync::Mutex::new(Some(Arc::new(holds.clone())))),
+                end: crate::CaptureEnd {
+                    run: 3,
+                    events,
+                    why: None,
+                },
+                may_ask: true,
+                drag: crate::drag::DragState::new(),
+            })
+            .unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let (user, screen) = RustConnection::connect(None).unwrap();
+            let root = user.setup().roots[screen].root;
+            // What the client is told of a move by `x`.
+            let go = |x: i16| {
+                user.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, root, x, 0, 0)
+                    .unwrap();
+                user.flush().unwrap();
+                thread::sleep(Duration::from_millis(400));
+                rx.try_iter()
+                    .filter_map(|e| match e {
+                        Event::Send(Msg::Enter { .. }) => Some("enter"),
+                        Event::Send(Msg::Leave) => Some("leave"),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            if ours {
+                assert_eq!(go(2000), ["enter"]);
+            } else {
+                // It stays, and what waits to drop here is not called off.
+                assert_eq!(go(2000), ["enter", "leave"]);
+                assert_eq!(holds.left(), 0, "told of a crossing that failed");
+                holds.let_go();
+                assert!(go(2).is_empty(), "tried again at once");
+                thread::sleep(GRAB_RETRY);
+                go(2);
+            }
+            assert_eq!(holds.left(), 1);
+            capture.stop();
+            server.kill().unwrap();
+            server.wait().unwrap();
+        }
+    }
+
     /// Starts an X server of its own, as the test above.
     #[test]
     #[ignore = "needs Xvfb"]
@@ -2176,6 +2365,7 @@ mod tests {
             spare: Spare::default(),
             held: None,
             grab_failed: None,
+            leaving: false,
             ungrabbed: None,
             order: ButtonOrder::default(),
             hotkey: None,

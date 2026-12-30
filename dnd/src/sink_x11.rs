@@ -40,7 +40,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -125,6 +125,32 @@ pub struct X11Sink {
     taking: Option<Arc<Taking>>,
     /// Set once the drag begun next is called off ([`DragSink::watch`]).
     off: Arc<AtomicBool>,
+    held: PointerHeld,
+}
+
+/// Whether a drag of a sink holds the pointer grab: from before it asks for
+/// it until the X server let go of it.
+#[derive(Clone, Default)]
+pub struct PointerHeld(Arc<AtomicUsize>);
+
+impl PointerHeld {
+    pub fn now(&self) -> bool {
+        self.0.load(Ordering::SeqCst) != 0
+    }
+
+    fn hold(&self) -> Holding {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Holding(self.clone())
+    }
+}
+
+/// Counted in its [`PointerHeld`] until dropped.
+struct Holding(PointerHeld);
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl X11Sink {
@@ -138,7 +164,14 @@ impl X11Sink {
             mount: None,
             taking: None,
             off: Arc::default(),
+            held: PointerHeld::default(),
         }
+    }
+
+    /// Whether a drag of this sink, one that began [`X11Sink::grabbing`],
+    /// holds the pointer.
+    pub fn pointer_held(&self) -> PointerHeld {
+        self.held.clone()
     }
 
     /// A sink whose drags begin with their button down already (see the
@@ -216,6 +249,7 @@ impl X11Sink {
         let taking = Arc::new(Taking::default());
         let said = taking.clone();
         let off = self.off.clone();
+        let held = self.held.clone();
         thread::Builder::new()
             .name("drag-x11".into())
             .spawn(move || {
@@ -224,6 +258,7 @@ impl X11Sink {
                     Ok(mut d) => {
                         d.ready = ready;
                         d.off = off;
+                        d.held = held;
                         d.run(started, &ready_tx, &rx);
                     }
                     Err(e) => {
@@ -463,6 +498,9 @@ struct Drag {
     kept: Arc<Kept>,
     /// Set once the drag is called off, `begin` returned or not.
     off: Arc<AtomicBool>,
+    held: PointerHeld,
+    /// While this drag holds the pointer grab of its own.
+    holding: Option<Holding>,
 }
 
 /// Why `begin` gives up on the drag window coming under the cursor, if it
@@ -514,6 +552,8 @@ impl Drag {
             taking,
             kept,
             off: Arc::default(),
+            held: PointerHeld::default(),
+            holding: None,
         })
     }
 
@@ -604,6 +644,7 @@ impl Drag {
             )
             .map_err(|x| e(&x))?;
         self.conn.map_window(self.win).map_err(|x| e(&x))?;
+        let holding = self.held.hold();
         let deadline = Instant::now() + READY_WAIT;
         let mut last = None;
         while Instant::now() < deadline {
@@ -624,6 +665,7 @@ impl Drag {
                 .map_err(|x| e(&x))?
                 .status;
             if status == xproto::GrabStatus::SUCCESS {
+                self.holding = Some(holding);
                 let p = self
                     .conn
                     .query_pointer(self.root)
@@ -667,6 +709,12 @@ impl Drag {
         // Once the server answers, it has sent all this drag sent (its last
         // `XdndLeave`, say) to the windows it went to, and its selection is
         // gone: what a drop target sees of it from there on comes after that.
+        self.answered();
+        self.holding = None;
+    }
+
+    /// Waits until the X server did all that was asked of it so far.
+    fn answered(&self) {
         if let Ok(c) = self.conn.get_input_focus() {
             let _ = c.reply();
         }
@@ -823,7 +871,8 @@ impl Drag {
         }
         self.up = None;
         let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
-        let _ = self.conn.flush();
+        self.answered();
+        self.holding = None;
     }
 
     /// Whether the X server has the drag's button down.
