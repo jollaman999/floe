@@ -145,9 +145,10 @@ mod tests {
 
     #[test]
     fn times_go_there_and_back() {
+        // Windows counts in steps of 100 ns.
         for (secs, nanos) in [
             (0, 0),
-            (0, 1),
+            (0, 100),
             (-1, 0),
             (-1, 999_999_900),
             (-1_000_000_000, 100),
@@ -161,7 +162,8 @@ mod tests {
             assert_eq!(since_1970(at), meta.modified);
         }
         assert_eq!(modified(&FileMeta::default()), None);
-        let far = UNIX_EPOCH + Duration::from_secs(1 << 40);
+        // The year 2514, which Windows has too.
+        let far = UNIX_EPOCH + Duration::from_secs(1 << 34);
         assert_eq!(since_1970(far), None);
     }
 
