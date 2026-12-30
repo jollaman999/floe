@@ -1068,6 +1068,7 @@ impl Connection {
         };
         let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
         proto::sock::expedite(&udp);
+        proto::sock::hold_motion(&udp);
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
         let keepalive = Arc::new(Mutex::new(conn.motion_sender(udp, server)));
         // A socket of its own, which the control thread waits on beside the

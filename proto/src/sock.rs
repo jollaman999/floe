@@ -639,6 +639,46 @@ fn not_inherited(socket: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// How many bytes of the motion wait on its socket while the program that
+/// takes them is held up. What an OS gives a socket (64 KB on Windows, 208 KB
+/// on Linux, 0.75 MB on macOS) is full after 7 to 100 ms of a stroke of a
+/// mouse that moves 8000 times a second, with up to 1.2 KB in each datagram;
+/// the newest are dropped then.
+const MOTION_BUFFER: i32 = 4 << 20;
+
+/// Has `socket` hold [`MOTION_BUFFER`] of what comes, or as much as the OS
+/// lets it (Linux up to `net.core.rmem_max`, twice what it gives one by
+/// itself). Left as it is when that fails: more is lost while held up then.
+pub fn hold_motion(socket: &UdpSocket) {
+    #[cfg(unix)]
+    // SAFETY: the value lives through the call, and its size is given.
+    unsafe {
+        use std::os::fd::AsRawFd;
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&MOTION_BUFFER as *const i32).cast(),
+            size_of::<i32>() as _,
+        );
+    }
+    #[cfg(windows)]
+    // SAFETY: as above.
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOL_SOCKET, setsockopt};
+        setsockopt(
+            socket.as_raw_socket() as _,
+            SOL_SOCKET,
+            SO_RCVBUF,
+            (&MOTION_BUFFER as *const i32).cast(),
+            size_of::<i32>() as i32,
+        );
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = socket;
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -860,6 +900,44 @@ pub(crate) mod tests {
         let (level, kind, tos) =
             unsafe { ((*cm).cmsg_level, (*cm).cmsg_type, *libc::CMSG_DATA(cm)) };
         assert_eq!((level, kind, tos), (libc::IPPROTO_IP, libc::IP_TOS, 0xb8));
+    }
+
+    /// 0.25 s of a stroke at 8000 Hz while nothing takes it.
+    #[test]
+    fn a_motion_socket_holds_what_comes_while_its_reader_is_held_up() {
+        const SENT: usize = 2000;
+        let kept = |socket: UdpSocket| {
+            let to = socket.local_addr().unwrap();
+            let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+            for _ in 0..SENT {
+                // macOS says so when the reader's buffer is full.
+                let _ = from.send_to(&[0; crate::motion::MOTION_PACKET_MAX], to);
+            }
+            socket
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            let mut buf = [0; crate::motion::MOTION_PACKET_MAX];
+            std::iter::repeat_with(|| socket.recv_from(&mut buf))
+                .take_while(Result::is_ok)
+                .count()
+        };
+        let plain = kept(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        hold_motion(&socket);
+        let held = kept(socket);
+        println!("{plain} kept without it, {held} with");
+        #[cfg(target_os = "linux")]
+        let most = std::fs::read_to_string("/proc/sys/net/core/rmem_max")
+            .ok()
+            .and_then(|m| m.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        #[cfg(not(target_os = "linux"))]
+        let most = MOTION_BUFFER;
+        if most >= MOTION_BUFFER {
+            assert_eq!(held, SENT);
+        } else {
+            assert!(held > plain, "{held} kept, {plain} without");
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
