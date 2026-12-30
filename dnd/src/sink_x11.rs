@@ -1,9 +1,9 @@
 //! File drag sink in an X11 session: an XDND drag source of Floe's own.
 //!
-//! [`X11Sink::begin`] maps a small `InputOnly` override-redirect window under
-//! the cursor and returns once it is there (a busy X server may take a while
-//! to map it, so the wait for the pointer counts from the map: [`SHOW_WAIT`],
-//! then [`READY_WAIT`]); the drag's button-down is
+//! [`X11Sink::begin`] maps an `InputOnly` override-redirect window over the
+//! whole screen and returns once the cursor is on it (a busy X server may take
+//! a while to map it, so the wait for the pointer counts from the map:
+//! [`SHOW_WAIT`], then [`READY_WAIT`]); the drag's button-down is
 //! injected after that (`press_after_begin`), so it lands on that window and
 //! the automatic grab that comes with it is Floe's. The window then moves
 //! off screen (it stays mapped: the grab lasts while it is viewable) and the
@@ -73,8 +73,9 @@ const FINISH_WAIT: Duration = Duration::from_secs(120);
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
 /// Longest wait on the X connection before commands are looked at.
 const POLL: Duration = Duration::from_millis(20);
-/// The size of the window the press lands on.
-const PAD: u16 = 16;
+/// Where the drag window is once it need not be under the cursor, across and
+/// down.
+const OFF_SCREEN: i16 = -64;
 /// XDND protocol version spoken.
 const XDND_VERSION: u32 = 5;
 /// `Button1Mask` to `Button3Mask` of a key-button mask.
@@ -516,17 +517,19 @@ impl Drag {
         })
     }
 
-    /// Maps the press window centred on the pointer and waits until it is
-    /// the window under it; `started`: when the drag thread started.
+    /// Maps the press window over the whole screen and waits until it is the
+    /// window under the pointer; `started`: when the drag thread started. Not
+    /// around the cursor alone: that one is put where it enters by another
+    /// thread, maybe after this, and goes on moving until the press is put
+    /// in, tens of milliseconds later on a busy computer.
     fn arm(&self, started: Instant) -> Result<(), String> {
         let e = |e: &dyn std::fmt::Display| e.to_string();
-        let p = self
+        let screen = self
             .conn
-            .query_pointer(self.root)
+            .get_geometry(self.root)
             .map_err(|x| e(&x))?
             .reply()
             .map_err(|x| e(&x))?;
-        let half = (PAD / 2) as i16;
         let mask = xproto::EventMask::BUTTON_PRESS
             | xproto::EventMask::BUTTON_RELEASE
             | xproto::EventMask::POINTER_MOTION
@@ -536,10 +539,10 @@ impl Drag {
                 0,
                 self.win,
                 self.root,
-                p.root_x - half,
-                p.root_y - half,
-                PAD,
-                PAD,
+                0,
+                0,
+                screen.width,
+                screen.height,
                 0,
                 xproto::WindowClass::INPUT_ONLY,
                 0,
@@ -583,14 +586,13 @@ impl Drag {
         let mask = xproto::EventMask::BUTTON_PRESS
             | xproto::EventMask::BUTTON_RELEASE
             | xproto::EventMask::POINTER_MOTION;
-        let off = -(i16::try_from(PAD).unwrap_or(16)) * 4;
         self.conn
             .create_window(
                 0,
                 self.win,
                 self.root,
-                off,
-                off,
+                OFF_SCREEN,
+                OFF_SCREEN,
                 1,
                 1,
                 0,
@@ -858,8 +860,8 @@ impl Drag {
         // Off screen, still viewable: the grab stays, and the window is not
         // what the pointer is over.
         let aux = xproto::ConfigureWindowAux::new()
-            .x(-(i32::from(PAD)) * 4)
-            .y(-(i32::from(PAD)) * 4)
+            .x(i32::from(OFF_SCREEN))
+            .y(i32::from(OFF_SCREEN))
             .width(1)
             .height(1);
         let _ = self.conn.configure_window(self.win, &aux);
@@ -1238,6 +1240,44 @@ mod tests {
             button(true);
             button(false);
             assert_eq!(heard(), 2, "the next click, whole");
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn the_press_starts_the_drag_wherever_the_cursor_goes_as_it_begins() {
+        let (c, screen) = RustConnection::connect(None).unwrap();
+        let (root, right) = {
+            let s = &c.setup().roots[screen];
+            (s.root, s.width_in_pixels as i16 - 1)
+        };
+        let selection = Atoms::new(&c).unwrap().selection;
+        let fake = |kind, detail, x| {
+            c.xtest_fake_input(kind, detail, 0, root, x, 300, 0)
+                .unwrap();
+            c.get_input_focus().unwrap().reply().unwrap();
+        };
+        for step in 0..100 {
+            // Where the cursor is kept while it is on the server, until the
+            // injector puts it at the border.
+            fake(xproto::MOTION_NOTIFY_EVENT, 0, right);
+            let mut sink = X11Sink::new(|a| eprintln!("{a}"));
+            thread::scope(|s| {
+                let begun = s.spawn(|| sink.begin(vec!["/tmp/x".into()]));
+                thread::sleep(Duration::from_micros(step * 30));
+                fake(xproto::MOTION_NOTIFY_EVENT, 0, 0);
+                begun.join().unwrap().unwrap();
+            });
+            fake(xproto::BUTTON_PRESS_EVENT, 1, 0);
+            sink.pressed(1);
+            thread::sleep(Duration::from_millis(30));
+            let owner = c.get_selection_owner(selection).unwrap().reply().unwrap();
+            sink.cancel();
+            fake(xproto::BUTTON_RELEASE_EVENT, 1, 0);
+            assert_ne!(owner.owner, x11rb::NONE, "no drag, step {step}");
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
