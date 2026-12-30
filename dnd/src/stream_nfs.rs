@@ -1492,7 +1492,11 @@ fn run(mut cmd: Command) -> Result<(), Failed> {
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
                 let _ = child.kill();
-                let _ = child.wait();
+                // One stuck in the kernel does not end at once: waited for
+                // on a thread of its own.
+                let _ = thread::Builder::new()
+                    .name("stream-helper".into())
+                    .spawn(move || child.wait());
                 return Err(Failed::Refused(format!(
                     "{name} did not end in {} s",
                     RUN_LIMIT.as_secs()
@@ -1539,13 +1543,43 @@ fn mount_nfs(server: &Server, dir: &Path) -> Result<(), String> {
 
 /// Unmounts `dir`: whatever is open in it when `force`, else only when
 /// nothing is.
+///
+/// What counts is that the mount is off, not how `umount` ended: it refuses
+/// to take off one already gone.
 fn unmount(dir: &Path, force: bool) -> Result<(), Failed> {
     let mut cmd = Command::new(UMOUNT);
     if force {
         cmd.arg("-f");
     }
     cmd.arg(dir);
-    run(cmd)
+    match run(cmd) {
+        Err(Failed::Refused(_)) if !is_mounted(dir) => Ok(()),
+        r => r,
+    }
+}
+
+/// What `mount` lists; it asks no server for it.
+fn list_mounts() -> io::Result<String> {
+    let out = Command::new(MOUNT)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether a mount is on `dir`; yes when that cannot be told.
+fn is_mounted(dir: &Path) -> bool {
+    // `dir` itself is not asked: its server may not answer.
+    let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return true;
+    };
+    let Ok(parent) = fs::canonicalize(parent) else {
+        return true;
+    };
+    let dir = parent.join(name);
+    list_mounts().map_or(true, |l| {
+        l.is_empty() || parse_mounts(&l).iter().any(|(_, d)| *d == dir)
+    })
 }
 
 /// Unmounts `dir`, by force when a plain unmount is refused.
@@ -1644,12 +1678,7 @@ fn alive(pid: u32) -> bool {
 pub fn clear_stale(root: &Path, log: Log) {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let paste = root.join(PASTE);
-    let listed = Command::new(MOUNT)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let listed = list_mounts().unwrap_or_default();
     for (source, dir) in parse_mounts(&listed) {
         let ours = dir.parent().is_some_and(|p| p == root || p == paste)
             && dir
@@ -3284,6 +3313,27 @@ map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)";
             assert!(until(|| keeper.is_finished(), Duration::from_secs(30)));
             keeper.join().unwrap();
             assert!(!mounted(&dir));
+            assert!(!dir.exists());
+        }
+
+        #[test]
+        fn a_mount_taken_off_by_another_goes_with_its_folder() {
+            let t = TempDir::new("mount-off");
+            let feed = copy(&t, vec![file("a.bin", 5)]);
+            fs::write(feed.dir().join("a.bin"), b"abcde").unwrap();
+            feed.done();
+            let path = feed.dir().join("a.bin");
+            let m = Mount::at(&t.0.join("stream"), &[path], feed).unwrap();
+            let dir = m.dir.clone();
+            assert!(!is_mounted(&t.0), "a folder");
+            assert!(mounted(&dir) && is_mounted(&dir));
+            assert_eq!(fs::read(&m.paths()[0]).unwrap(), b"abcde");
+            let umount = Command::new(UMOUNT).arg("-f").arg(&dir).status();
+            assert!(umount.unwrap().success());
+            assert!(!mounted(&dir) && !is_mounted(&dir));
+            // Taken for one in use, it would stay for `hold_max`.
+            let keeper = m.spawn(SHORT, quiet).unwrap();
+            assert!(until(|| keeper.is_finished(), Duration::from_secs(20)));
             assert!(!dir.exists());
         }
 
