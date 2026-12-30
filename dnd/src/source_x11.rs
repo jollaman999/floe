@@ -1155,7 +1155,18 @@ impl Xdnd {
                     if e.owner == x11rb::NONE
                         || e.subtype != xfixes::SelectionEvent::SET_SELECTION_OWNER
                     {
-                        // Its owner is gone: no drag goes on.
+                        // Its owner is gone: no drag goes on. A program that
+                        // ended in the middle of one sends no leave.
+                        if self.wayland.is_none()
+                            && let Some(o) = over.take()
+                        {
+                            if o.reported {
+                                on_files(Vec::new());
+                            }
+                            if held == 0 {
+                                declining = false;
+                            }
+                        }
                         self.cover_ended("lost its owner", &mut wl, &mut declining, on_files);
                         continue;
                     }
@@ -2025,6 +2036,28 @@ mod tests {
         let started = Instant::now();
         source.stop();
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose buttons it presses.
+    #[test]
+    #[ignore]
+    fn a_drag_whose_program_ended_is_over() {
+        let (mut source, reports) = watching();
+        let d = Dragger::open();
+        let wait = Duration::from_secs(3);
+        let (_, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        d.button(false);
+        d.c.get_input_focus().unwrap().reply().unwrap();
+        drop(d);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec![]));
+        thread::sleep(LINGER + Duration::from_millis(200));
+        let d = Dragger::open();
+        let up = d.strip(Duration::ZERO).is_some();
+        source.stop();
+        assert!(!up, "a strip is still up");
     }
 
     /// Needs an X server (`DISPLAY`).
