@@ -270,8 +270,8 @@ const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
 /// 9.3 s after the first loss, so a network gone for 5 s is back in TCP only
 /// at the last of these.
 const HELD_UP_TIMEOUT: Duration = Duration::from_secs(12);
-/// A client that sent nothing for this long, a ping unanswered, is told in a
-/// datagram with each ping that the server is there.
+/// A client that sent nothing for this long, a ping unanswered, gets the
+/// pings in datagrams too.
 const HELD_UP_AFTER: Duration = Duration::from_millis(1500);
 /// Longest a write to a client may block; longer, and the client stopped
 /// reading (a live one reads all the time: clipboard parts wait for its
@@ -3068,6 +3068,7 @@ mod motion_tests {
                 pulse: Arc::default(),
                 says: MotionFilter::new(client.input_rx_key()),
                 input: Arc::default(),
+                asks: mpsc::channel().0,
                 aside: LastHeard::new(),
             },
         );
@@ -3406,6 +3407,8 @@ struct Puncher {
     /// goes ([`InputSender`]).
     says: MotionFilter,
     input: Arc<InputPeer>,
+    /// To its session: what it asks there is answered as a ping over TCP is.
+    asks: mpsc::Sender<Event>,
     /// When it was last heard in datagrams.
     aside: LastHeard,
 }
@@ -3459,7 +3462,12 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
                 .find_map(|p| {
                     let m = p.says.open(&buf[..n]).ok()?;
                     p.aside.touch();
-                    Some(p.input.heard(src, &m))
+                    let (new, asks) = p.input.heard(src, &m);
+                    if let Some(n) = asks {
+                        let pong = Msg::Pong { t_us: n.into() };
+                        let _ = p.asks.send(Event::Send(pong));
+                    }
+                    Some(new)
                 });
             drop(punchers);
             if new == Some(true) {
@@ -3555,6 +3563,7 @@ pub(crate) fn session(
     let notes = Arc::new(AtomicBool::new(false));
     let pulse: Arc<Mutex<Pulse>> = Arc::default();
     let aside = LastHeard::new();
+    let (tx, rx) = mpsc::channel();
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
@@ -3578,11 +3587,11 @@ pub(crate) fn session(
             pulse: pulse.clone(),
             says: MotionFilter::new(conn.input_rx_key()),
             input,
+            asks: tx.clone(),
             aside: aside.clone(),
         },
     );
 
-    let (tx, rx) = mpsc::channel();
     let (mut reader, mut writer) = conn.split();
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let heard = reader.last_heard();
@@ -3784,6 +3793,9 @@ fn pump(
                 writer.send(&msg)?;
                 let now = Instant::now();
                 inputs.wrote(&msg, now);
+                if matches!(msg, Msg::Pong { .. }) {
+                    inputs.aside(&msg);
+                }
                 tail.wrote(&msg, now);
                 presses += u64::from(Press::of(&msg).is_some());
             }
@@ -3824,13 +3836,13 @@ fn pump(
                 );
                 return Ok(());
             }
-            if silent > HELD_UP_AFTER {
-                inputs.still_here();
-            }
             let t_us = started.elapsed().as_micros() as u64;
             lock(pulse).ping(t_us, now, presses);
             let ping = Msg::Ping { t_us };
             writer.send(&ping)?;
+            if silent > HELD_UP_AFTER {
+                inputs.aside(&ping);
+            }
             tail.wrote(&ping, now);
             next_ping = now + every;
         }
@@ -8337,6 +8349,41 @@ mod tests {
         assert_eq!(within(Duration::from_secs(3), true), 0, "TCP does");
         let n = within(Duration::from_secs(5), false);
         assert!((3..=6).contains(&n), "{n} datagrams");
+    }
+
+    #[test]
+    fn pings_and_what_the_client_asks_get_through_while_tcp_is_held_up() {
+        let (addr, _watch) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let (link, held) = held_link(addr);
+        let client = hello(link, "", 100, 100);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut reader, mut writer) = client.split_with_input(socket, addr).unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(5)), HELD_UP_TIMEOUT);
+        let acks = reader.acks();
+        acks.send().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        held.store(true, Ordering::Release);
+        let since = Instant::now();
+        let mut next = |want: fn(&Msg) -> bool| loop {
+            let m = reader.recv().unwrap();
+            if want(&m) {
+                return m;
+            }
+        };
+        acks.ask(9);
+        acks.send().unwrap();
+        next(|m| *m == Msg::Pong { t_us: 9 });
+        assert!(since.elapsed() < Duration::from_millis(500));
+        acks.ask(0);
+        // One it was sent before is on the way still.
+        let mut pings = 0;
+        while since.elapsed() < Duration::from_secs(4) {
+            let m = next(|m| matches!(m, Msg::Ping { .. }));
+            writer.send(&Msg::Pong { t_us: 0 }).unwrap();
+            pings += 1;
+            assert_ne!(m, Msg::Ping { t_us: 0 });
+        }
+        assert!(pings >= 2, "{pings}");
     }
 
     #[test]

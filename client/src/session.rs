@@ -1581,7 +1581,7 @@ struct Late {
     here: bool,
     last: Option<Instant>,
     /// How many such pings went, and whether the last waits for its answer.
-    asked: u64,
+    asked: u16,
     waits: bool,
     /// What came since.
     came: Vec<Msg>,
@@ -1602,7 +1602,12 @@ impl Late {
             .last
             .replace(now)
             .is_some_and(|at| now.saturating_duration_since(at) >= LATE_AFTER);
-        if self.waits && msg == (Msg::Pong { t_us: self.asked }) {
+        if self.waits
+            && msg
+                == (Msg::Pong {
+                    t_us: self.asked.into(),
+                })
+        {
             self.waits = false;
             let mut came = std::mem::take(&mut self.came);
             drop_late(&mut came);
@@ -1613,8 +1618,10 @@ impl Late {
         let mut ask = None;
         if !self.waits && helped && self.here && paused {
             self.waits = true;
-            self.asked += 1;
-            ask = Some(Msg::Ping { t_us: self.asked });
+            self.asked = self.asked.checked_add(1).unwrap_or(1);
+            ask = Some(Msg::Ping {
+                t_us: self.asked.into(),
+            });
         }
         // Answered as they come: the server is to know this side is back.
         if self.waits && !matches!(msg, Msg::Ping { .. }) {
@@ -1624,6 +1631,11 @@ impl Late {
         self.follow(&msg);
         ready.push_back(msg);
         ask
+    }
+
+    /// The ping that waits for its answer, or 0.
+    fn asks(&self) -> u16 {
+        if self.waits { self.asked } else { 0 }
     }
 
     fn follow(&mut self, msg: &Msg) {
@@ -1693,6 +1705,7 @@ fn control_loop(
     };
     let (mut beat, mut late) = (Beat::default(), Late::default());
     let mut ready = VecDeque::new();
+    let acks = reader.acks();
     // At work until it waits for a message.
     let count = || helped.control.fetch_add(1, Ordering::AcqRel);
     count();
@@ -1721,7 +1734,12 @@ fn control_loop(
             Err(e) => return e.to_string(),
         };
         if fresh {
-            if let Some(ping) = late.came(msg, helped.on(), Instant::now(), &mut ready) {
+            let ask = late.came(msg, helped.on(), Instant::now(), &mut ready);
+            // In datagrams too: a control channel held up is what may have
+            // had nothing come.
+            acks.ask(late.asks());
+            if let Some(ping) = ask {
+                let _ = acks.send();
                 log("nothing came for a while: asking whether the input is still this side's");
                 if out.send(Out::Send(ping)).is_err() {
                     return "writer stopped".into();
@@ -4393,7 +4411,7 @@ mod tests {
             let (n, from) = udp.recv_from(&mut buf).unwrap();
             if let Ok(m) = says.open(&buf[..n]) {
                 assert_eq!((m.x, m.y), (0, 0));
-                assert!(peer.heard(from, &m));
+                assert_eq!(peer.heard(from, &m), (true, None));
                 break;
             }
         }
@@ -4470,7 +4488,7 @@ mod tests {
         let mut buf = [0; 64];
         let n = udp.recv(&mut buf).unwrap();
         let says = MotionFilter::new(server.input_rx_key()).open(&buf[..n]);
-        assert!(peer.heard(to, &says.unwrap()));
+        assert!(peer.heard(to, &says.unwrap()).0);
 
         let (cmd_tx, cmds) = mpsc::channel();
         let (holder_tx, holder) = mpsc::channel();
@@ -5358,6 +5376,83 @@ mod tests {
         conn.send(&Msg::Pong { t_us }).unwrap();
         assert_eq!(came(200), [Cmd::Kept]);
 
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn after_a_pause_a_key_goes_in_though_the_control_channel_is_held_up() {
+        let (listener, udp) = loopback_ports();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (cmds, rx) = crate::inject::cmd_channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap().into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds,
+                    direct: None,
+                    clip: None,
+                };
+                let mode = Mode {
+                    turn: &Helped,
+                    grace: TURN_GRACE,
+                    drags: false,
+                    helper: true,
+                    remote: &|| false,
+                };
+                serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+            })
+        };
+        // Nothing goes over TCP here.
+        let conn = accept(&listener);
+        let here = udp.local_addr().unwrap().ip();
+        let (mut inputs, peer) = conn.input_sender(udp.try_clone().unwrap(), here);
+        let mut says = MotionFilter::new(conn.input_rx_key());
+        let mut asked = || {
+            let mut buf = [0; 64];
+            loop {
+                let (n, from) = udp.recv_from(&mut buf).unwrap();
+                if let Ok(m) = says.open(&buf[..n]) {
+                    return peer.heard(from, &m).1;
+                }
+            }
+        };
+        let came = |ms| {
+            thread::sleep(Duration::from_millis(ms));
+            let mut got: Vec<Cmd> = rx.try_iter().collect();
+            rx.applied(got.len());
+            got.retain(|c| *c != Cmd::Turn);
+            got
+        };
+        assert_eq!(asked(), None);
+        let key = |code| Msg::Key { code, down: true };
+        for m in [Msg::Helper(HelperNote::On), Msg::Enter { x: 1, y: 1 }] {
+            inputs.wrote(&m, Instant::now());
+        }
+        assert!(came(200).contains(&Cmd::Enter { x: 1, y: 1 }));
+        thread::sleep(LATE_AFTER);
+        inputs.wrote(&key(31), Instant::now());
+        let n = loop {
+            if let Some(n) = asked() {
+                break n;
+            }
+        };
+        assert_eq!(came(0), []);
+        inputs.wrote(&key(32), Instant::now());
+        inputs.aside(&Msg::Pong { t_us: n.into() });
+        let want = [31, 32].map(|k| command_of(&key(k)).unwrap());
+        assert_eq!(came(200), want);
+        // Not asked any more.
+        inputs.wrote(&key(33), Instant::now());
+        while asked().is_some() {}
+        assert_eq!(came(100), [command_of(&key(33)).unwrap()]);
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }

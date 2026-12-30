@@ -17,16 +17,17 @@
 //!
 //! Server to client: `index:u64 | encrypted(first:u64 | entries) | tag`, each
 //! entry `len:u16 | message`, numbered from `first` on; an empty one goes over
-//! TCP only. One without entries only says that the server is there
-//! ([`InputSender::still_here`]). `index` counts the datagrams and is the
-//! nonce. Client to server:
-//! a [`crate::MOTION_PACKET_LEN`] datagram, its two words the number of the
-//! first message the client does not have.
+//! TCP only. A ping or pong ([`InputSender::aside`]) has no number: it goes
+//! alone, in place of the message `first`, and on after those before that.
+//! `index` counts the datagrams and is the nonce. Client to server: a
+//! [`crate::MOTION_PACKET_LEN`] datagram, its two words the number of the
+//! first message the client does not have, and above [`NUMBER_BITS`] what it
+//! asks ([`InputAcks::ask`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -79,6 +80,12 @@ const AHEAD_MOST: u64 = 2 * KEPT_MOST as u64;
 /// The most datagrams read before the messages in them go on.
 const AT_ONCE: usize = 64;
 
+/// The most pings and pongs kept that wait for messages before them.
+const ASIDE_MOST: usize = 16;
+
+/// The bits of the client's datagram that hold the number.
+const NUMBER_BITS: u32 = 48;
+
 /// How much is read off the control channel at once.
 const READ_LEN: usize = 16 * 1024;
 
@@ -116,12 +123,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct InputPeer(Mutex<Option<(SocketAddr, u64)>>);
 
 impl InputPeer {
-    /// The client's datagram `m` came from `from`; whether that is new.
-    pub fn heard(&self, from: SocketAddr, m: &Motion) -> bool {
-        let has = u64::from(m.x as u32) << 32 | u64::from(m.y as u32);
+    /// The client's datagram `m` came from `from`; whether that is new, and
+    /// what it asks ([`InputAcks::ask`]).
+    pub fn heard(&self, from: SocketAddr, m: &Motion) -> (bool, Option<u16>) {
+        let word = u64::from(m.x as u32) << 32 | u64::from(m.y as u32);
+        let has = word & ((1 << NUMBER_BITS) - 1);
+        let asks = (word >> NUMBER_BITS) as u16;
         let mut p = lock(&self.0);
         let was = p.replace((from, has));
-        was.is_none_or(|(at, _)| at != from)
+        (
+            was.is_none_or(|(at, _)| at != from),
+            (asks != 0).then_some(asks),
+        )
     }
 }
 
@@ -207,15 +220,23 @@ impl InputSender {
         self.again = Some((now, 0, due));
     }
 
-    /// Tells the client in a datagram without messages that the server is
-    /// there. One hears nothing else of it while TCP is held up and the
-    /// cursor, with its keys, is elsewhere: on another client, or with the
-    /// input helper of this one.
-    pub fn still_here(&mut self) {
-        if let Some(to) = self.has() {
-            self.start(self.next);
-            self.post(to);
-        }
+    /// Sends `msg`, a ping or a pong, in a datagram of its own beside the
+    /// control channel, which is held up. It is as good there: it goes on
+    /// after every message before it. A ping also tells a client that hears
+    /// nothing else of the server that it is there: the cursor, with its
+    /// keys, may be on another one, or with this one's input helper.
+    pub fn aside(&mut self, msg: &Msg) {
+        let Some(to) = self.has() else {
+            return;
+        };
+        let Ok(bytes) = msg.encode() else {
+            return;
+        };
+        self.start(self.next);
+        self.buf
+            .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        self.buf.extend_from_slice(&bytes);
+        self.post(to);
     }
 
     /// When to call [`InputSender::resend`], if at all.
@@ -356,6 +377,8 @@ pub struct InputAcks {
     sender: Mutex<MotionSender>,
     /// The number of the first message not here yet.
     next: AtomicU64,
+    /// See [`InputAcks::ask`].
+    asks: AtomicU16,
     closing: AtomicBool,
     /// When the server was last heard in datagrams, these or the motion's.
     heard: LastHeard,
@@ -367,10 +390,18 @@ impl InputAcks {
         self.heard.touch();
     }
 
+    /// Has the server answer with the pong `n`, as it does a ping over TCP:
+    /// asked in each datagram from the next on, so that one lost does not
+    /// matter, until this is 0.
+    pub fn ask(&self, n: u16) {
+        self.asks.store(n, Ordering::Release);
+    }
+
     /// Sends it: as an answer, and with each keepalive.
     pub fn send(&self) -> io::Result<()> {
-        let next = self.next.load(Ordering::Acquire);
-        lock(&self.sender).send((next >> 32) as i32, next as i32)?;
+        let next = self.next.load(Ordering::Acquire) & ((1 << NUMBER_BITS) - 1);
+        let word = u64::from(self.asks.load(Ordering::Acquire)) << NUMBER_BITS | next;
+        lock(&self.sender).send((word >> 32) as i32, word as i32)?;
         Ok(())
     }
 
@@ -411,6 +442,9 @@ pub struct InputReader {
     /// Messages the datagrams brought, by number: those after one that is
     /// not here yet, and those to go on next.
     ahead: BTreeMap<u64, Msg>,
+    /// The pings and pongs they brought, each with the number of the first
+    /// message it may go on before.
+    asides: VecDeque<(u64, Msg)>,
     /// The number of the message to go on next.
     next: u64,
     /// The number of the next message TCP brings.
@@ -441,11 +475,13 @@ impl InputReader {
             key,
             window: Window::default(),
             ahead: BTreeMap::new(),
+            asides: VecDeque::new(),
             next: 0,
             over_tcp: 0,
             acks: Arc::new(InputAcks {
                 sender: Mutex::new(sender),
                 next: AtomicU64::new(0),
+                asks: AtomicU16::new(0),
                 closing: AtomicBool::new(false),
                 heard: LastHeard::new(),
             }),
@@ -487,6 +523,11 @@ impl InputReader {
         loop {
             if let Some(m) = self.ahead.remove(&self.next) {
                 self.go_on_after(self.next);
+                return Ok(m);
+            }
+            if let Some(at) = self.asides.iter().position(|a| a.0 <= self.next)
+                && let Some((_, m)) = self.asides.remove(at)
+            {
                 return Ok(m);
             }
             if std::mem::take(&mut self.unanswered) {
@@ -565,7 +606,9 @@ impl InputReader {
                 self.take_waiting();
             }
             let silent = self.left(since).is_some_and(|left| left.is_zero());
-            if silent && !self.ahead.contains_key(&self.next) {
+            let more =
+                self.ahead.contains_key(&self.next) || self.asides.iter().any(|a| a.0 <= self.next);
+            if silent && !more {
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
             }
         }
@@ -609,6 +652,15 @@ impl InputReader {
             let (bytes, more) = more.split_at_checked(len)?;
             rest = more;
             let ahead = number.checked_sub(self.next);
+            if let Some(aside @ (Msg::Ping { .. } | Msg::Pong { .. })) =
+                (len > 0).then(|| Msg::decode(bytes).ok()).flatten()
+            {
+                if self.asides.len() == ASIDE_MOST {
+                    self.asides.pop_front();
+                }
+                self.asides.push_back((number, aside));
+                return Some(());
+            }
             if len > 0 && ahead.is_some_and(|n| n < AHEAD_MOST) && !self.ahead.contains_key(&number)
             {
                 let msg = Msg::decode(bytes).ok().filter(is_numbered)?;
@@ -1254,27 +1306,60 @@ mod tests {
     }
 
     #[test]
-    fn a_server_that_says_only_that_it_is_there_is_heard() {
+    fn a_ping_or_pong_goes_on_in_a_datagram_after_the_messages_before_it() {
         let mut b = between();
-        b.inputs.still_here();
+        let ping = Msg::Ping { t_us: 5 };
+        b.inputs.aside(&ping);
         thread::sleep(20 * MS);
         assert!(b.datagrams().0.is_empty(), "before the client takes them");
         b.says();
-        b.send(&press(30, true), Instant::now());
+        b.inputs.aside(&ping);
         let first = b.wait_for(1).remove(0);
-        b.inputs.still_here();
-        let here = b.wait_for(1).remove(0);
+        b.send(&press(30, true), Instant::now());
+        let key = b.wait_for(1).remove(0);
+        let pong = Msg::Pong { t_us: 6 };
+        b.inputs.aside(&pong);
+        let second = b.wait_for(1).remove(0);
+
         thread::sleep(50 * MS);
         let quiet = b.reader.acks.heard.since();
-        assert!(quiet >= 50 * MS);
-        assert!(b.reader.take(&mut here.clone()).is_some());
+        // The pong came before the key it is behind.
+        assert!(b.reader.take(&mut second.clone()).is_some());
         assert!(b.reader.acks.heard.since() < quiet);
         assert!(b.reader.unanswered);
-        assert!(b.reader.ahead.is_empty(), "no message is in it");
-        assert!(b.reader.take(&mut here.clone()).is_none(), "taken once");
-        // It holds nothing up: the press goes on as before.
+        assert!(b.reader.take(&mut second.clone()).is_none(), "taken once");
+        let timed_out = |r: Result<Msg, ProtoError>| {
+            assert!(matches!(r, Err(ProtoError::Io(e)) if e.kind() == io::ErrorKind::TimedOut));
+        };
+        timed_out(b.reader.recv());
         assert!(b.reader.take(&mut first.clone()).is_some());
-        assert_eq!(b.reader.ahead.len(), 1);
+        assert_eq!(b.reader.recv().unwrap(), ping);
+        assert!(b.reader.take(&mut key.clone()).is_some());
+        assert_eq!(b.reader.recv().unwrap(), press(30, true));
+        assert_eq!(b.reader.recv().unwrap(), pong);
+        timed_out(b.reader.recv());
+    }
+
+    #[test]
+    fn what_the_client_asks_goes_with_each_of_its_datagrams_until_taken_back() {
+        let mut b = between();
+        let acks = b.reader.acks();
+        acks.next.store(7, Ordering::Release);
+        let mut heard = |asks| {
+            acks.ask(asks);
+            acks.send().unwrap();
+            loop {
+                if let [d] = &b.datagrams().1[..] {
+                    let m = b.filter.open(d).unwrap();
+                    let (_, asks) = b.peer.heard(b.client, &m);
+                    return (asks, lock(&b.peer.0).unwrap().1);
+                }
+            }
+        };
+        assert_eq!(heard(0), (None, 7));
+        assert_eq!(heard(u16::MAX), (Some(u16::MAX), 7));
+        assert_eq!(heard(1), (Some(1), 7));
+        assert_eq!(heard(0), (None, 7));
     }
 
     #[test]
