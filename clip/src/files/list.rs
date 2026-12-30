@@ -523,7 +523,9 @@ pub struct Listed {
 /// is anything not a file or folder. A name an offer cannot carry as it is
 /// (`a:b`, `aux.c`, one not UTF-8, one the same as an earlier one's, see
 /// [`top_names`]) is changed, and an item whose name in the offer would be
-/// past [`NAME_MAX`] bytes is left out; [`Listed`] says how many. Fails past
+/// past [`NAME_MAX`] bytes is left out; [`Listed`] says how many. What goes
+/// while its folder is listed is left out too; what cannot be read fails the
+/// whole copy, naming it. Fails past
 /// [`MAX_ENTRIES`] (with a [`TooMany`] inside the error) or [`OFFER_MAX`]
 /// (with a [`TooLarge`]).
 pub fn list(paths: &[PathBuf]) -> io::Result<Listed> {
@@ -547,7 +549,7 @@ pub fn list_until(paths: &[PathBuf], stop: &AtomicBool) -> io::Result<Listed> {
             }
             continue;
         };
-        let meta = fs::metadata(p)?;
+        let meta = fs::metadata(p).map_err(|e| at(p, e))?;
         if meta.is_dir() {
             l.named(p, &name);
             l.dir(p, name, 0)?;
@@ -583,6 +585,12 @@ struct Lister<'a> {
 
 fn invalid(fault: Fault) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, fault)
+}
+
+/// `e`, what the system said of `p`, saying of what.
+fn at(p: &Path, e: io::Error) -> io::Error {
+    let said = Fault::Listing(format!("{}: {e}", p.display()));
+    io::Error::new(e.kind(), said)
 }
 
 /// The error inside what [`expand`] returns past [`MAX_ENTRIES`].
@@ -634,6 +642,15 @@ impl std::error::Error for TooLarge {}
 /// Whether `e`, from [`expand`], is for names too long in all.
 pub fn is_too_large(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|i| i.is::<TooLarge>())
+}
+
+/// Why an item is not listed that was there as its folder was read: not
+/// worth a word to the user, who sees no such item either.
+const GONE: &str = "went while its folder was listed";
+
+/// Whether `e` says that there is no such item any more.
+fn gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
 }
 
 impl Lister<'_> {
@@ -692,6 +709,13 @@ impl Lister<'_> {
         if depth >= DEPTH_MAX {
             return Err(invalid(Fault::TooDeep(p.to_path_buf())));
         }
+        let inside = match fs::read_dir(p) {
+            Err(e) if depth > 0 && gone(&e) => {
+                self.skipped(p, GONE);
+                return Ok(());
+            }
+            r => r.map_err(|e| at(p, e))?,
+        };
         self.push(Entry {
             name: name.clone(),
             size: 0,
@@ -699,9 +723,9 @@ impl Lister<'_> {
             src: Some(p.to_path_buf()),
         })?;
         let mut children: Vec<(String, PathBuf)> = Vec::new();
-        for e in fs::read_dir(p)? {
+        for e in inside {
             self.go_on()?;
-            let e = e?;
+            let e = e.map_err(|e| at(p, e))?;
             let child = e.path();
             match file_name(&child) {
                 Some(n) => children.push((n, child)),
@@ -725,7 +749,13 @@ impl Lister<'_> {
                 );
                 continue;
             }
-            let meta = fs::symlink_metadata(&child)?;
+            let meta = match fs::symlink_metadata(&child) {
+                Err(e) if gone(&e) => {
+                    self.skipped(&child, GONE);
+                    continue;
+                }
+                r => r.map_err(|e| at(&child, e))?,
+            };
             if meta.file_type().is_symlink() {
                 match fs::metadata(&child) {
                     Ok(m) if m.is_file() => {
@@ -1185,6 +1215,68 @@ mod tests {
             paths
         );
         assert_eq!(parse_uri_list(b"file:///tmp/a\0b"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_cannot_be_read_fails_the_copy_and_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = super::super::tests::TempDir::new("list-locked");
+        let locked = t.path().join("d/locked");
+        fs::create_dir_all(locked.join("in")).unwrap();
+        // The folder itself, then what is in it.
+        for mode in [0, 0o400] {
+            fs::set_permissions(&locked, fs::Permissions::from_mode(mode)).unwrap();
+            let all = fs::read_dir(locked.join("in")).is_ok();
+            let e = list(&[t.path().join("d")]);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+            if all {
+                eprintln!("run as root, which reads anything: not tested");
+                return;
+            }
+            let e = e.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            assert!(e.to_string().contains(locked.to_str().unwrap()), "{e}");
+        }
+        let none = t.path().join("none");
+        let e = list(std::slice::from_ref(&none)).unwrap_err();
+        assert!(e.to_string().contains(none.to_str().unwrap()), "{e}");
+    }
+
+    #[test]
+    fn what_goes_while_its_folder_is_listed_is_left_out() {
+        let t = super::super::tests::TempDir::new("list-gone");
+        let root = t.path().join("d");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..200 {
+            fs::write(root.join(format!("stays{i}")), b"x").unwrap();
+        }
+        // As a program building or saving there does.
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    for i in 0..20 {
+                        let _ = fs::write(root.join(format!("tmp{i}")), b"x");
+                        let _ = fs::create_dir(root.join(format!("dir{i}")));
+                    }
+                    for i in 0..20 {
+                        let _ = fs::remove_file(root.join(format!("tmp{i}")));
+                        let _ = fs::remove_dir(root.join(format!("dir{i}")));
+                    }
+                }
+            });
+            let lists: Vec<_> = (0..300)
+                .map(|_| list(std::slice::from_ref(&root)))
+                .collect();
+            done.store(true, Ordering::Release);
+            for l in lists {
+                let l = l.unwrap();
+                let stays = l.entries.iter().filter(|e| e.name.contains("stays"));
+                assert_eq!(stays.count(), 200);
+                assert_eq!((l.left_out, l.renamed), (0, 0));
+            }
+        });
     }
 
     #[test]
