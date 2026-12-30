@@ -442,14 +442,13 @@ mod logind {
         held: &mut bool,
     ) -> bool {
         let get = |path: &str, interface: &str, name: &str| -> Result<OwnedVariant, Unread> {
-            let reply = conn
-                .call_method(
-                    Some(LOGIN1),
-                    path,
-                    Some(PROPERTIES),
-                    "Get",
-                    &(interface, name),
-                )?;
+            let reply = conn.call_method(
+                Some(LOGIN1),
+                path,
+                Some(PROPERTIES),
+                "Get",
+                &(interface, name),
+            )?;
             Ok(reply.body().deserialize().map_err(Error::from)?)
         };
         // This process's session, else the user's graphical one (a server
@@ -464,8 +463,7 @@ mod logind {
                 "org.freedesktop.login1.User",
                 "Display",
             )?;
-            let (_, path) =
-                <(String, OwnedObjectPath)>::try_from(display).map_err(Error::from)?;
+            let (_, path) = <(String, OwnedObjectPath)>::try_from(display).map_err(Error::from)?;
             if path.as_str() == "/" {
                 return Err(Unread {
                     why: "the user has no graphical session".into(),

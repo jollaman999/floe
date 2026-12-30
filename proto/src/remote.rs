@@ -140,8 +140,9 @@ mod linux {
     fn remote(conn: &Connection) -> Result<Option<bool>> {
         let auto = "/org/freedesktop/login1/session/auto";
         let graphical = match get(conn, auto, SESSION, "Type") {
-            Ok(t) => String::try_from(t)
-                .is_ok_and(|t| matches!(t.as_str(), "x11" | "wayland" | "mir")),
+            Ok(t) => {
+                String::try_from(t).is_ok_and(|t| matches!(t.as_str(), "x11" | "wayland" | "mir"))
+            }
             Err(e) if bus::answered(&e) => false,
             Err(e) => return Err(e),
         };
@@ -154,8 +155,7 @@ mod linux {
                 "org.freedesktop.login1.User",
                 "Display",
             )?;
-            let (_, path) =
-                <(String, OwnedObjectPath)>::try_from(display).map_err(Error::from)?;
+            let (_, path) = <(String, OwnedObjectPath)>::try_from(display).map_err(Error::from)?;
             if path.as_str() == "/" {
                 return Ok(None);
             }

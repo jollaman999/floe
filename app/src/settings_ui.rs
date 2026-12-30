@@ -9697,9 +9697,7 @@ fn compile_shaders_with_fxc(options: &mut eframe::NativeOptions) {
 /// folder would be taken; one that is loaded already is what they get.
 #[cfg(windows)]
 fn load_from_system32(renderer: eframe::Renderer) {
-    use windows_sys::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-    };
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
     let mut names = vec!["uxtheme.dll", "shcore.dll"];
     if renderer != RENDERER {
         names.extend(["dxgi.dll", "d3d12.dll", "dcomp.dll", "d3dcompiler_47.dll"]);
@@ -12555,7 +12553,12 @@ mod tests {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
         load_from_system32(eframe::Renderer::Wgpu);
         let system = std::env::var("SystemRoot").unwrap().to_lowercase() + r"\system32\";
-        for name in ["uxtheme.dll", "shcore.dll", "dxgi.dll", "d3dcompiler_47.dll"] {
+        for name in [
+            "uxtheme.dll",
+            "shcore.dll",
+            "dxgi.dll",
+            "d3dcompiler_47.dll",
+        ] {
             let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
             let mut path = [0u16; 512];
             let n = unsafe {
