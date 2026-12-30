@@ -1283,28 +1283,40 @@ pub fn pick<P: Copy + Into<(i32, i32)>>(
     }
     out.push(n - 1);
     let start = from.unwrap_or(points[0].into());
-    loop {
-        let mut farthest = (0.0, 0);
-        let mut seg = 0;
-        let mut a = start;
-        for (i, &p) in points.iter().enumerate() {
-            if i == out[seg] {
-                a = p.into();
-                seg += 1;
-                continue;
-            }
-            let d = off_segment(p.into(), a, points[out[seg]].into());
-            if d > farthest.0 {
-                farthest = (d, i);
+    // The farthest one left out between the pick before and pick `seg`, and
+    // how far: only the two runs a new pick makes of one are looked at again.
+    let farthest = |out: &[usize], seg: usize| {
+        let (a, lo) = match seg.checked_sub(1) {
+            Some(before) => (points[out[before]].into(), out[before] + 1),
+            None => (start, 0),
+        };
+        let b = points[out[seg]].into();
+        let mut far = (0.0, 0);
+        for (i, &p) in points[lo..out[seg]].iter().enumerate() {
+            let d = off_segment(p.into(), a, b);
+            if d > far.0 {
+                far = (d, lo + i);
             }
         }
-        let shaped = farthest.0 <= SHAPE_TOLERANCE;
+        far
+    };
+    let mut runs: Vec<(f64, usize)> = (0..out.len()).map(|seg| farthest(out, seg)).collect();
+    loop {
+        let mut most_off = (0.0, 0);
+        for &run in &runs {
+            if run.0 > most_off.0 {
+                most_off = run;
+            }
+        }
+        let shaped = most_off.0 <= SHAPE_TOLERANCE;
         if out.len() >= most || (shaped && out.len() >= keep.all) {
             return Picked::Shape { short: !shaped };
         }
-        let next = if shaped { widest_gap(out) } else { farthest.1 };
+        let next = if shaped { widest_gap(out) } else { most_off.1 };
         let at = out.partition_point(|&i| i < next);
         out.insert(at, next);
+        runs.insert(at, farthest(out, at));
+        runs[at + 1] = farthest(out, at + 1);
     }
 }
 
