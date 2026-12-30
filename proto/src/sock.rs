@@ -423,14 +423,17 @@ pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
 
 #[cfg(target_os = "macos")]
 pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
-    // SAFETY: the struct is integers only.
-    let mut info: libc::tcp_connection_info = unsafe { std::mem::zeroed() };
+    // `struct tcp_connection_info` as far as `tcpi_srtt`, in words: libc's
+    // has a word for each of its flags of one bit, and so is longer than
+    // what the system tells.
+    let mut info = [0u32; 12];
     tcp_option(socket, libc::TCP_CONNECTION_INFO, &mut info)?;
     // TCPS_ESTABLISHED
-    established(info.tcpi_state == 4)?;
+    established(info[0].to_ne_bytes()[0] == 4)?;
+    let [sbbytes, srtt] = [8, 11].map(|i| info[i]);
     Ok(Backlog {
-        bytes: info.tcpi_snd_sbbytes.into(),
-        min_rtt: Duration::from_millis(info.tcpi_srtt.into()),
+        bytes: sbbytes.into(),
+        min_rtt: Duration::from_millis(srtt.into()),
     })
 }
 
