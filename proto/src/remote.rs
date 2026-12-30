@@ -336,11 +336,17 @@ mod mac {
     unsafe extern "C" {
         fn proc_listallpids(buffer: *mut c_void, buffersize: c_int) -> c_int;
         fn proc_name(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
+        fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     }
 
     /// The process that serves a Screen Sharing or Remote Management
     /// viewer.
     const SERVER: &[u8] = b"screensharingd";
+    /// Where macOS keeps it. Only the system can write there: a program of
+    /// another user of this Mac that only has its name is not it.
+    const FOLDER: &[u8] = b"/System/Library/";
+    /// The most `proc_pidpath` gives (`PROC_PIDPATHINFO_MAXSIZE`).
+    const PATH_MAX: usize = 4096;
 
     /// Whether `screensharingd` runs; `None` when the processes cannot be
     /// listed.
@@ -362,8 +368,64 @@ mod mac {
             Some(pids.iter().any(|&pid| {
                 let mut name = [0u8; 256];
                 let len = proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32);
-                len > 0 && name.get(..len as usize) == Some(SERVER)
+                len > 0 && name.get(..len as usize) == Some(SERVER) && the_systems(pid)
             }))
+        }
+    }
+
+    /// Whether the program of process `pid` is the system's; so too when its
+    /// path is not told.
+    fn the_systems(pid: c_int) -> bool {
+        let mut path = [0u8; PATH_MAX];
+        // SAFETY: the buffer is as long as said, and read up to the length
+        // returned.
+        let len = unsafe { proc_pidpath(pid, path.as_mut_ptr().cast(), PATH_MAX as u32) };
+        len <= 0
+            || path
+                .get(..len as usize)
+                .is_some_and(|p| p.starts_with(FOLDER))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// `launchd` (process 1, `/sbin/launchd`) is root's: its path is told
+        /// to a user as well.
+        #[test]
+        fn a_program_outside_the_systems_folder_is_not_the_systems() {
+            assert!(!the_systems(std::process::id() as c_int));
+            assert!(!the_systems(1));
+        }
+
+        #[test]
+        fn a_program_that_only_has_the_name_does_not_share_the_screen() {
+            let dir = std::env::temp_dir().join(format!("floe-shared-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let named = dir.join("screensharingd");
+            // A program of its own: one of the system's does not run copied.
+            std::fs::copy(std::env::current_exe().unwrap(), &named).unwrap();
+            let before = screen_shared();
+            let mut child = std::process::Command::new(&named)
+                .args(["remote::mac::tests::stays", "--exact", "--ignored"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let running = child.try_wait().unwrap().is_none();
+            let after = screen_shared();
+            let _ = child.kill();
+            let _ = child.wait();
+            std::fs::remove_file(&named).unwrap();
+            std::fs::remove_dir(&dir).unwrap();
+            assert!(running);
+            assert_eq!(after, before);
+        }
+
+        #[test]
+        #[ignore = "run by a_program_that_only_has_the_name_does_not_share_the_screen"]
+        fn stays() {
+            std::thread::sleep(std::time::Duration::from_secs(10));
         }
     }
 }
