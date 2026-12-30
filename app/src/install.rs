@@ -2078,10 +2078,61 @@ fn do_install(_role: &str) -> Result<PathBuf, Error> {
     Ok(bin)
 }
 
+/// Whether a server or client runs from the installed `program`: a process
+/// of it has the one-instance lock's file, `lock`, open. Those of other
+/// users do not say what they run.
+#[cfg(target_os = "linux")]
+fn installed_runs(program: &Path, lock: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let Some(lock) = id(lock) else {
+        return false;
+    };
+    // As /proc names it: with the links followed, and as it was named when
+    // another was put in its place, by an update or by `put_copy`.
+    let mut names: Vec<PathBuf> = fs::canonicalize(program).into_iter().collect();
+    if let Some(dir) = program.parent().and_then(|d| fs::canonicalize(d).ok())
+        && let Some(name) = program.file_name()
+    {
+        names.push(dir.join(name));
+        names.push(dir.join(name).with_extension("old"));
+    }
+    let runs = |proc_: &Path| {
+        fs::read_link(proc_.join("exe")).is_ok_and(|exe| {
+            let exe = exe.as_os_str().as_bytes();
+            let exe = exe.strip_suffix(b" (deleted)").unwrap_or(exe);
+            names.iter().any(|n| n.as_os_str().as_bytes() == exe)
+        })
+    };
+    let holds = |proc_: &Path| {
+        fs::read_dir(proc_.join("fd"))
+            .is_ok_and(|fds| fds.flatten().any(|fd| id(&fd.path()) == Some(lock)))
+    };
+    fs::read_dir("/proc").is_ok_and(|all| {
+        all.flatten()
+            .filter(|p| p.file_name().as_bytes().iter().all(u8::is_ascii_digit))
+            .any(|p| runs(&p.path()) && holds(&p.path()))
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     let managed = managed();
-    let mut out = vec![(Part::AutostartEntry, said(remove(&paths::autostart())))];
+    let program = managed
+        .as_ref()
+        .map_or_else(paths::bin, |m| m.program.clone());
+    let mut out = Vec::new();
+    // Asked to quit first: it would keep running, and make the folders and
+    // files removed below again. One started from elsewhere (a downloaded
+    // file) is not the one uninstalled.
+    let lock = crate::live::dir().map(|d| d.join(crate::LOCK_NAME));
+    if lock.is_some_and(|l| installed_runs(&program, &l))
+        && let Err(e) = stop_running(true)
+    {
+        out.push((Part::RunningFloe, Err(e)));
+    }
+    out.push((Part::AutostartEntry, said(remove(&paths::autostart()))));
     // A package's program, menu entry and icon go with the package.
     if !managed.as_ref().is_some_and(|m| m.has_menu) {
         out.push((Part::MenuEntry, said(remove(&paths::menu()))));
@@ -5358,6 +5409,56 @@ mod mac_bundle_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uninstall_stops_only_a_floe_of_the_installed_program() {
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!("floe-runs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        std::os::unix::fs::symlink(dir.join("bin"), dir.join("link")).unwrap();
+        // Stands for Floe: a shell waiting for a line, with the lock open.
+        let run = |name: &str, lock: &Path| {
+            let program = dir.join(name);
+            fs::copy("/bin/sh", &program).unwrap();
+            let lock = fs::File::options().append(true).create(true).open(lock);
+            Command::new(&program)
+                .args(["-c", "read x"])
+                .stdin(Stdio::piped())
+                .stdout(lock.unwrap())
+                .spawn()
+                .unwrap()
+        };
+        let (bin, lock, other) = (
+            dir.join("bin/floe"),
+            dir.join("floe.lock"),
+            dir.join("other"),
+        );
+        let mut got = Vec::new();
+        let end = |mut c: std::process::Child| {
+            drop(c.stdin.take());
+            c.wait().unwrap();
+        };
+        got.push(installed_runs(&bin, &lock));
+        // From elsewhere, holding the lock; and installed, without it.
+        let elsewhere = run("downloaded", &lock);
+        let window = run("bin/floe", &other);
+        got.push(installed_runs(&bin, &lock));
+        end(window);
+        let installed = run("bin/floe", &lock);
+        got.push(installed_runs(&bin, &lock));
+        got.push(installed_runs(&dir.join("link/floe"), &lock));
+        // Another put in its place since it started.
+        fs::remove_file(&bin).unwrap();
+        got.push(installed_runs(&bin, &lock));
+        fs::write(&bin, b"newer").unwrap();
+        got.push(installed_runs(&bin, &lock));
+        end(installed);
+        got.push(installed_runs(&bin, &lock));
+        end(elsewhere);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, [false, false, true, true, true, true, false]);
+    }
 
     #[test]
     fn programs_that_are_not_there_are_not_the_same() {
