@@ -40,6 +40,7 @@
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,6 +122,8 @@ pub struct X11Sink {
     mount: Option<CalledOff>,
     /// What the target under the pointer said last of the drag begun last.
     taking: Option<Arc<Taking>>,
+    /// Set once the drag begun next is called off ([`DragSink::watch`]).
+    off: Arc<AtomicBool>,
 }
 
 impl X11Sink {
@@ -133,6 +136,7 @@ impl X11Sink {
             kept: None,
             mount: None,
             taking: None,
+            off: Arc::default(),
         }
     }
 
@@ -210,6 +214,7 @@ impl X11Sink {
         let done = kept.clone();
         let taking = Arc::new(Taking::default());
         let said = taking.clone();
+        let off = self.off.clone();
         thread::Builder::new()
             .name("drag-x11".into())
             .spawn(move || {
@@ -217,6 +222,7 @@ impl X11Sink {
                 match Drag::open(paths, log, grab, said, done.clone()) {
                     Ok(mut d) => {
                         d.ready = ready;
+                        d.off = off;
                         d.run(started, &ready_tx, &rx);
                     }
                     Err(e) => {
@@ -261,6 +267,10 @@ impl DragSink for X11Sink {
         if let Some(m) = self.mount.take() {
             m.call_off();
         }
+    }
+
+    fn watch(&mut self, off: Arc<AtomicBool>) {
+        self.off = off;
     }
 
     fn pressed(&mut self, _button: u8) {
@@ -450,6 +460,8 @@ struct Drag {
     /// Told how the drag ended as soon as that is known, not once the
     /// thread is done: a copy nothing is to read stops coming then.
     kept: Arc<Kept>,
+    /// Set once the drag is called off, `begin` returned or not.
+    off: Arc<AtomicBool>,
 }
 
 /// Why `begin` gives up on the drag window coming under the cursor, if it
@@ -500,6 +512,7 @@ impl Drag {
             took: None,
             taking,
             kept,
+            off: Arc::default(),
         })
     }
 
@@ -548,6 +561,9 @@ impl Drag {
                 .reply()
                 .map_err(|x| e(&x))?
                 .child;
+            if self.off.load(Ordering::SeqCst) {
+                return Err("called off".into());
+            }
             if under == self.win {
                 return Ok(());
             }
@@ -672,6 +688,11 @@ impl Drag {
                 // The sink forgot this drag (dropped): run it to its end.
                 Err(TryRecvError::Disconnected) => {}
             }
+            if self.off.load(Ordering::SeqCst)
+                && matches!(self.phase, Phase::Armed | Phase::Dragging)
+            {
+                self.cancel(&mut since);
+            }
             self.let_go();
             let waited = since.elapsed();
             match self.phase {
@@ -721,7 +742,13 @@ impl Drag {
             };
             match ev {
                 XEvent::ButtonPress(e) if self.phase == Phase::Armed && e.event == self.win => {
-                    self.press(e.detail, e.time);
+                    if self.off.load(Ordering::SeqCst) {
+                        // Its button-up comes here too, and drops nothing.
+                        self.pressed = true;
+                        self.cancel(&mut since);
+                    } else {
+                        self.press(e.detail, e.time);
+                    }
                 }
                 XEvent::MotionNotify(e) if self.phase == Phase::Dragging => {
                     self.pending = Some((e.root_x, e.root_y, e.time));
@@ -1156,6 +1183,7 @@ mod tests {
             c.xtest_fake_input(kind, 1, 0, root, 0, 0, 0).unwrap();
             c.flush().unwrap();
         };
+        let selection = Atoms::new(&c).unwrap().selection;
         let heard = || {
             thread::sleep(Duration::from_millis(200));
             let mut n = 0;
@@ -1183,6 +1211,33 @@ mod tests {
             button(true);
             button(false);
             assert_eq!(heard(), 2, "the next click, pressed {pressed}");
+        }
+
+        // Called off while it begins, which gives up then.
+        let mut sink = X11Sink::new(|a| eprintln!("{a}"));
+        sink.watch(Arc::new(AtomicBool::new(true)));
+        sink.begin(vec!["/tmp/x".into()]).unwrap_err();
+        button(true);
+        button(false);
+        assert_eq!(heard(), 2, "the next click");
+
+        // Called off as its window is up, before `cancel`: a press right
+        // after starts no drag, wherever it goes.
+        for _ in 0..50 {
+            let off = Arc::new(AtomicBool::new(false));
+            sink.watch(off.clone());
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            off.store(true, Ordering::SeqCst);
+            button(true);
+            thread::sleep(Duration::from_millis(40));
+            let owner = c.get_selection_owner(selection).unwrap();
+            assert_eq!(owner.reply().unwrap().owner, x11rb::NONE, "no drag");
+            button(false);
+            sink.cancel();
+            heard();
+            button(true);
+            button(false);
+            assert_eq!(heard(), 2, "the next click, whole");
         }
     }
 

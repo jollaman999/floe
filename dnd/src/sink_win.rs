@@ -294,6 +294,9 @@ mod imp {
         /// What the target under the cursor said last of the drag begun
         /// last.
         taking: Option<Arc<Taking>>,
+        /// Set once the drag begun next is called off
+        /// ([`DragSink::watch`]).
+        off: Arc<AtomicBool>,
         log: Log,
     }
 
@@ -304,6 +307,7 @@ mod imp {
                 hung: Hung::default(),
                 kept: None,
                 taking: None,
+                off: Arc::default(),
                 log,
             }
         }
@@ -322,7 +326,7 @@ mod imp {
             }
             let cancelled = Arc::new(AtomicBool::new(false));
             let (tx, rx) = mpsc::sync_channel(1);
-            let flag = cancelled.clone();
+            let flags = [cancelled.clone(), self.off.clone()];
             let log = self.log;
             let kept = Arc::new(Kept::default());
             let done = kept.clone();
@@ -333,7 +337,7 @@ mod imp {
                 .spawn(move || {
                     // `DoDragDrop` calls the drop targets in it, and returns
                     // only once its last one was told the drag is over.
-                    drag_thread(offer, flag, said, tx, log, &done);
+                    drag_thread(offer, flags, said, tx, log, &done);
                     done.done();
                 })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
@@ -416,6 +420,10 @@ mod imp {
                 // next is answered with a cancel, not a drop.
                 cancelled.store(true, Ordering::SeqCst);
             }
+        }
+
+        fn watch(&mut self, off: Arc<AtomicBool>) {
+            self.off = off;
         }
 
         /// The press must land on the grip `begin` puts under the cursor.
@@ -533,7 +541,7 @@ mod imp {
 
     /// Runs this thread's messages until the grip is pressed (true), or
     /// `cancelled` or [`ARM_WAIT`] passed (false).
-    fn wait_press(cancelled: &AtomicBool) -> bool {
+    fn wait_press(cancelled: impl Fn() -> bool) -> bool {
         let start = Instant::now();
         // SAFETY: a thread timer, so the loop below wakes up to look at the
         // flag and the time; killed before returning.
@@ -541,9 +549,9 @@ mod imp {
         let mut msg: MSG = unsafe { zeroed() };
         let pressed = loop {
             if PRESSED.with(|p| p.get()) {
-                break true;
+                break !cancelled();
             }
-            if cancelled.load(Ordering::SeqCst) || start.elapsed() >= ARM_WAIT {
+            if cancelled() || start.elapsed() >= ARM_WAIT {
                 break false;
             }
             // SAFETY: an ordinary message loop on this thread.
@@ -595,7 +603,7 @@ mod imp {
 
     fn drag_thread(
         offer: Offer,
-        cancelled: Arc<AtomicBool>,
+        [cancelled, off]: [Arc<AtomicBool>; 2],
         taking: Arc<Taking>,
         ready: mpsc::SyncSender<Result<(), String>>,
         log: Log,
@@ -650,7 +658,11 @@ mod imp {
                 return;
             }
         };
-        if cancelled.load(Ordering::SeqCst) {
+        let called_off = {
+            let cancelled = cancelled.clone();
+            move || cancelled.load(Ordering::SeqCst) || off.load(Ordering::SeqCst)
+        };
+        if called_off() {
             unsafe { OleUninitialize() };
             return;
         }
@@ -664,7 +676,7 @@ mod imp {
         };
         let _ = ready.send(Ok(()));
         PRESSED.with(|p| p.set(false));
-        let pressed = wait_press(&cancelled);
+        let pressed = wait_press(&called_off);
         // Out of the way of the targets below; the press is ours already.
         unsafe { ShowWindow(grip, SW_HIDE) };
         if pressed {
@@ -717,7 +729,7 @@ mod imp {
             // SAFETY: the reference `create` made.
             unsafe { DropSource::release(source as *mut c_void) };
         } else {
-            if !cancelled.load(Ordering::SeqCst) {
+            if !called_off() {
                 log(format_args!(
                     "file drag: the button-down never came; no drag"
                 ));

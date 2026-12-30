@@ -479,6 +479,9 @@ mod imp {
         /// What to drag, until the press starts the session.
         waiting: Option<Items>,
         cancelled: bool,
+        /// Set once it is called off, `begin` returned or not
+        /// ([`DragSink::watch`]).
+        off: Arc<AtomicBool>,
         /// Tells this drag from a later one for the delayed cleanup.
         generation: u64,
         /// Its session drags promised files (see [`PROMISED`]).
@@ -683,7 +686,9 @@ mod imp {
     unsafe extern "C" fn mouse_down(this: Id, _sel: Sel, event: Id) {
         let taken = CURRENT.with(|c| {
             let mut c = c.borrow_mut();
-            let cur = c.as_mut().filter(|c| c.view == this && !c.cancelled)?;
+            let goes =
+                |c: &&mut Current| c.view == this && !c.cancelled && !c.off.load(Ordering::Acquire);
+            let cur = c.as_mut().filter(goes)?;
             cur.waiting.take().map(|i| (i, cur.window, cur.generation))
         });
         let Some((items, window, generation)) = taken else {
@@ -1225,11 +1230,16 @@ mod imp {
 
     /// Puts the panel the drag starts from over the display the cursor is
     /// on; the press on it starts the drag of `items`. Returns the drag's
-    /// generation; `going` is let go of when it is over.
+    /// generation; `going` is let go of when it is over. Once `off` is set
+    /// no press starts it.
     ///
     /// # Safety
     /// Main thread only.
-    unsafe fn start(items: Items, going: mpsc::Sender<()>) -> Result<u64, String> {
+    unsafe fn start(
+        items: Items,
+        going: mpsc::Sender<()>,
+        off: Arc<AtomicBool>,
+    ) -> Result<u64, String> {
         let _pool = Pool::new();
         unsafe {
             app();
@@ -1286,6 +1296,7 @@ mod imp {
                     area,
                     waiting: Some(items),
                     cancelled: false,
+                    off,
                     generation,
                     promised: false,
                     landing: None,
@@ -1307,12 +1318,18 @@ mod imp {
             c.borrow()
                 .as_ref()
                 .filter(|c| c.generation == generation)
-                .map(|c| (c.window, c.area))
+                .map(|c| (c.window, c.area, c.off.load(Ordering::Acquire)))
         });
-        let Some((window, area)) = window else {
+        let Some((window, area, off)) = window else {
             let _ = tx.send(Err("the drag ended before its window was there".into()));
             return;
         };
+        if off {
+            // SAFETY: on the main thread.
+            unsafe { end_current() };
+            let _ = tx.send(Err("called off".into()));
+            return;
+        }
         // SAFETY: on the main thread; the window of the current drag.
         let shown = unsafe { under_cursor(window) };
         if !shown && since.elapsed() < SHOW_WAIT {
@@ -1632,6 +1649,9 @@ mod imp {
     pub struct MacDragSink {
         /// Hung up on once the drag begun last is over.
         ending: Option<mpsc::Receiver<()>>,
+        /// Set once the drag begun next is called off
+        /// ([`DragSink::watch`]).
+        off: Arc<AtomicBool>,
     }
 
     impl MacDragSink {
@@ -1640,7 +1660,10 @@ mod imp {
             // Run once the main thread's loop does (`MAIN_RAN`), so that the
             // first drag already tells a busy loop from none.
             on_main(|| {});
-            MacDragSink { ending: None }
+            MacDragSink {
+                ending: None,
+                off: Arc::default(),
+            }
         }
 
         /// Puts the panel the drag of `items` starts from under the cursor,
@@ -1653,13 +1676,17 @@ mod imp {
             // leave a drag nobody follows.
             let abandoned = Arc::new(AtomicBool::new(false));
             {
-                let abandoned = abandoned.clone();
+                let (abandoned, off) = (abandoned.clone(), self.off.clone());
                 on_main(move || {
                     if abandoned.load(Ordering::Acquire) {
                         return;
                     }
+                    if off.load(Ordering::Acquire) {
+                        let _ = tx.send(Err("called off".into()));
+                        return;
+                    }
                     // SAFETY: on the main thread.
-                    match unsafe { start(items, going) } {
+                    match unsafe { start(items, going, off) } {
                         Ok(generation) => tell_when_shown(generation, Instant::now(), tx),
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -1733,6 +1760,10 @@ mod imp {
                 let _ = tx.send(());
             });
             Some(rx)
+        }
+
+        fn watch(&mut self, off: Arc<AtomicBool>) {
+            self.off = off;
         }
 
         fn ending(&mut self) -> Option<mpsc::Receiver<()>> {

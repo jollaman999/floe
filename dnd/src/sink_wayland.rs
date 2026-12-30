@@ -57,7 +57,7 @@ use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -170,6 +170,8 @@ pub struct WaylandSink {
     mount: Option<CalledOff>,
     /// What the target under the cursor said of the drag begun last.
     taking: Option<Arc<Taking>>,
+    /// Set once the drag begun next is called off ([`DragSink::watch`]).
+    off: Arc<AtomicBool>,
 }
 
 impl WaylandSink {
@@ -183,6 +185,7 @@ impl WaylandSink {
             repress: None,
             mount: None,
             taking: None,
+            off: Arc::default(),
         }
     }
 
@@ -219,6 +222,7 @@ impl WaylandSink {
         let done = kept.clone();
         let taking = Arc::new(Taking::default());
         let said = taking.clone();
+        let off = self.off.clone();
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
@@ -228,6 +232,7 @@ impl WaylandSink {
                         st.asks = Asks::new(ready);
                         st.repress = repress;
                         st.taking = said;
+                        st.off = off;
                         // A drag that never began is not told: `begin`
                         // failed, and the core may try again.
                         if run(conn, queue, st, &ready_tx, &rx, &mut told, &done) {
@@ -278,6 +283,10 @@ impl DragSink for WaylandSink {
         if let Some(tx) = &self.cmds {
             let _ = tx.send(Cmd::Ready);
         }
+    }
+
+    fn watch(&mut self, off: Arc<AtomicBool>) {
+        self.off = off;
     }
 
     fn pressed(&mut self, button: u8) {
@@ -403,6 +412,8 @@ struct St {
     /// What the target under the cursor said; see [`DragSink::taking`].
     said: Said,
     taking: Arc<Taking>,
+    /// Set once the drag is called off, `begin` returned or not.
+    off: Arc<AtomicBool>,
     /// When the first frame callback of the surface came: it is shown.
     shown: Option<Instant>,
 }
@@ -448,6 +459,7 @@ impl St {
             took: None,
             said: Said::default(),
             taking: Arc::default(),
+            off: Arc::default(),
             shown: None,
         };
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
@@ -718,6 +730,9 @@ fn run(
             Ok(Cmd::Pressed(button)) => st.pressed = Some((button, Instant::now())),
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => st.let_go = true,
+        }
+        if st.off.load(Ordering::SeqCst) && st.phase != Phase::Done {
+            st.cancel();
         }
         if let Some(dropped) = st.over.take() {
             ended.tell(dropped);
@@ -1006,7 +1021,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
                 && BUTTONS.contains(&button)
                 && starts(state, st.clicked) =>
             {
-                st.start(serial, qh)
+                if st.off.load(Ordering::SeqCst) {
+                    st.cancel();
+                } else {
+                    st.start(serial, qh);
+                }
             }
             _ => {}
         }
