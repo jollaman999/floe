@@ -96,6 +96,7 @@ mod pace;
 pub mod paste;
 pub mod space;
 pub mod stream;
+mod sum;
 mod transfer;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod virtual_win;
@@ -2268,7 +2269,7 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
                 index,
                 offset,
                 data,
-            } => piece(s, transfer_id, index, offset, &data, stop),
+            } => piece(s, transfer_id, index, offset, data, stop),
             Msg::FileDone {
                 transfer_id,
                 sha256,
@@ -2594,7 +2595,7 @@ fn waits_for_room(since: Instant, stop: &AtomicBool) -> bool {
 
 /// A piece of copy `id`, written if the copy is coming in. Waiting for
 /// room to open a file, it gives up once the channel closes (`stop`).
-fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &AtomicBool) {
+fn piece(s: &Shared, id: u64, index: u32, offset: u64, mut data: Vec<u8>, stop: &AtomicBool) {
     let (mut inc, serial, check, others) = {
         let mut st = lock(&s.incoming);
         let others = st.others_left(id);
@@ -2611,7 +2612,7 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &Atomi
         }
         (inc, t.serial, check, others)
     };
-    let mut written = inc.push(index, offset, data);
+    let mut written = inc.push(index, offset, &mut data);
     let since = Instant::now();
     if written.is_err() && inc.busy() {
         note(&format!(
@@ -2626,10 +2627,10 @@ fn piece(s: &Shared, id: u64, index: u32, offset: u64, data: &[u8], stop: &Atomi
             .iter_mut()
             .filter_map(|t| t.inc.as_mut())
             .for_each(Incoming::rest);
-        written = inc.push(index, offset, data);
+        written = inc.push(index, offset, &mut data);
         if written.is_err() && inc.busy() {
             thread::sleep(transfer::WAIT);
-            written = inc.push(index, offset, data);
+            written = inc.push(index, offset, &mut data);
         }
     }
     if written.is_err() && inc.busy() && stop.load(Ordering::Acquire) {

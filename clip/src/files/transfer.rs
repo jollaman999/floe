@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use proto::{FILE_CHUNK_MAX, Msg};
-use ring::digest::{Context, SHA256};
 
 use super::list::{self, Entry};
 use super::meta::{self, FileMeta};
 use super::notice::Fault;
 use super::stream::{Feed, Reader};
+use super::sum::Sum;
 use super::{COMING_MAX, MAX_ENTRIES, Reason, UNFINISHED_AFTER};
 
 /// Bytes of names and sizes in one frame of an offer: a longer one goes in
@@ -198,7 +198,7 @@ pub struct Outgoing {
     cur: usize,
     file: Option<File>,
     offset: u64,
-    hash: Context,
+    sum: Sum,
     sent: u64,
     /// Where its files are read from while they still come in, and the
     /// reader of the entry being sent: see [`Outgoing::fed`].
@@ -219,7 +219,7 @@ impl Outgoing {
             cur: 0,
             file: None,
             offset: 0,
-            hash: Context::new(&SHA256),
+            sum: Sum::new(),
             sent: 0,
             feed: None,
             reader: None,
@@ -389,17 +389,7 @@ impl Outgoing {
                     Err(err) => return Err(read(err)),
                 }
             };
-            self.hash.update(&buf[..n]);
-            out(&Msg::FileChunk {
-                transfer_id: self.id,
-                index: self.cur as u32,
-                offset: self.offset,
-                data: buf[..n].to_vec(),
-            })
-            .map_err(SendError::Channel)?;
-            self.offset += n as u64;
-            self.sent += n as u64;
-            return Ok(Step::More);
+            return self.send_piece(&buf[..n], out);
         }
         self.done(out)
     }
@@ -448,17 +438,7 @@ impl Outgoing {
                 Ok(None) => return Ok(Step::Behind),
                 Err(err) => return Err(read(err)),
             };
-            self.hash.update(&buf[..n]);
-            out(&Msg::FileChunk {
-                transfer_id: self.id,
-                index: self.cur as u32,
-                offset: self.offset,
-                data: buf[..n].to_vec(),
-            })
-            .map_err(SendError::Channel)?;
-            self.offset += n as u64;
-            self.sent += n as u64;
-            return Ok(Step::More);
+            return self.send_piece(&buf[..n], out);
         }
         // Every byte went: `FileDone` once the copy coming in is checked.
         match feed.checked() {
@@ -468,11 +448,33 @@ impl Outgoing {
         }
     }
 
+    /// Sends `data`, the next bytes of the entry being sent.
+    fn send_piece(
+        &mut self,
+        data: &[u8],
+        out: &mut dyn FnMut(&Msg) -> Result<(), String>,
+    ) -> Result<Step, SendError> {
+        let msg = Msg::FileChunk {
+            transfer_id: self.id,
+            index: self.cur as u32,
+            offset: self.offset,
+            data: data.to_vec(),
+        };
+        out(&msg).map_err(SendError::Channel)?;
+        self.offset += data.len() as u64;
+        self.sent += data.len() as u64;
+        if let Msg::FileChunk { data, .. } = msg {
+            self.sum.update(data);
+        }
+        Ok(Step::More)
+    }
+
     /// Sends `FileDone`, with the SHA-256 of every byte sent.
     fn done(&mut self, out: &mut dyn FnMut(&Msg) -> Result<(), String>) -> Result<Step, SendError> {
-        let digest = std::mem::replace(&mut self.hash, Context::new(&SHA256)).finish();
-        let mut sha256 = [0u8; 32];
-        sha256.copy_from_slice(digest.as_ref());
+        let sha256 = self
+            .sum
+            .finish()
+            .ok_or_else(|| SendError::Channel("hashing a copy failed".into()))?;
         out(&Msg::FileDone {
             transfer_id: self.id,
             sha256,
@@ -617,7 +619,7 @@ pub struct Incoming {
     cur: usize,
     written: u64,
     file: Option<File>,
-    hash: Context,
+    sum: Sum,
     received: u64,
     total: u64,
     /// The last file it tried to make could not be, for too many open
@@ -659,7 +661,7 @@ impl Incoming {
             cur: 0,
             written: 0,
             file: None,
-            hash: Context::new(&SHA256),
+            sum: Sum::new(),
             received: 0,
             total,
             busy: false,
@@ -766,8 +768,9 @@ impl Incoming {
         self.busy
     }
 
-    /// Writes one `FileChunk`; it must be the next piece of the copy.
-    pub fn push(&mut self, index: u32, offset: u64, data: &[u8]) -> Result<(), Fault> {
+    /// Writes one `FileChunk`; it must be the next piece of the copy. Takes
+    /// `data`, unless it fails.
+    pub fn push(&mut self, index: u32, offset: u64, data: &mut Vec<u8>) -> Result<(), Fault> {
         self.advance()?;
         if self.cur >= self.entries.len() {
             return Err(Fault::AfterLast {
@@ -800,9 +803,9 @@ impl Incoming {
         let file = self.file.as_mut().ok_or(Fault::NoFile)?;
         file.write_all(data)
             .map_err(|e| Fault::Writing(self.entries[self.cur].name.clone(), e.to_string()))?;
-        self.hash.update(data);
         self.written += data.len() as u64;
         self.received += data.len() as u64;
+        self.sum.update(std::mem::take(data));
         Ok(())
     }
 
@@ -818,8 +821,7 @@ impl Incoming {
                     total: self.total,
                 });
             }
-            let digest = std::mem::replace(&mut self.hash, Context::new(&SHA256)).finish();
-            if digest.as_ref() != sha256 {
+            if self.sum.finish() != Some(sha256) {
                 return Err(Fault::Checksum);
             }
             Ok(())
@@ -999,6 +1001,7 @@ fn remove_now(dir: &Path) {
 mod tests {
     use super::super::tests::TempDir;
     use super::*;
+    use ring::digest::{Context, SHA256};
     use std::cell::Cell;
 
     fn sha(data: &[u8]) -> [u8; 32] {
@@ -1071,7 +1074,7 @@ mod tests {
                 } => inc
                     .as_mut()
                     .unwrap()
-                    .push(*index, *offset, data)
+                    .push(*index, *offset, &mut data.clone())
                     .map_err(|e| e.to_string())?,
                 Msg::FileDone { sha256, .. } => {
                     return inc
@@ -1109,8 +1112,8 @@ mod tests {
         inc.marked = None;
         let mark = File::open(part_mark(&dir)).unwrap();
         mark.set_modified(SystemTime::UNIX_EPOCH).unwrap();
-        inc.push(0, 0, b"abc").unwrap();
-        inc.push(1, 0, b"abc").unwrap();
+        inc.push(0, 0, &mut b"abc".to_vec()).unwrap();
+        inc.push(1, 0, &mut b"abc".to_vec()).unwrap();
         assert_eq!(mode(&dir.join("a")) & 0o111, 0, "not checked yet");
         let changed = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
         assert_eq!(changed(&dir.join("a")), meta::modified(&meta).unwrap());
@@ -1120,8 +1123,8 @@ mod tests {
         assert!(paths.iter().all(|p| mode(p) & 0o7100 == 0o100));
 
         let mut inc = start(2);
-        inc.push(0, 0, b"abc").unwrap();
-        inc.push(1, 0, b"abd").unwrap();
+        inc.push(0, 0, &mut b"abc".to_vec()).unwrap();
+        inc.push(1, 0, &mut b"abd".to_vec()).unwrap();
         assert!(matches!(inc.finish(sha(b"abcabc")), Err(Fault::Checksum)));
 
         // A link put in place of a file is not followed.
@@ -1129,13 +1132,42 @@ mod tests {
         fs::write(&other, b"x").unwrap();
         let was = (mode(&other), changed(&other));
         let mut inc = start(3);
-        inc.push(0, 0, b"abc").unwrap();
-        inc.push(1, 0, b"abc").unwrap();
+        inc.push(0, 0, &mut b"abc".to_vec()).unwrap();
+        inc.push(1, 0, &mut b"abc".to_vec()).unwrap();
         let a = root.join(dir_name(3)).join("a");
         fs::remove_file(&a).unwrap();
         std::os::unix::fs::symlink(&other, &a).unwrap();
         inc.finish(sha(b"abcabc")).unwrap();
         assert_eq!((mode(&other), changed(&other)), was);
+    }
+
+    #[test]
+    fn a_large_file_has_the_time_of_its_source_after_its_last_piece() {
+        // Large enough to be hashed on a thread of its own: writing it stays
+        // in order with the time it is given.
+        let t = TempDir::new("transfer-large-time");
+        let root = t.path().join("in");
+        let meta = FileMeta {
+            modified: Some((5, 0)),
+            exec: Some(true),
+        };
+        let data: Vec<u8> = (0..9 << 20).map(|i: u32| (i / 7 % 253) as u8).collect();
+        let files = [("big".to_owned(), data.len() as u64), ("b".to_owned(), 1)];
+        let mut inc = Incoming::start(&root, 1, &files)
+            .unwrap()
+            .with_metas(&[meta; 2]);
+        for (i, piece) in data.chunks(FILE_CHUNK_MAX).enumerate() {
+            let offset = (i * FILE_CHUNK_MAX) as u64;
+            inc.push(0, offset, &mut piece.to_vec()).unwrap();
+        }
+        let changed = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        let big = root.join(dir_name(1)).join("big");
+        assert_ne!(changed(&big), meta::modified(&meta).unwrap(), "still open");
+        inc.push(1, 0, &mut b"b".to_vec()).unwrap();
+        assert_eq!(changed(&big), meta::modified(&meta).unwrap());
+        inc.finish(sha(&[&data[..], b"b"].concat())).unwrap();
+        assert_eq!(changed(&big), meta::modified(&meta).unwrap());
+        assert!(fs::read(&big).unwrap() == data);
     }
 
     #[test]
@@ -1170,7 +1202,7 @@ mod tests {
         let t = TempDir::new("keep-part");
         let root = t.path().join("in");
         let mut inc = Incoming::start(&root, 11, &[("a".into(), 10)]).unwrap();
-        inc.push(0, 0, b"half").unwrap();
+        inc.push(0, 0, &mut b"half".to_vec()).unwrap();
         let dir = root.join(dir_name(11));
         let held = keep(&dir);
         inc.abort();
@@ -1379,7 +1411,7 @@ mod tests {
                     ..
                 } => {
                     let i = inc.as_mut().unwrap();
-                    i.push(*index, *offset, data).unwrap();
+                    i.push(*index, *offset, &mut data.clone()).unwrap();
                     i.rest();
                 }
                 Msg::FileDone { sha256, .. } => {
@@ -1448,6 +1480,36 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_changed_anywhere_in_a_large_copy_drops_it() {
+        // Large enough to be hashed on a thread of its own from some byte on.
+        let t = TempDir::new("transfer-aside");
+        let big = t.path().join("big.bin");
+        let data: Vec<u8> = (0..9 << 20).map(|i: u32| (i / 7 % 253) as u8).collect();
+        fs::write(&big, &data).unwrap();
+        let entries = list::list(&[big]).unwrap().entries;
+        let (msgs, r) = sent(&entries, 5);
+        assert_eq!(r.unwrap(), SendEnd::Done);
+        let root = t.path().join("in");
+        let paths = receive(&root, &msgs).unwrap();
+        assert!(fs::read(&paths[0]).unwrap() == data);
+        // The first piece, one hashed on the thread, and the last.
+        let last = msgs.len() - 2;
+        for at in [1, last - 3, last] {
+            let mut bad = msgs.clone();
+            let Msg::FileChunk { data, .. } = &mut bad[at] else {
+                panic!("no piece at {at}");
+            };
+            data[100] ^= 1;
+            assert_eq!(
+                receive(&root, &bad).unwrap_err(),
+                Fault::Checksum.to_string(),
+                "{at}"
+            );
+            assert!(!root.join(dir_name(5)).exists(), "{at}");
+        }
+    }
+
+    #[test]
     fn a_bad_offer_writes_nothing() {
         let t = TempDir::new("offer");
         let root = t.path().join("incoming");
@@ -1509,7 +1571,7 @@ mod tests {
                 else {
                     continue;
                 };
-                inc.push(*index, *offset, data).unwrap();
+                inc.push(*index, *offset, &mut data.clone()).unwrap();
                 came += data.len() as u64;
                 while step(&mut going, &mut out).unwrap() == Step::More {}
                 assert_eq!(going.sent(), came, "as far as it is in, the end too");
@@ -1688,9 +1750,9 @@ mod tests {
             fs::read(part_mark(&root.join(dir_name(7)))).unwrap(),
             mark_text()
         );
-        inc.push(0, 0, b"abc").unwrap();
+        inc.push(0, 0, &mut b"abc".to_vec()).unwrap();
         assert!(
-            inc.push(0, 10, b"x")
+            inc.push(0, 10, &mut b"x".to_vec())
                 .unwrap_err()
                 .to_string()
                 .contains("out of order")
