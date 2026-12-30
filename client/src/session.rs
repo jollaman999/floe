@@ -19,7 +19,7 @@ use proto::repeat::Repeats;
 use proto::status::{Failure, Rate, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnWriter, HelperNote, InputAcks, InputReader, Motion,
-    MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
+    MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION, ProtoError, Waiting,
 };
 
 use crate::cliplink::{ClipLink, Offered};
@@ -2292,6 +2292,7 @@ fn motion_loop(
     // The positions of a read, and those of them to put in, kept from read
     // to read.
     let (mut read, mut path) = (Vec::new(), Vec::new());
+    let mut waiting = Waiting::default();
     // Motions wait for a button (see [`Order::waits`]).
     let mut waits = false;
     // The newest position put in, and the newest read, to tell the server's
@@ -2345,7 +2346,7 @@ fn motion_loop(
                 }
                 let came = Instant::now();
                 took(&rx, m, &mut read);
-                let superseded = drain_waiting(&mut rx, &mut read);
+                let superseded = drain_waiting(&mut rx, &mut waiting, &mut read);
                 stats.accepted += read.len() as u64;
                 stats.superseded += superseded;
                 stats.made_up += read.len() as u64 - 1 - superseded;
@@ -2445,27 +2446,34 @@ fn took(rx: &MotionReceiver, m: Motion, read: &mut Vec<Motion>) {
 }
 
 /// Reads whatever accepted datagrams are already waiting, their positions
-/// into `read` behind those there (see [`took`]), and returns how many.
-///
-/// `MSG_DONTWAIT` reads without waiting while the socket stays blocking for
-/// the next wait in [`motion_loop`]: one `recvfrom` per waiting datagram and
-/// one that finds none, where switching the socket to non-blocking and back
-/// cost two more system calls per motion.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn drain_waiting(rx: &mut MotionReceiver, read: &mut Vec<Motion>) -> u64 {
+/// into `read` behind those there (see [`took`]), and returns how many; with
+/// `waiting` to read them to.
+fn drain_waiting(rx: &mut MotionReceiver, waiting: &mut Waiting, read: &mut Vec<Motion>) -> u64 {
     let mut superseded = 0;
-    let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
-    while let Some(n) = recv_waiting(rx.socket(), &mut buf) {
-        if let Some(m) = rx.accept(&buf[..n]) {
-            took(rx, m, read);
-            superseded += 1;
+    loop {
+        let more = loop {
+            let Some(buf) = waiting.room() else {
+                break true;
+            };
+            match recv_waiting(rx.socket(), buf) {
+                Some(n) => waiting.came(n),
+                None => break false,
+            }
+        };
+        superseded += rx.accept_waiting(waiting, read);
+        if !more {
+            return superseded;
         }
     }
-    superseded
 }
 
 /// Reads a datagram already waiting into `buf` with `MSG_DONTWAIT`; its
 /// length, or `None` when none waits or the read failed.
+///
+/// That reads without waiting while the socket stays blocking for the next
+/// wait in [`motion_loop`]: one `recvfrom` per waiting datagram and one that
+/// finds none, where switching the socket to non-blocking and back cost two
+/// more system calls per motion.
 #[cfg(target_os = "linux")]
 fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
     use rustix::net::{RecvFlags, recv};
@@ -2496,58 +2504,29 @@ fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
     usize::try_from(n).ok()
 }
 
-/// Reads whatever accepted datagrams are already waiting, their positions
-/// into `read` behind those there (see [`took`]), and returns how many.
+/// Reads a datagram already waiting into `buf`; its length, or `None` when
+/// none waits or the read failed.
 ///
 /// Windows has no `MSG_DONTWAIT`: asking how much waiting data there is
 /// (`FIONREAD`) and reading only then costs one system call per motion,
 /// where switching the socket to non-blocking and back cost three.
 #[cfg(windows)]
-fn drain_waiting(rx: &mut MotionReceiver, read: &mut Vec<Motion>) -> u64 {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{FIONREAD, SOCKET, ioctlsocket};
-    let mut superseded = 0;
-    let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
-    loop {
-        let mut waiting = 0u32;
-        // SAFETY: a valid socket handle and a pointer to a live u32.
-        let r = unsafe {
-            ioctlsocket(
-                rx.socket().as_raw_socket() as SOCKET,
-                FIONREAD,
-                &mut waiting,
-            )
-        };
-        if r != 0 || waiting == 0 {
-            break;
-        }
-        // Does not block: a datagram is waiting, and this thread is its
-        // only reader.
-        let Ok(n) = rx.socket().recv(&mut buf) else {
-            break;
-        };
-        if let Some(m) = rx.accept(&buf[..n]) {
-            took(rx, m, read);
-            superseded += 1;
-        }
-    }
-    superseded
+fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
+    // Does not block: a datagram is waiting, and this thread is its only
+    // reader.
+    proto::sock::has_waiting(socket)
+        .then(|| socket.recv(buf).ok())
+        .flatten()
 }
 
-/// Reads whatever accepted datagrams are already waiting, their positions
-/// into `read` behind those there (see [`took`]), and returns how many.
+/// Reads a datagram already waiting into `buf`; its length, or `None` when
+/// none waits or the read failed.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn drain_waiting(rx: &mut MotionReceiver, read: &mut Vec<Motion>) -> u64 {
-    let mut superseded = 0;
-    if rx.socket().set_nonblocking(true).is_err() {
-        return 0;
-    }
-    while let Ok((m, _)) = rx.recv() {
-        took(rx, m, read);
-        superseded += 1;
-    }
-    let _ = rx.socket().set_nonblocking(false);
-    superseded
+fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
+    socket.set_nonblocking(true).ok()?;
+    let n = socket.recv(buf).ok();
+    let _ = socket.set_nonblocking(false);
+    n
 }
 
 #[cfg(test)]
@@ -2675,7 +2654,7 @@ mod tests {
         let (mut latest, mut superseded, mut path) = (first, 0, vec![first]);
         loop {
             let mut read = Vec::new();
-            superseded += drain_waiting(rx, &mut read);
+            superseded += drain_waiting(rx, &mut Waiting::default(), &mut read);
             path.extend(read.into_iter().map(Pos::from));
             latest = path.last().copied().unwrap_or(latest);
             if done(rx, latest) || Instant::now() >= deadline {
@@ -2744,7 +2723,10 @@ mod tests {
         // Nothing waiting: the drain returns at once.
         let t = Instant::now();
         let mut fine = Vec::new();
-        assert_eq!(drain_waiting(&mut rx, &mut fine), 0);
+        assert_eq!(
+            drain_waiting(&mut rx, &mut Waiting::default(), &mut fine),
+            0
+        );
         assert_eq!(fine, []);
         assert!(
             t.elapsed() < Duration::from_millis(100),

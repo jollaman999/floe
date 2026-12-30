@@ -516,6 +516,43 @@ impl MotionReceiver {
         }
     }
 
+    /// Takes the datagrams of `waiting`, as [`Self::accept`] each, their
+    /// positions into `read`, and empties it; returns how many were
+    /// accepted. When all are of a stroke, the trail of the last one mostly
+    /// has every position of the others: they are not opened then, which
+    /// takes longer than reading them (10000 wait after a second at 8000 Hz).
+    pub fn accept_waiting(&mut self, waiting: &mut Waiting, read: &mut Vec<Motion>) -> u64 {
+        let n = waiting.lens.len();
+        let before = read.len();
+        let mut accepted = 0;
+        let strokes = waiting.lens.iter().all(|&l| l > MOTION_FINE_PACKET_LEN);
+        let highest = self.filter.highest;
+        if n > 1
+            && strokes
+            && let Some(h) = highest
+            && let Ok(m) = self.filter.open(waiting.packet(n - 1))
+        {
+            if m.index - h == self.filter.passed.len() as u64 + 1 {
+                read.extend_from_slice(&self.filter.passed);
+                read.push(m);
+                accepted = n.min(read.len() - before) as u64;
+                waiting.lens.clear();
+                return accepted;
+            }
+            // Lost ones, or of more than one stroke.
+            self.filter.highest = highest;
+        }
+        for i in 0..n {
+            if let Some(m) = self.accept(waiting.packet(i)) {
+                read.extend_from_slice(self.passed());
+                read.push(m);
+                accepted += 1;
+            }
+        }
+        waiting.lens.clear();
+        accepted
+    }
+
     /// The positions the trail of the last datagram accepted made up for
     /// (see [`MotionFilter::passed`]).
     pub fn passed(&self) -> &[Motion] {
@@ -533,10 +570,121 @@ impl MotionReceiver {
     }
 }
 
+/// Datagrams read and not opened yet, for [`MotionReceiver::accept_waiting`].
+pub struct Waiting {
+    buf: Vec<u8>,
+    lens: Vec<usize>,
+}
+
+impl Waiting {
+    /// As many as it holds: the trail of a datagram has more positions.
+    const ROOM: usize = 64;
+    /// One byte more than a datagram may have, for a longer one to show up
+    /// as malformed.
+    const EACH: usize = MOTION_PACKET_MAX + 1;
+
+    /// Where the next one is to be read to; `None` when full.
+    pub fn room(&mut self) -> Option<&mut [u8]> {
+        let at = self.lens.len();
+        if at == Self::ROOM {
+            return None;
+        }
+        if self.buf.len() < (at + 1) * Self::EACH {
+            self.buf.resize((at + 1) * Self::EACH, 0);
+        }
+        Some(&mut self.buf[at * Self::EACH..][..Self::EACH])
+    }
+
+    /// The next one was read, `len` bytes of it.
+    pub fn came(&mut self, len: usize) {
+        self.lens.push(len.min(Self::EACH));
+    }
+
+    fn packet(&self, i: usize) -> &[u8] {
+        &self.buf[i * Self::EACH..][..self.lens[i]]
+    }
+}
+
+impl Default for Waiting {
+    fn default() -> Waiting {
+        Waiting {
+            buf: Vec::new(),
+            lens: Vec::with_capacity(Self::ROOM),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::crypto::Cipher;
+
+    /// What waits is taken the same whether the last one is opened alone or
+    /// each in turn, with datagrams lost, of two strokes, and other ones.
+    #[test]
+    fn datagrams_waiting_are_taken_as_one_by_one() {
+        let k = key(1);
+        let spot = |i: u64| Spot {
+            x: i as i32,
+            y: -(i as i32),
+            frac: (i as u8, 0),
+        };
+        // Datagram `i` of a stroke that began with `first`.
+        let stroke = |first: u64, i: u64, count: u8| {
+            let trail: Vec<Spot> = (first..i).map(spot).collect();
+            k.seal_stroke(i, 0, spot(i), count, &trail)
+        };
+        let plain = |i: u64| k.seal_fine(i, 0, i as i32, 0, (0, 0)).to_vec();
+        let long = |from: u64, to: u64| (from..to).map(move |i| stroke(1, i, 1));
+        let cases: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            ("one stroke", long(1, 60).collect()),
+            ("lost", long(1, 60).filter(|p| p.len() % 3 != 0).collect()),
+            ("begun before", long(700, 760).collect()),
+            (
+                "two strokes",
+                long(1, 30)
+                    .chain((30..60).map(|i| stroke(30, i, 3)))
+                    .collect(),
+            ),
+            (
+                "then none",
+                long(1, 30).chain((30..60).map(plain)).collect(),
+            ),
+            ("none", (1..60).map(plain).collect()),
+            ("twice", long(1, 30).chain(long(1, 30)).collect()),
+        ];
+        for (what, packets) in cases {
+            let take = |at_once: usize| {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let mut rx = MotionReceiver::new(socket, k.clone());
+                rx.accept(&plain(0)).unwrap();
+                let (mut read, mut waiting) = (Vec::new(), Waiting::default());
+                for some in packets.chunks(at_once) {
+                    for p in some {
+                        waiting.room().unwrap()[..p.len()].copy_from_slice(p);
+                        waiting.came(p.len());
+                    }
+                    let had = read.len();
+                    let n = rx.accept_waiting(&mut waiting, &mut read);
+                    assert!(n as usize <= read.len() - had, "{what}");
+                }
+                read.iter()
+                    .map(|m| (m.index, m.x, m.y, m.frac, m.held, m.count))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(take(60), take(1), "{what}");
+        }
+    }
+
+    #[test]
+    fn as_many_wait_as_there_is_room_for() {
+        let mut w = Waiting::default();
+        for _ in 0..Waiting::ROOM {
+            assert_eq!(w.room().unwrap().len(), MOTION_PACKET_MAX + 1);
+            w.came(1);
+        }
+        assert!(w.room().is_none());
+    }
 
     fn key(b: u8) -> MotionKey {
         MotionKey::new(crypto::aead_key(Cipher::ChaCha20Poly1305, &[b; 32]))

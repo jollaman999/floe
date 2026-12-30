@@ -93,7 +93,7 @@ pub use input::{InputAcks, InputPeer, InputReader, InputSender};
 pub use motion::{
     Form, Frac, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
     MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE, Motion, MotionDrop,
-    MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
+    MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS, Waiting,
 };
 pub use msg::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit,
