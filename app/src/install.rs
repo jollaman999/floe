@@ -1752,6 +1752,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 /// (a full disk, the computer going down).
 #[cfg(not(target_os = "macos"))]
 fn put_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    let _alone = crate::update::putting_alone()?;
     let new = to.with_extension("new");
     // A running copy cannot be overwritten on Windows; moving it aside can.
     let old = to.with_extension("old");

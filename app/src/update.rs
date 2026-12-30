@@ -1057,6 +1057,7 @@ pub fn restart_running() {
 /// full disk): it would keep the disk full. One an update before this left
 /// goes first, for its room.
 fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
+    let _alone = putting_alone()?;
     let new = me.with_extension("new");
     let _ = std::fs::remove_file(&new);
     let put = write_program(&new, program).and_then(|()| {
@@ -1070,6 +1071,27 @@ fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&new);
     }
     put
+}
+
+/// The lock held while a program is put in place, with its name.
+const PUT_LOCK: &str = "floe-put.lock";
+/// How long one waits for another Floe putting a program in place, which
+/// writes a few MB.
+const PUT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Has this process alone put a program in place until what is given is
+/// dropped: two at once (an update of the settings window and one of a
+/// command) write the same file beside it, and take away each other's.
+/// `None` when there is no folder for the lock.
+pub(crate) fn putting_alone() -> std::io::Result<Option<crate::live::Held>> {
+    match crate::live::lock(PUT_LOCK, PUT_WAIT) {
+        Ok(Some(held)) => Ok(Some(held)),
+        Ok(None) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "another Floe is putting a program in place",
+        )),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Writes `program` to `to`, where there is none, to be run, and waits until
@@ -1822,6 +1844,31 @@ mod tests {
             assert!(!folder.with_extension("new").exists());
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_updates_at_once_both_put_their_program_in_place_whole() {
+        let dir = folder("two-updates");
+        let me = dir.join("floe");
+        std::fs::write(&me, "0").unwrap();
+        let updates: Vec<_> = [1u8, 2]
+            .into_iter()
+            .map(|n| {
+                let me = me.clone();
+                std::thread::spawn(move || {
+                    (0..20)
+                        .filter_map(|_| replace(&me, &vec![n; 1 << 20]).err())
+                        .map(|e| e.to_string())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let failed: Vec<_> = updates.into_iter().map(|u| u.join().unwrap()).collect();
+        let got = std::fs::read(&me).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(failed, [const { Vec::<String>::new() }; 2]);
+        assert_eq!(got.len(), 1 << 20);
+        assert!(got.iter().all(|b| *b == got[0]));
     }
 
     /// On a disk of under 64 MB, a small tmpfs say, that
