@@ -2199,13 +2199,19 @@ mod motion_tests {
 
     #[test]
     fn the_fine_timer_is_held_only_while_a_resend_is_due() {
-        let sock = client_socket(Duration::from_millis(50));
-        let (calls, set) = timer(true);
-        let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), set);
-        let mut rx = client.motion_receiver(sock);
-        thread::sleep(Duration::from_millis(20));
-        assert!(lock(&calls).is_empty(), "nothing sent yet");
-        stroke(&mut out);
+        // Again when a move came so late that it was let go of before it.
+        let (calls, mut out, mut rx) = (0..20)
+            .find_map(|_| {
+                let sock = client_socket(Duration::from_millis(50));
+                let (calls, set) = timer(true);
+                let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), set);
+                let rx = client.motion_receiver(sock);
+                thread::sleep(Duration::from_millis(20));
+                assert!(lock(&calls).is_empty(), "nothing sent yet");
+                let longest = stroke(&mut out);
+                (longest < Duration::from_millis(40)).then_some((calls, out, rx))
+            })
+            .expect("held up each time");
         assert_eq!(*lock(&calls), [true], "held through the stroke");
         arrivals(&mut rx, &out, 0);
         assert_eq!(*lock(&calls), [true, false], "let go at rest");
@@ -2348,11 +2354,17 @@ mod motion_tests {
     }
 
     /// Moves along x from 0 to 49, one step a millisecond, like a mouse.
-    fn stroke(out: &mut MotionOut) {
+    /// Returns the longest it took from one to the next: this thread may be
+    /// held up.
+    fn stroke(out: &mut MotionOut) -> Duration {
+        let mut longest = Duration::ZERO;
         for x in 0..50 {
+            let at = Instant::now();
             out.send(x, 7, (0, 0));
             thread::sleep(Duration::from_millis(1));
+            longest = longest.max(at.elapsed());
         }
+        longest
     }
 
     /// Every motion `out` sent to `rx` but `before` (taken already, or lost
