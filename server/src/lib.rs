@@ -8727,7 +8727,7 @@ mod tests {
         // The next position other than the last one, past its re-sends
         // (`RESEND_AFTER`).
         let pos = |(rx, last): &mut (MotionReceiver, Option<(i32, i32)>)| {
-            for _ in 0..10 {
+            for _ in 0..RESEND_AFTER.len() + 2 {
                 let (m, _) = rx.recv().expect("no motion");
                 if last.replace((m.x, m.y)) != Some((m.x, m.y)) {
                     return (m.x, m.y);
@@ -10460,13 +10460,19 @@ mod tests {
         // Welcome comes before the session listens for the punch, and a punch
         // that comes first is dropped; the hub lists a client only once it does.
         wait_for("two clients", || watch.get().clients.len() == 2);
-        let mut a_motion = punch(&a, addr);
-        let mut b_motion = punch(&b, addr);
+        let mut a_motion = (punch(&a, addr), None);
+        let mut b_motion = (punch(&b, addr), None);
         // The punch thread wakes up for each datagram; give it time to read them.
         thread::sleep(Duration::from_millis(200));
-        let pos = |rx: &mut MotionReceiver| {
-            let (m, _) = rx.recv().expect("no motion");
-            (m.x, m.y)
+        // The next position that is not the last one sent again.
+        let pos = |(rx, last): &mut (MotionReceiver, Option<(i32, i32)>)| {
+            loop {
+                let (m, _) = rx.recv().expect("no motion");
+                let at = Some((m.x, m.y));
+                if last.replace((m.x, m.y)) != at {
+                    return (m.x, m.y);
+                }
+            }
         };
         script.send(Input::Local(1919, 300)).unwrap();
         assert_eq!(next(&mut a), Msg::Enter { x: 0, y: 300 });
