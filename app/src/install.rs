@@ -162,6 +162,9 @@ fn pacman_owner(out: &str) -> Option<String> {
     })
 }
 
+/// Scoop, as [`Managed::by`] says it.
+const SCOOP_NAME: &str = "Scoop";
+
 /// The package manager this running Floe came from, if any.
 pub fn managed() -> Option<Managed> {
     managed_at(&proto::exe::current_exe().ok()?)
@@ -197,7 +200,7 @@ fn managed_at(exe: &Path) -> Option<Managed> {
         let start = i + SCOOP.len();
         let rest = path[start..].find('\\').map_or("", |j| &path[start + j..]);
         return Some(Managed {
-            by: "Scoop",
+            by: SCOOP_NAME,
             update: Some("scoop update floe"),
             program: PathBuf::from(format!("{}current{rest}", &path[..start])),
             has_menu: false,
@@ -1564,12 +1567,34 @@ fn refresh_own_entries() {
         Some(Err(e)) => eprintln!("floe: the start at login stays as it was: {e}"),
     }
     let at = paths::shortcut();
+    if at.exists() && scoop_has_menu_entry() {
+        // One is enough: Scoop's goes with the package.
+        if let Err(e) = remove(&at) {
+            eprintln!("floe: {}: {e}", at.display());
+        }
+        return;
+    }
     if at.exists() && shortcut_args(&at).is_some_and(|a| outdated(&a, &conhost_args(&bin))) {
         match save_shortcut(&shortcut(&bin), &at) {
             Ok(()) => eprintln!("floe: {} starts Floe as it is installed now", at.display()),
             Err(e) => eprintln!("floe: {}: {e}", at.display()),
         }
     }
+}
+
+/// Whether Scoop keeps this Floe and made its Start menu entry
+/// (`shortcuts` in packaging/scoop/floe.json), for this user or, installed
+/// with `--global`, for all.
+#[cfg(windows)]
+fn scoop_has_menu_entry() -> bool {
+    managed().is_some_and(|m| m.by == SCOOP_NAME)
+        && ["APPDATA", "ProgramData"].iter().any(|root| {
+            std::env::var_os(root).is_some_and(|r| {
+                PathBuf::from(r)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\Scoop Apps\Floe.lnk")
+                    .exists()
+            })
+        })
 }
 
 /// Writes the start at login in the Run key `key` again when it is one an
@@ -2263,7 +2288,9 @@ fn do_install(role: &str) -> Result<PathBuf, Error> {
     if let Err(e) = wrote {
         eprintln!("floe: no icon for the notifications: {e}");
     }
-    if let Err(e) = save_shortcut(&shortcut(&bin), &paths::shortcut()) {
+    if !scoop_has_menu_entry()
+        && let Err(e) = save_shortcut(&shortcut(&bin), &paths::shortcut())
+    {
         eprintln!("floe: no Start menu entry: {e}");
     }
     if role == "server" {

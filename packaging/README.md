@@ -113,6 +113,12 @@ hashes from the release's `SHA256SUMS`, for `64bit` and `arm64`. The exe is stor
 3. After that the bucket's `Excavator` workflow or `bin/checkver.ps1 -App floe -Update`
    keeps the file current, so `bump.sh` is only needed for the copy in this repo.
 
+`shortcuts` puts Floe in the Start menu under `Scoop Apps`, as Scoop does for
+every program; Floe then makes no entry of its own. `post_install` starts Floe
+once it is installed or updated, through Explorer: run from Scoop's own shell,
+Floe would write its log to that console, end with it, and run as
+administrator when the shell does.
+
 Test before pushing: `scoop install ./floe.json` on Windows.
 
 ## AUR

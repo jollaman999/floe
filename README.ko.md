@@ -184,7 +184,9 @@ Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라
 
 2. 실행합니다.
 
-   - Windows: `.exe` 파일을 더블 클릭합니다.
+   - Windows: `.exe` 파일을 더블 클릭합니다. Scoop으로 설치했다면 따로 실행할 것이
+     없습니다. 설치가 끝나면 Floe가 바로 시작하고, 시작 메뉴의
+     **Scoop Apps**에 등록됩니다.
    - Linux: 실행 권한을 주고 터미널에서 실행합니다(파일 관리자에서 더블 클릭하면
      실행되지 않을 수 있습니다).
 
@@ -387,6 +389,8 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
   설치하는 명령을 알려 줍니다.
 - Homebrew, Scoop, winget, AUR로 설치한 Floe는 스스로 업데이트하지 않고, 알림에
   명령(`brew upgrade floe`, `scoop update floe`, `yay -Syu floe-kvm-bin` 등)을 보여 줍니다.
+  Scoop은 실행 중인 프로그램을 업데이트하지 않으므로 트레이 메뉴에서 Floe를 먼저
+  종료하세요. 업데이트가 끝나면 Scoop이 다시 시작합니다.
 - macOS에서 이전 버전이 `~/.local/bin/floe`로 설치한 Floe는 새 버전이 처음 시작할
   때 `~/Applications/Floe.app`으로 옮겨집니다. 이때 손쉬운 사용(서버라면 입력
   모니터링도)과 알림 허용을 다시 물을 수 있습니다.

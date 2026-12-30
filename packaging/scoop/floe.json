@@ -14,6 +14,13 @@
         }
     },
     "bin": "floe.exe",
+    "shortcuts": [
+        [
+            "floe.exe",
+            "Floe"
+        ]
+    ],
+    "post_install": "Start-Process explorer.exe -ArgumentList \"`\"$dir\\floe.exe`\"\"",
     "checkver": "github",
     "autoupdate": {
         "architecture": {

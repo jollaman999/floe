@@ -171,7 +171,8 @@ Deskflow 的商业构建。
 
 2. 运行：
 
-   - Windows：双击 `.exe` 文件。
+   - Windows：双击 `.exe` 文件。通过 Scoop 安装时无需另外运行：安装完成后 Floe 会立即启动，
+     并出现在开始菜单的 **Scoop Apps** 中。
    - Linux：加上可执行权限，在终端中运行（在文件管理器中双击可能无法运行）：
 
      ```sh
@@ -339,7 +340,8 @@ Deskflow 的商业构建。
   （pkexec）后用 `apt-get`、`dnf` 或 `zypper` 安装。如果没有 pkexec、取消了密码输入
   或安装失败，会给出手动安装已下载安装包的命令。
 - 用 Homebrew、Scoop、winget 或 AUR 安装的 Floe 不会自行更新，通知中会给出命令（如
-  `brew upgrade floe`、`scoop update floe`、`yay -Syu floe-kvm-bin`）。
+  `brew upgrade floe`、`scoop update floe`、`yay -Syu floe-kvm-bin`）。Scoop 不会更新正在运行的
+  程序：请先在托盘菜单中退出 Floe，更新完成后 Scoop 会重新启动它。
 - 在 macOS 上，旧版本安装在 `~/.local/bin/floe` 的 Floe，会在新版本首次启动时移到
   `~/Applications/Floe.app`。这时 macOS 可能会再次请求辅助功能（服务端还有输入监控）
   和通知权限。

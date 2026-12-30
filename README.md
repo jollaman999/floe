@@ -194,7 +194,8 @@ is lowest at both the median and the 99th percentile.
 
 2. Run it:
 
-   - Windows: double-click the `.exe`.
+   - Windows: double-click the `.exe`. With Scoop there is nothing to run: Floe
+     starts once it is installed, and is in the Start menu under **Scoop Apps**.
    - Linux: make it executable and run it from a terminal (double-clicking it
      in a file manager may not work):
 
@@ -411,7 +412,9 @@ notification say which side is behind.
   the command that installs the downloaded package by hand.
 - A Floe from Homebrew, Scoop, winget or the AUR does not update itself. The
   notification gives the command instead, such as `brew upgrade floe`,
-  `scoop update floe` or `yay -Syu floe-kvm-bin`.
+  `scoop update floe` or `yay -Syu floe-kvm-bin`. Scoop does not update a
+  program that runs: quit Floe in its tray menu first. Scoop starts it again
+  after the update.
 - On macOS, a Floe an earlier version put at `~/.local/bin/floe` moves to
   `~/Applications/Floe.app` the first time the new one starts. macOS may ask
   again for Accessibility (and Input Monitoring on a server) and
