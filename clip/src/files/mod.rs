@@ -939,7 +939,8 @@ impl Shared {
         sending + listing >= LEFT_MAX
     }
 
-    /// Starts the channel thread `name`, running `f`.
+    /// Starts the channel thread `name`, running `f` behind the threads that
+    /// carry input (see [`proto::prio::lower_current_thread`]).
     fn start<T: Send + 'static>(
         &self,
         name: &'static str,
@@ -949,7 +950,11 @@ impl Shared {
         if *lock(&self.unstarted) == Some(name) {
             return Err(io::Error::other("not started"));
         }
-        thread::Builder::new().name(name.into()).spawn(f)
+        let low = || {
+            proto::prio::lower_current_thread();
+            f()
+        };
+        thread::Builder::new().name(name.into()).spawn(low)
     }
 
     /// Tells the watcher, if any, that a copy ended; true when it took it.

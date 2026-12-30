@@ -42,6 +42,12 @@
 //! thread. Each thread in [`TIME_CRITICAL`] blocks between events (in
 //! GetMessage, on a condition variable, in a socket read), so it takes the
 //! processor only for the moment it handles one.
+//!
+//! The threads that send and list files go the other way on Linux
+//! ([`lower_current_thread`]): encrypting a file takes a whole processor for
+//! as long as the link keeps up, and where there is no other one the display
+//! server, which moves the cursor and is not Floe's to raise, would wait
+//! behind it. With a processor to spare they lose nothing.
 
 use std::cell::Cell;
 use std::fmt;
@@ -55,6 +61,10 @@ pub const PRIORITY: i32 = 10;
 
 /// Nice value asked for when rtkit is not there to ask (setpriority).
 pub const NICE: i32 = -15;
+
+/// Nice value of the threads [`lower_current_thread`] lowers (Linux): about a
+/// tenth of the processor time of an ordinary thread that wants all of it.
+pub const LOW_NICE: i32 = 10;
 
 /// Longest one rtkit call may take.
 #[cfg(any(target_os = "linux", test))]
@@ -218,6 +228,17 @@ pub fn raise_current_thread_aside(name: &'static str) {
     linux::raise_aside(name);
     #[cfg(not(target_os = "linux"))]
     raise_current_thread(name);
+}
+
+/// Lets the other threads and programs go before the calling thread, for
+/// long work no one waits on by the millisecond: nice [`LOW_NICE`] on Linux.
+/// The threads it starts begin like it, and it stays so to its end. Nothing
+/// on Windows, where a lower thread gets next to no time on a busy
+/// computer, nor on macOS, which may put it on its slow cores: a copy would
+/// all but stop there.
+pub fn lower_current_thread() {
+    #[cfg(target_os = "linux")]
+    linux::lower();
 }
 
 fn log_change(name: &'static str, o: &PrioOutcome) {
@@ -555,8 +576,8 @@ mod linux {
     use crate::bus::{Connection, Proxy};
 
     use super::{
-        CONTROL, Entry, Gate, Limits, NEXT_ID, NICE, PrioOutcome, THREADS, WAIT, decide, lock,
-        log_change, nice_floor, rttime_limits,
+        CONTROL, Entry, Gate, LOW_NICE, Limits, NEXT_ID, NICE, PrioOutcome, THREADS, WAIT, decide,
+        lock, log_change, nice_floor, rttime_limits,
     };
 
     const RTKIT: &str = "org.freedesktop.RealtimeKit1";
@@ -583,6 +604,7 @@ mod linux {
         fn gettid() -> c_int;
         fn getrlimit(resource: c_int, rlim: *mut Rlimit) -> c_int;
         fn setrlimit(resource: c_int, rlim: *const Rlimit) -> c_int;
+        fn getpriority(which: c_int, who: c_uint) -> c_int;
         fn setpriority(which: c_int, who: c_uint, prio: c_int) -> c_int;
         fn sched_setscheduler(pid: c_int, policy: c_int, param: *const SchedParam) -> c_int;
         fn signal(signum: c_int, handler: usize) -> usize;
@@ -592,6 +614,19 @@ mod linux {
     /// When rtkit may be asked. Held while rtkit is asked, so threads ask
     /// one at a time and the budget holds.
     static GATE: Mutex<Option<Gate>> = Mutex::new(None);
+
+    /// Sets the calling thread to [`LOW_NICE`], unless it is lower already
+    /// (Floe started with `nice`).
+    pub(super) fn lower() {
+        // SAFETY: plain system calls; on Linux PRIO_PROCESS with a thread id
+        // is about that thread only.
+        unsafe {
+            let tid = gettid() as c_uint;
+            if getpriority(PRIO_PROCESS, tid) < LOW_NICE {
+                setpriority(PRIO_PROCESS, tid, LOW_NICE);
+            }
+        }
+    }
 
     pub(super) fn raise(control: bool) -> (u64, PrioOutcome) {
         // SAFETY: gettid has no preconditions.
@@ -1361,6 +1396,26 @@ mod tests {
         );
         assert!(decode("").is_empty());
         assert!(decode("a=what|1\tb=rt|x").is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lowered_thread_is_below_the_others_and_never_raised_by_it() {
+        // SAFETY: plain system calls; 0 is the calling thread.
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let before = nice();
+        let lowered = move |first: i32| {
+            let t = std::thread::spawn(move || {
+                // SAFETY: as above.
+                unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, first) };
+                lower_current_thread();
+                nice()
+            });
+            t.join().unwrap()
+        };
+        assert_eq!(lowered(before), LOW_NICE.max(before));
+        assert_eq!(lowered(19), 19);
+        assert_eq!(nice(), before, "only the thread that asked");
     }
 
     #[test]
