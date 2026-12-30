@@ -71,43 +71,79 @@ fn source(ip: IpAddr) -> IpAddr {
     }
 }
 
-/// Connections that have not finished their handshake, in all and per source
-/// ([`source`]), and the sources that finished one before.
+/// A connection in its handshake, as [`Pending`] keeps it.
+struct Waiting {
+    id: u64,
+    /// See [`source`].
+    src: IpAddr,
+    phase: SharedPhase,
+}
+
+/// Connections that have not finished their handshake, and the sources
+/// ([`source`]) that finished one before.
 #[derive(Default)]
 struct Pending {
-    total: usize,
-    per_ip: HashMap<IpAddr, usize>,
+    /// Oldest first.
+    waiting: Vec<Waiting>,
+    /// How many there were so far.
+    made: u64,
     /// Oldest first.
     known: Vec<IpAddr>,
 }
 
 impl Pending {
-    /// Counts one more from `ip`, unless that makes too many.
-    fn admit(&mut self, ip: IpAddr) -> bool {
+    /// Counts one more from `ip`, with what ends its handshake, and returns
+    /// what to [`Pending::release`] it by; `None` when that makes too many
+    /// from there, or no other gives way.
+    fn admit(&mut self, ip: IpAddr, phase: SharedPhase) -> Option<u64> {
         let src = source(ip);
-        let n = self.per_ip.get(&src).copied().unwrap_or(0);
+        if self.count(src) >= MAX_PENDING_PER_IP {
+            return None;
+        }
         let most = if self.known.contains(&src) {
             MAX_PENDING
         } else {
             MAX_PENDING - KEPT_FOR_KNOWN
         };
-        if self.total >= most || n >= MAX_PENDING_PER_IP {
-            return false;
+        if self.waiting.len() >= most && !self.give_way() {
+            return None;
         }
-        self.total += 1;
-        self.per_ip.insert(src, n + 1);
+        self.made += 1;
+        let id = self.made;
+        self.waiting.push(Waiting { id, src, phase });
+        Some(id)
+    }
+
+    fn count(&self, src: IpAddr) -> usize {
+        self.waiting.iter().filter(|w| w.src == src).count()
+    }
+
+    /// Ends the oldest handshake from the source with the most of them, of
+    /// those that never finished one: a few that send nothing do not keep
+    /// out a client the server does not know, as none is known to one just
+    /// started. `false` when there is none.
+    fn give_way(&mut self) -> bool {
+        let mut oldest: Option<(usize, usize)> = None;
+        for (i, w) in self.waiting.iter().enumerate() {
+            let n = self.count(w.src);
+            if !self.known.contains(&w.src) && oldest.is_none_or(|(_, most)| n > most) {
+                oldest = Some((i, n));
+            }
+        }
+        let Some((i, _)) = oldest else {
+            return false;
+        };
+        let (phase, changed) = &*self.waiting.remove(i).phase;
+        let mut phase = lock(phase);
+        if *phase == Phase::Handshake {
+            *phase = Phase::Expired;
+            changed.notify_all();
+        }
         true
     }
 
-    fn release(&mut self, ip: IpAddr) {
-        let src = source(ip);
-        self.total = self.total.saturating_sub(1);
-        if let Some(n) = self.per_ip.get_mut(&src) {
-            *n -= 1;
-            if *n == 0 {
-                self.per_ip.remove(&src);
-            }
-        }
+    fn release(&mut self, id: u64) {
+        self.waiting.retain(|w| w.id != id);
     }
 
     /// Remembers that a connection from `ip` finished its handshake.
@@ -121,35 +157,40 @@ impl Pending {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Phase {
+    #[default]
     Handshake,
     Done,
-    /// The deadline passed and the socket was shut down.
+    /// The deadline passed, or it gave way to another connection: the socket
+    /// is shut down.
     Expired,
 }
 
+type SharedPhase = Arc<(Mutex<Phase>, Condvar)>;
+
 /// A connection in its handshake: it counts as pending, and a thread of its
-/// own shuts its socket down when [`HANDSHAKE_DEADLINE`] passes, until
-/// [`Ticket::finish`] or drop.
+/// own shuts its socket down when [`HANDSHAKE_DEADLINE`] passes or it has to
+/// give way to another, until [`Ticket::finish`] or drop.
 pub(crate) struct Ticket {
     pending: Arc<Mutex<Pending>>,
+    id: u64,
     ip: IpAddr,
-    phase: Arc<(Mutex<Phase>, Condvar)>,
+    phase: SharedPhase,
 }
 
 impl Ticket {
     /// `None` when too many connections are pending already, or the deadline
     /// cannot be kept (no thread or descriptor for it).
     fn issue(pending: &Arc<Mutex<Pending>>, stream: &TcpStream, ip: IpAddr) -> Option<Ticket> {
-        if !lock(pending).admit(ip) {
-            return None;
-        }
+        let phase = SharedPhase::default();
+        let id = lock(pending).admit(ip, phase.clone())?;
         // From here on, dropping it releases the count.
         let ticket = Ticket {
             pending: pending.clone(),
+            id,
             ip,
-            phase: Arc::new((Mutex::new(Phase::Handshake), Condvar::new())),
+            phase,
         };
         let socket = stream.try_clone_private().ok()?;
         let phase = ticket.phase.clone();
@@ -163,13 +204,15 @@ impl Ticket {
                     let left = end.saturating_duration_since(Instant::now());
                     if left.is_zero() {
                         *p = Phase::Expired;
-                        let _ = socket.shutdown(Shutdown::Both);
-                        return;
+                        break;
                     }
                     p = cv
                         .wait_timeout(p, left)
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
+                }
+                if *p == Phase::Expired {
+                    let _ = socket.shutdown(Shutdown::Both);
                 }
             })
             .ok()?;
@@ -180,17 +223,20 @@ impl Ticket {
     #[cfg(test)]
     pub(crate) fn untracked(ip: IpAddr) -> Ticket {
         let pending = Arc::new(Mutex::new(Pending::default()));
-        lock(&pending).admit(ip);
+        let phase = SharedPhase::default();
+        let id = lock(&pending).admit(ip, phase.clone()).unwrap();
         Ticket {
             pending,
+            id,
             ip,
-            phase: Arc::new((Mutex::new(Phase::Handshake), Condvar::new())),
+            phase,
         }
     }
 
     /// Ends the handshake: the connection no longer counts as pending, and its
     /// deadline is off, and its address has room kept for it from then on.
-    /// `false` when the deadline passed first, so the socket is shut down.
+    /// `false` when the deadline passed first or it gave way to another, so
+    /// the socket is shut down.
     pub(crate) fn finish(self) -> bool {
         let done = self.end();
         if done {
@@ -213,7 +259,7 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.end();
-        lock(&self.pending).release(self.ip);
+        lock(&self.pending).release(self.id);
     }
 }
 
@@ -1208,28 +1254,74 @@ mod tests {
         let _client = file.join().unwrap();
     }
 
+    /// [`Pending::admit`] for tests that end no handshake.
+    fn admit(p: &mut Pending, ip: IpAddr) -> Option<u64> {
+        p.admit(ip, SharedPhase::default())
+    }
+
     #[test]
     fn pending_connections_are_capped_in_all_and_per_address() {
+        const MOST: usize = MAX_PENDING - KEPT_FOR_KNOWN;
         let mut p = Pending::default();
-        let ip = |n: u8| IpAddr::from([10, 0, 0, n]);
-        for _ in 0..MAX_PENDING_PER_IP {
-            assert!(p.admit(ip(1)));
+        let ip = |n: u8| IpAddr::from([192, 0, 2, n]);
+        let first = admit(&mut p, ip(1)).unwrap();
+        for _ in 1..MAX_PENDING_PER_IP {
+            assert!(admit(&mut p, ip(1)).is_some());
         }
-        assert!(!p.admit(ip(1)));
-        let mut n = 2;
-        while p.total < MAX_PENDING - KEPT_FOR_KNOWN {
-            assert!(p.admit(ip(n)), "{}", p.total);
-            n += 1;
+        assert!(admit(&mut p, ip(1)).is_none());
+        p.release(first);
+        assert!(admit(&mut p, ip(1)).is_some());
+        for n in 0..100 {
+            assert!(admit(&mut p, ip(10 + n)).is_some());
+            assert!(p.waiting.len() <= MOST);
         }
-        assert!(!p.admit(ip(200)), "one more in all");
-        p.release(ip(1));
-        assert!(p.admit(ip(1)));
-        assert!(!p.admit(ip(200)));
-        for _ in 0..MAX_PENDING_PER_IP {
-            p.release(ip(1));
+        assert_eq!(p.waiting.len(), MOST);
+        // One that gave way is not counted off again as it ends.
+        p.release(first);
+        assert_eq!(p.waiting.len(), MOST);
+    }
+
+    #[test]
+    fn a_few_addresses_do_not_keep_a_client_out_of_a_server_just_started() {
+        let mut p = Pending::default();
+        let phases: Vec<_> = (0..MAX_PENDING - KEPT_FOR_KNOWN)
+            .map(|n| {
+                let phase = SharedPhase::default();
+                let from = IpAddr::from([192, 0, 2, 1 + (n / MAX_PENDING_PER_IP) as u8]);
+                p.admit(from, phase.clone()).unwrap();
+                phase
+            })
+            .collect();
+        let expired = || {
+            let ended = phases.iter().map(|p| *lock(&p.0) == Phase::Expired);
+            ended.collect::<Vec<_>>()
+        };
+        assert!(!expired().contains(&true));
+        let client = SharedPhase::default();
+        let at = IpAddr::from([198, 51, 100, 5]);
+        assert!(p.admit(at, client.clone()).is_some());
+        // The oldest gave way, and those that come next get the room of the
+        // ones there are many of, not the client's.
+        assert!(expired()[0] && !expired()[1..].contains(&true));
+        for n in 1..=6 {
+            assert!(admit(&mut p, IpAddr::from([203, 0, 113, n])).is_some());
         }
-        assert!(!p.per_ip.contains_key(&ip(1)));
-        assert!(p.admit(ip(200)));
+        assert!(*lock(&client.0) == Phase::Handshake);
+        assert_eq!(expired().iter().filter(|e| **e).count(), 7);
+    }
+
+    #[test]
+    fn a_connection_that_gives_way_is_closed_and_does_not_finish() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut far = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (near, addr) = listener.accept().unwrap();
+        let pending = Arc::new(Mutex::new(Pending::default()));
+        let ticket = Ticket::issue(&pending, &near, addr.ip()).unwrap();
+        assert!(lock(&pending).give_way());
+        far.set_read_timeout(Some(HANDSHAKE_DEADLINE / 2)).unwrap();
+        assert_eq!(io::Read::read(&mut far, &mut [0; 1]).unwrap(), 0);
+        assert!(!ticket.finish());
+        assert!(!lock(&pending).give_way(), "none left");
     }
 
     #[test]
@@ -1237,39 +1329,45 @@ mod tests {
         let mut p = Pending::default();
         let v6 = |hi: u16, lo: u16| IpAddr::from([0x2001, 0xdb8, 0, hi, 0, 0, 0, lo]);
         // One computer with many addresses of its /64.
-        for lo in 0..MAX_PENDING_PER_IP as u16 {
-            assert!(p.admit(v6(1, lo)));
+        let first = admit(&mut p, v6(1, 0)).unwrap();
+        for lo in 1..MAX_PENDING_PER_IP as u16 {
+            assert!(admit(&mut p, v6(1, lo)).is_some());
         }
-        assert!(!p.admit(v6(1, 999)), "the same /64");
-        assert!(p.admit(v6(2, 1)), "another /64");
-        p.release(v6(1, 7));
-        assert!(p.admit(v6(1, 42)));
-        let mapped: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
-        assert_eq!(source(mapped), IpAddr::from([10, 0, 0, 1]));
+        assert!(admit(&mut p, v6(1, 999)).is_none(), "the same /64");
+        assert!(admit(&mut p, v6(2, 1)).is_some(), "another /64");
+        p.release(first);
+        assert!(admit(&mut p, v6(1, 42)).is_some());
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse().unwrap();
+        assert_eq!(source(mapped), IpAddr::from([192, 0, 2, 1]));
 
-        // Strangers fill all but the room kept for known clients.
-        let client = IpAddr::from([192, 168, 1, 5]);
+        // Strangers fill all but the room kept for known clients, whose
+        // connections give way to none of theirs.
+        let client = IpAddr::from([198, 51, 100, 5]);
         let mut p = Pending::default();
         p.knows(client);
-        let mut n = 0u8;
-        while p.admit(IpAddr::from([10, 0, n / 8, n % 8])) {
-            n += 1;
+        for n in 0..100 {
+            assert!(admit(&mut p, IpAddr::from([192, 0, 2, n])).is_some());
         }
-        assert_eq!(p.total, MAX_PENDING - KEPT_FOR_KNOWN);
-        assert!(!p.admit(IpAddr::from([10, 9, 9, 9])));
+        assert_eq!(p.waiting.len(), MAX_PENDING - KEPT_FOR_KNOWN);
         for _ in 0..KEPT_FOR_KNOWN {
-            assert!(p.admit(client), "{}", p.total);
+            assert!(admit(&mut p, client).is_some());
         }
-        assert!(!p.admit(client), "full");
+        assert!(admit(&mut p, client).is_none(), "its own limit");
+        for n in 100..200 {
+            assert!(admit(&mut p, IpAddr::from([192, 0, 2, n])).is_some());
+        }
+        assert_eq!(p.count(client), MAX_PENDING_PER_IP);
+        assert_eq!(p.waiting.len(), MAX_PENDING);
 
         // The one heard of longest ago is forgotten first.
         let mut p = Pending::default();
+        let seen = |n: u16| v6(n, 0);
         for n in 0..=MAX_KNOWN as u16 {
-            p.knows(IpAddr::from([10, 1, (n >> 8) as u8, n as u8]));
+            p.knows(seen(n));
         }
         assert_eq!(p.known.len(), MAX_KNOWN);
-        assert!(!p.known.contains(&IpAddr::from([10, 1, 0, 0])));
-        assert!(p.known.contains(&IpAddr::from([10, 1, 0, 1])));
+        assert!(!p.known.contains(&seen(0)));
+        assert!(p.known.contains(&seen(1)));
     }
 
     #[test]
