@@ -675,7 +675,36 @@ impl Ctx {
         self.flush()
     }
 
+    /// Gives the cursor back to the server, left at `at`, if it went there
+    /// without the hook seeing it and cannot be held; whether it did.
+    ///
+    /// Measured, on Windows 11: with a window above this process's integrity
+    /// level in front and no helper, the hook gets no moves, yet gets the
+    /// clicks on the windows below that level. The user saw the server's
+    /// cursor move, and what they clicked with it was clicked on the client.
+    fn let_go_unheld(&mut self, at: (i32, i32)) -> bool {
+        if !MOVES_FROM_HOOK
+            || !self.engine.is_remote()
+            || !moved_unseen(at, self.last_pt)
+            || LINK.with(|l| l.borrow().linked())
+            || can_hold(at)
+        {
+            return false;
+        }
+        self.log(
+            "a window above this process's integrity level is in front and no input helper runs: \
+             the mouse moves the server's cursor, so it is given back to the server"
+                .into(),
+        );
+        self.engine.let_go_at(at, &mut self.out);
+        true
+    }
+
     fn on_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
+        if msg != WM_MOUSEMOVE {
+            // Then it is a click here, as any while the cursor is local.
+            self.let_go_unheld((info.pt.x, info.pt.y));
+        }
         let out = &mut self.out;
         let wheel = ((info.mouseData >> 16) as u16 as i16) as i32;
         match msg {
@@ -939,6 +968,19 @@ fn cursor_pos() -> Option<(i32, i32)> {
 /// monitor. The hook sees a move past the border before it is held there.
 fn on_monitor(pt: (i32, i32)) -> (i32, i32) {
     monitor_at(pt).map_or(pt, |m| m.clamp(pt.0, pt.1))
+}
+
+/// Whether the cursor at `at` is not where the last move the hook saw,
+/// `last`, left it.
+fn moved_unseen(at: (i32, i32), last: Option<(i32, i32)>) -> bool {
+    last.is_some_and(|last| at != last && at != on_monitor(last))
+}
+
+/// Whether Windows lets this process put the cursor, now at `at`, anywhere:
+/// not while a window above its integrity level is in front.
+fn can_hold(at: (i32, i32)) -> bool {
+    // SAFETY: a plain call.
+    unsafe { SetCursorPos(at.0, at.1) != 0 }
 }
 
 /// Whether `pt` is far enough from the anchor `at` to put the cursor back.
@@ -1593,7 +1635,13 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == STATS_TIMER => {
             let remote = with_ctx(|c| {
-                let (lost, seen) = (c.mouse_hook_lost(), c.stats.hook_moves > 0);
+                let (mut lost, seen) = (c.mouse_hook_lost(), c.stats.hook_moves > 0);
+                if lost && cursor_pos().is_some_and(|at| c.let_go_unheld(at)) {
+                    // Not lost: Windows gives it no moves now.
+                    lost = false;
+                    // Where the cursor is already: there is nowhere to put it.
+                    c.flush();
+                }
                 if lost {
                     rehook_mouse(tell_loss(&mut c.loss_told, lost, seen));
                 } else {
@@ -2343,6 +2391,15 @@ fn capture_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cursor_away_from_the_last_move_seen_moved_unseen() {
+        let m = virtual_screen();
+        let at = (m.left + 5, m.top + 5);
+        assert!(!moved_unseen(at, None), "none seen yet");
+        assert!(!moved_unseen(at, Some(at)));
+        assert!(moved_unseen(at, Some((at.0 + 1, at.1))));
+    }
 
     #[test]
     fn a_mouse_hook_that_sees_nothing_is_said_once_until_it_sees_again() {

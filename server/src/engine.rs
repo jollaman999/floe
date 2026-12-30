@@ -30,6 +30,9 @@ pub enum LeaveReason {
     /// The server's session is locked, not at the console, or used from
     /// another computer (see `session_lock`).
     Locked,
+    /// The server's cursor moves without the capture seeing it, and cannot be
+    /// held ([`Engine::let_go_at`]).
+    Unheld,
 }
 
 /// What the capture layer has to do after an event.
@@ -1785,6 +1788,15 @@ impl Engine {
         self.leave(LeaveReason::Stopped, out);
     }
 
+    /// Comes back to the server, if remote, with its cursor left at `at`: the
+    /// user moves that one, not the client's.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn let_go_at(&mut self, at: (i32, i32), out: &mut Vec<Out>) {
+        if self.is_remote() {
+            self.leave_to(LeaveReason::Unheld, at, out);
+        }
+    }
+
     fn leave(&mut self, reason: LeaveReason, out: &mut Vec<Out>) {
         if let Mode::Remote(r) = self.mode {
             self.leave_to(reason, self.return_point(&r), out);
@@ -2562,6 +2574,34 @@ pub(crate) mod tests {
         out.clear();
         e.release(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn a_cursor_that_cannot_be_held_is_let_go_where_it_is_and_clicks_there() {
+        let (mut e, mut out) = entered();
+        out.clear();
+        assert!(e.on_key(VK_A, 0x1E, false, true, &mut out));
+        out.clear();
+        e.let_go_at((300, 400), &mut out);
+        assert_eq!(
+            out,
+            [
+                Out::Send(Msg::Key {
+                    code: 30,
+                    down: false
+                }),
+                Out::Left {
+                    reason: LeaveReason::Unheld,
+                    warp: (300, 400)
+                },
+            ]
+        );
+        out.clear();
+        for down in [true, false] {
+            assert!(!e.on_button(BUTTON_LEFT, down, &mut out), "the server's");
+        }
+        e.let_go_at((300, 400), &mut out);
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]
