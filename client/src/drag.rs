@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use dnd::sink::{Command, DragSink, Host, Input, Lease, Remove};
+use dnd::sink::{Command, DragSink, Holder, Host, Input, Lease, Remove};
 
 use crate::drag_out::OwnDrags;
 use crate::inject::{Cmd, CmdSender, DirectMotion, Order, Pos, lock_order, queue_commands};
@@ -173,6 +173,17 @@ impl Host for DragHost {
         if self.moved.take() {
             self.put(&mut |o, now| now.extend(o.at().map(Cmd::Motion)));
         }
+    }
+
+    fn leave(&self) {
+        // Queued with `order` locked, as the control thread does.
+        let mut o = lock_order(&self.order);
+        o.crossed();
+        let _ = self.cmds.send(Cmd::Leave);
+    }
+
+    fn holder(&self, holder: Holder) {
+        self.own.held_with(holder);
     }
 
     fn log(&self, args: fmt::Arguments<'_>) {

@@ -113,7 +113,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::source::{DragSource, Edge, OnFiles};
+use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles};
 use crate::source_x11::{STRIP, X11Source, parse_uri_list};
 use crate::{Log, Rect as Monitor, Side};
 
@@ -157,9 +157,6 @@ const LINGER: Duration = Duration::from_millis(500);
 const LIST_READ: Duration = Duration::from_secs(30);
 /// How long a catch-up waits at most for the file list being read.
 const LIST_WAIT: Duration = Duration::from_secs(2);
-/// How long `crossed` on a client waits at most for the compositor to have
-/// the drag declined.
-const DECLINE_WAIT: Duration = Duration::from_millis(200);
 
 /// What the hub asks of the source thread.
 enum Cmd {
@@ -290,23 +287,28 @@ impl DragSource for WaylandSource {
     }
 
     fn crossed(&mut self) {
+        if let Some(declined) = self.crossing()
+            && declined.recv_timeout(DECLINE_WAIT).is_err()
+        {
+            (self.log)(format_args!(
+                "file drag: the drop target did not decline the drag in time"
+            ));
+        }
+    }
+
+    fn crossing(&mut self) -> Option<Receiver<()>> {
         if let Some(x) = &mut self.xwayland {
-            x.crossed();
-            return;
+            return x.crossing();
         }
         if !self.hold {
             self.send(Cmd::Crossed(None));
-            return;
+            return None;
         }
         // On a client the button-up comes right after: it must find the
         // drag declined, or the drop on the strip goes through.
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Cmd::Crossed(Some(tx)));
-        if rx.recv_timeout(DECLINE_WAIT).is_err() {
-            (self.log)(format_args!(
-                "file drag: the drop target did not decline the drag in time"
-            ));
-        }
+        Some(rx)
     }
 
     fn end_drag(&mut self) {

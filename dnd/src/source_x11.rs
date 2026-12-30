@@ -81,7 +81,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::source::{DragSource, Edge, OnFiles};
+use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles};
 use crate::{Log, Rect, Side};
 
 /// How thick a drop target strip is, in pixels. The capture crosses on the
@@ -104,8 +104,6 @@ const RAISE_EVERY: Duration = Duration::from_millis(250);
 const END_SETTLE: Duration = Duration::from_millis(150);
 /// XDND protocol version spoken.
 const XDND_VERSION: u32 = 5;
-/// How long `crossed` on a client waits at most for the decline to be sent.
-const DECLINE_WAIT: Duration = Duration::from_millis(200);
 /// `XIAllMasterDevices`.
 const ALL_MASTER_DEVICES: u16 = 1;
 /// How long the next piece of a file list sent in pieces (`INCR`) may take,
@@ -323,19 +321,25 @@ impl DragSource for X11Source {
     }
 
     fn crossed(&mut self) {
+        if let Some(declined) = self.crossing()
+            && declined.recv_timeout(DECLINE_WAIT).is_err()
+        {
+            (self.log)(format_args!(
+                "file drag: the drop target did not decline the drag in time"
+            ));
+        }
+    }
+
+    fn crossing(&mut self) -> Option<Receiver<()>> {
         if !self.hold {
             self.send(Cmd::Crossed(None));
-            return;
+            return None;
         }
         // On a client the button-up comes right after: the drag source has
         // to hear of the decline before it.
         let (tx, rx) = mpsc::sync_channel(1);
         self.send(Cmd::Crossed(Some(tx)));
-        if rx.recv_timeout(DECLINE_WAIT).is_err() {
-            (self.log)(format_args!(
-                "file drag: the drop target did not decline the drag in time"
-            ));
-        }
+        Some(rx)
     }
 
     fn end_drag(&mut self) {

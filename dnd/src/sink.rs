@@ -55,7 +55,14 @@
 //! After the button-up of a drop, the system may go on with the drag for a
 //! moment and take a click made meanwhile for its own. On a sink that tells
 //! when that is over ([`DragSink::ending`]) the buttons after the drop wait
-//! for it, up to [`END_WAIT`], and go in where they were made.
+//! for it, up to [`END_WAIT`], and go in where they were made. So they do,
+//! up to [`CANCEL_WAIT`], after a drag called off whose sink has yet to
+//! refuse its drop ([`DragSink::cancelling`]); the cursor leaving or coming
+//! again, the end of the connection and the next drag, which let buttons go,
+//! wait for it in [`DragCtl`], without its lock. A drag of this system's own
+//! that crossed to another screen has its button-up held back the same way
+//! until it is declined ([`Holder`]), and the cursor leaving, which comes
+//! right after, goes in behind it.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -69,6 +76,7 @@ use std::time::{Duration, Instant};
 use clip::files::{Entry, Finished, Notice, Reason};
 use proto::{Msg, Spot};
 
+use crate::source::DECLINE_WAIT;
 use crate::stream::Feed;
 
 /// Longest a drop waiting for its files hears nothing of them (the button
@@ -100,6 +108,9 @@ pub const BEGIN_WAIT: Duration = Duration::from_secs(25);
 /// Longest the buttons after a drop wait for its drag to end
 /// ([`DragSink::ending`]).
 pub const END_WAIT: Duration = Duration::from_secs(1);
+/// Longest a drag called off is waited for to refuse its drop
+/// ([`DragSink::cancelling`]).
+pub const CANCEL_WAIT: Duration = Duration::from_millis(500);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -122,6 +133,15 @@ pub trait DragSink: Send {
     /// Ends the drag without a drop. The held button-up, if any, is injected
     /// right after this returns and must not drop.
     fn cancel(&mut self);
+
+    /// As `cancel`, which it calls by default, without waiting for the drop
+    /// to be refused: told or hung up on once it is. The core keeps every
+    /// button, and whatever else may let one go, back until then. `None`: it
+    /// is refused already.
+    fn cancelling(&mut self) -> Option<Receiver<()>> {
+        self.cancel();
+        None
+    }
 
     /// The held button-up was just injected: the drop happens.
     fn dropped(&mut self) {}
@@ -610,11 +630,11 @@ impl Beginner {
 /// What the thread of a [`Beginner`] is given to do.
 enum Todo {
     Begin(Begin),
-    /// Wait for the drag of a drop to end.
+    /// Wait for what [`Held`] says.
     End(End),
 }
 
-/// A drop whose drag has yet to end ([`DragSink::ending`]).
+/// What the buttons held back wait for ([`Ending`]).
 struct End {
     /// Which drop, by [`Ending::drop`].
     drop: u64,
@@ -744,12 +764,30 @@ struct Beginning {
     until: Instant,
 }
 
-/// A drop whose button-up went in, its drag not over yet.
+/// What the buttons after a drag wait for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// The drag that dropped to be over ([`DragSink::ending`]).
+    Dropped,
+    /// The drag called off to refuse its drop ([`DragSink::cancelling`]): a
+    /// button-up before would drop.
+    CalledOff,
+    /// This system's own drag, which crossed to another screen, to be
+    /// declined ([`Holder::hold`]): a button-up before would drop it here.
+    Crossed,
+}
+
+/// A drag that is done with, but for what is [`Held`] back for it.
 struct Ending {
     /// Tells this drop from a later one.
     drop: u64,
+    why: Held,
     /// Buttons after the drop, held back in order.
     after: Vec<Late>,
+    /// The cursor left after them.
+    left: bool,
+    /// The core's lease on the drag called off, kept until they are in.
+    lease: Option<Arc<Lease>>,
     since: Instant,
     until: Instant,
 }
@@ -810,6 +848,16 @@ pub trait Host: Send {
     /// The buttons held back are all in: the cursor goes back to where it
     /// is by now.
     fn late_over(&self) {}
+
+    /// The cursor left this screen, held back behind the button-up of a drag
+    /// that crossed ([`Holder::hold`]).
+    fn leave(&self) {}
+
+    /// Given once, as the drag core starts: holds buttons back for a drag of
+    /// this system's own that crosses. Does nothing by default.
+    fn holder(&self, holder: Holder) {
+        let _ = holder;
+    }
 
     /// Writes a log line with the program's prefix.
     fn log(&self, args: fmt::Arguments<'_>);
@@ -1078,6 +1126,14 @@ impl Drag {
         });
     }
 
+    /// Forgets the press of a refused drag, unless its button-up may be
+    /// among the buttons held back.
+    fn forget_refused(&mut self) {
+        if self.ending.is_none() {
+            self.refused = None;
+        }
+    }
+
     /// Starts the sink's drag of the active one, dropping at once when
     /// `feed`: `Err` calls it off.
     fn begin(&mut self, paths: Vec<PathBuf>, feed: Option<Arc<Feed>>) -> Result<(), String> {
@@ -1240,8 +1296,14 @@ impl Drag {
         let Some(over) = lock(&self.sink).ending() else {
             return;
         };
+        let todo = beginner.todo.clone();
+        self.hold_back(&todo, over, END_WAIT, Held::Dropped);
+    }
+
+    /// Holds the buttons back until `over` tells, for up to `wait`.
+    fn hold_back(&mut self, todo: &Sender<Todo>, over: Receiver<()>, wait: Duration, why: Held) {
         let since = Instant::now();
-        let until = since + END_WAIT;
+        let until = since + wait;
         self.drops += 1;
         let end = End {
             drop: self.drops,
@@ -1249,14 +1311,58 @@ impl Drag {
             until,
             back: self.back.clone(),
         };
-        if beginner.todo.send(Todo::End(end)).is_ok() {
+        // With nobody to hear it, one that could drop waits its time out.
+        if todo.send(Todo::End(end)).is_ok() || why != Held::Dropped {
             self.ending = Some(Ending {
                 drop: self.drops,
+                why,
                 after: Vec::new(),
+                left: false,
+                lease: None,
                 since,
                 until,
             });
         }
+    }
+
+    /// How long a drag that a button-up could still drop may take to refuse
+    /// it; `None` when there is none.
+    fn refusing(&self, now: Instant) -> Option<Duration> {
+        let e = self.ending.as_ref().filter(|e| e.why != Held::Dropped)?;
+        Some(e.until.saturating_duration_since(now))
+    }
+
+    /// See [`Holder::hold`]: `declined` again when nothing waits for it here.
+    fn crossed(&mut self, declined: Receiver<()>) -> Option<Receiver<()>> {
+        let Some(beginner) = &self.apart else {
+            return Some(declined);
+        };
+        let todo = beginner.todo.clone();
+        self.end_over();
+        self.hold_back(&todo, declined, DECLINE_WAIT, Held::Crossed);
+        None
+    }
+
+    /// The cursor left: true when that waits, with the button-up before it,
+    /// for the drag that crossed to be declined.
+    fn leaves_later(&mut self) -> bool {
+        let crossed = self.ending.as_mut().filter(|e| e.why == Held::Crossed);
+        crossed.map(|e| e.left = true).is_some()
+    }
+
+    /// The button-up `cmd` of `button` came as its drag was called off: it
+    /// goes on once that refuses its drop.
+    fn up_called_off<C: Command>(&mut self, cmd: C, button: u8) -> Option<C> {
+        let at = self.place();
+        let Some(e) = &mut self.ending else {
+            return Some(cmd);
+        };
+        e.after.push(Late {
+            button,
+            down: false,
+            at,
+        });
+        None
     }
 
     /// The drag of `drop` is over, or was waited for long enough.
@@ -1266,19 +1372,29 @@ impl Drag {
         }
     }
 
-    /// Puts the buttons in that waited for the drag of the last drop to end.
+    /// Puts the buttons in that waited for the last drag to end.
     fn end_over(&mut self) {
         let Some(e) = self.ending.take() else {
             return;
         };
-        if !e.after.is_empty() {
-            self.host.log(format_args!(
-                "{} button event(s) right after a drop waited for its drag to end, {} ms after the drop",
-                e.after.len(),
-                e.since.elapsed().as_millis()
-            ));
+        let (n, ms) = (e.after.len(), e.since.elapsed().as_millis());
+        match e.why {
+            Held::Dropped if n > 0 => self.host.log(format_args!(
+                "{n} button event(s) right after a drop waited for its drag to end, {ms} ms after the drop"
+            )),
+            Held::CalledOff if n > 0 => self.host.log(format_args!(
+                "{n} button event(s) waited {ms} ms for the drag called off to refuse its drop"
+            )),
+            Held::Crossed if e.since.elapsed() >= DECLINE_WAIT => self.host.log(format_args!(
+                "file drag: the drop target did not decline the drag in time"
+            )),
+            _ => {}
         }
         self.put_late(e.after, Instant::now());
+        if e.left && self.cmd(Input::Leave, Instant::now()).is_some() {
+            self.host.leave();
+        }
+        drop(e.lease);
     }
 
     /// Begins the active drag with its press, if it came, before or after
@@ -1356,9 +1472,7 @@ impl Drag {
         self.end_over();
         // Let go of at once when the drag is refused.
         let lease = Arc::new(self.host.drag_lease(id));
-        if self.active.is_some() {
-            self.call_off(Why::Here, "a new drag came");
-        }
+        self.make_way();
         self.after_enter = None;
         self.refused = None;
         if let Some(d) = dir {
@@ -1455,7 +1569,10 @@ impl Drag {
             Input::Button { button, down } if self.ending.is_some() => {
                 let at = self.place();
                 let e = self.ending.as_mut().expect("checked above");
-                e.after.push(Late { button, down, at });
+                // Made after the cursor left, it is not for this screen.
+                if !e.left {
+                    e.after.push(Late { button, down, at });
+                }
                 return None;
             }
             Input::Enter | Input::Leave | Input::Disconnected => self.end_over(),
@@ -1466,7 +1583,7 @@ impl Drag {
                 self.call_off(Why::Here, "the cursor entered again");
             }
             self.after_enter = Some(now + PRESS_WAIT);
-            self.refused = None;
+            self.forget_refused();
             return Some(cmd);
         }
         if let Some(r) = self.refused {
@@ -1515,7 +1632,7 @@ impl Drag {
                     (false, false) => {
                         // Its press never came: nothing to drop.
                         self.call_off(Why::Here, "the button went up before the drag began");
-                        return Some(cmd);
+                        return self.up_called_off(cmd, button);
                     }
                 }
                 None
@@ -1566,7 +1683,7 @@ impl Drag {
                         "the button went up where nothing takes files",
                         Tell::Never,
                     );
-                    return Some(cmd);
+                    return self.up_called_off(cmd, button);
                 }
                 self.host.log(format_args!(
                     "drop of copy {:016x} waits for the files",
@@ -1590,7 +1707,7 @@ impl Drag {
             }
             Input::Leave => {
                 self.call_off(Why::Here, "the cursor left");
-                self.refused = None;
+                self.forget_refused();
                 Some(cmd)
             }
             Input::Disconnected => {
@@ -1599,7 +1716,7 @@ impl Drag {
                     "disconnected",
                     Tell::Held(Reason::ConnectionLost),
                 );
-                self.refused = None;
+                self.forget_refused();
                 Some(cmd)
             }
             _ => Some(cmd),
@@ -1850,6 +1967,28 @@ impl Drag {
         }
     }
 
+    /// Has the sink end its drag without a drop. With a [`Beginner`], whose
+    /// thread waits until the drop is refused, the buttons are held back till
+    /// then.
+    fn cancel(&mut self) {
+        let Some(beginner) = &self.apart else {
+            lock(&self.sink).cancel();
+            return;
+        };
+        let todo = beginner.todo.clone();
+        let refused = lock(&self.sink).cancelling();
+        if let Some(refused) = refused {
+            self.hold_back(&todo, refused, CANCEL_WAIT, Held::CalledOff);
+        }
+    }
+
+    /// Calls the drag going on off for the next one.
+    fn make_way(&mut self) {
+        if self.active.is_some() {
+            self.call_off(Why::Here, "a new drag came");
+        }
+    }
+
     fn call_off(&mut self, why: Why, reason: &str) {
         self.call_off_as(why, reason, Tell::Held(Reason::CalledOff));
     }
@@ -1890,10 +2029,21 @@ impl Drag {
             }
         }
         if a.begun {
-            lock(&self.sink).cancel();
+            self.cancel();
+            if let Some(e) = &mut self.ending {
+                e.lease = Some(a._lease.clone());
+            }
         }
         if let Some((button, _)) = a.held {
-            self.button(button, false);
+            match &mut self.ending {
+                // Let go of wherever the cursor is by then: it drops nothing.
+                Some(e) => e.after.push(Late {
+                    button,
+                    down: false,
+                    at: None,
+                }),
+                None => self.button(button, false),
+            }
         }
         self.over(a.id, Over::CalledOff);
         if why == Why::Here {
@@ -1918,12 +2068,56 @@ struct Shared {
 
 impl Shared {
     fn with<R>(&self, f: impl FnOnce(&mut Drag) -> R) -> R {
+        self.run(lock(&self.drag), f)
+    }
+
+    /// As `with`, once a drag called off before refuses its drop; returns
+    /// once one that `f` calls off does too.
+    fn with_refused<R>(&self, f: impl FnOnce(&mut Drag) -> R) -> R {
+        let r = self.run(self.refused(), f);
+        drop(self.refused());
+        r
+    }
+
+    /// Waits until no drag called off could still drop, the lock let go of
+    /// meanwhile.
+    fn refused(&self) -> MutexGuard<'_, Drag> {
         let mut d = lock(&self.drag);
+        while let Some(left) = d.refusing(Instant::now()) {
+            if left.is_zero() {
+                self.run(d, Drag::end_over);
+                d = lock(&self.drag);
+            } else {
+                let r = self.wake.wait_timeout(d, left);
+                d = r.unwrap_or_else(|e| e.into_inner()).0;
+            }
+        }
+        d
+    }
+
+    fn run<R>(&self, mut d: MutexGuard<'_, Drag>, f: impl FnOnce(&mut Drag) -> R) -> R {
         let r = f(&mut d);
         self.busy.store(d.busy(), Ordering::Release);
         drop(d);
         self.wake.notify_all();
         r
+    }
+}
+
+/// Holds back what lets go of the button of a drag of this system's own
+/// that crossed to another screen, in the [`DragCtl`] it is from.
+pub struct Holder(Weak<Shared>);
+
+impl Holder {
+    /// Keeps the buttons that come from now on, and the cursor leaving after
+    /// them, back until `declined` tells or is hung up on, for up to
+    /// [`DECLINE_WAIT`]; everything else goes on. Gives `declined` back when
+    /// that cannot be: the caller is to wait for it.
+    pub fn hold(&self, declined: Receiver<()>) -> Option<Receiver<()>> {
+        let Some(s) = self.0.upgrade() else {
+            return Some(declined);
+        };
+        s.run(s.refused(), |d| d.crossed(declined))
     }
 }
 
@@ -1945,6 +2139,9 @@ impl DragCtl {
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
         });
+        lock(&shared.drag)
+            .host
+            .holder(Holder(Arc::downgrade(&shared)));
         let timer = {
             let s = shared.clone();
             thread::Builder::new()
@@ -1975,10 +2172,19 @@ impl DragCtl {
         if !self.shared.busy.load(Ordering::Acquire) && !matches!(cmd.input(), Input::Enter) {
             return Some(cmd);
         }
-        self.shared.with(|d| d.cmd(cmd, now()))
+        match cmd.input() {
+            Input::Leave if self.shared.with(Drag::leaves_later) => None,
+            // Each lets go of the buttons held down: a drop, were it to
+            // overtake a drag being called off.
+            Input::Enter | Input::Leave | Input::Disconnected => {
+                self.shared.with_refused(|d| d.cmd(cmd, now()))
+            }
+            _ => self.shared.with(|d| d.cmd(cmd, now())),
+        }
     }
 
     pub fn files(&self, id: u64, names: &[String], dir: Option<&Path>) {
+        self.shared.with_refused(Drag::make_way);
         self.shared.with(|d| d.files(id, names, dir));
     }
 
@@ -1996,6 +2202,11 @@ impl DragCtl {
         self.shared.with(|d| d.dropped_not_coming(id, why))
     }
 
+    /// See [`Drag::close`].
+    fn close(&self) {
+        self.shared.with_refused(Drag::close);
+    }
+
     /// A handle for the file copy's watcher.
     pub fn watcher(&self) -> clip::files::Watcher {
         let s = Arc::downgrade(&self.shared);
@@ -2005,7 +2216,7 @@ impl DragCtl {
 
 impl Drop for DragCtl {
     fn drop(&mut self) {
-        self.shared.with(Drag::close);
+        self.close();
         {
             let _d = lock(&self.shared.drag);
             self.shared.stop.store(true, Ordering::Release);
@@ -2089,6 +2300,9 @@ pub(crate) mod tests {
         pub taking: Arc<Mutex<Option<bool>>>,
         /// What [`DragSink::ending`] gives, once.
         pub ending: Arc<Mutex<Option<Receiver<()>>>>,
+        /// What tells that a drag called off refuses its drop, once: at once
+        /// without.
+        pub refused: Arc<Mutex<Option<Receiver<()>>>>,
     }
 
     impl DragSink for FakeSink {
@@ -2114,7 +2328,14 @@ pub(crate) mod tests {
         }
 
         fn cancel(&mut self) {
+            if let Some(refused) = self.cancelling() {
+                let _ = refused.recv_timeout(CANCEL_WAIT);
+            }
+        }
+
+        fn cancelling(&mut self) -> Option<Receiver<()>> {
             lock(&self.calls).push(Call::Cancel);
+            lock(&self.refused).take()
         }
 
         fn dropped(&mut self) {
@@ -2208,6 +2429,13 @@ pub(crate) mod tests {
         down: true,
     };
     const ENTER: Cmd = Cmd::Enter;
+
+    fn failed(id: u64) -> Finished {
+        Finished::ReceiveFailed {
+            id,
+            why: "gone".into(),
+        }
+    }
 
     fn received(id: u64) -> Finished {
         Finished::Received {
@@ -3828,12 +4056,20 @@ pub(crate) mod tests {
             self.fake.cancel();
         }
 
+        fn cancelling(&mut self) -> Option<Receiver<()>> {
+            self.fake.cancelling()
+        }
+
         fn dropped(&mut self) {
             self.fake.dropped();
         }
 
         fn pressed(&mut self, button: u8) {
             self.fake.pressed(button);
+        }
+
+        fn taking(&self) -> Option<bool> {
+            self.fake.taking()
         }
 
         fn ending(&mut self) -> Option<Receiver<()>> {
@@ -3851,6 +4087,8 @@ pub(crate) mod tests {
         put: Sender<(Cmd, bool)>,
         placed: Sender<Option<(Cmd, Option<Spot>)>>,
         cursor: Cursor,
+        /// Whether the core holds its lease on a drag.
+        leased: Arc<AtomicBool>,
     }
 
     impl Host for LateHost {
@@ -3872,6 +4110,12 @@ pub(crate) mod tests {
             let _ = self.placed.send(None);
         }
 
+        fn drag_lease(&self, _id: u64) -> Lease {
+            self.leased.store(true, Ordering::Release);
+            let leased = self.leased.clone();
+            Lease::new(Box::new(move || leased.store(false, Ordering::Release)))
+        }
+
         fn log(&self, args: fmt::Arguments<'_>) {
             eprintln!("{args}");
         }
@@ -3886,6 +4130,7 @@ pub(crate) mod tests {
         injected: Receiver<(Cmd, bool)>,
         placed: Receiver<Option<(Cmd, Option<Spot>)>>,
         cursor: Cursor,
+        leased: Arc<AtomicBool>,
         replies: Receiver<Msg>,
     }
 
@@ -3921,6 +4166,7 @@ pub(crate) mod tests {
         let (put, injected) = mpsc::channel();
         let (placed_tx, placed) = mpsc::channel();
         let cursor = Cursor::default();
+        let leased = Arc::new(AtomicBool::new(false));
         let (reply_tx, replies) = mpsc::channel();
         let drag = Drag::new(
             beginner.sink().clone(),
@@ -3928,6 +4174,7 @@ pub(crate) mod tests {
                 put,
                 placed: placed_tx,
                 cursor: cursor.clone(),
+                leased: leased.clone(),
             },
             replying(reply_tx, mpsc::channel().0),
         )
@@ -3942,6 +4189,7 @@ pub(crate) mod tests {
             injected,
             placed,
             cursor,
+            leased,
             replies,
         }
     }
@@ -4093,6 +4341,168 @@ pub(crate) mod tests {
             assert_eq!(a.injected(), [(DOWN, true)], "{how}");
             assert!(lock(&a.ctl.shared.drag).ending.is_none(), "{how}");
             drop(over);
+        }
+    }
+
+    /// One whose drag of copy 42 goes on, its press in, and refuses its drop
+    /// once called off when the sender tells.
+    fn apart_refusing(taking: Option<bool>) -> (Apart, Sender<()>) {
+        let (refuse, refused) = mpsc::channel();
+        let a = apart_with(FakeSink {
+            press_after: true,
+            taking: Arc::new(Mutex::new(taking)),
+            refused: Arc::new(Mutex::new(Some(refused))),
+            ..FakeSink::default()
+        });
+        a.begin();
+        a.go.send(Ok(())).unwrap();
+        a.settled();
+        assert_eq!(a.injected(), [(DOWN, false)]);
+        (a, refuse)
+    }
+
+    #[test]
+    fn input_goes_on_while_a_drag_called_off_refuses_its_drop() {
+        for how in ["files", "escape", "server", "nothing takes it"] {
+            let (a, refuse) = apart_refusing((how == "nothing takes it").then_some(false));
+            let started = Instant::now();
+            match how {
+                "files" => {
+                    assert_eq!(a.ctl.cmd(UP), None);
+                    assert!((a.ctl.watcher())(&failed(42)));
+                }
+                "escape" => {
+                    assert_eq!(a.ctl.cmd(ESC), Some(ESC));
+                    assert_eq!(a.ctl.cmd(UP), None, "{how}");
+                }
+                "server" => {
+                    assert_eq!(a.ctl.cmd(UP), None);
+                    a.ctl.server_cancel(42);
+                }
+                _ => assert_eq!(a.ctl.cmd(UP), None, "{how}"),
+            }
+            assert_eq!(a.ctl.cmd(KEY), Some(KEY), "{how}");
+            assert_eq!(a.ctl.cmd(Cmd::Other), Some(Cmd::Other), "{how}");
+            let took = started.elapsed();
+            assert!(took < CANCEL_WAIT / 2, "{how}: {took:?}");
+            a.held(DOWN, 9);
+            a.held(UP, 11);
+            assert!(a.injected().is_empty(), "{how}: it could drop still");
+            assert!(a.leased.load(Ordering::Acquire), "{how}: a button is down");
+            refuse.send(()).unwrap();
+            a.ended_drop();
+            let put = [(UP, true), (DOWN, true), (UP, true)];
+            assert_eq!(a.injected(), put, "{how}");
+            assert_eq!(a.ended(), ["begin", "cancel"], "{how}");
+            assert!(a.ctl.idle(), "{how}");
+            assert!(!a.leased.load(Ordering::Acquire), "{how}");
+        }
+    }
+
+    #[test]
+    fn what_lets_buttons_go_waits_until_a_drag_called_off_refuses_its_drop() {
+        // Whether the drag is called off before, its button-up held back.
+        for (how, before) in [
+            ("leave", false),
+            ("leave", true),
+            ("enter", false),
+            ("enter", true),
+            ("disconnected", false),
+            ("disconnected", true),
+            ("next drag", false),
+            ("next drag", true),
+            ("close", true),
+        ] {
+            let (a, refuse) = apart_refusing(None);
+            assert_eq!(a.ctl.cmd(UP), None);
+            if before {
+                assert!((a.ctl.watcher())(&failed(42)));
+            }
+            let Apart {
+                ctl,
+                injected,
+                calls,
+                ..
+            } = &a;
+            let shared = ctl.shared.clone();
+            let (done_tx, done) = mpsc::channel();
+            thread::scope(|s| {
+                s.spawn(|| {
+                    match how {
+                        "leave" => assert_eq!(ctl.cmd(Cmd::Leave), Some(Cmd::Leave)),
+                        "enter" => assert_eq!(ctl.cmd(ENTER), Some(ENTER)),
+                        "disconnected" => {
+                            assert_eq!(ctl.cmd(Cmd::Disconnected), Some(Cmd::Disconnected));
+                        }
+                        "next drag" => ctl.files(43, &names(), Some(&dir())),
+                        _ => ctl.close(),
+                    }
+                    let _ = done_tx.send(());
+                });
+                let deadline = Instant::now() + THREAD_WAIT;
+                while !lock(calls).contains(&Call::Cancel) {
+                    assert!(Instant::now() < deadline, "{how}: not called off");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                thread::sleep(Duration::from_millis(50));
+                assert!(done.try_recv().is_err(), "{how} {before}: did not wait");
+                assert!(shared.drag.try_lock().is_ok(), "{how} {before}: locked");
+                assert!(injected.try_recv().is_err(), "{how} {before}");
+                refuse.send(()).unwrap();
+                done.recv_timeout(THREAD_WAIT).unwrap();
+            });
+            assert_eq!(a.injected(), [(UP, true)], "{how} {before}");
+        }
+    }
+
+    #[test]
+    fn a_drag_called_off_as_it_began_keeps_its_button_up_out() {
+        for cmd in [ESC, Cmd::Leave, ENTER, Cmd::Disconnected] {
+            let (refuse, refused) = mpsc::channel();
+            let a = apart_with(FakeSink {
+                press_after: true,
+                refused: Arc::new(Mutex::new(Some(refused))),
+                ..FakeSink::default()
+            });
+            a.begin();
+            assert_eq!(a.ctl.cmd(UP), None);
+            {
+                // Its `begin` returns, the core not told yet.
+                let mut d = lock(&a.ctl.shared.drag);
+                let stage = d.beginning.as_ref().unwrap().stage.clone();
+                a.go.send(Ok(())).unwrap();
+                let deadline = Instant::now() + THREAD_WAIT;
+                while *lock(&stage) != Stage::Over {
+                    assert!(Instant::now() < deadline, "{cmd:?}: still beginning");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(d.cmd(cmd, Instant::now()), Some(cmd));
+                assert!(d.ending.is_some(), "{cmd:?}");
+            }
+            refuse.send(()).unwrap();
+            a.ended_drop();
+            assert!(a.injected().is_empty(), "{cmd:?}: its press did not go in");
+            assert_eq!(a.ended(), ["begin", "cancel"], "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_that_never_refuses_its_drop_holds_the_buttons_back_only_for_so_long() {
+        for how in ["tick", "leave"] {
+            let (a, refuse) = apart_refusing(None);
+            assert_eq!(a.ctl.cmd(ESC), Some(ESC));
+            assert_eq!(a.ctl.cmd(UP), None, "{how}");
+            let until = lock(&a.ctl.shared.drag).deadline().unwrap();
+            assert!(until <= Instant::now() + CANCEL_WAIT, "{how}");
+            if how == "tick" {
+                a.ctl.shared.with(|d| d.tick(until));
+            } else {
+                assert_eq!(a.ctl.cmd(Cmd::Leave), Some(Cmd::Leave));
+                assert!(Instant::now() >= until);
+            }
+            assert_eq!(a.injected(), [(UP, true)], "{how}");
+            assert!(a.ctl.idle(), "{how}");
+            drop(refuse);
         }
     }
 

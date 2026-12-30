@@ -9,7 +9,8 @@
 //! `Msg::DragSend`: the files go out on the file channel as that copy, and
 //! the drag here is called off, since its button-up (sent next by the
 //! server) must not drop it on any window here: the strips stay up and
-//! refuse it until the buttons are up. A
+//! refuse it until the buttons are up, and the drag core keeps the button-up
+//! back until the drag is declined ([`dnd::sink::Holder`]). A
 //! `Msg::DragCancel` for that copy stops sending it. What the user is told
 //! of the copy going out waits for `Msg::DragLanded`: it goes once the drop
 //! over there was taken, and never when it was not (see
@@ -33,11 +34,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use dnd::sink::Lease;
-use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
+use dnd::sink::{Holder, Lease};
+use dnd::source::{CursorState, DECLINE_WAIT, DragSource, Edge, OnFiles, names_of};
 use dnd::{Rect, Side};
 use proto::{DragExit, HelperNote, Msg};
 
@@ -53,6 +56,9 @@ const RECENT: Duration = Duration::from_secs(2);
 /// without Xwayland lies next to the dock or the top bar, which the drag
 /// still has to reach and cross.
 const NEAR: i32 = 320;
+/// Longest the sources of before are waited for to stop, all together: one
+/// may be waiting for the compositor, the X server or a network folder.
+const STOP_WAIT: Duration = Duration::from_millis(200);
 /// [`Shared::at`] when the cursor position is not known.
 const NOWHERE: u64 = u64::MAX;
 
@@ -405,6 +411,9 @@ struct Own {
 /// What the sources report into, on their threads.
 #[derive(Default)]
 struct Seen {
+    /// Which sources are heard: those started since the last stop
+    /// ([`Watch::of`]).
+    watching: u64,
     /// The file drag over a border now: its side and local paths.
     over: Option<(Side, Vec<PathBuf>)>,
     /// The side the last file drag was seen at, and when.
@@ -471,11 +480,15 @@ struct Shared {
     at: AtomicU64,
     /// See [`System::local`].
     local: Local,
+    /// Of the drag core of this connection.
+    holder: OnceLock<Holder>,
 }
 
 /// What the source on one side reports into.
 struct Watch {
     side: Side,
+    /// [`Seen::watching`] when it started.
+    of: u64,
     shared: Arc<Shared>,
 }
 
@@ -494,6 +507,9 @@ impl CursorState for Watch {
 
     fn caught_up(&self, n: u64) {
         let mut seen = lock(&self.shared.seen);
+        if seen.watching != self.of {
+            return;
+        }
         let c = &mut seen.caught[usize::from(number(self.side))];
         if let Some(c) = c {
             *c = (*c).max(n);
@@ -538,6 +554,11 @@ impl OwnDrags {
         self.0.take_lease(id);
         let shared = self.0.clone();
         Lease::new(Box::new(move || shared.let_go(id)))
+    }
+
+    /// Has `holder` keep the button-up of a drag that crosses back.
+    pub fn held_with(&self, holder: Holder) {
+        let _ = self.0.holder.set(holder);
     }
 }
 
@@ -604,15 +625,31 @@ impl Shared {
             .map(|(id, _)| id)
     }
 
-    /// The source on `side` reports the drag over it (`paths` empty: gone).
-    /// Sent with the lock held, so reports of two sides go out in order.
-    fn report(&self, side: Side, paths: Vec<PathBuf>) {
+    /// Has the button-up that comes next wait until `declined` tells.
+    fn hold_until(&self, declined: Receiver<()>) {
+        let declined = match self.holder.get() {
+            Some(h) => h.hold(declined),
+            None => Some(declined),
+        };
+        if declined.is_some_and(|d| d.recv_timeout(DECLINE_WAIT).is_err()) {
+            log("file drag: the drop target did not decline the drag in time");
+        }
+    }
+
+    /// The source on `side`, one of `of` ([`Seen::watching`]), reports the
+    /// drag over it (`paths` empty: gone). Sent with the lock held, so
+    /// reports of two sides go out in order.
+    fn report(&self, side: Side, of: u64, paths: Vec<PathBuf>) {
         let own = if paths.is_empty() {
             None
         } else {
             self.own_of(&paths)
         };
         let mut seen = lock(&self.seen);
+        if seen.watching != of {
+            // Stopped, though it goes on: another watches in its place.
+            return;
+        }
         // Not let go of between the two looks: a source that reports late
         // answers the catch-up after this call, and any other reports while
         // the drag runs, which outlasts this call.
@@ -693,6 +730,7 @@ impl DragOut {
                 send,
                 at: AtomicU64::new(NOWHERE),
                 local,
+                holder: OnceLock::new(),
             }),
             sources: Vec::new(),
             edges: Vec::new(),
@@ -832,6 +870,7 @@ impl DragOut {
             log("file drag out: no side of this screen leads to another screen");
             return;
         }
+        let of = lock(&self.shared.seen).watching;
         let mut watching = Vec::new();
         for side in SIDES {
             let mine: Vec<Edge> = edges.iter().copied().filter(|e| e.side == side).collect();
@@ -847,10 +886,11 @@ impl DragOut {
             };
             let report = {
                 let shared = self.shared.clone();
-                Box::new(move |paths: Vec<PathBuf>| shared.report(side, paths))
+                Box::new(move |paths: Vec<PathBuf>| shared.report(side, of, paths))
             };
             let watch = Arc::new(Watch {
                 side,
+                of,
                 shared: self.shared.clone(),
             });
             let n = mine.len();
@@ -928,7 +968,9 @@ impl DragOut {
             return;
         };
         if let Some((_, s)) = self.sources.iter_mut().find(|(s, _)| *s == side) {
-            s.crossed();
+            if let Some(declined) = s.crossing() {
+                self.shared.hold_until(declined);
+            }
             self.crossed = Some(side);
         }
     }
@@ -943,15 +985,30 @@ impl DragOut {
         }
     }
 
-    /// Stops the sources; a drag reported over a border is gone with them.
+    /// Stops the sources, apart when that takes longer than [`STOP_WAIT`]; a
+    /// drag reported over a border is gone with them.
     fn stop(&mut self) {
         self.end_crossed();
-        for (_, mut s) in self.sources.drain(..) {
-            s.stop();
+        if !self.sources.is_empty() {
+            let mut gone = std::mem::take(&mut self.sources);
+            let (stopping, stopped) = mpsc::channel::<()>();
+            // Not started, it stops them here as it lets go of them.
+            let _ = thread::Builder::new()
+                .name("drag-out-stop".into())
+                .spawn(move || {
+                    for (_, s) in &mut gone {
+                        s.stop();
+                    }
+                    drop(stopping);
+                });
+            if stopped.recv_timeout(STOP_WAIT) == Err(RecvTimeoutError::Timeout) {
+                log("file drag out: the borders watched before are left to end by themselves");
+            }
         }
         self.edges.clear();
         let mut seen = lock(&self.shared.seen);
-        // Stopped sources see nothing more.
+        // Stopped sources see nothing more, and are not heard any more.
+        seen.watching += 1;
         seen.caught = [None; 4];
         for o in &mut seen.own {
             o.over = None;
@@ -975,6 +1032,10 @@ impl Drop for DragOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::drag::{DragHost, NoSink};
+    use crate::inject::Cmd;
+    use crate::session::command_of;
+    use dnd::sink::{Beginner, Drag, DragCtl};
 
     const MON: Rect = Rect {
         left: 0,
@@ -1132,6 +1193,11 @@ mod tests {
         on_files: Vec<Option<Arc<OnFiles>>>,
         /// The sources made from now on catch up.
         catches_up: bool,
+        /// What tells that the drag that crosses is declined, once: at once
+        /// without.
+        declined: Option<Receiver<()>>,
+        /// The next stop of a source lasts until this tells.
+        stuck: Option<Receiver<()>>,
     }
 
     struct FakeSource {
@@ -1148,7 +1214,15 @@ mod tests {
         }
 
         fn crossed(&mut self) {
-            lock(&self.made).calls[self.n].push(Call::Crossed);
+            if let Some(declined) = self.crossing() {
+                let _ = declined.recv_timeout(DECLINE_WAIT);
+            }
+        }
+
+        fn crossing(&mut self) -> Option<Receiver<()>> {
+            let mut made = lock(&self.made);
+            made.calls[self.n].push(Call::Crossed);
+            made.declined.take()
         }
 
         fn end_drag(&mut self) {
@@ -1156,7 +1230,14 @@ mod tests {
         }
 
         fn stop(&mut self) {
-            lock(&self.made).calls[self.n].push(Call::Stop);
+            let stuck = {
+                let mut made = lock(&self.made);
+                made.calls[self.n].push(Call::Stop);
+                made.stuck.take()
+            };
+            if let Some(stuck) = stuck {
+                let _ = stuck.recv_timeout(Duration::from_secs(5));
+            }
         }
 
         fn catches_up(&self) -> bool {
@@ -1311,6 +1392,157 @@ mod tests {
             side,
             names: names.iter().map(|s| s.to_string()).collect(),
         }
+    }
+
+    /// The way of the messages from the drags out through the drag core to
+    /// the injector, as in the control thread.
+    struct Way {
+        r: Rig,
+        ctl: DragCtl,
+        cmds: mpsc::Sender<Cmd>,
+        got: Receiver<Cmd>,
+    }
+
+    impl Way {
+        /// With a drag of files over the right border, its button held.
+        fn dragging() -> (Way, mpsc::Sender<()>) {
+            let r = rig();
+            let (cmds, got) = mpsc::channel();
+            let sink = Beginner::start(Arc::new(Mutex::new(Box::new(NoSink)))).unwrap();
+            let host = DragHost {
+                cmds: cmds.clone().into(),
+                own: r.out.own_drags(),
+                count: Arc::default(),
+                direct: None,
+                order: Arc::default(),
+                moved: Default::default(),
+            };
+            let drag = Drag::new(sink.sink().clone(), host, Box::new(|_| {})).apart(&sink);
+            let ctl = DragCtl::start(drag).unwrap();
+            let mut w = Way { r, ctl, cmds, got };
+            w.msg(exits(0b0010));
+            w.msg(Msg::Enter { x: 5, y: 5 });
+            w.msg(LEFT_DOWN);
+            w.msg(KEY_DOWN);
+            w.r.report(0, &["/home/u/a.txt"]);
+            let (decline, declined) = mpsc::channel();
+            lock(&w.r.made).declined = Some(declined);
+            assert_eq!(w.got.try_iter().count(), 3);
+            (w, decline)
+        }
+
+        fn msg(&mut self, m: Msg) {
+            if !self.r.msg(m.clone())
+                && let Some(c) = command_of(&m).and_then(|c| self.ctl.cmd(c))
+            {
+                self.cmds.send(c).unwrap();
+            }
+        }
+
+        /// The server's messages as the drag crosses.
+        fn cross(&mut self) {
+            self.msg(Msg::DragSend { transfer_id: 7 });
+            self.msg(KEY_UP);
+            self.msg(LEFT_UP);
+            self.msg(Msg::Leave);
+        }
+
+        /// The next `n` commands to the injector.
+        fn next(&self, n: usize) -> Vec<Option<Cmd>> {
+            let wait = Duration::from_secs(5);
+            (0..n).map(|_| self.got.recv_timeout(wait).ok()).collect()
+        }
+    }
+
+    const LEFT_DOWN: Msg = Msg::Button {
+        button: proto::BUTTON_LEFT,
+        down: true,
+    };
+    const LEFT_UP: Msg = Msg::Button {
+        button: proto::BUTTON_LEFT,
+        down: false,
+    };
+    const KEY_DOWN: Msg = Msg::Key {
+        code: 29,
+        down: true,
+    };
+    const KEY_UP: Msg = Msg::Key {
+        code: 29,
+        down: false,
+    };
+
+    #[test]
+    fn only_what_lets_the_button_go_waits_for_a_drag_that_crosses_to_be_declined() {
+        let (mut w, decline) = Way::dragging();
+        let started = Instant::now();
+        w.cross();
+        let took = started.elapsed();
+        assert!(took < DECLINE_WAIT / 2, "held up {took:?}");
+        assert_eq!(
+            w.got.try_iter().collect::<Vec<_>>(),
+            [command_of(&KEY_UP).unwrap()]
+        );
+        assert!(w.r.away().0, "the cursor left all the same");
+        decline.send(()).unwrap();
+        assert_eq!(w.next(2), [command_of(&LEFT_UP), Some(Cmd::Leave)]);
+        w.msg(Msg::Enter { x: 9, y: 9 });
+        assert_eq!(w.next(1), [Some(Cmd::Enter { x: 9, y: 9 })]);
+        w.msg(LEFT_DOWN);
+        assert_eq!(
+            w.next(1),
+            [command_of(&LEFT_DOWN)],
+            "nothing waits any more"
+        );
+    }
+
+    #[test]
+    fn a_drag_that_is_not_declined_is_waited_for_only_so_long() {
+        for back in [false, true] {
+            let (mut w, decline) = Way::dragging();
+            let started = Instant::now();
+            w.cross();
+            assert_eq!(w.next(1), [command_of(&KEY_UP)]);
+            if back {
+                // The cursor comes back: after what waits.
+                w.msg(Msg::Enter { x: 9, y: 9 });
+            }
+            assert_eq!(w.next(2), [command_of(&LEFT_UP), Some(Cmd::Leave)]);
+            let took = started.elapsed();
+            assert!(took >= DECLINE_WAIT, "{took:?}");
+            if back {
+                assert_eq!(w.next(1), [Some(Cmd::Enter { x: 9, y: 9 })]);
+            }
+            drop(decline);
+        }
+    }
+
+    #[test]
+    fn a_source_slow_to_stop_holds_nothing_up_and_is_not_heard_any_more() {
+        let mut r = rig();
+        lock(&r.made).catches_up = true;
+        r.msg(exits(0b0010));
+        r.report(0, &["/home/u/old.txt"]);
+        let (go, stuck) = mpsc::channel();
+        lock(&r.made).stuck = Some(stuck);
+        r.to_server();
+        let started = Instant::now();
+        r.msg(exits(0b0011));
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "held up {took:?}");
+        assert_eq!(r.calls(0).last(), Some(&Call::Stop));
+        assert_eq!(r.to_server(), [over(1, &[])], "its drag is gone");
+        assert_eq!(r.sources(), 3);
+        // Number 2 watches the right border now, number 0 no more.
+        r.report(0, &["/home/u/old.txt"]);
+        assert_eq!(r.to_server(), []);
+        r.report(2, &["/home/u/new.txt"]);
+        assert_eq!(r.to_server(), [over(1, &["new.txt"])]);
+        r.report(0, &[]);
+        assert_eq!(r.to_server(), [], "the drag of the new one goes on");
+        let old = lock(&r.made).on_files[0].clone().unwrap();
+        old.caught_up(u64::MAX);
+        assert_eq!(lock(&r.out.shared.seen).caught[1], Some(0));
+        go.send(()).unwrap();
     }
 
     #[test]

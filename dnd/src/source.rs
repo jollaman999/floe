@@ -4,8 +4,14 @@
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
 
 use crate::Side;
+
+/// Longest the button-up of a drag that crossed waits for the drag to be
+/// declined ([`DragSource::crossing`]).
+pub const DECLINE_WAIT: Duration = Duration::from_millis(200);
 
 /// Where the cursor is, for an [`OnFiles`] to tell its source.
 pub trait CursorState: Send + Sync {
@@ -119,6 +125,14 @@ pub trait DragSource: Send {
     /// local button-up that follows goes to the client, not to the local
     /// system, so the local drag stays alive until [`DragSource::end_drag`].
     fn crossed(&mut self) {}
+
+    /// As `crossed`, which it calls by default, for a caller that keeps the
+    /// button-up back itself: told or hung up on once the drag is declined,
+    /// for the button-up to drop nothing. `None`: it need not wait.
+    fn crossing(&mut self) -> Option<Receiver<()>> {
+        self.crossed();
+        None
+    }
 
     /// The drag that crossed is over on the client side: its button went
     /// up there (the drop), it was called off there or here, or the cursor

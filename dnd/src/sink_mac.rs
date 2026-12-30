@@ -219,7 +219,7 @@ mod imp {
         fill_cancelled, fill_ended, flip_point, operations, promises, start_area,
     };
     use crate::Log;
-    use crate::sink::{DragSink, Landing};
+    use crate::sink::{CANCEL_WAIT, DragSink, Landing};
     use crate::stream::{Feed, State};
 
     type Id = *mut c_void;
@@ -438,8 +438,6 @@ mod imp {
     /// The longest the window waits for the press in all, late ends
     /// included.
     const PRESS_WAIT_MAX: Duration = Duration::from_secs(10);
-    /// How long `cancel` waits for the main thread to refuse the drop.
-    const CANCEL_WAIT: Duration = Duration::from_millis(500);
     /// How long after a drop or cancel the window goes even when the session
     /// did not say it ended.
     const CLEANUP_AFTER: Duration = Duration::from_secs(5);
@@ -1703,6 +1701,15 @@ mod imp {
         }
 
         fn cancel(&mut self) {
+            if let Some(refused) = self.cancelling() {
+                // The button-up comes right after: the drop must be refused
+                // by then.
+                let _ = refused.recv_timeout(CANCEL_WAIT);
+            }
+        }
+
+        /// Told by the main thread, once it refuses the drop.
+        fn cancelling(&mut self) -> Option<mpsc::Receiver<()>> {
             let (tx, rx) = mpsc::channel();
             on_main(move || {
                 // SAFETY: on the main thread.
@@ -1711,9 +1718,7 @@ mod imp {
                 }
                 let _ = tx.send(());
             });
-            // The button-up comes right after: the drop must be refused by
-            // then.
-            let _ = rx.recv_timeout(CANCEL_WAIT);
+            Some(rx)
         }
 
         fn ending(&mut self) -> Option<mpsc::Receiver<()>> {
