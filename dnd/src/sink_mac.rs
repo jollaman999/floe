@@ -703,7 +703,7 @@ mod imp {
             Err(e) => {
                 log(format!("file drag not started: {e}"));
                 // SAFETY: as above.
-                unsafe { end_current() };
+                unsafe { end_unstarted() };
             }
         }
     }
@@ -1394,7 +1394,7 @@ mod imp {
             }
             log("file drag: no press came on the drag window, taken away");
             // SAFETY: on the main thread.
-            unsafe { end_current() };
+            unsafe { end_unstarted() };
         });
     }
 
@@ -1555,6 +1555,20 @@ mod imp {
             }
             // SAFETY: on the main thread; made by `start`.
             unsafe { close(cur.window) };
+        }
+    }
+
+    /// [`end_current`] of a drag whose session never started: nothing took
+    /// it, whatever the button does now.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn end_unstarted() {
+        let landing = CURRENT.with(|c| c.borrow_mut().as_mut()?.landing.take());
+        // SAFETY: on the main thread.
+        unsafe { end_current() };
+        if let Some(l) = landing {
+            l.landed(false);
         }
     }
 
