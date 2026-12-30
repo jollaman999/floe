@@ -2378,10 +2378,13 @@ fn autostart_line(bin: &Path) -> String {
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), Error> {
     if !on {
-        if run_value(RUN_KEY).is_none() {
-            return Ok(());
+        // What Windows keeps of its being turned off there would stay behind.
+        for key in [RUN_KEY, APPROVED_KEY] {
+            if run_value(key).is_some() {
+                set_run(key, None)?;
+            }
         }
-        return set_run(RUN_KEY, None);
+        return Ok(());
     }
     let bin = match managed() {
         Some(m) => m.program,
