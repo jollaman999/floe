@@ -9343,6 +9343,24 @@ mod tests {
         assert!(at - stopped > Duration::from_secs(6), "{:?}", at - stopped);
     }
 
+    /// A client that reads files slowly, however long the pieces are: they
+    /// are short while the cursor is on it, and the system lets a thread
+    /// sleep for longer than a short piece is worth.
+    #[derive(Default)]
+    struct SlowReader(usize);
+
+    impl SlowReader {
+        /// `n` bytes more were read: rests for `rest` after each
+        /// `FILE_CHUNK_MAX` of them.
+        fn took(&mut self, n: usize, rest: Duration) {
+            self.0 += n;
+            while self.0 >= proto::FILE_CHUNK_MAX {
+                self.0 -= proto::FILE_CHUNK_MAX;
+                thread::sleep(rest);
+            }
+        }
+    }
+
     #[test]
     fn a_drop_is_not_called_off_while_the_client_reads_what_was_written() {
         let two = two_clients("helped-drag-tail", false, false);
@@ -9368,12 +9386,11 @@ mod tests {
         // still to be written may stand still.
         let since = Instant::now();
         let mut read = 0;
+        let mut slow = SlowReader::default();
         while read < size {
             if let Msg::FileChunk { data, .. } = files.recv().unwrap() {
                 read += data.len() as u64;
-                // Pieces are shorter while the cursor is on the client.
-                let share = data.len() as f64 / proto::FILE_CHUNK_MAX as f64;
-                thread::sleep(Duration::from_millis(300).mul_f64(share));
+                slow.took(data.len(), Duration::from_millis(300));
             }
         }
         assert!(since.elapsed() > DRAG_STILL + Duration::from_secs(2));
@@ -9409,24 +9426,22 @@ mod tests {
         wait_got(&two.a, 5, |m| (m == cancel).then_some(()));
         let since = Instant::now();
         let (mut given_up, mut after) = (false, 0);
+        let mut slow = SlowReader::default();
         // More than the buffers on the way may hold, once a was given up on.
         while after < 32 << 20 {
             assert!(
                 since.elapsed() < Duration::from_secs(60),
-                "a not given up on"
+                "a given up on: {given_up}, {after} bytes after it"
             );
-            // Pieces are shorter while the cursor is on the client.
-            let mut share = 1.0;
             match files.recv().unwrap() {
                 Msg::FileChunk { data, .. } => {
-                    share = data.len() as f64 / proto::FILE_CHUNK_MAX as f64;
                     after += if given_up { data.len() } else { 0 };
+                    slow.took(data.len(), Duration::from_millis(5));
                 }
                 Msg::FileOffer { files, .. } => assert!(!files.is_empty(), "called off"),
                 _ => {}
             }
             given_up = given_up || input_of(&two.a, 0).contains(&cancel);
-            thread::sleep(Duration::from_millis(5).mul_f64(share));
         }
         assert!(!input_of(&two.b, 0).contains(&cancel));
     }
