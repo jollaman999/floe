@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::conn::ConnReader;
+use crate::conn::{ConnReader, LastHeard};
 use crate::crypto::{self, TAG_LEN};
 use crate::error::ProtoError;
 use crate::motion::{Motion, MotionKey, MotionSender};
@@ -334,9 +334,16 @@ pub struct InputAcks {
     /// The number of the first message not here yet.
     next: AtomicU64,
     closing: AtomicBool,
+    /// When the server was last heard in datagrams, these or the motion's.
+    heard: LastHeard,
 }
 
 impl InputAcks {
+    /// The server was heard in a datagram that is not one of these.
+    pub fn heard(&self) {
+        self.heard.touch();
+    }
+
     /// Sends it: as an answer, and with each keepalive.
     pub fn send(&self) -> io::Result<()> {
         let next = self.next.load(Ordering::Acquire);
@@ -382,6 +389,7 @@ pub struct InputReader {
     bytes: Vec<u8>,
     at: usize,
     timeout: Option<Duration>,
+    most: Duration,
     /// Since when a message of the control channel is waited for.
     since: Option<Instant>,
 }
@@ -406,11 +414,13 @@ impl InputReader {
                 sender: Mutex::new(sender),
                 next: AtomicU64::new(0),
                 closing: AtomicBool::new(false),
+                heard: LastHeard::new(),
             }),
             unanswered: false,
             bytes: Vec::new(),
             at: 0,
             timeout: None,
+            most: Duration::ZERO,
             since: None,
         })
     }
@@ -420,9 +430,21 @@ impl InputReader {
     }
 
     /// The longest [`InputReader::recv`] waits for the control channel to
-    /// bring anything, whatever the datagrams do.
-    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+    /// bring anything; `most` while the server is still heard in datagrams:
+    /// it is there then, and TCP sends again what was lost ever later.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>, most: Duration) {
         self.timeout = timeout;
+        self.most = most;
+    }
+
+    /// How much longer to wait for the control channel, waited for `since`.
+    fn left(&self, since: Instant) -> Option<Duration> {
+        let quiet = since.elapsed();
+        let aside = self.acks.heard.since();
+        self.timeout.map(|t| {
+            let held_up = self.most.saturating_sub(quiet).min(t.saturating_sub(aside));
+            t.saturating_sub(quiet).max(held_up)
+        })
     }
 
     /// See [`ConnReader::raw_socket`].
@@ -485,11 +507,8 @@ impl InputReader {
 
     /// Waits until either channel brings something, and reads it.
     fn wait(&mut self) -> Result<(), ProtoError> {
-        let now = Instant::now();
-        let since = *self.since.get_or_insert(now);
-        let left = self
-            .timeout
-            .map(|t| t.saturating_sub(now.saturating_duration_since(since)));
+        let since = *self.since.get_or_insert_with(Instant::now);
+        let left = self.left(since);
         let (control, datagrams) = if self.reader.has_read() {
             (true, false)
         } else {
@@ -516,7 +535,7 @@ impl InputReader {
             if datagrams {
                 self.take_waiting();
             }
-            let silent = left.is_some_and(|left| left.is_zero());
+            let silent = self.left(since).is_some_and(|left| left.is_zero());
             if silent && !self.ahead.contains_key(&self.next) {
                 return Err(io::Error::from(io::ErrorKind::TimedOut).into());
             }
@@ -552,6 +571,7 @@ impl InputReader {
         }
         let plain = crypto::open(self.key.aead(), index, header, body).ok()?;
         self.window.take(index);
+        self.acks.heard();
         self.unanswered = true;
         let (first, mut rest) = plain.split_first_chunk::<FIRST_LEN>()?;
         let mut number = u64::from_be_bytes(*first);
@@ -630,7 +650,7 @@ mod tests {
         let client = socket.local_addr().unwrap();
         let sender = MotionSender::new(socket.try_clone().unwrap(), here, key(C2S));
         let mut reader = InputReader::new(reader, socket, key(S2C), sender).unwrap();
-        reader.set_read_timeout(Some(Duration::ZERO));
+        reader.set_read_timeout(Some(Duration::ZERO), Duration::ZERO);
         Between {
             inputs: InputSender::new(
                 MotionSender::new(at(), here, key(S2C)),
@@ -714,6 +734,27 @@ mod tests {
 
         fn takes(&mut self, packet: &[u8]) -> bool {
             self.reader.take(&mut packet.to_vec()).is_some()
+        }
+    }
+
+    #[test]
+    fn a_server_heard_in_datagrams_is_waited_for_longer() {
+        for (heard, least, most) in [(0, 200, 600), (10, 550, 1100), (100, 1500, 2500)] {
+            let mut b = between();
+            b.reader.set_read_timeout(Some(200 * MS), 1500 * MS);
+            let acks = b.reader.acks();
+            let t = Instant::now();
+            let hears = thread::spawn(move || {
+                for _ in 0..heard {
+                    acks.heard();
+                    thread::sleep(40 * MS);
+                }
+            });
+            let e = b.reader.recv().unwrap_err();
+            let took = t.elapsed();
+            assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+            assert!((least * MS..most * MS).contains(&took), "{heard}: {took:?}");
+            hears.join().unwrap();
         }
     }
 
@@ -1157,12 +1198,12 @@ mod tests {
     #[test]
     fn a_wait_ends_with_the_timeout_and_when_closed() {
         let mut b = between();
-        b.reader.set_read_timeout(Some(50 * MS));
+        b.reader.set_read_timeout(Some(50 * MS), Duration::ZERO);
         let t0 = Instant::now();
         let e = b.reader.recv().unwrap_err();
         assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
         assert!(t0.elapsed() >= 49 * MS);
-        b.reader.set_read_timeout(None);
+        b.reader.set_read_timeout(None, Duration::ZERO);
         let acks = b.reader.acks();
         let closer = thread::spawn(move || {
             thread::sleep(50 * MS);
@@ -1176,7 +1217,7 @@ mod tests {
     #[test]
     fn datagrams_of_others_do_not_keep_a_silent_connection() {
         let mut b = between();
-        b.reader.set_read_timeout(Some(100 * MS));
+        b.reader.set_read_timeout(Some(100 * MS), Duration::ZERO);
         let to = b.reader.socket.local_addr().unwrap();
         let over = Arc::new(AtomicBool::new(false));
         let noise = [(); 6].map(|()| {

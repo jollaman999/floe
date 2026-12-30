@@ -57,6 +57,9 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 /// long (a stopped or vanished server, a dead link), the connection ends and
 /// the client connects again.
 const SERVER_SILENCE: Duration = Duration::from_secs(5);
+/// The same while the server is still heard in datagrams: it is there, and
+/// what was lost on the way holds its TCP up.
+const SERVER_HELD_UP: Duration = Duration::from_secs(8);
 /// Longest a write to the server may block: longer, and it stopped reading.
 const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
 /// How often a connected client asks whether it is still its turn ([`Turn`]).
@@ -1077,7 +1080,7 @@ impl Connection {
         let input = UdpSocket::bind(SocketAddr::new(local, 0))?;
         proto::sock::expedite(&input);
         let (mut reader, writer) = conn.split_with_input(input, server)?;
-        reader.set_read_timeout(Some(SERVER_SILENCE));
+        reader.set_read_timeout(Some(SERVER_SILENCE), SERVER_HELD_UP);
         let acks = reader.acks();
         #[cfg(windows)]
         let reading = reader.raw_socket();
@@ -1712,7 +1715,7 @@ fn control_loop(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                return format!("nothing from the server for {} s", SERVER_SILENCE.as_secs());
+                return "nothing comes from the server any more".into();
             }
             Err(e) => return e.to_string(),
         };
@@ -2345,6 +2348,7 @@ fn motion_loop(
                     log(first_motion_note(from, server));
                 }
                 let came = Instant::now();
+                acks.heard();
                 took(&rx, m, &mut read);
                 let until = came + READ_ON;
                 let superseded = drain_waiting(&mut rx, &mut waiting, &mut read, until);
@@ -4459,7 +4463,7 @@ mod tests {
         let (mut reader, _writer) = client
             .split_with_input(own, udp.local_addr().unwrap())
             .unwrap();
-        reader.set_read_timeout(Some(Duration::from_secs(10)));
+        reader.set_read_timeout(Some(Duration::from_secs(10)), Duration::ZERO);
         let acks = reader.acks();
         acks.send().unwrap();
         let mut buf = [0; 64];

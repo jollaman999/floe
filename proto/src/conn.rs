@@ -136,15 +136,22 @@ pub struct LastHeard {
     at_ns: Arc<AtomicU64>,
 }
 
+impl Default for LastHeard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl LastHeard {
-    fn new() -> Self {
+    pub fn new() -> Self {
         LastHeard {
             base: Instant::now(),
             at_ns: Arc::new(AtomicU64::new(0)),
         }
     }
 
-    fn touch(&self) {
+    /// Something came from the peer now.
+    pub fn touch(&self) {
         let ns = self.base.elapsed().as_nanos() as u64;
         self.at_ns.store(ns, Ordering::Relaxed);
     }

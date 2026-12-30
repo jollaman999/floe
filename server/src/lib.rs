@@ -265,6 +265,9 @@ const QUIT_FILES: Duration = Duration::from_secs(2);
 /// A client that sends nothing for this long, not even a part of a frame, is
 /// gone and its session ends. It answers each ping, so a live one never is.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
+/// The same for one still heard in datagrams: it is there, and what was lost
+/// on the way holds its TCP up, which sends again after 3 and 6 s or so.
+const HELD_UP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Longest a write to a client may block; longer, and the client stopped
 /// reading (a live one reads all the time: clipboard parts wait for its
 /// acknowledgements, so its socket buffer never fills).
@@ -3060,6 +3063,7 @@ mod motion_tests {
                 pulse: Arc::default(),
                 says: MotionFilter::new(client.input_rx_key()),
                 input: Arc::default(),
+                aside: LastHeard::new(),
             },
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -3397,6 +3401,8 @@ struct Puncher {
     /// goes ([`InputSender`]).
     says: MotionFilter,
     input: Arc<InputPeer>,
+    /// When it was last heard in datagrams.
+    aside: LastHeard,
 }
 
 type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
@@ -3445,13 +3451,18 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
             let new = punchers
                 .values_mut()
                 .filter(|p| p.ip == src.ip())
-                .find_map(|p| p.says.open(&buf[..n]).ok().map(|m| p.input.heard(src, &m)));
+                .find_map(|p| {
+                    let m = p.says.open(&buf[..n]).ok()?;
+                    p.aside.touch();
+                    Some(p.input.heard(src, &m))
+                });
             drop(punchers);
             if new == Some(true) {
                 log!("keys and buttons go to {src} in datagrams too");
             }
             continue;
         };
+        p.aside.touch();
         let fine = m.x & KEEPALIVE_FRACTIONS != 0;
         if p.fine.swap(fine, Ordering::Relaxed) != fine {
             said.push(format!(
@@ -3538,6 +3549,7 @@ pub(crate) fn session(
     let strokes = Arc::new(AtomicBool::new(false));
     let notes = Arc::new(AtomicBool::new(false));
     let pulse: Arc<Mutex<Pulse>> = Arc::default();
+    let aside = LastHeard::new();
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
@@ -3561,6 +3573,7 @@ pub(crate) fn session(
             pulse: pulse.clone(),
             says: MotionFilter::new(conn.input_rx_key()),
             input,
+            aside: aside.clone(),
         },
     );
 
@@ -3707,7 +3720,7 @@ pub(crate) fn session(
         &rx,
         (&mut writer, &mut inputs),
         &clip,
-        &heard,
+        (&heard, &aside),
         &pulse,
         &name,
     );
@@ -3731,12 +3744,13 @@ pub(crate) fn session(
 /// key, a button or the like with nothing after it gets a ping behind it (see
 /// [`proto::Tail`]). Each message goes through `inputs` too, for a client that
 /// takes them in datagrams. The client is gone once [`SILENCE_TIMEOUT`] passes
-/// without a byte from it.
+/// without a byte from it, or [`HELD_UP_TIMEOUT`] while it is still heard
+/// `aside`, in datagrams.
 fn pump(
     rx: &mpsc::Receiver<Event>,
     (writer, inputs): (&mut ConnWriter, &mut InputSender),
     clip: &ClipSlot,
-    heard: &LastHeard,
+    (heard, aside): (&LastHeard, &LastHeard),
     pulse: &Mutex<Pulse>,
     name: &str,
 ) -> Result<(), ServerError> {
@@ -3797,7 +3811,8 @@ fn pump(
         inputs.resend(now);
         if now >= next_ping {
             let silent = heard.since();
-            if silent > SILENCE_TIMEOUT {
+            let gone = aside.since() > SILENCE_TIMEOUT || silent > HELD_UP_TIMEOUT;
+            if silent > SILENCE_TIMEOUT && gone {
                 log!(
                     "client {name:?} sent nothing for {:.1} s",
                     silent.as_secs_f64()
@@ -7235,7 +7250,7 @@ mod tests {
         let _sock = punch_with(&client, addr, KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES);
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (mut reader, _writer) = client.split_with_input(socket, addr).unwrap();
-        reader.set_read_timeout(Some(Duration::from_secs(5)));
+        reader.set_read_timeout(Some(Duration::from_secs(5)), Duration::ZERO);
         let acks = reader.acks();
         for _ in 0..3 {
             acks.send().unwrap();
@@ -8246,6 +8261,41 @@ mod tests {
         wait_for("the capture to stop", || {
             stopped.load(Ordering::Acquire) == 1
         });
+    }
+
+    #[test]
+    fn a_client_heard_in_datagrams_only_is_kept_a_while() {
+        let (addr, watch) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let mut client = connect(addr);
+        let since = Instant::now();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sender = client.motion_sender(sock, addr);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let says = thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                sender.send(0, 0).unwrap();
+                thread::sleep(Duration::from_millis(500));
+            }
+        });
+        // Nothing of the TCP connection gets to the server for longer than
+        // it waits for a client that is gone.
+        while since.elapsed() < SILENCE_TIMEOUT + Duration::from_secs(3) {
+            match client.recv() {
+                Ok(_) => {}
+                Err(e) => panic!("dropped after {:?}: {e}", since.elapsed()),
+            }
+        }
+        client.send(&Msg::Pong { t_us: 0 }).unwrap();
+        // Not for ever.
+        let since = Instant::now();
+        while client.recv().is_ok() {}
+        let ended = since.elapsed();
+        assert!(ended > SILENCE_TIMEOUT + PING_INTERVAL, "{ended:?}");
+        assert!(ended < HELD_UP_TIMEOUT + PING_INTERVAL * 3, "{ended:?}");
+        stop.store(true, Ordering::Release);
+        says.join().unwrap();
+        wait_for("no clients", || watch.get().clients.is_empty());
     }
 
     #[test]
