@@ -8,9 +8,11 @@
 //! it asks. A button-down that comes right after an Enter waits up to
 //! [`PRESS_WAIT`] for a `DragFiles` behind it. When the button goes up, the drop waits
 //! until every file is in and its SHA-256 checked: the button-up is held
-//! back until then and injected after. Escape, the cursor leaving, the copy
-//! failing, nothing of the files coming for [`HOLD_TIMEOUT`] while the drop
-//! waits, or `Msg::DragCancel` from the server call the drag off instead.
+//! back until then and injected after, and clicks of that button made
+//! meanwhile do not go in, as their button-up would drop. Escape, the
+//! cursor leaving, the copy failing, nothing of the files coming for
+//! [`HOLD_TIMEOUT`] while the drop waits, or `Msg::DragCancel` from the
+//! server call the drag off instead.
 //!
 //! On a sink that can ([`DragSink::streams`]), a drag drops as soon as the
 //! button goes up instead, whatever the size of its copy: the target reads
@@ -1663,6 +1665,9 @@ impl Drag {
                 self.call_off(Why::Here, "the button went up before the drag began");
                 Some(cmd)
             }
+            // The system still has it down for the drop that waits: its
+            // button-up would drop files that are not in yet.
+            Input::Button { button, .. } if a.held.is_some_and(|(b, _)| b == button) => None,
             Input::Button {
                 button,
                 down: false,
@@ -2507,6 +2512,36 @@ pub(crate) mod tests {
         assert!(r.replies().is_empty());
         // Back to passing everything on.
         assert_eq!(r.drag.cmd(UP, now), Some(UP));
+    }
+
+    #[test]
+    fn a_click_while_a_drop_waits_for_its_files_does_not_let_it_go() {
+        let right = |down| Cmd::Button {
+            button: BUTTON_RIGHT,
+            down,
+        };
+        for ok in [true, false] {
+            let mut r = rig();
+            let now = Instant::now();
+            r.begin();
+            assert_eq!(r.drag.cmd(UP, now), None);
+            for c in [DOWN, UP, DOWN, UP] {
+                assert_eq!(r.drag.cmd(c, now), None, "{c:?} would drop it");
+            }
+            for c in [right(true), right(false)] {
+                assert_eq!(r.drag.cmd(c, now), Some(c), "another button");
+            }
+            assert!(r.injected().is_empty());
+            assert!(r.drag.active());
+            let f = if ok { received(42) } else { failed(42) };
+            assert!(r.drag.finished(&f));
+            assert_eq!(r.injected(), [UP], "once, the files in: {ok}");
+            let end = if ok { Call::Dropped } else { Call::Cancel };
+            assert_eq!(r.calls()[1..], [end]);
+            for c in [DOWN, UP] {
+                assert_eq!(r.drag.cmd(c, now), Some(c), "a click after it");
+            }
+        }
     }
 
     #[test]
