@@ -66,8 +66,7 @@ pub(crate) const GNOME_FILES: &str = "x-special/gnome-copied-files";
 /// contents as [`GNOME_FILES`].
 pub(crate) const MATE_FILES: &str = "x-special/mate-copied-files";
 /// Largest file list read, from the clipboard or from a drag: room for
-/// [`files::MAX_ENTRIES`] paths of 160 bytes. A change of the clipboard may
-/// be no larger ([`Gate::deliver`]).
+/// [`files::MAX_ENTRIES`] paths of 160 bytes.
 pub const FILES_MAX: usize = proto::MAX_FRAME_LEN;
 /// How many times a change that could not be read is read again by itself,
 /// and the wait before the first time, doubled each time after ([`Unread`]).
@@ -710,6 +709,8 @@ fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
         }
     }
     let mut formats = Vec::new();
+    // Types too large to be read: the rest goes without them.
+    let mut left = Vec::new();
     let mut failed = false;
     if let Some(mime) = pick_files(offered) {
         let paths = read_selection(s, mime, FILES_MAX).map(|d| parse_files(mime, &d));
@@ -738,8 +739,7 @@ fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
             }
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 proto::logln!("clip: clipboard {mime} {e}; not sent");
-                s.gate.deliver(generation, Vec::new());
-                return;
+                left.push(canonical);
             }
             Err(e) => {
                 read_failed(s, &mime, &e);
@@ -747,14 +747,18 @@ fn read_change(s: &Arc<Shared>, offered: &[String], generation: u64) {
             }
         }
     }
-    if failed && formats.is_empty() && s.latest.load(Ordering::Relaxed) == generation {
+    if failed
+        && formats.is_empty()
+        && left.is_empty()
+        && s.latest.load(Ordering::Relaxed) == generation
+    {
         let again = lock(&s.unread).failed(offered.to_vec());
         if let Some(wait) = again {
             read_again_after(s, wait);
         }
     }
     let nothing = !failed && formats.is_empty();
-    match deliver(&s.gate, generation, formats) {
+    match s.gate.deliver_part(generation, formats, left) {
         Delivery::Empty if nothing => proto::logln!(
             "clip: clipboard change not sent: none of its types is shared ({})",
             offered.join(", ")
@@ -775,22 +779,6 @@ pub fn list_too_long() {
             "the list of files is longer than {FILES_MAX} bytes"
         ))),
     });
-}
-
-/// [`Gate::deliver`] for a change that may hold files. What came with them
-/// (their paths as text) is left out where both are too much for one change,
-/// and the user is told when the files alone are.
-pub(crate) fn deliver(gate: &Gate, generation: u64, mut formats: Formats) -> Delivery {
-    let is_files = |(m, _): &(String, Vec<u8>)| m == MIME_FILES;
-    let files = formats.iter().any(is_files);
-    if files && crate::offer_len(&formats) > proto::MAX_FRAME_LEN {
-        formats.retain(is_files);
-    }
-    let d = gate.deliver(generation, formats);
-    if files && d == Delivery::TooLarge {
-        list_too_long();
-    }
-    d
 }
 
 /// Reads the change kept in [`Unread`] again after `wait`, if no newer
@@ -983,27 +971,6 @@ pub(crate) fn read_all(fd: OwnedFd, limit: usize, wait: Duration) -> io::Result<
 
 #[cfg(test)]
 mod tests {
-
-    /// Text too much for one change along with the files stays behind; it
-    /// goes with them where both fit.
-    #[test]
-    fn files_go_without_their_text_when_both_are_too_much() {
-        let gate = super::Gate::new();
-        let (tx, rx) = std::sync::mpsc::channel();
-        gate.watch(Box::new(move |f| tx.send(f).is_ok()));
-        let files = |uri: &str| (super::MIME_FILES.to_string(), uri.as_bytes().to_vec());
-        let text = |len| (crate::MIME_TEXT.to_string(), vec![b'a'; len]);
-        let sent = |formats| {
-            let d = super::deliver(&gate, gate.begin_read(), formats);
-            assert_eq!(d, super::Delivery::Sent);
-            rx.try_recv().unwrap()
-        };
-        let both = vec![files("file:///tmp/a"), text(10)];
-        assert_eq!(sent(both.clone()), both);
-        let long = vec![files("file:///tmp/b"), text(proto::MAX_FRAME_LEN)];
-        assert_eq!(sent(long), [files("file:///tmp/b")]);
-    }
-
     #[test]
     fn a_change_not_read_is_read_again_by_itself_a_few_times() {
         let t = |m: &str| vec![m.to_string()];

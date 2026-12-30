@@ -80,10 +80,25 @@ const SETTLE: Duration = Duration::from_millis(100);
 const SETTLE_MAX: Duration = Duration::from_millis(500);
 /// The window's timer for [`SETTLE`].
 const SETTLE_TIMER: usize = 1;
+/// A change that could not be read, another program having the clipboard
+/// open all the while ([`OPEN_TRIES`]), is read again after each of these
+/// waits: in all no longer than what the peer sends meanwhile waits for it
+/// ([`Gate::peer_put`]).
+const READ_AGAIN: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(1500),
+];
+/// The window's timer for [`READ_AGAIN`].
+const READ_TIMER: usize = 2;
 /// The class of the window OLE owns the clipboard with.
 const OLE_CLASS: &str = "CLIPBRDWNDCLASS";
 /// Largest DIB read: an 8K image at 32 bits, with room for any header.
 const DIB_MAX: usize = bitmap::MAX_IMAGE_PIXELS as usize * 4 + 4096;
+/// Largest `CF_UNICODETEXT` read: UTF-8 takes no less than half of it, and
+/// the closing NUL does not go.
+const TEXT_MAX: usize = proto::MAX_FRAME_LEN * 2 + 2;
 /// Largest `CF_HDROP` read.
 const HDROP_MAX: usize = 16 << 20;
 /// Largest mark read: a DWORD, or a little more.
@@ -176,6 +191,9 @@ struct Window {
     /// The read to begin once the copy has settled ([`SETTLE`]): what
     /// `Gate::begin_read` gave, and when the first change waited for came.
     settling: Option<(u64, Instant)>,
+    /// The change to read again ([`READ_AGAIN`]): what `Gate::begin_read`
+    /// gave, and how many tries failed.
+    unread: Option<(u64, usize)>,
 }
 
 thread_local! {
@@ -345,6 +363,7 @@ fn run_window(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>) {
                 hwnd,
                 last_seq: GetClipboardSequenceNumber(),
                 settling: None,
+                unread: None,
             })
         });
         if AddClipboardFormatListener(hwnd) == 0 {
@@ -376,6 +395,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             WINDOW.with(|w| {
                 if let Some(w) = w.borrow_mut().as_mut() {
                     w.settled();
+                }
+            });
+            0
+        }
+        WM_TIMER if wparam == READ_TIMER => {
+            WINDOW.with(|w| {
+                if let Some(w) = w.borrow_mut().as_mut() {
+                    w.read_again();
                 }
             });
             0
@@ -472,7 +499,8 @@ impl Drop for Open {
 
 /// What a change left on the clipboard.
 enum Read {
-    Raw(Raw),
+    /// What was read, and the types too large for it.
+    Raw(Raw, Vec<&'static str>),
     /// No format at all.
     Empty,
     /// A copy with this mark, and its `CF_UNICODETEXT` for its digest
@@ -526,9 +554,11 @@ impl Window {
         }
         self.last_seq = seq;
         let waited = self.stop_settling();
+        let unread = self.stop_reading_again();
         if self.own(owner) {
             // What was waited for is gone.
-            if let Some((generation, _)) = waited {
+            let gone = waited.map(|(g, _)| g).or(unread.map(|(g, _)| g));
+            if let Some(generation) = gone {
                 self.shared.gate.deliver(generation, Vec::new());
             }
             return;
@@ -544,14 +574,44 @@ impl Window {
             self.settling = Some((generation, since));
             return;
         }
-        self.take(generation);
+        self.take(generation, 0);
     }
 
     /// Nothing changed the clipboard for [`SETTLE`].
     fn settled(&mut self) {
         if let Some((generation, _)) = self.stop_settling() {
-            self.take(generation);
+            self.take(generation, 0);
         }
+    }
+
+    /// Nothing changed the clipboard since it could not be read.
+    fn read_again(&mut self) {
+        if let Some((generation, failed)) = self.stop_reading_again() {
+            self.take(generation, failed);
+        }
+    }
+
+    fn stop_reading_again(&mut self) -> Option<(u64, usize)> {
+        let unread = self.unread.take();
+        if unread.is_some() {
+            // SAFETY: this thread's window.
+            unsafe { KillTimer(self.hwnd, READ_TIMER) };
+        }
+        unread
+    }
+
+    /// Reads the change of `generation`, `failed` tries of which failed
+    /// already, again a little later; false when it is given up on.
+    fn later(&mut self, generation: u64, failed: usize) -> bool {
+        let Some(wait) = READ_AGAIN.get(failed) else {
+            return false;
+        };
+        // SAFETY: this thread's window; no callback.
+        if unsafe { SetTimer(self.hwnd, READ_TIMER, wait.as_millis() as u32, None) } == 0 {
+            return false;
+        }
+        self.unread = Some((generation, failed + 1));
+        true
     }
 
     fn stop_settling(&mut self) -> Option<(u64, Instant)> {
@@ -564,10 +624,13 @@ impl Window {
     }
 
     /// Reads the clipboard, and tells the gate as the read `generation`.
-    fn take(&self, generation: u64) {
-        let gate = &self.shared.gate;
-        let raw = match self.read() {
-            Ok(Read::Raw(raw)) => raw,
+    /// One that cannot be opened is read again ([`READ_AGAIN`]), `failed`
+    /// times so far.
+    fn take(&mut self, generation: u64, failed: usize) {
+        let shared = self.shared.clone();
+        let gate = &shared.gate;
+        let (raw, left) = match self.read() {
+            Ok(Read::Raw(raw, left)) => (raw, left),
             Ok(Read::Empty) => {
                 gate.emptied(generation);
                 return;
@@ -583,19 +646,18 @@ impl Window {
                 gate.secret(generation, m, text);
                 return;
             }
-            Err(e @ ClipError::TooLarge { .. }) => {
-                proto::logln!("clip: clipboard change {e}; not sent");
-                gate.deliver(generation, Vec::new());
+            Err(e) if self.later(generation, failed) => {
+                proto::logln!("clip: reading the clipboard: {e}; trying again");
                 return;
             }
             Err(e) => {
-                proto::logln!("clip: reading the clipboard: {e}");
+                proto::logln!("clip: reading the clipboard: {e}; not sent");
                 gate.deliver(generation, Vec::new());
                 return;
             }
         };
         let formats = convert(raw);
-        gate.deliver(generation, formats);
+        gate.deliver_part(generation, formats, left);
     }
 
     fn read(&self) -> Result<Read, ClipError> {
@@ -615,21 +677,48 @@ impl Window {
             }
         }
         if let Some(m) = mark::windows(&present) {
-            let text = open.get(CF_UNICODETEXT as u32, max).ok().flatten();
+            let text = open.get(CF_UNICODETEXT as u32, TEXT_MAX).ok().flatten();
             return Ok(Read::Secret(m, text));
         }
+        let mut left = Vec::new();
+        // One too large leaves the others to be read.
+        let mut get = |mime, format, max| {
+            open.get(format, max).unwrap_or_else(|e| {
+                proto::logln!("clip: clipboard {mime}: {e}; not sent");
+                left.push(mime);
+                None
+            })
+        };
         let mut raw = Raw {
-            hdrop: open.get(CF_HDROP as u32, HDROP_MAX)?,
-            text: open.get(CF_UNICODETEXT as u32, max)?,
-            html: open.get(self.shared.html, max)?,
-            png: open.get(self.shared.png, max)?,
+            hdrop: get(MIME_FILES, CF_HDROP as u32, HDROP_MAX),
+            text: get(MIME_TEXT, CF_UNICODETEXT as u32, TEXT_MAX),
+            html: get(MIME_HTML, self.shared.html, max),
+            png: get(MIME_PNG, self.shared.png, max),
             ..Raw::default()
         };
-        if raw.png.is_none() {
-            raw.dibv5 = open.get(CF_DIBV5 as u32, DIB_MAX)?;
-            raw.dib = open.get(CF_DIB as u32, DIB_MAX)?;
+        // A PNG too large is the image the bitmaps would give again.
+        if raw.png.is_none() && !left.contains(&MIME_PNG) {
+            let get = |format| open.get(format, DIB_MAX);
+            match (get(CF_DIBV5 as u32), get(CF_DIB as u32)) {
+                (Err(e), Ok(None) | Err(_)) | (Ok(None), Err(e)) => {
+                    proto::logln!("clip: clipboard bitmap: {e}; not sent");
+                    left.push(MIME_PNG);
+                }
+                (v5, dib) => {
+                    raw.dibv5 = v5.ok().flatten();
+                    raw.dib = dib.ok().flatten();
+                }
+            }
         }
-        Ok(Read::Raw(raw))
+        if left.contains(&MIME_FILES) {
+            left.retain(|m| *m != MIME_FILES);
+            files::report(&files::Notice::NotSent {
+                why: files::Reason::Failed(files::Fault::Listing(format!(
+                    "the list of files is longer than {HDROP_MAX} bytes"
+                ))),
+            });
+        }
+        Ok(Read::Raw(raw, left))
     }
 }
 
@@ -948,7 +1037,15 @@ impl WinClipboard {
 
 #[cfg(test)]
 mod tests {
-    use super::only_these;
+    use super::{OPEN_PAUSE, OPEN_TRIES, READ_AGAIN, SETTLE_MAX, only_these};
+    use std::time::Duration;
+
+    #[test]
+    fn a_change_is_read_again_no_longer_than_the_peers_copy_waits_for_it() {
+        let open = OPEN_PAUSE * OPEN_TRIES * (READ_AGAIN.len() as u32 + 1);
+        let all = SETTLE_MAX + READ_AGAIN.iter().sum::<Duration>() + open;
+        assert!(all <= crate::gate::READ_MAX, "{all:?}");
+    }
 
     #[test]
     fn a_clipboard_left_with_ole_formats_only_is_empty() {

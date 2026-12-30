@@ -387,6 +387,33 @@ pub enum Notice {
     /// system that has them (`renamed`), or were left out of it for a name
     /// no copy can carry (`left_out`).
     Renamed { renamed: usize, left_out: usize },
+    /// A copy here other than files was larger than one message may be
+    /// (`proto::MAX_FRAME_LEN`): this did not go to the other computer.
+    TooLarge(TooLarge),
+}
+
+/// What of a copy was too large to go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooLarge {
+    /// Its picture; what else it held went.
+    Picture,
+    /// The HTML of its text, which went as plain text.
+    Formatting,
+    /// All of it.
+    Copy,
+}
+
+impl TooLarge {
+    /// Of the types `left` out of a copy; `rest`: something of it went.
+    pub(crate) fn of(left: &[&'static str], rest: bool) -> TooLarge {
+        if left.contains(&crate::MIME_PNG) && (rest || left.len() == 1) {
+            TooLarge::Picture
+        } else if rest {
+            TooLarge::Formatting
+        } else {
+            TooLarge::Copy
+        }
+    }
 }
 
 /// Shows notices; runs on the copy's threads, so it must return at once.
@@ -473,7 +500,7 @@ impl Notice {
             | Notice::Received { id, .. }
             | Notice::NotReceived { id, .. }
             | Notice::DragCalledOff { id, .. } => Some(*id),
-            Notice::NotSent { .. } | Notice::Renamed { .. } => None,
+            Notice::NotSent { .. } | Notice::Renamed { .. } | Notice::TooLarge(_) => None,
         }
     }
 }

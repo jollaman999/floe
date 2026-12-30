@@ -776,6 +776,13 @@ impl ClipLink {
         self.watch();
     }
 
+    /// Whether a client is `there` from now on ([`clip::Sharing::peer`]).
+    pub fn client_there(&self, there: bool) {
+        if let Some(s) = &self.sharing {
+            s.peer(there);
+        }
+    }
+
     /// Stops everything of this link, which is to go: nothing goes on the
     /// clipboard any more, and neither its changes nor files go through it.
     /// The hub calls it before it opens another one, as an offer getting

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use clip::files::list::OFFER_MAX;
 use clip::files::notice::{percent, size_text};
-use clip::files::{MAX_ENTRIES, Notice, Reason};
+use clip::files::{MAX_ENTRIES, Notice, Reason, TooLarge};
 
 use crate::i18n::Lang;
 
@@ -993,6 +993,18 @@ impl Planner {
                 };
                 self.note(M::Renamed, body.join(" "), kind, None)
             }
+            Notice::TooLarge(what) => {
+                let title = match what {
+                    TooLarge::Picture => M::PictureNotSent,
+                    TooLarge::Formatting => M::FormattingNotSent,
+                    TooLarge::Copy => M::CopyNotSent,
+                };
+                let body = fill(
+                    M::CopyMax.text(lang),
+                    &[("{a}", &size_text(proto::MAX_FRAME_LEN as u64))],
+                );
+                self.note(title, body, Kind::Failed, None)
+            }
         }
     }
 }
@@ -1019,6 +1031,10 @@ enum M {
     RenamedBody,
     LeftOutOne,
     LeftOutBody,
+    PictureNotSent,
+    FormattingNotSent,
+    CopyNotSent,
+    CopyMax,
     NoSpace,
     OverLimit,
     NoChannel,
@@ -1515,6 +1531,46 @@ impl M {
                 "{n} Elemente wurden ausgelassen: Ihre Namen sind zu lang zum Senden.",
                 "{n} éléments ont été omis : leurs noms sont trop longs pour être envoyés.",
                 "Se omitieron {n} elementos: sus nombres son demasiado largos para enviarlos.",
+            ],
+            M::PictureNotSent => [
+                "The copied picture was not sent",
+                "복사한 그림을 보내지 않았습니다",
+                "コピーした画像を送信しませんでした",
+                "复制的图片未发送",
+                "複製的圖片未傳送",
+                "Das kopierte Bild wurde nicht gesendet",
+                "L'image copiée n'a pas été envoyée",
+                "La imagen copiada no se envió",
+            ],
+            M::FormattingNotSent => [
+                "The copied text was sent without its formatting",
+                "복사한 글을 서식 없이 보냈습니다",
+                "コピーしたテキストを書式なしで送信しました",
+                "复制的文本已发送，但不含格式",
+                "複製的文字已傳送，但不含格式",
+                "Der kopierte Text wurde ohne Formatierung gesendet",
+                "Le texte copié a été envoyé sans sa mise en forme",
+                "El texto copiado se envió sin su formato",
+            ],
+            M::CopyNotSent => [
+                "The copy was not sent",
+                "복사한 내용을 보내지 않았습니다",
+                "コピーした内容を送信しませんでした",
+                "复制的内容未发送",
+                "複製的內容未傳送",
+                "Die Kopie wurde nicht gesendet",
+                "La copie n'a pas été envoyée",
+                "La copia no se envió",
+            ],
+            M::CopyMax => [
+                "It is too large: other than files, one copy can hold up to {a}.",
+                "너무 큽니다. 파일이 아닌 것은 한 번에 {a}까지 보낼 수 있습니다.",
+                "大きすぎます。ファイル以外は 1 回のコピーで {a} まで送信できます。",
+                "内容过大：除文件外，一次复制最多可发送 {a}。",
+                "內容過大：除檔案外，一次複製最多可傳送 {a}。",
+                "Zu groß: Außer Dateien fasst eine Kopie höchstens {a}.",
+                "Trop volumineux : hors fichiers, une copie peut contenir jusqu'à {a}.",
+                "Es demasiado grande: salvo archivos, una copia admite hasta {a}.",
             ],
             M::NoSpace => [
                 "Not enough disk space: needs {a}, {b} free.",
@@ -5155,6 +5211,10 @@ mod tests {
             M::RenamedBody,
             M::LeftOutOne,
             M::LeftOutBody,
+            M::PictureNotSent,
+            M::FormattingNotSent,
+            M::CopyNotSent,
+            M::CopyMax,
             M::NoSpace,
             M::OverLimit,
             M::NoChannel,
@@ -6680,6 +6740,32 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout),
             "pressed once"
         );
+    }
+
+    #[test]
+    fn a_copy_too_large_to_send_says_what_did_not_go_and_how_much_can() {
+        let mut p = Planner::new(Lang::En, PACE);
+        for (what, title) in [
+            (TooLarge::Picture, "The copied picture was not sent"),
+            (
+                TooLarge::Formatting,
+                "The copied text was sent without its formatting",
+            ),
+            (TooLarge::Copy, "The copy was not sent"),
+        ] {
+            assert_eq!(
+                p.plan(&Notice::TooLarge(what), Instant::now()),
+                Some(Show::Note {
+                    title: title.into(),
+                    body: "It is too large: other than files, one copy can hold up to 16.0 MiB."
+                        .into(),
+                    kind: Kind::Failed,
+                    copy: None,
+                    amount: String::new(),
+                    group: None,
+                })
+            );
+        }
     }
 
     #[test]

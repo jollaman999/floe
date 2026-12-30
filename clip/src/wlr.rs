@@ -42,7 +42,7 @@ use wayland_protocols_wlr::data_control::v1::client as zwlr;
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
 use crate::portal::{
-    FILES_MAX, PIPE_WAIT, POLLOUT, deliver, list_too_long, offer, offer_files, parse_files, pick,
+    FILES_MAX, PIPE_WAIT, POLLOUT, list_too_long, offer, offer_files, parse_files, pick,
     pick_files, read_all, ready, write_all,
 };
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_TEXT, OnChange, mark};
@@ -224,14 +224,11 @@ impl State {
                 let read = read_offer(&requests, &offer, &types);
                 let _ = requests.wait(BARE, 0, || offer.destroy());
                 match read {
-                    Read::Formats(formats) => {
-                        deliver(&gate, generation, formats);
+                    Read::Formats(formats, left) => {
+                        gate.deliver_part(generation, formats, left);
                     }
                     Read::Secret(text) => {
                         gate.secret(generation, mark::KDE_HINT, text);
-                    }
-                    Read::TooLarge => {
-                        gate.deliver(generation, Formats::new());
                     }
                 }
             });
@@ -282,12 +279,11 @@ impl State {
 
 /// What [`read_offer`] read.
 enum Read {
-    Formats(Formats),
+    /// What was read, and the types too large for it.
+    Formats(Formats, Vec<&'static str>),
     /// Offered with [`mark::KDE_HINT`] as `secret`, with its text (empty
     /// when not read), for its digest only (see `Gate::secret`).
     Secret(Vec<u8>),
-    /// A type larger than may be sent.
-    TooLarge,
 }
 
 /// Reads the types worth sharing from `offer`: the file list, else text, HTML
@@ -313,6 +309,7 @@ fn read_offer(requests: &Requests, offer: &Offer, types: &[String]) -> Read {
         }
     }
     let mut formats = Formats::new();
+    let mut left = Vec::new();
     if let Some(mime) = pick_files(types) {
         let paths = receive(requests, offer, mime, FILES_MAX).map(|d| parse_files(mime, &d));
         match paths {
@@ -337,12 +334,12 @@ fn read_offer(requests: &Requests, offer: &Offer, types: &[String]) -> Read {
             }
             Err(e) if e.kind() == ErrorKind::InvalidData => {
                 proto::logln!("clip: clipboard {mime} {e}; not sent");
-                return Read::TooLarge;
+                left.push(canonical);
             }
             Err(e) => proto::logln!("clip: reading clipboard {mime}: {e}"),
         }
     }
-    Read::Formats(formats)
+    Read::Formats(formats, left)
 }
 
 /// The bytes `offer` gives as `mime`, at most `limit` of them.

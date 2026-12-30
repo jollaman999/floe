@@ -13,12 +13,19 @@
 //! | [`files::MIME_FILES`] | local files copied in a file manager, as `file://` URIs; never sent as is (see [`files`]) |
 //!
 //! Loops are cut in two places. A backend ignores changes it made itself, and a
-//! change whose [`fingerprint`] equals what the peer last sent or what was last
-//! reported is not reported: the other side holds it already. A clipboard manager
-//! that copies what was just set would otherwise send it back. A change
+//! change whose [`fingerprint`] equals what the peer last sent is not reported:
+//! the other side holds it already. A clipboard manager that copies what was
+//! just set would otherwise send it back. Nor is what was last reported from
+//! here, read again; but text copied again in other formatting is, and so are
+//! files copied again, which may have changed since, save right after they were
+//! reported, as a clipboard manager puts them back. A change
 //! reported but not sent ([`OnChange`] says so) and copied files whose copy
 //! did not get to the peer are not held there: copied again, they are
-//! reported again ([`files_not_shared`]).
+//! reported again ([`files_not_shared`]). Nor is what the peer sent once the
+//! clipboard did not take it.
+//!
+//! What of a copy does not fit in one message (`proto::MAX_FRAME_LEN`) stays
+//! here, a picture first, and the rest goes; the user is told what did not.
 //!
 //! A copy the copying program marked secret (a password manager's, see
 //! [`mark`]) is not reported. When what this side reported goes off the

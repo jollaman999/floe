@@ -98,7 +98,7 @@ pub use pace::LinkPace;
 pub use list::{
     Entry, check_name, gnome_copied_files, parse_gnome_copied_files, parse_uri_list, uri_list,
 };
-pub use notice::{Fault, NameFault, Notice, Reason, Reporter, report, report_to};
+pub use notice::{Fault, NameFault, Notice, Reason, Reporter, TooLarge, report, report_to};
 pub use paste::{Answer, Paste};
 pub use transfer::{
     Incoming, Keep, Outgoing, SendEnd, SendError, Step, dir_name, keep, remove_dir,

@@ -39,7 +39,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
-use crate::portal::{FILES_MAX, GNOME_FILES, MATE_FILES, deliver, list_too_long};
+use crate::portal::{FILES_MAX, GNOME_FILES, MATE_FILES, list_too_long};
 use crate::{ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, mark};
 
 /// How long a read waits for the owner of the selection to answer.
@@ -47,6 +47,10 @@ const READ_WAIT: Duration = Duration::from_secs(2);
 /// How long contents read in pieces (`INCR`) may take in all, each piece
 /// within [`READ_WAIT`]: enough for a large picture over a slow connection.
 const INCR_WAIT: Duration = Duration::from_secs(120);
+/// How many types of one copy may fail to be read before the rest of them
+/// is not asked for: each can take [`READ_WAIT`], and meanwhile no program
+/// gets what this side offers.
+const FAILS_MAX: usize = 2;
 /// How many windows of requests given up on are kept for a late answer.
 const LATE_MAX: usize = 8;
 
@@ -383,8 +387,8 @@ impl Owner {
                     return;
                 }
                 match read(&mut self.reader) {
-                    Ok(Read::Formats(formats)) => {
-                        deliver(&self.gate, generation, formats);
+                    Ok(Read::Formats(formats, left)) => {
+                        self.gate.deliver_part(generation, formats, left);
                     }
                     Ok(Read::Secret(text)) => {
                         self.gate.secret(generation, mark::KDE_HINT, text);
@@ -515,14 +519,17 @@ impl Owner {
 
 /// What [`read`] read.
 enum Read {
-    Formats(Formats),
+    /// What was read, and the types too large for it.
+    Formats(Formats, Vec<&'static str>),
     /// Offered with [`mark::KDE_HINT`] as `secret`, with its text (empty
     /// when not read), for its digest only (see `Gate::secret`).
     Secret(Vec<u8>),
 }
 
 /// Reads what the owner of the selection offers in the three shared types;
-/// of one that offers [`mark::KDE_HINT`] as `secret`, the text alone.
+/// of one that offers [`mark::KDE_HINT`] as `secret`, the text alone. A type
+/// it does not hand over in time is left out; an error when that leaves
+/// nothing.
 fn read((conn, asking, atoms): &mut Reader) -> Result<Read, ClipError> {
     let targets = fetch(conn, asking, atoms, atoms.targets)?
         .map(|b| {
@@ -534,34 +541,62 @@ fn read((conn, asking, atoms): &mut Reader) -> Result<Read, ClipError> {
     let text = [atoms.utf8, atoms.text_utf8]
         .into_iter()
         .find(|t| targets.contains(t));
-    // Refused, it is taken for a secret: a copy kept back rather than a
+    // Not read, it is taken for a secret: a copy kept back rather than a
     // password sent.
     if targets.contains(&atoms.kde_hint)
-        && fetch(conn, asking, atoms, atoms.kde_hint)?.is_none_or(|v| mark::kde_secret(&v))
+        && fetch(conn, asking, atoms, atoms.kde_hint)
+            .unwrap_or_else(|e| {
+                proto::logln!("clip: reading X clipboard {}: {e}", mark::KDE_HINT);
+                None
+            })
+            .is_none_or(|v| mark::kde_secret(&v))
     {
         let text = text.and_then(|t| fetch(conn, asking, atoms, t).ok().flatten());
         return Ok(Read::Secret(text.unwrap_or_default()));
     }
     let mut out = Formats::new();
-    if let Some(files) = read_files(conn, asking, atoms, &targets)? {
-        out.push((MIME_FILES.into(), files));
+    let mut left = Vec::new();
+    let mut failed = Vec::new();
+    match read_files(conn, asking, atoms, &targets) {
+        Ok(files) => out.extend(files.map(|f| (MIME_FILES.into(), f))),
+        Err(e) => {
+            proto::logln!("clip: reading X clipboard {MIME_FILES}: {e}");
+            failed.push(e);
+        }
     }
-    if let Some(t) = text
-        && let Some(b) = fetch(conn, asking, atoms, t)?
-    {
-        out.push((MIME_TEXT.into(), normalize_text(&b)));
+    let offered = |t: Atom| Some(t).filter(|t| targets.contains(t));
+    for (mime, target) in [
+        (MIME_TEXT, text),
+        (MIME_HTML, offered(atoms.html)),
+        (MIME_PNG, offered(atoms.png)),
+    ] {
+        let Some(target) = target.filter(|_| failed.len() < FAILS_MAX) else {
+            continue;
+        };
+        match fetch(conn, asking, atoms, target) {
+            Ok(Some(b)) => {
+                let b = match mime {
+                    MIME_TEXT => normalize_text(&b),
+                    MIME_HTML => normalize_html(&b),
+                    _ => b,
+                };
+                out.push((mime.into(), b));
+            }
+            Ok(None) => {}
+            Err(e @ ClipError::TooLarge { .. }) => {
+                proto::logln!("clip: X clipboard {mime}: {e}; not sent");
+                left.push(mime);
+            }
+            Err(e) => {
+                proto::logln!("clip: reading X clipboard {mime}: {e}");
+                failed.push(e);
+            }
+        }
     }
-    if targets.contains(&atoms.html)
-        && let Some(b) = fetch(conn, asking, atoms, atoms.html)?
-    {
-        out.push((MIME_HTML.into(), normalize_html(&b)));
+    match failed.pop() {
+        Some(e) if out.is_empty() && left.is_empty() => Err(e),
+        _ => Ok(Read::Formats(out, left)),
     }
-    if targets.contains(&atoms.png)
-        && let Some(b) = fetch(conn, asking, atoms, atoms.png)?
-    {
-        out.push((MIME_PNG.into(), b));
-    }
-    Ok(Read::Formats(out))
 }
 
 /// The copied files offered in `targets`, as a [`MIME_FILES`] list of local
@@ -686,6 +721,11 @@ fn convert(
     };
     let first = get(true)?;
     if first.type_ != atoms.incr {
+        // More than was asked for is left in the property.
+        let len = first.value.len() + first.bytes_after as usize;
+        if len > max {
+            return Err(ClipError::TooLarge { len, max });
+        }
         return Ok(Some(first.value));
     }
     // INCR: the owner writes the contents piece by piece, each after the last
@@ -804,7 +844,7 @@ mod tests {
         clip.set(second.clone()).unwrap();
         thread::sleep(Duration::from_millis(500));
         let mut reader = open_reader().unwrap();
-        let Read::Formats(got) = read(&mut reader).unwrap() else {
+        let Read::Formats(got, _) = read(&mut reader).unwrap() else {
             panic!("read as a secret");
         };
         assert_eq!(got, second);
@@ -897,7 +937,7 @@ mod tests {
         let answers = thread::spawn(move || other.run(&rx, &stop2, &wake2));
         let (_clip, r) = put.join().unwrap();
         thread::sleep(Duration::from_millis(100));
-        let Read::Formats(got) = read(&mut open_reader().unwrap()).unwrap() else {
+        let Read::Formats(got, _) = read(&mut open_reader().unwrap()).unwrap() else {
             panic!("read as a secret");
         };
         stop.store(true, Ordering::Release);
@@ -950,7 +990,7 @@ mod tests {
             sets.send(offered).unwrap();
             wake.wake();
             thread::sleep(Duration::from_millis(500));
-            let Read::Formats(got) = read(&mut reader).unwrap() else {
+            let Read::Formats(got, _) = read(&mut reader).unwrap() else {
                 panic!("read as a secret");
             };
             assert_eq!(files::files_of(&got), Some(paths.clone()));
@@ -984,7 +1024,7 @@ mod tests {
 
         clip.set(listed.clone()).unwrap();
         thread::sleep(Duration::from_millis(500));
-        let Read::Formats(got) = read(&mut reader).unwrap() else {
+        let Read::Formats(got, _) = read(&mut reader).unwrap() else {
             panic!("read as a secret");
         };
         assert_eq!(files::files_of(&got), Some(paths));
@@ -1046,6 +1086,11 @@ mod tests {
                 .unwrap()
                 .check()
                 .expect("the window that asked is still there");
+            self.notify(req);
+        }
+
+        /// Tells that the property of `req` holds the answer.
+        fn notify(&self, req: &SelectionRequestEvent) {
             let notify = SelectionNotifyEvent {
                 response_type: SELECTION_NOTIFY_EVENT,
                 sequence: 0,
@@ -1094,13 +1139,93 @@ mod tests {
             }
         });
         for _ in 0..2 {
-            let Read::Formats(got) = read(&mut reader).unwrap() else {
+            let Read::Formats(got, _) = read(&mut reader).unwrap() else {
                 panic!("read as a secret");
             };
             assert_eq!(got, [(MIME_TEXT.to_owned(), b"next".to_vec())]);
         }
         assert!(reader.1.late.is_empty(), "the window answered to is gone");
         answers.join().unwrap();
+    }
+
+    /// What reading a copy of text, HTML and a picture gives, the program
+    /// answering only for the types of `given`; `None` without an X server.
+    fn read_given(given: &[(&'static str, usize)]) -> Option<(Result<Read, ClipError>, Duration)> {
+        let program = Program::open()?;
+        let mut reader = open_reader().unwrap();
+        program.copy();
+        let a = &program.atoms;
+        let types = [(MIME_TEXT, a.utf8), (MIME_HTML, a.html), (MIME_PNG, a.png)];
+        let given = given.to_vec();
+        let answers = thread::spawn(move || {
+            let mut asked = Vec::new();
+            let deadline = Instant::now() + READ_WAIT * 4;
+            while Instant::now() < deadline {
+                let Some(req) = program.asked() else {
+                    if asked.is_empty() || asked.last() == Some(&MIME_PNG) {
+                        break;
+                    }
+                    continue;
+                };
+                if req.target == program.atoms.targets {
+                    let all: Vec<u8> = types.iter().flat_map(|t| t.1.to_ne_bytes()).collect();
+                    program.answer(&req, AtomEnum::ATOM.into(), 32, &all);
+                    continue;
+                }
+                let mime = types.iter().find(|t| t.1 == req.target).unwrap().0;
+                asked.push(mime);
+                if let Some((_, len)) = given.iter().find(|(m, _)| *m == mime) {
+                    // One property, whatever the X server takes at once.
+                    for piece in vec![b'x'; *len].chunks(2 << 20) {
+                        let (to, prop) = (req.requestor, req.property);
+                        let mode = PropMode::APPEND;
+                        let conn = &program.conn;
+                        conn.change_property8(mode, to, prop, req.target, piece)
+                            .unwrap();
+                    }
+                    program.notify(&req);
+                }
+            }
+        });
+        let started = Instant::now();
+        let got = read(&mut reader);
+        let took = started.elapsed();
+        answers.join().unwrap();
+        Some((got, took))
+    }
+
+    /// A type the copying program does not hand over in time, or that is too
+    /// large, is left out, and the others are read. Needs an X server
+    /// (`DISPLAY`).
+    #[test]
+    fn a_type_not_handed_over_leaves_the_others_to_be_read() {
+        let _display = display();
+        // Some X servers start over once no program is connected.
+        let kept = open();
+        let of = |mime: &str, len: usize| (mime.to_owned(), vec![b'x'; len]);
+        let Some((got, _)) = read_given(&[(MIME_TEXT, 5), (MIME_PNG, 9)]) else {
+            return;
+        };
+        let Ok(Read::Formats(got, left)) = got else {
+            panic!("nothing read");
+        };
+        assert_eq!(got, [of(MIME_TEXT, 5), of(MIME_PNG, 9)]);
+        assert!(left.is_empty(), "{left:?}");
+
+        // A program that hangs is not asked for all of them.
+        let (got, took) = read_given(&[]).unwrap();
+        assert!(matches!(got, Err(ClipError::Os(_))));
+        assert!(took < READ_WAIT * 3, "{took:?}");
+
+        // In one property, more than may be sent.
+        let over = proto::MAX_FRAME_LEN + 4;
+        let (got, _) = read_given(&[(MIME_TEXT, 5), (MIME_HTML, 7), (MIME_PNG, over)]).unwrap();
+        let Ok(Read::Formats(got, left)) = got else {
+            panic!("nothing read");
+        };
+        assert_eq!(got, [of(MIME_TEXT, 5), of(MIME_HTML, 7)]);
+        assert_eq!(left, [MIME_PNG]);
+        drop(kept);
     }
 
     /// Contents that go on coming piece by piece without an end are given
@@ -1205,7 +1330,7 @@ mod tests {
         let Some(got) = read_in_pieces(list) else {
             return;
         };
-        let Read::Formats(got) = got else {
+        let Read::Formats(got, _) = got else {
             panic!("read as a secret");
         };
         assert!(files::files_of(&got) == Some(paths));
@@ -1226,7 +1351,7 @@ mod tests {
         let Some(got) = got else {
             return;
         };
-        assert!(matches!(got, Read::Formats(f) if f.is_empty()));
+        assert!(matches!(got, Read::Formats(f, _) if f.is_empty()));
         assert!(
             told.lock()
                 .unwrap()

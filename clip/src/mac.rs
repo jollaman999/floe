@@ -150,7 +150,8 @@ fn types() -> [(&'static str, Id); 3] {
 
 /// What a change left on the pasteboard.
 enum Read {
-    Formats(Formats),
+    /// What was read, and the types too large for it.
+    Formats(Formats, Vec<&'static str>),
     /// No type at all.
     Empty,
     /// A copy with this mark, and its text for its digest only (see
@@ -292,6 +293,7 @@ fn read() -> Result<(Read, isize), ClipError> {
     let max = proto::MAX_FRAME_LEN;
     let _pool = Pool::new();
     let mut formats = Vec::new();
+    let mut left = Vec::new();
     // SAFETY: NSPasteboard, NSArray, NSString and NSData methods; the bytes
     // are copied while the pool keeps the objects alive.
     unsafe {
@@ -319,11 +321,12 @@ fn read() -> Result<(Read, isize), ClipError> {
                 continue;
             }
             let len = msg!(usize; data, c"length");
-            if len > max && secret.is_some() {
-                continue;
-            }
             if len > max {
-                return Err(ClipError::TooLarge { len, max });
+                if secret.is_none() {
+                    proto::logln!("clip: pasteboard {mime} of {len} bytes exceeds {max}; not sent");
+                    left.push(mime);
+                }
+                continue;
             }
             let bytes = msg!(*const u8; data, c"bytes");
             let raw = if bytes.is_null() || len == 0 {
@@ -344,20 +347,21 @@ fn read() -> Result<(Read, isize), ClipError> {
             let text = formats.pop().map(|(_, t)| t).unwrap_or_default();
             return Ok((Read::Secret(m, text), count));
         }
-        if takes_tiff(&names, &formats) {
+        if !left.contains(&MIME_PNG) && takes_tiff(&names, &formats) {
             match tiff_png(pb) {
                 Ok(Some(png)) if png.len() > max => {
-                    return Err(ClipError::TooLarge {
-                        len: png.len(),
-                        max,
-                    });
+                    proto::logln!(
+                        "clip: pasteboard TIFF of {} bytes as PNG exceeds {max}; not sent",
+                        png.len()
+                    );
+                    left.push(MIME_PNG);
                 }
                 Ok(Some(png)) => formats.push((MIME_PNG.to_owned(), png)),
                 Ok(None) => {}
                 Err(e) => proto::logln!("clip: pasteboard TIFF: {e}"),
             }
         }
-        Ok((Read::Formats(formats), count))
+        Ok((Read::Formats(formats, left), count))
     }
 }
 
@@ -585,14 +589,10 @@ fn look(shared: &Shared) {
         Ok((read, at)) => {
             shared.seen.store(at, Ordering::Release);
             match read {
-                Read::Formats(formats) => shared.gate.deliver(generation, formats),
+                Read::Formats(formats, left) => shared.gate.deliver_part(generation, formats, left),
                 Read::Empty => shared.gate.emptied(generation),
                 Read::Secret(m, text) => shared.gate.secret(generation, m, text),
             };
-        }
-        Err(e @ ClipError::TooLarge { .. }) => {
-            proto::logln!("clip: clipboard change {e}; not sent");
-            shared.gate.deliver(generation, Vec::new());
         }
         Err(e) => {
             proto::logln!("clip: reading the pasteboard: {e}");
@@ -737,7 +737,7 @@ mod tests {
         put_raw(&[(plain, b"user")]);
         assert_eq!(wait(3)[2], text("user"));
         assert_eq!(cb.clear(fp), Ok(false));
-        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("user")));
+        assert!(matches!(read().unwrap().0, Read::Formats(f, _) if f == text("user")));
         assert_eq!(got.lock().unwrap().len(), 3);
     }
 
@@ -761,14 +761,14 @@ mod tests {
         assert_eq!(cb.clear(crate::fingerprint(&first).unwrap()), Ok(true));
         cb.set(text("second")).unwrap();
         thread::sleep(POLL * 4);
-        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("second")));
+        assert!(matches!(read().unwrap().0, Read::Formats(f, _) if f == text("second")));
         assert!(got.lock().unwrap().is_empty(), "nothing reported");
 
         let mine = text("mine");
         cb.set(mine.clone()).unwrap();
         put_raw(&[("public.utf8-plain-text", b"theirs")]);
         assert_eq!(cb.clear(crate::fingerprint(&mine).unwrap()), Ok(false));
-        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == text("theirs")));
+        assert!(matches!(read().unwrap().0, Read::Formats(f, _) if f == text("theirs")));
     }
 
     #[test]
@@ -848,7 +848,7 @@ mod tests {
         let other = crate::bitmap::tests::sample_png(3, 2, 255);
         put_raw(&[("public.png", &other), (TYPE_TIFF, &tiff)]);
         let png_only = vec![(MIME_PNG.to_owned(), other)];
-        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == png_only));
+        assert!(matches!(read().unwrap().0, Read::Formats(f, _) if f == png_only));
 
         put_raw(&[
             (TYPE_FILE_URL, b"file:///tmp/a.png"),
@@ -862,7 +862,7 @@ mod tests {
             ),
             (MIME_TEXT.to_owned(), b"a.png".to_vec()),
         ];
-        assert!(matches!(read().unwrap().0, Read::Formats(f) if f == listed));
+        assert!(matches!(read().unwrap().0, Read::Formats(f, _) if f == listed));
     }
 
     /// Puts `paths` as Finder copies files: file reference URLs

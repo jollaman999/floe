@@ -669,6 +669,7 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         if let Some(s) = &self.sharing {
             s.rejoined(None);
+            s.peer(true);
         }
         let seq = self.seq.clone();
         let files = self.files.clone();
@@ -764,6 +765,9 @@ impl ClipLink {
     pub fn disconnect(&self) {
         let gone = lock(&self.peer).take();
         drop(gone);
+        if let Some(s) = &self.sharing {
+            s.peer(false);
+        }
         self.watch();
     }
 

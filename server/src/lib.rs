@@ -6151,6 +6151,10 @@ where
                 self.open_clip();
             }
         }
+        if let Some(link) = &self.clip {
+            // An input helper takes no clipboard.
+            link.client_there(self.members.iter().any(|m| !m.helper));
+        }
         if self.members.is_empty() {
             self.status.set_waiting();
         } else {

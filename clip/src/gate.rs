@@ -14,13 +14,19 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use crate::convert::{normalize_html, normalize_text};
+use crate::files::{self, MIME_FILES, Notice, TooLarge};
 use crate::{Formats, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, canonical_mime};
 
 /// How long [`Gate::peer_put`] waits for a read of the clipboard: longer than
 /// a program is given to hand over its copy, but for one that never ends.
-const READ_MAX: Duration = Duration::from_secs(5);
+pub(crate) const READ_MAX: Duration = Duration::from_secs(5);
 /// How often it asks meanwhile whether what is to be put is still wanted.
 const ASK_EVERY: Duration = Duration::from_millis(20);
+/// A file list this side sent, reported again within this long of the time
+/// before, is the same copy: a clipboard manager put it back, or a program
+/// told of it twice. Later the files were copied again, and may have been
+/// changed since.
+const SAME_COPY: Duration = Duration::from_secs(2);
 
 /// Bytes `proto::Msg::ClipOffer` takes for `formats`: tag, seq, count, then
 /// per format a length-prefixed MIME type and a length-prefixed body.
@@ -61,6 +67,73 @@ pub fn fingerprint(formats: &[(String, Vec<u8>)]) -> Option<u64> {
     Some(h.finish())
 }
 
+/// Digests of what goes along with what decides the [`fingerprint`]: the
+/// HTML of a text or an image, the image of a text. The same text with
+/// another formatting is another copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Along {
+    html: Option<u64>,
+    /// Of the PNG as it is: with a text the image is only told apart from
+    /// the one sent with it.
+    png: Option<u64>,
+}
+
+impl Along {
+    fn of(formats: &[(String, Vec<u8>)]) -> Along {
+        let digest = |d: &[u8]| {
+            let mut h = DefaultHasher::new();
+            d.hash(&mut h);
+            h.finish()
+        };
+        let text = find(formats, MIME_TEXT).is_some();
+        let png = find(formats, MIME_PNG);
+        Along {
+            html: find(formats, MIME_HTML)
+                .filter(|_| text || png.is_some())
+                .map(|h| digest(&normalize_html(h))),
+            png: png.filter(|_| text).map(digest),
+        }
+    }
+
+    /// Whether `self`, read with the same text or image, is what was `sent`:
+    /// a clipboard manager may put less of it back, nothing else.
+    fn is_of(&self, sent: &Along) -> bool {
+        (self.html.is_none() || self.html == sent.html)
+            && (self.png.is_none() || self.png == sent.png)
+    }
+}
+
+/// Leaves of `formats` what one offer can carry: the image goes first, then
+/// the HTML, a text alone or not at all. `left` holds the types too large to
+/// be read, and gets those that go here. Copied files are not in the offer:
+/// of them only the list is left, whatever its size.
+fn fit(formats: &mut Formats, left: &mut Vec<&'static str>) {
+    let max = proto::MAX_FRAME_LEN;
+    let over = offer_len(formats) > max;
+    if (over || !left.is_empty()) && files::files_of(formats).is_some() {
+        if over {
+            formats.retain(|(m, _)| m.eq_ignore_ascii_case(MIME_FILES));
+        }
+        left.clear();
+        return;
+    }
+    for want in [MIME_PNG, MIME_HTML, MIME_TEXT] {
+        if offer_len(formats) <= max {
+            break;
+        }
+        let before = formats.len();
+        formats.retain(|(m, _)| canonical_mime(m) != Some(want));
+        if formats.len() < before {
+            left.push(want);
+        }
+    }
+    // An image or HTML without the text it came with would be pasted in the
+    // place of it.
+    if left.contains(&MIME_TEXT) {
+        formats.clear();
+    }
+}
+
 /// The [`fingerprint`] of a file list of `paths`.
 pub(crate) fn files_fingerprint(paths: &[PathBuf]) -> u64 {
     let mut h = DefaultHasher::new();
@@ -79,11 +152,13 @@ pub fn files_not_shared(paths: &[PathBuf]) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     Sent,
-    /// The other side holds this already (it sent it, or it was sent last).
+    /// The other side holds this already: it sent it, or it was sent last,
+    /// with the same HTML and image. Of files sent last only right after
+    /// ([`SAME_COPY`]).
     Echo,
     /// The clipboard was set, or read again, after this read began.
     Stale,
-    /// Larger than one message may be.
+    /// Larger than one message may be, with nothing in it to send alone.
     TooLarge,
     /// None of the formats.
     Empty,
@@ -118,6 +193,10 @@ struct State {
     shared: Option<u64>,
     /// `shared` came from the peer.
     shared_by_peer: bool,
+    /// What went along with `shared`, when this side sent it.
+    along: Along,
+    /// When `shared` was sent, or reported last since.
+    reported: Option<Instant>,
     /// What the clipboard holds, as far as this side knows.
     held: Held,
     /// Bumped by every set and every read begun; a read delivers only while it
@@ -131,6 +210,37 @@ struct State {
     /// The [`secret_digest`] of the text of the last copy marked secret,
     /// until a change of other content.
     secret: Option<Digest>,
+    /// A peer is there ([`Sharing::peer`]).
+    peer: bool,
+    /// When a copy too large to send was read last.
+    too_large: Option<Instant>,
+}
+
+impl State {
+    /// Whether what was read, of fingerprint `fp` with `along`, is what the
+    /// peer holds already. Of what the peer put, only `fp` says: the system
+    /// or a clipboard manager may give its HTML back in other words, which
+    /// sent back would go on from one side to the other. Of files this side
+    /// sent (`files`), what is in them may have changed: they are the same
+    /// copy only right after.
+    fn holds(&self, fp: u64, along: &Along, files: bool, now: Instant) -> bool {
+        if self.shared != Some(fp) {
+            false
+        } else if self.shared_by_peer {
+            true
+        } else if files {
+            self.reported
+                .is_some_and(|at| now.saturating_duration_since(at) < SAME_COPY)
+        } else {
+            along.is_of(&self.along)
+        }
+    }
+
+    /// A copy too large to send was read: whether the user is told.
+    fn tells_too_large(&mut self, now: Instant) -> bool {
+        let last = self.too_large.replace(now);
+        self.peer && last.is_none_or(|at| now.saturating_duration_since(at) >= SAME_COPY)
+    }
 }
 
 /// A SHA-256 digest.
@@ -215,6 +325,12 @@ impl Sharing {
                 false
             }
         }
+    }
+
+    /// Whether a peer is `there` from now on: the user is told of a copy
+    /// too large to send only then.
+    pub fn peer(&self, there: bool) {
+        lock(&self.0).peer = there;
     }
 }
 
@@ -389,35 +505,71 @@ impl Gate {
     }
 
     /// Reports `formats`, read since [`Gate::begin_read`] returned
-    /// `generation`, unless it is an echo, stale, empty or too large.
+    /// `generation`, unless it is an echo, stale, empty or too large. Of
+    /// one too large the text goes without its image or HTML ([`fit`]), and
+    /// the user is told.
     /// Formats that carry nothing (see [`blank`]) are taken as
     /// [`Gate::emptied`]; none at all is a change to something this side
     /// cannot share, or could not read, and is not. One the watcher did
     /// not send ([`Delivery::Unsent`]) is not taken for what the peer
     /// holds.
     pub fn deliver(&self, generation: u64, formats: Formats) -> Delivery {
-        let d = self.report(generation, formats);
+        self.deliver_part(generation, formats, Vec::new())
+    }
+
+    /// [`Gate::deliver`] of a change of which the types `left` were too
+    /// large to be read.
+    pub fn deliver_part(
+        &self,
+        generation: u64,
+        formats: Formats,
+        left: Vec<&'static str>,
+    ) -> Delivery {
+        self.deliver_at(generation, formats, left, Instant::now())
+    }
+
+    fn deliver_at(
+        &self,
+        generation: u64,
+        formats: Formats,
+        left: Vec<&'static str>,
+        now: Instant,
+    ) -> Delivery {
+        let d = self.report(generation, formats, left, now);
         self.read_done(generation);
         d
     }
 
-    fn report(&self, generation: u64, formats: Formats) -> Delivery {
-        if blank(&formats) {
+    fn report(
+        &self,
+        generation: u64,
+        mut formats: Formats,
+        mut left: Vec<&'static str>,
+        now: Instant,
+    ) -> Delivery {
+        if left.is_empty() && blank(&formats) {
             return self.report_emptied(generation);
         }
-        let max = proto::MAX_FRAME_LEN;
         let len = offer_len(&formats);
-        if len > max {
-            proto::logln!("clip: clipboard change of {len} bytes exceeds {max}; not sent");
-            self.other(generation);
-            return Delivery::TooLarge;
+        fit(&mut formats, &mut left);
+        if !left.is_empty() {
+            proto::logln!(
+                "clip: clipboard change: {} not sent, over {} bytes ({len} read)",
+                left.join(" and "),
+                proto::MAX_FRAME_LEN
+            );
+            if formats.is_empty() || blank(&formats) {
+                if self.other(generation) {
+                    self.tell_too_large(&left, false, now);
+                }
+                return Delivery::TooLarge;
+            }
         }
         let Some(fp) = fingerprint(&formats) else {
             self.other(generation);
             return Delivery::Empty;
         };
         if self.is_secret(&formats) {
-            let mut formats = formats;
             for (_, d) in &mut formats {
                 wipe(d);
             }
@@ -427,6 +579,8 @@ impl Gate {
             proto::logln!("clip: not shared: the text of the last copy marked secret");
             return Delivery::Secret;
         }
+        let along = Along::of(&formats);
+        let files = files::files_of(&formats).is_some();
         // Held across the call, so two reads cannot report out of order.
         let mut on_change = lock(&self.on_change);
         let Some(cb) = on_change.as_mut() else {
@@ -442,7 +596,8 @@ impl Gate {
             }
             // Something else was copied: the secret's text may go again.
             s.secret = None;
-            if s.shared == Some(fp) {
+            if s.holds(fp, &along, files, now) {
+                s.reported = Some(now);
                 s.held = if s.shared_by_peer {
                     Held::Peer(fp)
                 } else {
@@ -450,13 +605,17 @@ impl Gate {
                 };
                 return Delivery::Echo;
             }
-            let before = (s.shared, s.shared_by_peer);
+            let before = (s.shared, s.shared_by_peer, s.along, s.reported);
             s.shared = Some(fp);
             s.shared_by_peer = false;
+            s.along = along;
+            s.reported = Some(now);
             s.held = Held::Sent(fp);
             before
         };
         if cb(formats) {
+            drop(on_change);
+            self.tell_too_large(&left, true, now);
             return Delivery::Sent;
         }
         let mut s = lock(&self.state);
@@ -464,10 +623,19 @@ impl Gate {
         if s.generation == generation {
             s.held = Held::Other;
             if s.shared == Some(fp) && !s.shared_by_peer {
-                (s.shared, s.shared_by_peer) = before;
+                (s.shared, s.shared_by_peer, s.along, s.reported) = before;
             }
         }
         Delivery::Unsent
+    }
+
+    /// Tells the user what of a copy did not go, its types `left` being too
+    /// large, once of a copy and with a peer there to miss it. `rest`:
+    /// something of it went.
+    fn tell_too_large(&self, left: &[&'static str], rest: bool, now: Instant) {
+        if !left.is_empty() && lock(&self.state).tells_too_large(now) {
+            files::report(&Notice::TooLarge(TooLarge::of(left, rest)));
+        }
     }
 
     /// The clipboard, read since `generation`, holds nothing at all. When
@@ -965,6 +1133,148 @@ mod tests {
         assert_eq!(got.lock().unwrap().len(), 1);
     }
 
+    /// `len` bytes that do not end the text or image before.
+    fn big(mime: &str, len: usize) -> (String, Vec<u8>) {
+        (mime.to_owned(), vec![b'x'; len])
+    }
+
+    #[test]
+    fn a_picture_too_large_to_send_leaves_the_text_and_html_to_go() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let copy = |f: &Formats| {
+            let g = gate.begin_read();
+            gate.deliver(g, f.clone())
+        };
+        let max = proto::MAX_FRAME_LEN;
+        let mut kept = text("cells");
+        kept.push(big(MIME_HTML, 100));
+        let mut all = kept.clone();
+        all.push(big(MIME_PNG, max));
+        assert_eq!(copy(&all), Delivery::Sent);
+        assert_eq!(copy(&all), Delivery::Echo, "read again");
+
+        // The HTML goes too when it is too large itself.
+        let mut all = text("more cells");
+        all.push(big(MIME_HTML, max));
+        all.push(big(MIME_PNG, 100));
+        assert_eq!(copy(&all), Delivery::Sent);
+
+        // Nothing is sent in place of a text too large, or of a picture
+        // that came with an empty text.
+        let mut all = vec![big(MIME_TEXT, max)];
+        all.push(big(MIME_HTML, 100));
+        assert_eq!(copy(&all), Delivery::TooLarge);
+        assert_eq!(copy(&text("t")), Delivery::Sent);
+        let mut all = text("");
+        all.push(big(MIME_PNG, max));
+        assert_eq!(copy(&all), Delivery::TooLarge);
+        assert_eq!(copy(&text("t")), Delivery::Echo, "the peer holds it still");
+        assert_eq!(
+            *got.lock().unwrap(),
+            vec![kept, text("more cells"), text("t")]
+        );
+    }
+
+    #[test]
+    fn what_a_reader_left_out_as_too_large_counts_as_what_does_not_fit() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let copy = |f: Formats, left: &[&'static str]| {
+            let g = gate.begin_read();
+            gate.deliver_part(g, f, left.to_vec())
+        };
+        assert_eq!(copy(text("a"), &[MIME_PNG]), Delivery::Sent);
+        assert_eq!(copy(Vec::new(), &[MIME_PNG]), Delivery::TooLarge);
+        // Not an emptied clipboard, though what was sent last is off it.
+        assert_eq!(copy(text("b"), &[]), Delivery::Sent);
+        assert_eq!(copy(text(""), &[MIME_PNG]), Delivery::TooLarge);
+        assert_eq!(
+            copy(vec![big(MIME_HTML, 10)], &[MIME_TEXT]),
+            Delivery::TooLarge
+        );
+        assert_eq!(*got.lock().unwrap(), vec![text("a"), text("b")]);
+    }
+
+    #[test]
+    fn what_was_too_large_is_said_as_what_did_not_go() {
+        for (left, rest, want) in [
+            (&[MIME_PNG][..], true, TooLarge::Picture),
+            (&[MIME_PNG], false, TooLarge::Picture),
+            (&[MIME_PNG, MIME_HTML], true, TooLarge::Picture),
+            (&[MIME_HTML], true, TooLarge::Formatting),
+            (&[MIME_PNG, MIME_HTML, MIME_TEXT], false, TooLarge::Copy),
+            (&[MIME_TEXT], false, TooLarge::Copy),
+        ] {
+            assert_eq!(TooLarge::of(left, rest), want, "{left:?} {rest}");
+        }
+    }
+
+    #[test]
+    fn a_copy_too_large_is_told_only_with_a_peer_to_miss_it_and_once() {
+        let gate = Gate::new();
+        let t0 = Instant::now();
+        let tells = |ms: u64| lock(&gate.state).tells_too_large(t0 + Duration::from_millis(ms));
+        assert!(!tells(0), "no peer yet");
+        gate.sharing().peer(true);
+        assert!(tells(10_000));
+        for ms in [10_200, 12_000, 13_900] {
+            assert!(!tells(ms), "the same copy at {ms} ms");
+        }
+        assert!(tells(20_000), "another");
+        gate.sharing().peer(false);
+        assert!(!tells(40_000), "the peer went");
+    }
+
+    #[test]
+    fn the_same_text_in_another_formatting_is_sent() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let copy = |f: &Formats| {
+            let g = gate.begin_read();
+            gate.deliver(g, f.clone())
+        };
+        let html = |t: &str, h: &str| {
+            let mut f = text(t);
+            f.push((MIME_HTML.to_owned(), h.as_bytes().to_vec()));
+            f
+        };
+        let (plain, bold) = (html("t", "<i>t</i>\n"), html("t", "<b>t</b>"));
+        assert_eq!(copy(&plain), Delivery::Sent);
+        assert_eq!(copy(&html("t", "<i>t</i>\r\n")), Delivery::Echo);
+        assert_eq!(copy(&bold), Delivery::Sent);
+        assert_eq!(copy(&bold), Delivery::Echo);
+        // A clipboard manager that keeps the text alone puts it back.
+        assert_eq!(copy(&text("t")), Delivery::Echo);
+        assert_eq!(copy(&bold), Delivery::Echo);
+        // A text with another picture is another copy too.
+        let mut chart = bold.clone();
+        chart.push((MIME_PNG.to_owned(), vec![1, 2, 3]));
+        assert_eq!(copy(&chart), Delivery::Sent);
+        assert_eq!(copy(&bold), Delivery::Echo, "less of it");
+        chart[2].1 = vec![4, 5, 6];
+        assert_eq!(copy(&chart), Delivery::Sent);
+        assert_eq!(got.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn html_of_the_peer_given_back_in_other_words_stays_here() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let html = |h: &str| {
+            let mut f = text("t");
+            f.push((MIME_HTML.to_owned(), h.as_bytes().to_vec()));
+            f
+        };
+        gate.peer_set(&html("<html><body><b>t</b></body></html>"));
+        // Windows keeps the fragment alone, a clipboard manager its own.
+        for h in ["<b>t</b>", "<b style=\"\">t</b>", "<b>t</b>"] {
+            let g = gate.begin_read();
+            assert_eq!(gate.deliver(g, html(h)), Delivery::Echo, "{h}");
+        }
+        assert!(got.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn what_did_not_get_on_the_clipboard_is_not_taken_for_there() {
         let gate = Gate::new();
@@ -1069,6 +1379,61 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, files("file:///tmp/c\n")), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_copied_again_go_again_but_not_as_they_are_put_back() {
+        let list = |l: &str| vec![(MIME_FILES.to_owned(), l.as_bytes().to_vec())];
+        let a = list("file:///gate-test/copied-again\n");
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let t0 = Instant::now();
+        let copy = |f: &Formats, ms: u64| {
+            let g = gate.begin_read();
+            gate.deliver_at(g, f.clone(), Vec::new(), t0 + Duration::from_millis(ms))
+        };
+        assert_eq!(copy(&a, 0), Delivery::Sent);
+        // Told of twice, or put back by a clipboard manager, over and over.
+        for ms in [300, 1500, 3000, 4900] {
+            assert_eq!(copy(&a, ms), Delivery::Echo, "{ms} ms");
+        }
+        // The user edited the file and copied it again.
+        assert_eq!(copy(&a, 20_000), Delivery::Sent);
+        assert_eq!(copy(&a, 20_300), Delivery::Echo);
+        // Files the peer sent never go back to it, whenever that is.
+        gate.peer_set(&a);
+        for ms in [21_000, 60_000, 600_000] {
+            assert_eq!(copy(&a, ms), Delivery::Echo, "{ms} ms");
+        }
+        assert_eq!(got.lock().unwrap().len(), 2);
+    }
+
+    /// Text and pictures too much for one change along with the files stay
+    /// behind; they go with them where all fit. The list has no such limit:
+    /// it does not go in the change.
+    #[cfg(unix)]
+    #[test]
+    fn copied_files_go_whatever_else_is_too_large() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let files = |uri: &str| (MIME_FILES.to_owned(), uri.as_bytes().to_vec());
+        let sent = |f: Formats, left: &[&'static str]| {
+            let g = gate.begin_read();
+            assert_eq!(gate.deliver_part(g, f, left.to_vec()), Delivery::Sent);
+            got.lock().unwrap().pop().unwrap()
+        };
+        let both = vec![files("file:///gate-test/a"), big(MIME_TEXT, 10)];
+        assert_eq!(sent(both.clone(), &[]), both);
+        let max = proto::MAX_FRAME_LEN;
+        for (uri, mime) in [("b", MIME_TEXT), ("c", MIME_PNG)] {
+            let list = files(&format!("file:///gate-test/{uri}"));
+            assert_eq!(sent(vec![list.clone(), big(mime, max)], &[]), [list]);
+        }
+        let list = files("file:///gate-test/d");
+        assert_eq!(sent(vec![list.clone()], &[MIME_TEXT]), [list]);
+        let long = files(&format!("file:///gate-test/{}", "e".repeat(max)));
+        assert_eq!(sent(vec![long.clone()], &[]), [long]);
     }
 
     #[cfg(unix)]
