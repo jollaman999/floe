@@ -95,7 +95,7 @@ const PRESS_WAIT: Duration = Duration::from_secs(5);
 /// before the sink asks for a click instead, or for the press again (see
 /// the module comment).
 const CLICK_AFTER: Duration = Duration::from_millis(500);
-/// Longest a drag may last before it is given up.
+/// Longest a drag may last before it is given up, not dropped by then.
 const DRAG_MAX: Duration = Duration::from_secs(600);
 /// How long a target the drag just entered may take to say it takes the
 /// drop (see [`Said::taking`]).
@@ -711,6 +711,15 @@ fn not_ready(since_start: Duration, since_shown: Option<Duration>) -> Option<&'s
     }
 }
 
+/// Whether a drag still going `since_start` after the drag thread started is
+/// given up: its button-up got lost. Not once it was `dropped`: the target
+/// may wait for the files to come in, copy them or ask the user before it
+/// says it is done, and calling the drag off would take them away. The
+/// compositor tells when the target is gone.
+fn lost(since_start: Duration, dropped: bool) -> bool {
+    !dropped && since_start >= DRAG_MAX
+}
+
 fn run(
     conn: Connection,
     mut queue: EventQueue<St>,
@@ -777,7 +786,7 @@ fn run(
             st.took = Some(false);
             break;
         }
-        if st.phase == Phase::Dragging && started.elapsed() >= DRAG_MAX {
+        if st.phase == Phase::Dragging && lost(started.elapsed(), st.dropped) {
             (st.log)(format_args!(
                 "drag: still going after 10 minutes; called off"
             ));
@@ -1096,6 +1105,14 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn a_dropped_drag_is_never_given_up() {
+        assert!(!lost(DRAG_MAX - Duration::from_secs(1), false));
+        assert!(lost(DRAG_MAX, false), "its button-up got lost");
+        assert!(!lost(DRAG_MAX, true), "the target is at it");
+        assert!(!lost(DRAG_MAX * 100, true));
+    }
 
     #[test]
     fn the_wait_for_the_cursor_starts_once_the_surface_is_shown() {
