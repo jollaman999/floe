@@ -519,6 +519,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 /// the user's desktop, while that gets the input.
 pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
     crate::win::init_process();
+    proto::prio::keep_fine_timer();
     let class = wide(helper::AGENT_CLASS);
     // SAFETY: the class name lives through the calls; the window is this
     // thread's until the process ends.

@@ -230,6 +230,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
     }
     #[cfg(windows)]
     {
+        proto::prio::keep_fine_timer();
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
         let (inj, injector) = win::start(events_tx.clone(), status.clone(), false)?;
@@ -271,6 +272,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
 /// it ends the process, with the keys and buttons held down let go of.
 #[cfg(windows)]
 pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
+    proto::prio::keep_fine_timer();
     let (events_tx, events) = std::sync::mpsc::channel();
     let (inj, injector) = win::start(events_tx.clone(), status.clone(), true)?;
     let Some(screen) = session::wait_screen(&events, &status)? else {

@@ -946,6 +946,39 @@ mod linux {
     }
 }
 
+/// Has Windows keep to the 1 ms timer this process asks for
+/// (`timeBeginPeriod`) while none of its windows can be seen: from Windows
+/// 11 on it may leave such a process at the default tick, 15.6 ms, which a
+/// re-send due in 3 ms would then wait for. A Windows that does not know the
+/// setting refuses it, and has no need of it.
+#[cfg(windows)]
+pub fn keep_fine_timer() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        ProcessPowerThrottling, SetProcessInformation,
+    };
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        StateMask: 0,
+    };
+    // SAFETY: a pseudo handle for this process, and a struct of the size
+    // given that lives through the call.
+    let done = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+    if done == 0 && crate::status::verbose() {
+        let e = std::io::Error::last_os_error();
+        crate::logln!("floe: the 1 ms timer may not hold with no window in sight: {e}");
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io;

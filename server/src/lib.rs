@@ -296,7 +296,10 @@ pub fn run_watched(
     {
         start_time();
         #[cfg(windows)]
-        win::init_process();
+        {
+            win::init_process();
+            proto::prio::keep_fine_timer();
+        }
         #[cfg(target_os = "macos")]
         if !mac::init_process(&status) {
             return Ok(());
