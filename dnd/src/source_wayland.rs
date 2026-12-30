@@ -108,7 +108,9 @@ use wayland_client::protocol::{
     wl_output, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor,
     wl_subsurface, wl_surface,
 };
-use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, event_created_child,
+};
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
@@ -467,6 +469,8 @@ struct St {
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
+    /// The seat's pointer, while it has one.
+    pointer: Option<wl_pointer::WlPointer>,
     ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
@@ -541,6 +545,7 @@ impl St {
             subcompositor: None,
             shm: None,
             seat: None,
+            pointer: None,
             ddm: None,
             wm: None,
             layer_shell: None,
@@ -600,7 +605,6 @@ impl St {
         };
         let compositor = compositor.clone();
         ddm.get_data_device(seat, &qh, ());
-        seat.get_pointer(&qh, ());
         let mut sides: Vec<Side> = Vec::new();
         for e in &edges {
             if !sides.contains(&e.side) {
@@ -1635,7 +1639,6 @@ ignore!(
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
     wl_region::WlRegion,
-    wl_seat::WlSeat,
     wl_output::WlOutput,
     wl_data_device_manager::WlDataDeviceManager,
     zwlr_layer_shell_v1::ZwlrLayerShellV1
@@ -1788,6 +1791,33 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for St {
                 st.strips.retain(|s| s.layer.as_ref() != Some(layer));
             }
             _ => {}
+        }
+    }
+}
+
+// The pointer is asked for once the seat says it has one: asked of a seat
+// that never had one (no mouse plugged in), the compositor ends the connection.
+impl Dispatch<wl_seat::WlSeat, ()> for St {
+    fn event(
+        st: &mut Self,
+        seat: &wl_seat::WlSeat,
+        ev: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(has),
+        } = ev
+        else {
+            return;
+        };
+        if !has.contains(wl_seat::Capability::Pointer) {
+            if let Some(p) = st.pointer.take().filter(|p| p.version() >= 3) {
+                p.release();
+            }
+        } else if st.pointer.is_none() {
+            st.pointer = Some(seat.get_pointer(qh, ()));
         }
     }
 }
@@ -2325,6 +2355,14 @@ mod tests {
             ));
         }
         send(globals, &mut st);
+        // The pointer is asked for only while the seat has one.
+        let seat = st.seat.as_ref().unwrap().id().protocol_id();
+        let mut asked = Vec::new();
+        for has in [0u32, 1, 1, 0] {
+            send(event(seat, 0, &[&has.to_ne_bytes()]), &mut st);
+            asked.push(st.pointer.is_some());
+        }
+        assert_eq!(asked, [false, true, true, false]);
         let device = st
             .ddm
             .as_ref()
