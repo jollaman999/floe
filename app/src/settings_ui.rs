@@ -9733,6 +9733,37 @@ fn load_from_system32(renderer: eframe::Renderer) {
     }
 }
 
+/// Which of the libraries glutin, which draws with OpenGL, loads by name
+/// lies in `dir`, the program's folder. Where Windows' own OpenGL
+/// (`opengl32.dll`, of System32) does not start, glutin looks for EGL there
+/// before System32, which has none: what a file of such a name in the
+/// downloads folder holds would run as Floe. It asks for that folder
+/// itself, so no default of the process keeps it out, and nothing of
+/// System32 can be loaded in its place. One that cannot be looked at counts.
+#[cfg(any(windows, test))]
+fn egl_beside(dir: &std::path::Path) -> Option<&'static str> {
+    // The last is what the first, where it is ANGLE's, is linked with.
+    ["libEGL.dll", "atioglxx.dll", "libGLESv2.dll"]
+        .into_iter()
+        .find(|name| {
+            !matches!(dir.join(name).symlink_metadata(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+/// Why a window is not drawn with OpenGL here, if it is not: see
+/// [`egl_beside`].
+#[cfg(windows)]
+fn opengl_not_safe() -> Option<String> {
+    let exe = std::env::current_exe();
+    match exe.as_deref().map(std::path::Path::parent) {
+        Ok(Some(dir)) => egl_beside(dir).map(|name| {
+            format!("OpenGL is not used with {name} next to Floe, which would be loaded for it")
+        }),
+        _ => Some("OpenGL is not used: the folder Floe is in is not known".into()),
+    }
+}
+
 /// Opens the app in `slot` in a window with `options`, and puts it back
 /// there when the window closes or fails, with what was typed in it and not
 /// saved: to be drawn again in a new window at `place`, where this one was.
@@ -9748,6 +9779,16 @@ fn open_kept<A: Redrawn>(
     options.event_loop_builder = Some(Box::new(move |_| making.set(true)));
     #[cfg(windows)]
     {
+        if options.renderer == eframe::Renderer::Glow
+            && let Some(why) = opengl_not_safe()
+        {
+            return Opened {
+                result: Err(why),
+                created: false,
+                again: false,
+                no_loop: false,
+            };
+        }
         load_from_system32(options.renderer);
         compile_shaders_with_fxc(&mut options);
     }
@@ -12599,6 +12640,19 @@ mod tests {
         assert!(ended.load(std::sync::atomic::Ordering::Acquire));
         // With none running it does not wait.
         finish_update(None);
+    }
+
+    #[test]
+    fn a_library_opengl_would_load_from_the_programs_folder_is_seen() {
+        let dir = std::env::temp_dir().join(format!("floe-egl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("opengl32.dll"), "").unwrap();
+        assert_eq!(egl_beside(&dir), None);
+        for name in ["libGLESv2.dll", "atioglxx.dll", "libEGL.dll"] {
+            std::fs::write(dir.join(name), "").unwrap();
+            assert_eq!(egl_beside(&dir), Some(name));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// What the window's libraries then get by the name alone.
