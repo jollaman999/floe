@@ -988,9 +988,9 @@ mod stop_signal {
     }
 }
 
-/// How long a server or client that could not start (a server address that
-/// does not resolve, half typed or before the network is up; a port taken)
-/// waits before it tries again, unless the settings change first.
+/// How long a server or client that could not start (a server address half
+/// typed, a port taken) waits before it tries again, unless the settings
+/// change first.
 const RUN_RETRY: Duration = Duration::from_secs(5);
 
 /// Points `XAUTHORITY` at the desktop's X authority file when the process

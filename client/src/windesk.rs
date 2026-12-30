@@ -540,6 +540,10 @@ impl Turn for UserTurn {
             on_console(),
         )
     }
+
+    fn changes(&self) -> bool {
+        self.service.running()
+    }
 }
 
 /// The input helper's turn: while the service that started it runs and

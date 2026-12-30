@@ -55,7 +55,7 @@ fn main() -> ExitCode {
     });
     let known = std::env::temp_dir().join(format!("floe-connect-{}", std::process::id()));
     let r = run(ClientConfig {
-        server: addr,
+        server: addr.into(),
         secret,
         trust: proto::Trust::FirstUse(known.clone()),
         name,

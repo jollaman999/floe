@@ -5,8 +5,9 @@
 //! goes out or lands late.
 //!
 //! Each of those threads calls [`raise_current_thread`] once as it starts,
-//! those in [`CONTROL`] [`raise_current_thread_aside`]: their first message
-//! does not wait for the answer.
+//! those in [`CONTROL`] and the client's receiver of motion
+//! [`raise_current_thread_aside`]: their first message does not wait for the
+//! answer.
 //! What came of it is logged when it differs from what was logged last for
 //! the same name, and [`threads`] lists it for the info window while the
 //! thread runs.

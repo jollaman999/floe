@@ -37,13 +37,14 @@
 
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use proto::status::Status;
 
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod cliplink;
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+mod dial;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod drag;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -77,13 +78,15 @@ mod wlr;
 #[cfg(target_os = "linux")]
 mod x11;
 
+pub use dial::Server;
+
 /// Name used for the log prefix, the libei client name and the state folder.
 pub const APP: &str = "floe";
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    /// Server address; TCP control and UDP motion use the same port.
-    pub server: SocketAddr,
+    /// Where the server is; a name is looked up each time the client connects.
+    pub server: Server,
     /// Pairing secret shared with the server.
     pub secret: String,
     /// Which server key is taken: the server must prove it holds it.

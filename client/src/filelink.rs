@@ -1,15 +1,15 @@
 //! The file channel: a second connection to the server, next to the control
 //! channel, that copied files travel over (see `clip::files`).
 
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 use proto::{Channel, Conn, Fingerprint, Msg, PROTOCOL_VERSION};
 
 use crate::ClientConfig;
 use crate::cliplink::ClipLink;
+use crate::dial::CONNECT_TIMEOUT;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn log(msg: impl AsRef<str>) {
@@ -29,14 +29,16 @@ pub(crate) fn enable(link: &ClipLink) {
 }
 
 /// Opens a file channel for session `session` (from its `Welcome`) to the
-/// server, which must prove it holds `key`, the key its control channel
-/// proved; returns it, not attached, with a clone of its stream.
+/// server, reached at `server`, which must prove it holds `key`, the key its
+/// control channel proved; returns it, not attached, with a clone of its
+/// stream.
 pub(crate) fn connect(
     cfg: &ClientConfig,
+    server: SocketAddr,
     key: Fingerprint,
     session: u64,
 ) -> Result<(Conn, TcpStream), proto::ProtoError> {
-    let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
+    let stream = TcpStream::connect_timeout(&server, CONNECT_TIMEOUT)?;
     // On the handles the handshake reads and writes through: on Windows each
     // handle keeps its own timeouts.
     stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;

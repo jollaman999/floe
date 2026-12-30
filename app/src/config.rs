@@ -76,7 +76,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1517,19 +1517,7 @@ pub fn client_settings(
         }
     };
     let secret = secret.to_string();
-    let with_port = if host
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-    {
-        host.clone()
-    } else {
-        format!("{host}:{}", proto::DEFAULT_PORT)
-    };
-    let server = with_port
-        .to_socket_addrs()
-        .map_err(|e| format!("server {host}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("server {host}: no address"))?;
+    let server = client::Server::parse(&host).map_err(|e| format!("server {host}: {e}"))?;
     Ok(client::ClientConfig {
         server,
         secret,
@@ -1980,13 +1968,13 @@ mod tests {
             client_settings(Config::default(), file.clone(), conf, Some("host".into())).unwrap();
         assert_eq!(
             c.server,
-            SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT))
+            SocketAddr::from(([127, 0, 0, 1], proto::DEFAULT_PORT)).into()
         );
         assert_eq!(c.name, "filed");
         assert_eq!(c.secret, SECRET);
         let cli = opts(&[("--server", "127.0.0.2:7"), ("--name", "given")]);
         let c = client_settings(cli, file, conf, None).unwrap();
-        assert_eq!(c.server, SocketAddr::from(([127, 0, 0, 2], 7)));
+        assert_eq!(c.server, SocketAddr::from(([127, 0, 0, 2], 7)).into());
         assert_eq!(c.name, "given");
         let only = opts(&[("--server", "127.0.0.1"), ("--secret", SECRET)]);
         let c =
@@ -1998,6 +1986,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(e, "--server is required");
+    }
+
+    #[test]
+    fn a_server_name_not_known_now_is_kept_and_one_that_cannot_be_is_refused() {
+        let with = |server: &str| {
+            let cli = opts(&[("--server", server), ("--secret", SECRET)]);
+            client_settings(
+                cli,
+                Config::default(),
+                Some(Path::new("/cfg/floe.conf")),
+                None,
+            )
+        };
+        let c = with("no-such-host.invalid").unwrap();
+        assert_eq!(c.server.to_string(), "no-such-host.invalid:24900");
+        for bad in ["host:65536", "host:x", "a..b"] {
+            let e = with(bad).unwrap_err();
+            assert!(e.starts_with(&format!("server {bad}: ")), "{e}");
+        }
     }
 
     #[test]

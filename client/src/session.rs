@@ -23,6 +23,7 @@ use proto::{
 };
 
 use crate::cliplink::{ClipLink, Offered};
+use crate::dial::{Dialer, Server};
 use crate::drag::{self, DragCount, DragHost};
 use crate::drag_out::{self, DragOut, Pointer};
 use crate::inject::{
@@ -31,7 +32,6 @@ use crate::inject::{
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for the handshake and the `Welcome` reply.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -125,7 +125,8 @@ impl Turn for Always {
 
 /// How often the main loop looks for a quit request, and how often a
 /// connected client asks whether it is still its turn: see
-/// [`TAKING_TURNS_POLL`].
+/// [`TAKING_TURNS_POLL`]. Asked anew at each wait: the turn of a user's
+/// client may change only while the input helper's service runs.
 fn polls(mode: &Mode) -> (Duration, Duration) {
     if mode.turn.changes() {
         (TAKING_TURNS_POLL, TAKING_TURNS_POLL)
@@ -180,7 +181,7 @@ fn log(msg: impl AsRef<str>) {
 
 /// The log line of a new connection; the server said it runs `app`.
 fn connected_line(
-    server: SocketAddr,
+    server: &str,
     session: u64,
     app: &str,
     cipher: proto::Cipher,
@@ -339,8 +340,8 @@ fn serve_turns(
         Box::new(drag::NoSink)
     })))?;
     let mut id = 0;
-    let (quit_poll, _) = polls(mode);
     let mut failures = Repeats::new();
+    let mut dialer = Dialer::default();
     loop {
         if status.quit_requested() {
             log("quit");
@@ -352,12 +353,16 @@ fn serve_turns(
         // Not this side's turn: no connection until it is.
         let opened = on_turn(mode, status).then(|| {
             id += 1;
-            Connection::open(cfg, &screen, inj, &sink, events_tx, id, mode)
+            let reached = dialer.connect(&cfg.server, &|| status.quit_requested())?;
+            Connection::open(cfg, reached, &screen, inj, &sink, events_tx, id, mode)
         });
         match opened {
             None => waited = true,
+            // Given up for it.
+            Some(Err(_)) if status.quit_requested() => {}
             Some(Ok(conn)) => {
                 failures.over();
+                dialer.answered();
                 status.set_connected(&server);
                 status.clear_mismatch(&server);
                 status.set_peer_apps(vec![(server.clone(), conn.server_app.clone())]);
@@ -398,6 +403,7 @@ fn serve_turns(
         }
         let until = Instant::now() + RECONNECT_DELAY;
         loop {
+            let (quit_poll, _) = polls(mode);
             let left = until.saturating_duration_since(Instant::now());
             let wait = if waited {
                 quit_poll
@@ -482,9 +488,9 @@ fn wait_conn(
     let mut drags_told = 0;
     let mut beat = Beat::default();
     tell_turn(conn, mode, &mut said);
-    let (quit_poll, turn_poll) = polls(mode);
     let mut settle = Settle::new(screen.clone());
     loop {
+        let (quit_poll, turn_poll) = polls(mode);
         if settle.due(Instant::now()) {
             log(format!(
                 "screen {screen} held for {} s, reconnecting to send it",
@@ -776,6 +782,8 @@ const FILES_AGAIN_MOST: Duration = Duration::from_secs(60);
 /// input goes on meanwhile.
 struct FilesAgain {
     cfg: ClientConfig,
+    /// Where the control channel reached the server.
+    server: SocketAddr,
     key: proto::Fingerprint,
     session: u64,
     link: Arc<ClipLink>,
@@ -853,6 +861,7 @@ impl FilesAgain {
     /// `first`: to the writer, for the first channel.
     fn spawn(&self, first: Option<Sender<Out>>) -> io::Result<()> {
         let (cfg, key, session) = (self.cfg.clone(), self.key, self.session);
+        let server = self.server;
         let (link, busy) = (self.link.clone(), self.busy.clone());
         let (closing, next) = (self.closing.clone(), self.next.clone());
         let name = if first.is_some() {
@@ -861,7 +870,7 @@ impl FilesAgain {
             "files-again"
         };
         thread::Builder::new().name(name.into()).spawn(move || {
-            let opened = crate::filelink::connect(&cfg, key, session);
+            let opened = crate::filelink::connect(&cfg, server, key, session);
             let closing = closing.lock().unwrap_or_else(|e| e.into_inner());
             match opened {
                 Ok(_) if *closing => {
@@ -871,10 +880,7 @@ impl FilesAgain {
                     log("file channel open");
                     link.attach_files(conn, socket);
                 }
-                Err(e) => log(format!(
-                    "file channel to {}: {e}; files not shared",
-                    cfg.server
-                )),
+                Err(e) => log(format!("file channel to {server}: {e}; files not shared")),
             }
             if let Some(out) = first {
                 if !*closing {
@@ -903,8 +909,12 @@ fn expected(link: &ClipLink, out: &Sender<Out>) {
 }
 
 impl Connection {
+    /// Sets the connection up over `stream`, which reached the server of
+    /// `cfg` at `server`.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         cfg: &ClientConfig,
+        (stream, server): (TcpStream, SocketAddr),
         screen: &Screen,
         inj: &InjectorHandle,
         sink: &Beginner,
@@ -913,7 +923,6 @@ impl Connection {
         mode: &Mode,
     ) -> Result<Connection, ClientError> {
         let drags = mode.drags;
-        let stream = TcpStream::connect_timeout(&cfg.server, CONNECT_TIMEOUT)?;
         // The handshake reads from and writes to `stream`, which `conn` then
         // writes through, and Welcome comes through the reader `conn` keeps:
         // each gets the timeout on its own handle, as on Windows every handle
@@ -973,8 +982,12 @@ impl Connection {
         conn.set_read_timeout(None)?;
         conn.set_write_timeout(None)?;
         let control_stream = conn.try_clone_socket()?;
+        let reached = match &cfg.server {
+            Server::At(at) => at.to_string(),
+            named => format!("{named} at {server}"),
+        };
         log(connected_line(
-            cfg.server,
+            &reached,
             session_id,
             &server_app,
             conn.cipher(),
@@ -982,14 +995,14 @@ impl Connection {
         ));
         let server_app = proto::plain(&server_app, proto::APP_MAX);
 
-        let local: IpAddr = match cfg.server.ip() {
+        let local: IpAddr = match server.ip() {
             IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
             IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
         };
         let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
         proto::sock::expedite(&udp);
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
-        let keepalive = Arc::new(Mutex::new(conn.motion_sender(udp, cfg.server)));
+        let keepalive = Arc::new(Mutex::new(conn.motion_sender(udp, server)));
         let (mut reader, writer) = conn.split();
         reader.set_read_timeout(Some(SERVER_SILENCE))?;
         #[cfg(windows)]
@@ -1061,7 +1074,6 @@ impl Connection {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             let (order, pointer) = (order.clone(), pointer.clone());
             let (out, sender) = (out_tx.clone(), keepalive.clone());
-            let server = cfg.server;
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
@@ -1106,6 +1118,7 @@ impl Connection {
             if link.files_enabled() {
                 files_again = Some(FilesAgain {
                     cfg: cfg.clone(),
+                    server,
                     key: server_key,
                     session: session_id,
                     link: link.clone(),
@@ -2111,7 +2124,7 @@ fn motion_loop(
     out: &Sender<Out>,
     stop: &AtomicBool,
 ) {
-    proto::prio::raise_current_thread("motion in");
+    proto::prio::raise_current_thread_aside("motion in");
     if let Err(e) = rx.socket().set_read_timeout(Some(MOTION_POLL)) {
         log(format!("motion socket: {e}"));
         return;
@@ -2800,7 +2813,7 @@ mod tests {
         proto::log::start();
         let (listener, _udp) = loopback_ports();
         let cfg = ClientConfig {
-            server: listener.local_addr().unwrap(),
+            server: listener.local_addr().unwrap().into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "t".into(),
@@ -2926,7 +2939,7 @@ mod tests {
 
     #[test]
     fn what_the_server_says_of_itself_stays_on_its_line_of_the_log() {
-        let server = "192.0.2.1:24900".parse().unwrap();
+        let server = "192.0.2.1:24900";
         let line =
             |app: &str| connected_line(server, 7, app, proto::Cipher::Aes256Gcm, (1280, 800));
         assert_eq!(
@@ -2947,7 +2960,7 @@ mod tests {
     fn the_version_the_server_says_is_kept_short_and_plain() {
         let (listener, _udp) = loopback_ports();
         let cfg = ClientConfig {
-            server: listener.local_addr().unwrap(),
+            server: listener.local_addr().unwrap().into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -2998,6 +3011,11 @@ mod tests {
         }
     }
 
+    /// The server of `cfg`, connected to.
+    fn reach(cfg: &ClientConfig) -> (TcpStream, SocketAddr) {
+        Dialer::default().connect(&cfg.server, &|| false).unwrap()
+    }
+
     /// Accepts the client's next connection and answers its Hello.
     fn accept(listener: &TcpListener) -> Conn {
         let (s, _) = listener.accept().unwrap();
@@ -3023,7 +3041,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3093,7 +3111,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3173,7 +3191,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3277,7 +3295,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3320,7 +3338,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3411,7 +3429,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3489,7 +3507,7 @@ mod tests {
         let cmds = CmdSender::from(cmd_tx);
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3604,7 +3622,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, _ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -3623,7 +3641,8 @@ mod tests {
         };
         let (up_tx, up_rx) = mpsc::channel();
         let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink(up_tx))))).unwrap();
-        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let conn =
+            Connection::open(&cfg, reach(&cfg), &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut control, mut files) = server.join().unwrap();
 
         // A drop that waits for its files, with a key held.
@@ -3865,7 +3884,7 @@ mod tests {
         let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4001,7 +4020,7 @@ mod tests {
         let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4131,9 +4150,9 @@ mod tests {
             assert!(least < 700, "{least} ms");
             return;
         }
-        let (listener, _udp) = loopback_ports();
+        let (listener, udp) = loopback_ports();
         let cfg = ClientConfig {
-            server: listener.local_addr().unwrap(),
+            server: listener.local_addr().unwrap().into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4153,7 +4172,15 @@ mod tests {
         let since = Instant::now();
         conn.send(&Msg::Ping { t_us: 9 }).unwrap();
         while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        // Nor does the motion thread, which starts with a keepalive.
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        udp.recv_from(&mut [0; 64]).unwrap();
         println!("took {} ms", since.elapsed().as_millis());
+        // It is asked all the same: listed once the wait for it is over.
+        while proto::prio::threads().is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(10), "not asked");
+            thread::sleep(Duration::from_millis(10));
+        }
         stop.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }
@@ -4167,7 +4194,7 @@ mod tests {
         let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4264,7 +4291,7 @@ mod tests {
         let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4387,7 +4414,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4505,7 +4532,7 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4598,7 +4625,7 @@ mod tests {
         let (cmds, rx) = crate::inject::cmd_channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4720,7 +4747,7 @@ mod tests {
             (control, files)
         });
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -4740,7 +4767,8 @@ mod tests {
             remote: &|| false,
         };
         let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
-        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let conn =
+            Connection::open(&cfg, reach(&cfg), &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut control, files) = server.join().unwrap();
         files.set_read_timeout(None).unwrap();
         let socket = files.try_clone_socket().unwrap();
@@ -4787,7 +4815,7 @@ mod tests {
         let (cmds, rx) = crate::inject::cmd_channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5044,7 +5072,7 @@ mod tests {
 
     /// A turn that is always this side's, counting how often it is asked.
     struct Counted {
-        changes: bool,
+        changes: AtomicBool,
         asked: AtomicUsize,
     }
 
@@ -5055,7 +5083,7 @@ mod tests {
         }
 
         fn changes(&self) -> bool {
-            self.changes
+            self.changes.load(Ordering::Relaxed)
         }
     }
 
@@ -5069,13 +5097,14 @@ mod tests {
             let (cmd_tx, _cmd_rx) = mpsc::channel();
             let (ev_tx, ev_rx) = mpsc::channel();
             let cfg = ClientConfig {
-                server: addr,
+                server: addr.into(),
                 secret: "pw".into(),
                 trust: pinned(),
                 name: "test-desk".into(),
             };
+            // As the input helper's service starts, or stops, meanwhile.
             let turn = Arc::new(Counted {
-                changes,
+                changes: AtomicBool::new(!changes),
                 asked: AtomicUsize::new(0),
             });
             let client = {
@@ -5097,6 +5126,9 @@ mod tests {
                 })
             };
             let conn = accept(&listener);
+            thread::sleep(QUIT_POLL);
+            turn.changes.store(changes, Ordering::Relaxed);
+            thread::sleep(QUIT_POLL);
             let from = turn.asked.load(Ordering::Relaxed);
             thread::sleep(OVER);
             let asked = turn.asked.load(Ordering::Relaxed) - from;
@@ -5113,6 +5145,70 @@ mod tests {
         }
     }
 
+    // macOS has no 127.0.0.2 without setting it up.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_server_named_is_looked_up_at_each_try_and_followed_to_another_address() {
+        use crate::dial::tests::name;
+        // Input and motion at one port of each of three addresses.
+        let (listener, udp) = loopback_ports();
+        let port = listener.local_addr().unwrap().port();
+        let moved = TcpListener::bind(("127.0.0.2", port)).unwrap();
+        let moved_udp = UdpSocket::bind(("127.0.0.2", port)).unwrap();
+        let other = TcpListener::bind(("127.0.0.3", port)).unwrap();
+        name("desk.test", None);
+        let status = Arc::new(Status::new());
+        let cfg = ClientConfig {
+            server: Server::Named {
+                host: "desk.test".into(),
+                port,
+            },
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let shown = format!("desk.test:{port}");
+        let client = serving(cfg, status.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while status.snapshot().error.is_empty() {
+            assert!(Instant::now() < deadline, "no reason shown");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let snap = status.snapshot();
+        assert!(
+            snap.error.contains("looking up desk.test: not known"),
+            "{}",
+            snap.error
+        );
+
+        let motion_at = |udp: &UdpSocket| {
+            udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            udp.recv_from(&mut [0; 64]).unwrap();
+        };
+        name("desk.test", Some(&["127.0.0.1"]));
+        let conn = accept(&listener);
+        motion_at(&udp);
+        assert_eq!(status.snapshot().peer, shown);
+
+        // Another computer has the name's address: refused as at any address.
+        let fake = impostor(other);
+        name("desk.test", Some(&["127.0.0.3"]));
+        drop((listener, conn));
+        wait_changed(&status);
+        fake.join().unwrap();
+
+        name("desk.test", Some(&["127.0.0.2"]));
+        let conn = accept(&moved);
+        motion_at(&moved_udp);
+        status.request_quit();
+        let server_side = thread::spawn(move || {
+            let mut conn = conn;
+            while conn.recv().is_ok() {}
+        });
+        assert!(client.join().unwrap().is_ok());
+        let _ = server_side.join();
+    }
+
     #[test]
     fn a_remote_session_lets_go_of_the_server_at_once_until_it_ends() {
         let (listener, _udp) = loopback_ports();
@@ -5120,7 +5216,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5197,7 +5293,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5329,7 +5425,7 @@ mod tests {
             let (cmd_tx, cmds) = mpsc::channel();
             let (events, ev_rx) = mpsc::channel();
             let cfg = ClientConfig {
-                server: listener.local_addr().unwrap(),
+                server: listener.local_addr().unwrap().into(),
                 secret: "pw".into(),
                 trust: pinned(),
                 name: "test-desk".into(),
@@ -5484,7 +5580,7 @@ mod tests {
         use crate::cliplink::tests::{Boxed, FakeClipboard};
         let (listener, _udp) = loopback_ports();
         let cfg = ClientConfig {
-            server: listener.local_addr().unwrap(),
+            server: listener.local_addr().unwrap().into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5512,7 +5608,8 @@ mod tests {
             let control = accept(&listener);
             (control, answer_files(listener.accept().unwrap().0))
         });
-        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let conn =
+            Connection::open(&cfg, reach(&cfg), &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut control, (mut files, _raw)) = server.join().unwrap();
         files
             .send(&Msg::FileOffer {
@@ -5598,7 +5695,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5665,7 +5762,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5732,7 +5829,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         let status = Arc::new(Status::new());
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5831,7 +5928,7 @@ mod tests {
         let (ev_tx, ev_rx) = mpsc::channel();
         // 15 MiB take about 4 s on this link.
         let cfg = ClientConfig {
-            server: slow_link(addr, 4 << 20),
+            server: slow_link(addr, 4 << 20).into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5905,7 +6002,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, _ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5925,8 +6022,17 @@ mod tests {
                 helper: false,
                 remote: &|| false,
             };
-            let failed =
-                Connection::open(&cfg, &screen(), &inj, &no_sink(), &ev_tx, 1, &mode).is_err();
+            let failed = Connection::open(
+                &cfg,
+                reach(&cfg),
+                &screen(),
+                &inj,
+                &no_sink(),
+                &ev_tx,
+                1,
+                &mode,
+            )
+            .is_err();
             let _ = done_tx.send((failed, started.elapsed()));
         });
         let r = done.recv_timeout(HANDSHAKE_TIMEOUT * 2);
@@ -5947,7 +6053,7 @@ mod tests {
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, _ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -5965,7 +6071,17 @@ mod tests {
             remote: &|| false,
         };
         let server = thread::spawn(move || accept(&listener));
-        let conn = Connection::open(&cfg, &screen(), &inj, &no_sink(), &ev_tx, 1, &mode).unwrap();
+        let conn = Connection::open(
+            &cfg,
+            reach(&cfg),
+            &screen(),
+            &inj,
+            &no_sink(),
+            &ev_tx,
+            1,
+            &mode,
+        )
+        .unwrap();
         // The server stays open and says nothing: the client's read waits
         // in the socket, and only the client ends it.
         let mut server = server.join().unwrap();
@@ -6043,7 +6159,7 @@ mod tests {
         let fake = impostor(listener);
         let status = Arc::new(Status::new());
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -6066,7 +6182,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let status = Arc::new(Status::new());
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: trust.clone(),
             name: "test-desk".into(),
@@ -6132,7 +6248,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let status = Arc::new(Status::new());
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: trust.clone(),
             name: "test-desk".into(),
@@ -6209,7 +6325,7 @@ mod tests {
         let (cmd_tx, cmds) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -6277,7 +6393,7 @@ mod tests {
         let link = Arc::new(ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap());
         let server = thread::spawn(move || accept(&listener));
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
@@ -6297,7 +6413,8 @@ mod tests {
             remote: &|| false,
         };
         let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
-        let conn = Connection::open(&cfg, &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
+        let conn =
+            Connection::open(&cfg, reach(&cfg), &screen(), &inj, &sink, &ev_tx, 1, &mode).unwrap();
         let (mut from, mut to) = server.join().unwrap().split();
         from.set_read_timeout(None).unwrap();
         let (acks_tx, acks) = mpsc::channel();
@@ -6411,13 +6528,16 @@ mod tests {
     #[test]
     #[ignore = "run by a_server_that_stays_off_is_logged_once"]
     fn connect_to_a_server_that_is_off() {
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
-        drop(free);
+        // Held, as in the test of a failed connect.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let held = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _other_end = listener.accept().unwrap();
+        drop(listener);
+        let addr = held.local_addr().unwrap();
         let (cmd_tx, _cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
-            server: addr,
+            server: addr.into(),
             secret: "pw".into(),
             trust: pinned(),
             name: "test-desk".into(),
