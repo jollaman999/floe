@@ -1324,7 +1324,7 @@ fn widest_gap(picked: &[usize]) -> usize {
 }
 
 /// How far `p` is from the segment from `a` to `b`, in pixels.
-fn off_segment(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f64 {
+pub fn off_segment(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> f64 {
     let f = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
     let ((px, py), (ax, ay), (bx, by)) = (f(p), f(a), f(b));
     let (dx, dy) = (bx - ax, by - ay);
@@ -1641,7 +1641,7 @@ impl State {
     }
 
     /// The buttons held, one bit each (see [`button_bit`]).
-    fn held(&self) -> u32 {
+    pub fn held(&self) -> u32 {
         self.buttons
             .iter()
             .fold(0, |held, &code| held | 1 << (code - BTN_LEFT))

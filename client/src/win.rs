@@ -61,8 +61,8 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Picked, Pos, Rect, Screen, Shared, State,
-    Tally, apply_turns, cmd_channel, coalesce, evdev_button,
+    Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, Picked, Pos, Rect, Screen, Shared,
+    State, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -168,8 +168,9 @@ pub(crate) fn start(
             taken: Taken::default(),
             first_in: None,
             cost: INPUT_COST,
-            apart: winmap::Apart::default(),
+            turns: winmap::Turns::default(),
             places: Vec::new(),
+            chosen: Vec::new(),
             records: Vec::new(),
             cover,
             tally: agent.then(Tally::default),
@@ -364,10 +365,11 @@ struct Injector {
     first_in: Option<(Instant, &'static str)>,
     /// What one input takes `SendInput` here, averaged as it goes.
     cost: InputCost,
-    /// Counts the moves of strokes that go in as messages of their own.
-    apart: winmap::Apart,
+    /// Picks the moves of a stroke that go in as messages of their own.
+    turns: winmap::Turns,
     /// Kept from path to path, so a path allocates only when it is longer.
     places: Vec<Pos>,
+    chosen: Vec<(usize, bool)>,
     records: Vec<INPUT>,
     /// Hides the cursor while it is away (the user's client only).
     cover: Option<Cover>,
@@ -664,6 +666,7 @@ impl Injector {
         }
         self.coalesced += coalesce(batch, &self.state.state, self.cost.keep_shape()) as u64;
         let mut ops = Vec::new();
+        let held = self.state.state.held().count_ones();
         let was = self.state.state.entered();
         let was_away = self.state.state.away();
         for c in batch.iter() {
@@ -691,8 +694,12 @@ impl Injector {
             ));
             self.ignored_logged = st.ignored;
         }
+        let mut apart = Vec::new();
+        self.turns
+            .among(&ops, held, self.last_put, Instant::now(), &mut apart);
         let mut inputs = Vec::with_capacity(ops.len());
-        for op in &ops {
+        for (i, op) in ops.iter().enumerate() {
+            let first = inputs.len();
             if let Op::MoveTo { x, y } = *op {
                 self.moves += 1;
                 self.status.count_motion();
@@ -710,6 +717,11 @@ impl Injector {
                 if !self.unmapped.contains(&what) {
                     log(format!("no Windows mapping for {what}, dropping it"));
                     self.unmapped.push(what);
+                }
+            }
+            if apart.binary_search(&i).is_ok() {
+                for input in &mut inputs[first..] {
+                    *input = winmap::uncoalesced(*input);
                 }
             }
         }
@@ -861,6 +873,9 @@ impl MoveNow for Injector {
     /// motion, with no allocation. A failed `SendInput` (another desktop is
     /// active) is logged and not retried, as in `apply`.
     fn move_now(&mut self, p: Pos) -> bool {
+        if self.state.state.held() != 0 {
+            return self.path_now(&[p]);
+        }
         if !self.takes_direct() {
             return false;
         }
@@ -885,13 +900,13 @@ impl MoveNow for Injector {
         true
     }
 
-    /// One `SendInput` of an absolute move for each place [`State::path`]
-    /// keeps: the newest is at most [`crate::inject::SHAPE_BUDGET`] later
-    /// than alone. Those before it, where the stroke turns, are not merged
-    /// with the others in the window's mouse messages
-    /// ([`winmap::uncoalesced`]), as far as [`winmap::Apart`] goes. The
-    /// newest is, with the ones that come next: a window that is behind goes
-    /// on to where the cursor is.
+    /// One `SendInput` of an absolute move for each place of a stroke
+    /// [`winmap::Turns`] chooses: the newest is at most
+    /// [`crate::inject::SHAPE_BUDGET`] later than alone. Those where the
+    /// stroke turns are not merged with the ones after them in the window's
+    /// mouse messages ([`winmap::uncoalesced`]). The rest is, with the ones
+    /// that come next: a window that is behind goes on to where the cursor
+    /// is.
     fn path_now(&mut self, points: &[Pos]) -> bool {
         if !self.takes_direct() {
             return false;
@@ -899,20 +914,36 @@ impl MoveNow for Injector {
         let mut places = std::mem::take(&mut self.places);
         let mut records = std::mem::take(&mut self.records);
         let keep = self.cost.keep_shape();
-        let picked = self.state.state.path(points, keep, &mut places);
-        self.tally_direct(points.len(), places.len());
+        let every = Keep {
+            all: usize::MAX,
+            most: usize::MAX,
+        };
+        let from = self.last_put;
+        let held = self.state.state.path(points, every, &mut places) != Picked::Newest;
+        let mut chosen = std::mem::take(&mut self.chosen);
+        let picked = if held && !places.is_empty() {
+            self.turns
+                .choose(from, &places, keep, Instant::now(), &mut chosen)
+        } else {
+            chosen.clear();
+            chosen.extend((0..places.len()).map(|i| (i, false)));
+            Picked::Newest
+        };
+        self.tally_direct(points.len(), chosen.len());
         if let Some(p) = places.last() {
             self.last_put = Some(p.whole());
         }
-        self.stroke_in += points.len() as u64;
-        self.stroke_out += places.len() as u64;
+        if points.len() > 1 {
+            self.stroke_in += points.len() as u64;
+            self.stroke_out += chosen.len() as u64;
+        }
         if let Picked::Shape { short } = picked {
-            self.stroke_shape += places.len() as u64;
+            self.stroke_shape += chosen.len() as u64;
             self.stroke_short += u64::from(short);
         }
         records.clear();
-        let now = Instant::now();
-        for (i, &Pos { x, y, .. }) in places.iter().enumerate() {
+        for &(i, apart) in &chosen {
+            let Pos { x, y, .. } = places[i];
             self.inputs.clear();
             let op = Op::MoveTo {
                 x: x as f32,
@@ -920,7 +951,7 @@ impl MoveNow for Injector {
             };
             if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
                 let mut input = self.inputs[0];
-                if i + 1 < places.len() && self.apart.take(now) {
+                if apart {
                     input = winmap::uncoalesced(input);
                 }
                 records.push(to_win(&input));
@@ -932,6 +963,7 @@ impl MoveNow for Injector {
             self.send(&records);
         }
         self.places = places;
+        self.chosen = chosen;
         self.records = records;
         self.log_stats();
         true

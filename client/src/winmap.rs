@@ -6,7 +6,10 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use crate::inject::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, Op, Rect, State};
+use crate::inject::{
+    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, Keep, Op, Picked, Rect, State,
+    off_segment, pick,
+};
 
 pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
 pub const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
@@ -336,10 +339,11 @@ pub fn leftovers(
     out
 }
 
-/// `input` as a move of a stroke drawn with a button held: Windows then
-/// does not merge it with the moves before it into one mouse message to the
-/// window under the cursor, so a paint program gets every position. Other
-/// records are returned as they are.
+/// `input` as a move that Windows keeps apart: the moves after it do not take
+/// its place while it waits for the window under the cursor, as they take that
+/// of a plain one. It takes the place of a plain one waiting before it itself,
+/// and a move to the pixel the cursor is at already is none, flag or not (all
+/// three seen on Windows 11). Other records are returned as they are.
 pub fn uncoalesced(input: Input) -> Input {
     match input {
         Input::Mouse {
@@ -357,36 +361,182 @@ pub fn uncoalesced(input: Input) -> Input {
     }
 }
 
-/// How many moves a second go in as [`uncoalesced`] over a while, and how
-/// many may at once. The program under the cursor takes each of those on
-/// its own, however far behind it is: one that needs longer for each than
-/// they are apart (a window dragged or a drawing repainted on a slow
-/// computer) falls further behind the cursor for as long as the button is
-/// held. The moves past these are merged into the newest, as those of a
-/// mouse of this computer are.
-const APART_A_SECOND: f64 = 100.0;
-const APART_AT_ONCE: f64 = 8.0;
+/// How far, in pixels, a stroke may pass from the line through the moves kept
+/// apart ([`uncoalesced`]) before one more is: more than the steps of a
+/// slanting line on whole pixels do.
+const TURN: f64 = 1.5;
+/// How many moves a second may be kept apart over a while. The program under
+/// the cursor takes each of those on its own, however far behind it is: one
+/// that needs 10 ms for each (a window dragged or a drawing repainted on a slow
+/// computer) still keeps up with this many, and one that gets more falls
+/// further behind the cursor for as long as the button is held.
+const APART_A_SECOND: f64 = 80.0;
+/// With this many more kept apart lately than [`APART_A_SECOND`] makes up for,
+/// [`TURN`] is twice as far for each [`APART_DOUBLES`]: the sharpest turns of a
+/// stroke with too many are the ones kept.
+const APART_FREE: f64 = 1.0;
+const APART_DOUBLES: f64 = 2.0;
+/// The most that a pause between moves makes up for.
+const APART_AT_ONCE: f64 = 16.0;
+/// The most places looked back over; one is kept apart then.
+const APART_BACK: usize = 128;
 
-/// Counts the moves that go in as [`uncoalesced`].
-#[derive(Debug, Default)]
-pub struct Apart {
-    /// How many went in lately, less those [`APART_A_SECOND`] makes up for.
+/// Which moves of a stroke go in, and which of them are kept apart
+/// ([`uncoalesced`]): those where it turns. A window that takes its time gets
+/// the newest place and the turns before it, so the line it draws keeps its
+/// shape and it does not fall behind; one that is fast gets the others too.
+#[derive(Debug, Clone, Default)]
+pub struct Turns {
+    /// The last move kept apart, or where the stroke began.
+    apart: Option<(i32, i32)>,
+    /// The places since, each other than the one before it.
+    since: Vec<(i32, i32)>,
+    /// How many were kept apart lately, less those [`APART_A_SECOND`] makes
+    /// up for.
     lately: f64,
     counted: Option<Instant>,
+    /// Kept from call to call: what [`pick`] picks, and the turns.
+    picked: Vec<usize>,
+    turns: Vec<usize>,
 }
 
-impl Apart {
-    /// Whether one more may go in at `now`; counted when it may.
-    pub fn take(&mut self, now: Instant) -> bool {
-        if let Some(before) = self.counted.replace(now) {
-            let passed = now.saturating_duration_since(before).as_secs_f64();
-            self.lately = (self.lately - passed * APART_A_SECOND).max(0.0);
+impl Turns {
+    /// The next move begins a stroke: a button went down or up, which no move
+    /// is merged across.
+    fn restart(&mut self) {
+        self.apart = None;
+        self.since.clear();
+    }
+
+    /// Of `points`, places of a stroke that came at once at `now` (oldest
+    /// first, the cursor at `from` before them), which go in, as indices with
+    /// whether they are kept apart, into `out`: those [`pick`] keeps with
+    /// `keep`, and the turns.
+    pub fn choose<P: Copy + Into<(i32, i32)>>(
+        &mut self,
+        from: Option<(i32, i32)>,
+        points: &[P],
+        keep: Keep,
+        now: Instant,
+        out: &mut Vec<(usize, bool)>,
+    ) -> Picked {
+        self.find(from, points, now);
+        let how = pick(from, points, keep, &mut self.picked);
+        out.clear();
+        let newest = points.len().saturating_sub(1);
+        let before = self.turns.iter().filter(|&&i| i != newest).count();
+        if before >= keep.most.max(1) {
+            // More turns than may go in: those picked are the sharpest.
+            out.extend(self.picked.iter().map(|&i| (i, true)));
+            return how;
         }
-        let room = self.lately + 1.0 <= APART_AT_ONCE;
-        if room {
-            self.lately += 1.0;
+        // The turns first, then as many of the others as may go in too, the
+        // newest always.
+        out.extend(self.turns.iter().map(|&i| (i, true)));
+        for &i in self.picked.iter().rev() {
+            if let Err(at) = out.binary_search_by_key(&i, |&(i, _)| i)
+                && (i == newest || out.len() < keep.most)
+            {
+                out.insert(at, (i, false));
+            }
         }
-        room
+        how
+    }
+
+    /// Which of `ops`, about to go in at `now` with `held` buttons down and
+    /// the cursor at `from`, are moves to keep apart, as indices into `out`:
+    /// the end of a stroke comes with the release that ends it, and the window
+    /// gets its turns too.
+    pub fn among(
+        &mut self,
+        ops: &[Op],
+        mut held: u32,
+        mut from: Option<(i32, i32)>,
+        now: Instant,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        let mut run: Vec<(i32, i32)> = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            match *op {
+                Op::MoveTo { x, y } => {
+                    let p = (x as i32, y as i32);
+                    if held > 0 {
+                        run.push(p);
+                    } else {
+                        from = Some(p);
+                    }
+                    if held > 0 && !matches!(ops.get(i + 1), Some(Op::MoveTo { .. })) {
+                        self.find(from, &run, now);
+                        let first = i + 1 - run.len();
+                        out.extend(self.turns.iter().map(|&t| first + t));
+                        from = Some(p);
+                        run.clear();
+                    }
+                }
+                Op::Button { down, .. } => {
+                    held = if down {
+                        held + 1
+                    } else {
+                        held.saturating_sub(1)
+                    };
+                    self.restart();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The turns among `points`, into `self.turns`.
+    fn find<P: Copy + Into<(i32, i32)>>(
+        &mut self,
+        from: Option<(i32, i32)>,
+        points: &[P],
+        now: Instant,
+    ) {
+        // Below 0 for this call alone: moves held up on the way come at once,
+        // with the turns of all that time.
+        self.lately -= self
+            .counted
+            .replace(now)
+            .map_or(APART_AT_ONCE, |before| {
+                now.saturating_duration_since(before).as_secs_f64() * APART_A_SECOND
+            })
+            .min(APART_AT_ONCE);
+        self.turns.clear();
+        // The place before, when it came with this call and can still be kept
+        // apart. One that went in cannot: a second move to it is none.
+        let mut before = None;
+        for (i, &p) in points.iter().enumerate() {
+            let p = p.into();
+            let Some(apart) = self.apart.or(from) else {
+                self.apart = Some(p);
+                continue;
+            };
+            self.apart = Some(apart);
+            if self.since.last().copied().unwrap_or(apart) == p {
+                continue;
+            }
+            let over = (self.lately - APART_FREE).max(0.0);
+            let far = TURN * (over / APART_DOUBLES).exp2();
+            let turned = self.since.len() >= APART_BACK
+                || self.since.iter().any(|&q| off_segment(q, apart, p) > far);
+            if turned {
+                // The line to the place before passed them all near enough.
+                self.lately += 1.0;
+                self.since.clear();
+                let (index, at) = before.unwrap_or((i, p));
+                self.turns.push(index);
+                self.apart = Some(at);
+                if index != i {
+                    self.since.push(p);
+                }
+            } else {
+                self.since.push(p);
+            }
+            before = Some((i, p));
+        }
+        self.lately = self.lately.max(0.0);
     }
 }
 
@@ -738,19 +888,216 @@ mod tests {
         }
     }
 
-    #[test]
-    fn moves_kept_apart_are_few_over_a_while() {
+    /// What a stroke of moves 1 ms apart, `at_once` of them each time, comes
+    /// to at a window that takes `takes` ms for each: how far the line it
+    /// draws passes from the stroke, in pixels, and how late it is at worst.
+    /// Its thread runs for 10 ms, then not for `away` ms, as on a computer
+    /// whose processor others keep busy.
+    /// Windows merges the moves waiting as seen with a window of our own (see
+    /// [`uncoalesced`]).
+    fn drawn(stroke: &[(i32, i32)], at_once: usize, takes: f64, away: f64) -> (f64, f64) {
         let start = Instant::now();
-        let mut apart = Apart::default();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let burst = (0..20).filter(|_| apart.take(at(0))).count();
-        assert_eq!(burst, 8);
-        // Asked for one every millisecond for two seconds.
-        let went = (1..=2000).filter(|&ms| apart.take(at(ms))).count();
-        assert!((198..=201).contains(&went), "{went}");
-        // After a pause, as many at once as at first.
-        let burst = (0..20).filter(|_| apart.take(at(3000))).count();
-        assert_eq!(burst, 8);
+        let keep = Keep { all: 1, most: 9 };
+        let mut turns = Turns::default();
+        let mut out = Vec::new();
+        // The moves waiting (which of the stroke, kept apart), when each
+        // came, and those the window took, with when it was done.
+        let mut waiting: std::collections::VecDeque<(usize, bool, f64)> = Default::default();
+        let mut free = 0.0f64;
+        let mut took = vec![(0, 0.0)];
+        let mut take = |waiting: &mut std::collections::VecDeque<(usize, bool, f64)>, until| {
+            while let Some(&(i, _, came)) = waiting.front()
+                && free.max(came) < until
+            {
+                free = free.max(came);
+                if free % (10.0 + away) >= 10.0 {
+                    free += 10.0 + away - free % (10.0 + away);
+                }
+                free += takes;
+                took.push((i, free));
+                waiting.pop_front();
+            }
+        };
+        for from in (1..stroke.len()).step_by(at_once) {
+            let points = &stroke[from..stroke.len().min(from + at_once)];
+            let t = (from + points.len() - 1) as f64;
+            take(&mut waiting, t);
+            let now = start + Duration::from_millis(t as u64);
+            turns.choose(Some(stroke[from - 1]), points, keep, now, &mut out);
+            for &(i, apart) in &out {
+                match waiting.back_mut() {
+                    Some(last) if !last.1 => *last = (from + i, apart, last.2),
+                    _ => waiting.push_back((from + i, apart, t)),
+                }
+            }
+        }
+        take(&mut waiting, f64::INFINITY);
+        let (mut off, mut late) = (0.0f64, 0.0f64);
+        for two in took.windows(2) {
+            let ((a, _), (b, done)) = (two[0], two[1]);
+            late = late.max(done - (a + 1) as f64);
+            for i in a + 1..b {
+                off = off.max(off_segment(stroke[i], stroke[a], stroke[b]));
+            }
+        }
+        (off, late)
+    }
+
+    /// 800 moves of a stroke 40 px up and down, `step` px a move.
+    fn zigzag(step: f64) -> Vec<(i32, i32)> {
+        (0..=800)
+            .map(|i| {
+                let d = f64::from(i) * step;
+                let u = (d / 50.0).rem_euclid(4.0);
+                let up = if u < 1.0 {
+                    u
+                } else if u < 3.0 {
+                    2.0 - u
+                } else {
+                    u - 4.0
+                };
+                (d.round() as i32, (40.0 * up).round() as i32)
+            })
+            .collect()
+    }
+
+    fn circle(step: f64) -> Vec<(i32, i32)> {
+        (0..=800)
+            .map(|i| {
+                let a = f64::from(i) * step / 100.0;
+                let (sin, cos) = a.sin_cos();
+                (
+                    (100.0 * sin).round() as i32,
+                    (100.0 - 100.0 * cos).round() as i32,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stroke_keeps_its_shape_at_a_slow_window_that_keeps_up() {
+        for (takes, away) in [
+            (0.05, 0.0),
+            (2.0, 0.0),
+            (4.0, 0.0),
+            (8.0, 0.0),
+            (10.0, 0.0),
+            (1.0, 60.0),
+        ] {
+            // 100: held up on the way; a fast circle turns more in that time
+            // than moves may go in at once.
+            for at_once in [1, 2, 5, 13, 100] {
+                for (stroke, most_off) in [
+                    (zigzag(1.0), 2.0),
+                    (zigzag(3.0), 4.0),
+                    (circle(1.0), 2.0),
+                    (circle(3.0), if at_once == 100 { 4.5 } else { 3.0 }),
+                ] {
+                    let (off, late) = drawn(&stroke, at_once, takes, away);
+                    let what = format!(
+                        "{takes} ms, {away} ms away, {at_once} at once, {:?}",
+                        stroke[1]
+                    );
+                    assert!(off <= most_off, "{what}: {off} px off");
+                    assert!(
+                        late <= 60.0 + 1.5 * away + at_once as f64,
+                        "{what}: {late} ms late"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stroke_that_turns_all_the_time_is_not_all_kept_apart() {
+        let start = Instant::now();
+        let mut turns = Turns::default();
+        let mut out = Vec::new();
+        let mut kept = 0;
+        for ms in 1..=2000u64 {
+            let p = [(ms as i32 * 5, if ms % 2 == 0 { 40 } else { 0 })];
+            let now = start + Duration::from_millis(ms);
+            let from = Some((ms as i32 * 5 - 5, if ms % 2 == 0 { 0 } else { 40 }));
+            turns.choose(from, &p, Keep { all: 1, most: 9 }, now, &mut out);
+            assert_eq!(out.len(), 1);
+            kept += usize::from(out[0].1);
+        }
+        assert!((160..=180).contains(&kept), "{kept}");
+    }
+
+    #[test]
+    fn a_straight_stroke_is_merged_and_a_turn_is_not() {
+        let keep = Keep { all: 1, most: 9 };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut turns = Turns::default();
+        let straight: Vec<_> = (1..=20).map(|x| (x, 0)).collect();
+        turns.choose(Some((0, 0)), &straight, keep, now, &mut out);
+        assert_eq!(out, [(19, false)]);
+        // The turn itself, in the middle of those that came.
+        let corner = [(30, 0), (40, 0), (40, 10), (40, 20)];
+        turns.choose(Some((20, 0)), &corner, keep, now, &mut out);
+        assert_eq!(out, [(1, true), (3, false)]);
+        // (40, 20) went in before and cannot be kept any more: the one after.
+        turns.choose(Some((40, 20)), &[(50, 20)], keep, now, &mut out);
+        assert_eq!(out, [(0, true)]);
+        // A button between a place and the turn there: that place stays anyway.
+        turns.choose(Some((50, 20)), &[(60, 20)], keep, now, &mut out);
+        assert_eq!(out, [(0, false)]);
+        let mut unbroken = turns.clone();
+        unbroken.choose(Some((60, 20)), &[(60, 40)], keep, now, &mut out);
+        assert_eq!(out, [(0, true)]);
+        turns.restart();
+        turns.choose(Some((60, 20)), &[(60, 40)], keep, now, &mut out);
+        assert_eq!(out, [(0, false)]);
+    }
+
+    #[test]
+    fn the_end_of_a_stroke_that_comes_with_its_release_keeps_its_turns() {
+        let to = |(x, y): (i32, i32)| Op::MoveTo {
+            x: x as f32,
+            y: y as f32,
+        };
+        let button = |down| Op::Button {
+            code: BTN_LEFT,
+            down,
+        };
+        let now = Instant::now();
+        let mut out = Vec::new();
+        let mut turns = Turns::default();
+        let end = [(30, 0), (40, 0), (40, 10), (40, 20)].map(to);
+        let mut ops = end.to_vec();
+        ops.push(button(false));
+        ops.extend([(50, 20), (50, 60)].map(to));
+        turns.among(&ops, 1, Some((20, 0)), now, &mut out);
+        assert_eq!(out, [1]);
+        // It goes on from the places that went in before it came.
+        let mut went = Vec::new();
+        let mut turns = Turns::default();
+        let keep = Keep { all: 1, most: 9 };
+        turns.choose(Some((0, 0)), &[(10, 0), (20, 0)], keep, now, &mut went);
+        let release = [to((20, 30)), button(false)];
+        turns.among(&release, 1, Some((20, 0)), now, &mut out);
+        assert_eq!(out, [0]);
+        // A whole stroke at once, and moves with no button down.
+        let whole = [
+            to((0, 0)),
+            to((0, 9)),
+            button(true),
+            to((9, 9)),
+            to((9, 0)),
+            button(false),
+        ];
+        turns.among(&whole, 0, Some((5, 5)), now, &mut out);
+        assert_eq!(out, [3]);
+        // A key in between is no end of the stroke.
+        let key = Op::Key {
+            code: 30,
+            down: true,
+        };
+        let ops = [to((10, 0)), key, to((20, 0)), to((20, 10))];
+        turns.among(&ops, 1, Some((0, 0)), now, &mut out);
+        assert_eq!(out, [2]);
     }
 
     #[test]
