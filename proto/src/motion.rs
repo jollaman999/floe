@@ -864,6 +864,55 @@ mod tests {
         assert!(f.open(&p).is_ok());
     }
 
+    /// Datagrams of the peer's own key with anything in them: each is refused
+    /// and moves nothing on, or gives positions numbered one after another.
+    #[test]
+    fn a_datagram_of_anything_is_refused_or_in_order() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let k = key(4);
+        let mut f = MotionFilter::new(k.clone());
+        let (mut taken, mut held) = (0, 0);
+        for _ in 0..100_000 {
+            let was = f.highest();
+            // Ahead, behind, and as far ahead as can be told.
+            let next = was.map_or(0, |h| h + 1);
+            let index = match below(20) {
+                0 => next.saturating_sub(below(100)),
+                1 => next + below(1 << 31),
+                _ => next + below(4),
+            };
+            let header = (index as u32).to_be_bytes();
+            let mut buf = header.to_vec();
+            let len = match below(4) {
+                0 => below(40),
+                1 => BODY_LEN as u64,
+                _ => (BODY_LEN + FRAC_LEN) as u64 + below(30),
+            };
+            // Small numbers as a rule, for positions that are there.
+            let most = if below(4) == 0 { 256 } else { 4 };
+            buf.extend((0..len).map(|_| below(most) as u8));
+            crypto::seal(k.aead(), index, &header, &mut buf, HEADER_LEN).unwrap();
+            match f.open(&buf) {
+                Ok(m) => {
+                    taken += 1;
+                    held += u32::from(m.held);
+                    assert_eq!((m.index, f.highest()), (index, Some(index)));
+                    let numbers: Vec<u64> = f.passed().iter().map(|p| p.index).collect();
+                    assert!(numbers.iter().all(|&n| n >= next && n < index));
+                    assert!(numbers.windows(2).all(|w| w[1] == w[0] + 1));
+                }
+                Err(_) => assert_eq!(f.highest(), was),
+            }
+        }
+        assert!(taken > 1000 && held > 1000, "{taken} taken, {held} held");
+    }
+
     #[test]
     fn a_number_goes_out_once() {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();

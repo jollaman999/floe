@@ -1363,6 +1363,53 @@ mod tests {
         ));
     }
 
+    /// Bytes put into `buf` at random: changed, taken out, put in, doubled.
+    fn spoil(buf: &mut Vec<u8>, below: &mut impl FnMut(usize) -> usize) {
+        for _ in 0..=below(4) {
+            let at = below(buf.len() + 1);
+            match below(5) {
+                0 => buf.truncate(at),
+                1 => buf.insert(at, below(256) as u8),
+                2 => buf.extend_from_within(at..),
+                // A length or a count: at an edge as a rule.
+                3 if at + 4 <= buf.len() => {
+                    let n = [0, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX, 300][below(6)];
+                    buf[at..at + 4].copy_from_slice(&n.to_be_bytes());
+                }
+                _ => {
+                    if let Some(b) = buf.get_mut(at) {
+                        *b = below(256) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whatever the bytes are, reading them ends in an error or in a message
+    /// that reads the same once written again.
+    #[test]
+    fn bytes_at_random_are_an_error_or_a_message() {
+        let samples: Vec<Vec<u8>> = samples().iter().map(|m| m.encode().unwrap()).collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut read = 0;
+        for _ in 0..100_000 {
+            let mut buf = samples[below(samples.len())].clone();
+            spoil(&mut buf, &mut below);
+            if let Ok(m) = Msg::decode(&buf) {
+                read += 1;
+                let again = m.encode().and_then(|b| Msg::decode(&b));
+                assert_eq!(again.ok(), Some(m), "{buf:?}");
+            }
+        }
+        assert!(read > 1000, "only {read} were messages");
+    }
+
     #[test]
     fn every_truncation_is_rejected() {
         for m in samples() {

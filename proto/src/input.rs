@@ -736,6 +736,43 @@ mod tests {
         }
     }
 
+    /// Datagrams of the server's own key with anything in them: what is kept
+    /// of them stays bounded, and the input goes on after them.
+    #[test]
+    fn a_datagram_of_anything_keeps_the_input_going() {
+        let mut b = between();
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let whole = press(30, true).encode().unwrap();
+        for index in 0..50_000u64 {
+            let header = index.to_be_bytes();
+            let mut buf = header.to_vec();
+            let first = match rng.below(8) {
+                0 => u64::MAX - rng.below(3),
+                1 => rng.below(u64::MAX),
+                _ => rng.below(3 * AHEAD_MOST),
+            };
+            buf.extend_from_slice(&first.to_be_bytes());
+            for _ in 0..rng.below(6) {
+                let len = if rng.chance(20) {
+                    rng.below(1 << 16)
+                } else {
+                    whole.len() as u64
+                };
+                buf.extend_from_slice(&(len as u16).to_be_bytes());
+                buf.extend_from_slice(&whole);
+            }
+            if rng.chance(30) {
+                buf.truncate(INDEX_LEN + rng.below((buf.len() - INDEX_LEN) as u64) as usize);
+            }
+            crypto::seal(key(S2C).aead(), index, &header, &mut buf, INDEX_LEN).unwrap();
+            b.takes(&buf);
+            assert!(b.reader.ahead.len() as u64 <= AHEAD_MOST);
+        }
+        assert!(b.reader.ahead.len() > 100, "nothing was kept");
+        b.came();
+        assert!(!b.reader.ahead.contains_key(&b.reader.next));
+    }
+
     /// The `n`th message of a session, of every kind the input depends on.
     fn nth(rng: &mut Rng, n: u32) -> Msg {
         let trail = |n: u64| {
