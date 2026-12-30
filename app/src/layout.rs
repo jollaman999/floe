@@ -855,17 +855,50 @@ pub fn add_near(
     });
 }
 
-/// Removes screen `i`. The screens attached to it take its place (what it was
-/// attached to, and how), so nothing is left hanging off a missing screen.
+/// Removes screen `i`. The first screen attached to it takes its place (what
+/// it was attached to, and how), so nothing is left hanging off a missing
+/// screen. The others attached to it lie against that one as they did against
+/// it, on a side still free: all in its place, they would lie on each other.
 pub fn remove(screens: &mut Vec<Screen>, i: usize) {
     if i >= screens.len() {
         return;
     }
     let gone = screens.remove(i);
+    let Some(heir) = screens.iter().position(|s| laid_against(s, &gone.name)) else {
+        return;
+    };
+    screens[heir].of = gone.of;
+    screens[heir].placement = gone.placement;
+    let name = screens[heir].name.clone();
+    // The side that faces what the heir is attached to is not free either.
+    let back = match gone.placement.side {
+        Side::Left => Side::Right,
+        Side::Right => Side::Left,
+        Side::Top => Side::Bottom,
+        Side::Bottom => Side::Top,
+    };
+    let mut taken: Vec<Side> = screens
+        .iter()
+        .filter(|s| laid_against(s, &name))
+        .map(|s| s.placement.side)
+        .chain([back])
+        .collect();
+    let (stay, turn): (Vec<usize>, Vec<usize>) = (0..screens.len())
+        .filter(|k| laid_against(&screens[*k], &gone.name))
+        .partition(|k| !taken.contains(&screens[*k].placement.side));
+    taken.extend(stay.iter().map(|k| screens[*k].placement.side));
+    for k in turn {
+        if let Some(side) = SIDES.into_iter().find(|s| !taken.contains(s)) {
+            taken.push(side);
+            screens[k].placement = Placement {
+                side,
+                ..Placement::default()
+            };
+        }
+    }
     for s in screens.iter_mut() {
         if laid_against(s, &gone.name) {
-            s.of = gone.of.clone();
-            s.placement = gone.placement;
+            s.of = Of::Client(name.clone());
         }
     }
 }
@@ -1298,6 +1331,47 @@ mod tests {
         assert_eq!(chain[1].of, of("b"));
         remove(&mut chain, 9);
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn screens_of_a_removed_one_do_not_lie_on_each_other() {
+        let at = |side| place(side, Align::Proportional, 0, None);
+        let hub = |rest: &[(&str, &str, Side)]| {
+            let mut all = vec![screen("hub", Of::Server, at(Side::Right))];
+            all.extend(
+                rest.iter()
+                    .map(|(n, to, side)| screen(n, of(to), at(*side))),
+            );
+            remove(&mut all, 0);
+            all
+        };
+        let left = [
+            hub(&[
+                ("a", "hub", Side::Top),
+                ("b", "hub", Side::Bottom),
+                ("c", "hub", Side::Right),
+            ]),
+            // The bottom of the one taking the place is not free.
+            hub(&[
+                ("a", "hub", Side::Top),
+                ("b", "hub", Side::Bottom),
+                ("c", "a", Side::Bottom),
+            ]),
+        ];
+        for screens in left {
+            assert_eq!(screens[0].of, Of::Server);
+            assert_eq!(screens[0].placement, at(Side::Right));
+            let rects: Vec<Rect> = screen_rects(&ONE, &screens, &[])
+                .into_iter()
+                .map(|r| r.expect("attached to something"))
+                .chain(ONE)
+                .collect();
+            for (i, a) in rects.iter().enumerate() {
+                for b in &rects[i + 1..] {
+                    assert!(!overlaps(*a, *b), "{a:?} on {b:?} in {screens:?}");
+                }
+            }
+        }
     }
 
     #[test]
