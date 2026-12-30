@@ -491,21 +491,41 @@ pub struct Backlog {
     /// The shortest round trip seen, which waited in no queue. On macOS,
     /// which does not tell it, the one now, smoothed.
     pub min_rtt: Duration,
+    /// The round trip now, smoothed: longer than the shortest by the queues
+    /// on the way.
+    pub rtt: Duration,
 }
 
 /// What `socket` has on its way, as the system counts it. An error once either
 /// side shut it down.
 #[cfg(target_os = "linux")]
 pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
-    // `struct tcp_info` as far as `tcpi_min_rtt`, in words: libc's ends
-    // before it.
-    let mut info = [0u32; 38];
-    tcp_option(socket, libc::TCP_INFO, &mut info)?;
+    // `struct tcp_info` as far as `tcpi_bytes_retrans`, in words: libc's ends
+    // before it. Before Linux 4.19 it ends after `tcpi_min_rtt`, or a little
+    // later.
+    let mut info = [0u32; 54];
+    let whole = tcp_option(socket, libc::TCP_INFO, &mut info).is_ok();
+    if !whole {
+        let mut short = [0u32; 38];
+        tcp_option(socket, libc::TCP_INFO, &mut short)?;
+        info[..short.len()].copy_from_slice(&short);
+    }
     established(info[0].to_ne_bytes()[0] == 1)?;
-    let [mss, unacked, notsent, min_rtt] = [4, 6, 36, 37].map(|i| info[i]);
+    let [mss, unacked, rtt, notsent, min_rtt] = [4, 6, 17, 36, 37].map(|i| info[i]);
+    let on_the_way = if whole {
+        let [acked, sent, again] = [30, 50, 52].map(|i| {
+            let (a, b) = (info[i].to_ne_bytes(), info[i + 1].to_ne_bytes());
+            u64::from_ne_bytes([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+        });
+        sent.saturating_sub(again).saturating_sub(acked)
+    } else {
+        // More than there are when they went in small pieces.
+        u64::from(unacked) * u64::from(mss)
+    };
     Ok(Backlog {
-        bytes: u64::from(unacked) * u64::from(mss) + u64::from(notsent),
+        bytes: on_the_way + u64::from(notsent),
         min_rtt: Duration::from_micros(min_rtt.into()),
+        rtt: Duration::from_micros(rtt.into()),
     })
 }
 
@@ -522,6 +542,7 @@ pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
     Ok(Backlog {
         bytes: sbbytes.into(),
         min_rtt: Duration::from_millis(srtt.into()),
+        rtt: Duration::from_millis(srtt.into()),
     })
 }
 
@@ -587,6 +608,7 @@ pub fn backlog(socket: &TcpStream) -> io::Result<Backlog> {
     Ok(Backlog {
         bytes: info.BytesInFlight.into(),
         min_rtt: Duration::from_micros(info.MinRttUs.into()),
+        rtt: Duration::from_micros(info.RttUs.into()),
     })
 }
 

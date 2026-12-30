@@ -601,8 +601,8 @@ in the process list, where other users of the computer may see it.
   first, and keeps the order. With an earlier Floe on either side they go over
   TCP only. A button says where the cursor was, so it goes in there even when
   it overtakes the cursor's position. While the cursor is on a client, the
-  server sends files at three quarters of the measured link speed, so the
-  cursor and keys never wait behind them.
+  server sends files a little below the measured link speed and in short
+  pieces, so the cursor and keys hardly wait behind them.
   Files copied on a client go on to the other clients through the server as
   they arrive.
 - **Pasting from a terminal (Linux with FUSE).** A copy is on the clipboard

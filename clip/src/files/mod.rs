@@ -3239,7 +3239,8 @@ fn send_all(
         let mut blocked = Duration::ZERO;
         #[cfg(test)]
         run_hook(&s.before_read, id);
-        let r = g.out.step(&mut buf, &mut |m| {
+        let len = pacer.piece(&way);
+        let r = g.out.step(&mut buf[..len], &mut |m| {
             #[cfg(test)]
             while s.hold.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
                 s.holding.store(true, Ordering::Release);
@@ -3263,10 +3264,20 @@ fn send_all(
         let n = g.out.sent() - before;
         slots.sent(n, blocked);
         way.sent(n);
+        // Held up by what is let on the way, not by the link: no speed of it.
+        if way.growing() {
+            blocked = Duration::ZERO;
+        }
         let at = Instant::now();
-        pacer.sent(n, blocked, at);
+        let tried = pacer.trying();
+        pacer.sent(n, blocked, way.takes(), at);
+        if pacer.trying() && !tried {
+            way.look_again();
+        } else if way.queues() {
+            pacer.queues(way.takes());
+        }
         if let Some(l) = &link {
-            l.sent(part, n, blocked, at);
+            l.sent(part, n, blocked, way.takes(), at);
         }
         g.moved += n;
         for g in going.iter_mut().filter(|g| !g.running) {

@@ -9371,7 +9371,9 @@ mod tests {
         while read < size {
             if let Msg::FileChunk { data, .. } = files.recv().unwrap() {
                 read += data.len() as u64;
-                thread::sleep(Duration::from_millis(300));
+                // Pieces are shorter while the cursor is on the client.
+                let share = data.len() as f64 / proto::FILE_CHUNK_MAX as f64;
+                thread::sleep(Duration::from_millis(300).mul_f64(share));
             }
         }
         assert!(since.elapsed() > DRAG_STILL + Duration::from_secs(2));
@@ -9413,13 +9415,18 @@ mod tests {
                 since.elapsed() < Duration::from_secs(60),
                 "a not given up on"
             );
+            // Pieces are shorter while the cursor is on the client.
+            let mut share = 1.0;
             match files.recv().unwrap() {
-                Msg::FileChunk { data, .. } if given_up => after += data.len(),
+                Msg::FileChunk { data, .. } => {
+                    share = data.len() as f64 / proto::FILE_CHUNK_MAX as f64;
+                    after += if given_up { data.len() } else { 0 };
+                }
                 Msg::FileOffer { files, .. } => assert!(!files.is_empty(), "called off"),
                 _ => {}
             }
             given_up = given_up || input_of(&two.a, 0).contains(&cancel);
-            thread::sleep(Duration::from_millis(5));
+            thread::sleep(Duration::from_millis(5).mul_f64(share));
         }
         assert!(!input_of(&two.b, 0).contains(&cancel));
     }
