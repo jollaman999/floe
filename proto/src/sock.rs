@@ -1,6 +1,7 @@
 //! Copies of sockets that the programs started later do not inherit,
 //! datagrams sent from a local address of the sender's choosing, the DSCP
-//! mark of the motion sockets, and what a TCP connection has on its way.
+//! mark of the sockets the input goes through, and what a TCP connection has
+//! on its way.
 //!
 //! On Windows `try_clone` makes the copy from the socket's protocol info, and
 //! that copy is inheritable although std makes the socket itself not so. A
@@ -300,15 +301,45 @@ fn send_from_os(_: &UdpSocket, _: &[u8], _: IpAddr, _: SocketAddr) -> io::Result
 /// ahead of bulk traffic and Wi-Fi (WMM) puts in a higher access category.
 pub const TOS_EXPEDITED: u8 = 46 << 2;
 
-/// Marks the datagrams `socket` sends with [`TOS_EXPEDITED`]. An IPv6
+/// A socket whose packets [`set_expedited`] marks.
+pub trait Marked {
+    /// Whether it is an IPv6 socket.
+    fn is_v6(&self) -> io::Result<bool>;
+    #[cfg(unix)]
+    fn raw(&self) -> std::os::fd::RawFd;
+    #[cfg(windows)]
+    fn raw(&self) -> std::os::windows::io::RawSocket;
+}
+
+macro_rules! marked {
+    ($($t:ty),*) => {$(
+        impl Marked for $t {
+            fn is_v6(&self) -> io::Result<bool> {
+                Ok(self.local_addr()?.is_ipv6())
+            }
+            #[cfg(unix)]
+            fn raw(&self) -> std::os::fd::RawFd {
+                std::os::fd::AsRawFd::as_raw_fd(self)
+            }
+            #[cfg(windows)]
+            fn raw(&self) -> std::os::windows::io::RawSocket {
+                std::os::windows::io::AsRawSocket::as_raw_socket(self)
+            }
+        }
+    )*};
+}
+
+marked!(TcpStream, UdpSocket);
+
+/// Marks the packets `socket` sends with [`TOS_EXPEDITED`]. An IPv6
 /// socket gets the IPv6 traffic class and, for the IPv4 peers it reaches
 /// as mapped addresses, the IPv4 TOS too where the system takes it there.
 ///
 /// Windows takes IP_TOS but is documented to leave it off what it sends; a
 /// policy-based QoS rule for the program marks the datagrams instead. qWAVE
 /// marks only per destination, and not with EF without administrator rights.
-pub fn set_expedited(socket: &UdpSocket) -> io::Result<()> {
-    if socket.local_addr()?.is_ipv6() {
+pub fn set_expedited(socket: &impl Marked) -> io::Result<()> {
+    if socket.is_v6()? {
         set_tos_os(socket, Level::V6, TOS_EXPEDITED)?;
         let _ = set_tos_os(socket, Level::V4, TOS_EXPEDITED);
         Ok(())
@@ -318,14 +349,14 @@ pub fn set_expedited(socket: &UdpSocket) -> io::Result<()> {
 }
 
 /// [`set_expedited`], with a failure logged once for the process: an
-/// unmarked socket still carries the motion.
-pub fn expedite(socket: &UdpSocket) {
+/// unmarked socket still carries the input.
+pub fn expedite(socket: &impl Marked) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static LOGGED: AtomicBool = AtomicBool::new(false);
     if let Err(e) = set_expedited(socket)
         && !LOGGED.swap(true, Ordering::Relaxed)
     {
-        crate::logln!("floe: motion socket: DSCP 46 not set: {e}");
+        crate::logln!("floe: input socket: DSCP 46 not set: {e}");
     }
 }
 
@@ -339,8 +370,7 @@ enum Level {
 }
 
 #[cfg(unix)]
-fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
+fn set_tos_os(socket: &impl Marked, level: Level, tos: u8) -> io::Result<()> {
     let (level, name) = match level {
         Level::V4 => (libc::IPPROTO_IP, libc::IP_TOS),
         Level::V6 => (libc::IPPROTO_IPV6, libc::IPV6_TCLASS),
@@ -349,7 +379,7 @@ fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
     // SAFETY: `v` is an int that outlives the call, as both options take.
     let r = unsafe {
         libc::setsockopt(
-            socket.as_raw_fd(),
+            socket.raw(),
             level,
             name,
             (&raw const v).cast(),
@@ -363,8 +393,7 @@ fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
-    use std::os::windows::io::AsRawSocket;
+fn set_tos_os(socket: &impl Marked, level: Level, tos: u8) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{
         IP_TOS, IPPROTO_IP, IPPROTO_IPV6, IPV6_TCLASS, WSAGetLastError, setsockopt,
     };
@@ -376,7 +405,7 @@ fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
     // SAFETY: `v` is a DWORD-sized value that outlives the call.
     let r = unsafe {
         setsockopt(
-            socket.as_raw_socket() as usize,
+            socket.raw() as usize,
             level,
             name,
             (&raw const v).cast(),
@@ -390,7 +419,7 @@ fn set_tos_os(socket: &UdpSocket, level: Level, tos: u8) -> io::Result<()> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn set_tos_os(_: &UdpSocket, _: Level, _: u8) -> io::Result<()> {
+fn set_tos_os(_: &impl Marked, _: Level, _: u8) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -679,6 +708,27 @@ pub(crate) mod tests {
         set_expedited(&u).unwrap();
         assert_eq!(int_option(&u, libc::IPPROTO_IPV6, libc::IPV6_TCLASS), 0xb8);
         assert_eq!(int_option(&u, libc::IPPROTO_IP, libc::IP_TOS), 0xb8);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_expedited_connection_is_marked_ef() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        set_expedited(&s).unwrap();
+        let mut tos: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: an open socket, and an int with its size.
+        let r = unsafe {
+            libc::getsockopt(
+                s.raw(),
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                (&raw mut tos).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!((r, tos), (0, 0xb8));
     }
 
     /// `send_from` sets only the source address, so the socket's TOS still

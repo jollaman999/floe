@@ -986,6 +986,7 @@ impl Connection {
         mode: &Mode,
     ) -> Result<Connection, ClientError> {
         let drags = mode.drags;
+        proto::sock::expedite(&stream);
         // The handshake reads from and writes to `stream`, which `conn` then
         // writes through, and Welcome comes through the reader `conn` keeps:
         // each gets the timeout on its own handle, as on Windows every handle

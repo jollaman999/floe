@@ -382,7 +382,8 @@ pub(crate) fn held_ports(
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
 /// is in use: the server before this one lets go of both only as it ends.
 /// `None` when `status` was asked to quit meanwhile.
-/// The UDP socket, which carries the motion, is marked DSCP 46.
+/// The UDP socket, which carries the motion, is marked DSCP 46, as is each
+/// control connection ([`session`]); the file channels are not.
 pub(crate) fn bind_ports(
     addr: SocketAddr,
     status: &Status,
@@ -3473,6 +3474,7 @@ pub(crate) fn session(
 ) -> Result<(), ServerError> {
     let hub = &net.hub;
     let control = stream.try_clone_private()?;
+    proto::sock::expedite(&control);
     // The handshake reads from `stream`, and Hello comes through the reader
     // `conn` keeps: each gets the timeout on its own handle, as on Windows
     // every handle of a socket keeps a timeout of its own.
