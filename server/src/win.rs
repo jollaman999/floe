@@ -483,6 +483,8 @@ struct Ctx {
     /// Where the local cursor is held while remote.
     anchor: Anchor,
     stats: Stats,
+    /// Whether it was said that the mouse hook sees nothing ([`tell_loss`]).
+    loss_told: bool,
     /// Last position of an absolute pointing device (remote desktop, tablet),
     /// to turn its positions into moves.
     last_abs: Option<(i32, i32)>,
@@ -873,8 +875,6 @@ impl Ctx {
         });
     }
 
-    /// At most one line per second, only while something happens and only when
-    /// verbose logging is on.
     /// Whether the mouse hook stopped seeing moves while remote: none came in
     /// the last second, yet the cursor is no longer where the last one left
     /// it. Not while the user does not move the mouse, when it stays there.
@@ -892,6 +892,8 @@ impl Ctx {
         (p.x, p.y) != last
     }
 
+    /// At most one line per second, only while something happens and only when
+    /// verbose logging is on.
     fn log_stats(&mut self) {
         let motions = self.motion.sent() - self.stats.motions_logged;
         let errors = self.motion.send_errors() - self.stats.errors_logged;
@@ -1591,8 +1593,11 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == STATS_TIMER => {
             let remote = with_ctx(|c| {
-                if c.mouse_hook_lost() {
-                    rehook_mouse();
+                let (lost, seen) = (c.mouse_hook_lost(), c.stats.hook_moves > 0);
+                if lost {
+                    rehook_mouse(tell_loss(&mut c.loss_told, lost, seen));
+                } else {
+                    tell_loss(&mut c.loss_told, lost, seen);
                 }
                 c.keep_anchor();
                 c.check_unseen();
@@ -1701,25 +1706,37 @@ fn hook_again(proc_: HookProc, old: HHOOK, hinstance: *mut c_void, put: impl FnO
 
 /// Installs the mouse hook again and removes the old one, which Windows
 /// took out already (a hook that does not answer within LowLevelHooksTimeout
-/// is removed without a word, as while a UAC prompt was up, say).
-fn rehook_mouse() {
+/// is removed without a word, as while a UAC prompt was up, say). Said when
+/// `tell`.
+fn rehook_mouse(tell: bool) {
     let (old, hinstance) = MOUSE_HOOK.with(|k| k.get());
     if hinstance.is_null() {
         return;
     }
     let new = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), hinstance, 0) };
     if new.is_null() {
-        log!(
-            "the mouse hook is gone and could not be put back: {}",
-            std::io::Error::last_os_error()
-        );
+        let e = std::io::Error::last_os_error();
+        if tell {
+            log!("the mouse hook is gone and could not be put back: {e}");
+        }
         return;
     }
     MOUSE_HOOK.with(|k| k.set((new, hinstance)));
     if !old.is_null() {
         unsafe { UnhookWindowsHookEx(old) };
     }
-    log!("the mouse hook was gone; put back");
+    if tell {
+        log!("the mouse hook was gone or saw nothing; put back");
+    }
+}
+
+/// Whether to say that the mouse hook was `lost`: once until it has `seen` a
+/// move again. With a window above this process's integrity level in front
+/// and no helper it sees none, put back or not, for as long as that lasts.
+fn tell_loss(told: &mut bool, lost: bool, seen: bool) -> bool {
+    let tell = lost && !*told;
+    *told = (*told || lost) && !seen;
+    tell
 }
 
 /// Another window came to the front: it may have hooked the keyboard.
@@ -2210,6 +2227,7 @@ fn capture_thread(
             out: Vec::new(),
             anchor: Anchor::default(),
             stats: Stats::default(),
+            loss_told: false,
             last_abs: None,
             last_pt: None,
             hold_pending: None,
@@ -2325,6 +2343,18 @@ fn capture_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mouse_hook_that_sees_nothing_is_said_once_until_it_sees_again() {
+        let mut told = false;
+        let mut look = |lost, seen| tell_loss(&mut told, lost, seen);
+        assert!(!look(false, true));
+        assert!(look(true, false));
+        // Put back each second, and the mouse at rest in between.
+        assert!(!look(true, false) && !look(false, false) && !look(true, false));
+        assert!(!look(false, true), "it sees again");
+        assert!(look(true, false), "lost once more");
+    }
 
     #[test]
     fn a_key_this_captures_other_hook_passed_on_is_not_taken_again() {
