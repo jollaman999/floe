@@ -4141,6 +4141,8 @@ struct Hub<F, C> {
     /// File copy with the clients, while any is connected; apart from the
     /// clipboard, so file drags work without one.
     files: Option<Arc<filelink::FileShare>>,
+    /// What the clients that went left unfinished: kept while none is there.
+    unfinished: filelink::Left,
     /// File channels that came before their session joined.
     early_files: Vec<EarlyFiles>,
     /// The files of the drag that crossed last, by transfer, until its
@@ -4249,6 +4251,7 @@ where
             clip_seq: Arc::default(),
             files_root: None,
             files: None,
+            unfinished: filelink::Left::default(),
             early_files: Vec::new(),
             dragged: None,
             own_drag: None,
@@ -6189,7 +6192,9 @@ where
                 && let Some(root) = &self.files_root
             {
                 let f = Arc::new(
-                    filelink::FileShare::new(root.clone()).numbered(self.clip_seq.clone()),
+                    filelink::FileShare::new(root.clone())
+                        .numbered(self.clip_seq.clone())
+                        .leaving(self.unfinished.clone()),
                 );
                 f.pace(matches!(self.watch.get().cursor, layout::Cursor::Client(_)));
                 self.drag_files_through(&f);
@@ -10854,6 +10859,60 @@ mod tests {
         assert_eq!(copy(), clip::Delivery::Sent);
         let (_, got) = a_copies.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(got, [("one.txt".to_owned(), b"one".to_vec())]);
+    }
+
+    #[test]
+    fn files_cut_off_with_a_client_go_again_once_it_is_back() {
+        use cliplink::tests::Gated;
+        for newer in [false, true] {
+            let t = Scratch::new("cut-off");
+            let gated = Gated::default();
+            let g = gated.clone();
+            let (_script, inputs) = mpsc::channel();
+            let (addr, watch) = start_in(
+                Some(t.0.join("server")),
+                single(),
+                scripted(Arc::default(), inputs),
+                move || Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>),
+            );
+            let path = t.0.join("big.bin");
+            std::fs::write(&path, vec![7u8; 64 << 20]).unwrap();
+            // It says nothing from here on, nor reads its files.
+            let (a, a_id) = hello_session(addr, "a", 100, 100);
+            let s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut silent = Conn::client_for(s, SECRET, None, proto::Channel::Files).unwrap();
+            silent
+                .send(&Msg::Welcome {
+                    version: PROTOCOL_VERSION,
+                    session_id: a_id,
+                    app: String::new(),
+                })
+                .unwrap();
+            wait_for("a's channel", || lock(&FILES_TAKEN).contains(&a_id));
+            let copied = gated.change(vec![(
+                clip::files::MIME_FILES.to_owned(),
+                clip::files::uri_list(std::slice::from_ref(&path)),
+            )]);
+            assert_eq!(copied, clip::Delivery::Sent);
+            wait_for("a to be given up on", || watch.get().clients.is_empty());
+            if newer {
+                gated.change(cliplink::tests::text("newer"));
+            }
+
+            let (again, id) = hello_session(addr, "a", 100, 100);
+            let _again = answering(again);
+            let (_files, copies) = file_channel(addr, id, &t.0.join("a"));
+            let came = copies.recv_timeout(Duration::from_secs(if newer { 3 } else { 20 }));
+            if newer {
+                assert!(came.is_err(), "over something newer");
+                continue;
+            }
+            let (_, got) = came.expect("the files did not go again");
+            assert_eq!(got[0].0, "big.bin");
+            assert!(got[0].1 == vec![7u8; 64 << 20]);
+            drop((a, silent));
+        }
     }
 
     #[test]

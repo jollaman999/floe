@@ -423,9 +423,20 @@ struct Peers {
     /// The file copy of each client with a file channel, by session.
     files: HashMap<u64, Arc<Files>>,
     watcher: Option<Watcher>,
-    /// What the clients that went left unfinished, by their name, until
-    /// something newer is copied.
-    cut: HashMap<String, Cut>,
+    left: Left,
+}
+
+/// What the clients that went left unfinished, by their name, until
+/// something newer is copied. Apart from the [`FileShare`], which goes with
+/// the last client.
+#[derive(Clone, Default)]
+pub(crate) struct Left(Arc<Mutex<HashMap<String, Cut>>>);
+
+impl Left {
+    /// Something newer was copied: none of it goes again.
+    pub(crate) fn clear(&self) {
+        lock(&self.0).clear();
+    }
 }
 
 /// What a client left unfinished as its connection ended.
@@ -571,8 +582,14 @@ impl Passing {
         if source.is_some_and(|f| f.coming_drag(id)) {
             return;
         }
-        // Newer than what the clients that went left.
-        lock(&peers).cut.clear();
+        // Newer than what the clients that went left; not when this one went
+        // meanwhile: then it is what it left.
+        {
+            let p = lock(&peers);
+            if p.files.contains_key(&from) {
+                p.left.clear();
+            }
+        }
         if targets.is_empty() {
             // Nobody to pass it on to; refused without a clipboard (see
             // `Peers::takes_copies`).
@@ -856,6 +873,16 @@ impl FileShare {
         self
     }
 
+    /// Takes what the clients of a share before this one left unfinished.
+    pub(crate) fn leaving(self, left: Left) -> FileShare {
+        lock(&self.peers).left = left;
+        self
+    }
+
+    pub(crate) fn left(&self) -> Left {
+        lock(&self.peers).left.clone()
+    }
+
     fn passing(&self) -> Passing {
         Passing {
             root: self.root.clone(),
@@ -950,8 +977,9 @@ impl FileShare {
     /// on its way to it as its connection before was lost goes again.
     pub(crate) fn back(&self, session: u64, name: &str) {
         let (f, unsent) = {
-            let mut p = lock(&self.peers);
-            let cut = p.cut.get_mut(&name.to_lowercase());
+            let p = lock(&self.peers);
+            let mut left = lock(&p.left.0);
+            let cut = left.get_mut(&name.to_lowercase());
             let unsent = cut.and_then(|c| c.unsent.take());
             (p.of(session), unsent)
         };
@@ -969,48 +997,51 @@ impl FileShare {
     /// something newer than the clipboard here.
     pub(crate) fn was_sending(&self, name: &str) -> bool {
         let p = lock(&self.peers);
-        let cut = p.cut.get(&name.to_lowercase());
+        let left = lock(&p.left.0);
+        let cut = left.get(&name.to_lowercase());
         cut.is_some_and(|c| c.coming && c.at.elapsed() < again::KEPT)
     }
 
     /// [`FileShare::forget`] of the client called `name`, which may come
     /// back: see [`FileShare::back`].
     pub(crate) fn gone(&self, session: u64, name: &str) {
-        {
-            let mut p = lock(&self.peers);
-            if let Some(f) = p.of(session) {
-                let name = name.to_lowercase();
-                let before = p.cut.remove(&name).filter(|c| c.at.elapsed() < again::KEPT);
-                let before = before.map(|c| (c.unsent, c.coming)).unwrap_or_default();
-                let cut = Cut {
-                    at: Instant::now(),
-                    unsent: f.unsent().or(before.0),
-                    coming: f.clip_coming().unwrap_or(before.1),
-                };
-                if cut.unsent.is_some() || cut.coming {
-                    p.cut.retain(|_, c| c.at.elapsed() < again::KEPT);
-                    p.cut.insert(name, cut);
-                }
+        let p = lock(&self.peers);
+        if let Some(f) = p.of(session) {
+            let mut left = lock(&p.left.0);
+            let name = name.to_lowercase();
+            let before = left.remove(&name).filter(|c| c.at.elapsed() < again::KEPT);
+            let before = before.map(|c| (c.unsent, c.coming)).unwrap_or_default();
+            let cut = Cut {
+                at: Instant::now(),
+                unsent: f.unsent().or(before.0),
+                coming: f.clip_coming().unwrap_or(before.1),
+            };
+            if cut.unsent.is_some() || cut.coming {
+                left.retain(|_, c| c.at.elapsed() < again::KEPT);
+                left.insert(name, cut);
             }
         }
-        self.forget(session);
+        // With the lock held since: a copy of it that starts just now finds
+        // it here with nothing noted, or gone.
+        self.forget_in(p, session);
     }
 
     /// Something newer was copied: what the clients that went left does not
     /// go again.
     fn newer(&self) {
-        lock(&self.peers).cut.clear();
+        self.left().clear();
     }
 
     /// Closes the file channel of the client of `session`, calling off its
     /// copies, without waiting for it to close ([`close_aside`]).
     pub(crate) fn forget(&self, session: u64) {
-        let gone = {
-            let mut p = lock(&self.peers);
-            let gone = p.files.remove(&session);
-            p.takes_copies(lock(&self.deliver).is_some());
-            gone
-        };
+        self.forget_in(lock(&self.peers), session);
+    }
+
+    fn forget_in(&self, mut p: MutexGuard<'_, Peers>, session: u64) {
+        let gone = p.files.remove(&session);
+        p.takes_copies(lock(&self.deliver).is_some());
+        drop(p);
         close_aside(gone.into_iter().collect());
     }
 

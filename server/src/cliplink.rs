@@ -28,7 +28,7 @@ use clip::files::{self, Paste};
 use clip::{Clipboard, Formats, OnChange};
 use proto::Msg;
 
-use crate::filelink::FileShare;
+use crate::filelink::{FileShare, Left};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use clip::files::Answer;
@@ -535,6 +535,9 @@ pub(crate) struct ClipLink {
     /// `ClipClear`.
     last: Mutex<Option<(u32, u64)>>,
     files: Arc<FilesSlot>,
+    /// What the clients that went left of the share given last: what is
+    /// copied here while none is there is newer.
+    left: Arc<Mutex<Option<Left>>>,
     /// Where local changes go while connected ([`ClipLink::connect`]).
     /// Apart from the clipboard, so that connecting does not wait for a
     /// slow set.
@@ -583,6 +586,7 @@ impl ClipLink {
             seq: Arc::new(AtomicU32::new(0)),
             last: Mutex::new(None),
             files: Arc::new(Mutex::new(None)),
+            left: Arc::default(),
             peer: Arc::default(),
             watching: Once::new(),
             now: Arc::default(),
@@ -623,6 +627,7 @@ impl ClipLink {
         share.paste_to(paste(self));
         #[cfg(target_os = "linux")]
         dnd::stream_linux::stop_copies_with(log, clip::files::cancel_copy);
+        *lock(&self.left) = Some(share.left());
         *lock(&self.files) = Some(share);
     }
 
@@ -677,6 +682,7 @@ impl ClipLink {
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         let seq = self.seq.clone();
         let files = self.files.clone();
+        let left = self.left.clone();
         let now = self.now.clone();
         let incoming = self.inner.incoming.clone();
         // The offer the clipboard holds, sent through this `send`.
@@ -695,6 +701,11 @@ impl ClipLink {
             }
             sent = None;
             let shared = lock(&files).clone();
+            if shared.is_none()
+                && let Some(l) = lock(&left).as_ref()
+            {
+                l.clear();
+            }
             let paths = shared.as_ref().and_then(|_| files::files_of(&formats));
             // Files do not go through the hub.
             let formats = files::without_files(formats);
