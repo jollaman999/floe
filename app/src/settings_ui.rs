@@ -9692,6 +9692,32 @@ fn compile_shaders_with_fxc(options: &mut eframe::NativeOptions) {
     }
 }
 
+/// Loads the DLLs the window's libraries load by name from System32. They
+/// look beside the program first, where a file of that name in the downloads
+/// folder would be taken; one that is loaded already is what they get.
+#[cfg(windows)]
+fn load_from_system32(renderer: eframe::Renderer) {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    let mut names = vec!["uxtheme.dll", "shcore.dll"];
+    if renderer != RENDERER {
+        names.extend(["dxgi.dll", "d3d12.dll", "dcomp.dll", "d3dcompiler_47.dll"]);
+    }
+    for name in names {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` ends in a NUL and outlives the call. The library
+        // stays loaded.
+        unsafe {
+            LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
+    }
+}
+
 /// Opens the app in `slot` in a window with `options`, and puts it back
 /// there when the window closes or fails, with what was typed in it and not
 /// saved: to be drawn again in a new window at `place`, where this one was.
@@ -9706,7 +9732,10 @@ fn open_kept<A: Redrawn>(
     let making = making_loop.clone();
     options.event_loop_builder = Some(Box::new(move |_| making.set(true)));
     #[cfg(windows)]
-    compile_shaders_with_fxc(&mut options);
+    {
+        load_from_system32(options.renderer);
+        compile_shaders_with_fxc(&mut options);
+    }
     let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             TITLE,
@@ -12517,6 +12546,26 @@ mod tests {
         assert!(ended.load(std::sync::atomic::Ordering::Acquire));
         // With none running it does not wait.
         finish_update(None);
+    }
+
+    /// What the window's libraries then get by the name alone.
+    #[cfg(windows)]
+    #[test]
+    fn libraries_loaded_by_name_come_from_system32() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+        load_from_system32(eframe::Renderer::Wgpu);
+        let system = std::env::var("SystemRoot").unwrap().to_lowercase() + r"\system32\";
+        for name in ["uxtheme.dll", "shcore.dll", "dxgi.dll", "d3dcompiler_47.dll"] {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            let mut path = [0u16; 512];
+            let n = unsafe {
+                let module = GetModuleHandleW(wide.as_ptr());
+                assert!(!module.is_null(), "{name}");
+                GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32)
+            };
+            let path = String::from_utf16_lossy(&path[..n as usize]).to_lowercase();
+            assert_eq!(path, format!("{system}{name}"));
+        }
     }
 
     #[test]
