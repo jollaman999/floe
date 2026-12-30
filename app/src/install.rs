@@ -5663,12 +5663,11 @@ mod tests {
             let program = dir.join(name);
             fs::copy("/bin/sh", &program).unwrap();
             let lock = fs::File::options().append(true).create(true).open(lock);
-            Command::new(&program)
-                .args(["-c", "read x"])
+            let mut cmd = Command::new(&program);
+            cmd.args(["-c", "read x"])
                 .stdin(Stdio::piped())
-                .stdout(lock.unwrap())
-                .spawn()
-                .unwrap()
+                .stdout(lock.unwrap());
+            proto::child::spawn(&mut cmd).unwrap()
         };
         let (bin, lock, other) = (
             dir.join("bin/floe"),

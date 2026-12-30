@@ -12,6 +12,7 @@
 use std::io;
 use std::process::{Child, Command};
 use std::sync::{RwLock, RwLockWriteGuard};
+use std::time::{Duration, Instant};
 
 static STARTING: RwLock<()> = RwLock::new(());
 
@@ -24,17 +25,51 @@ pub fn mounting() -> RwLockWriteGuard<'static, ()> {
 /// Starts `cmd` as [`Command::spawn`] does, once no mount is being made.
 /// For what `Command::output` or `Command::status` would do, set the
 /// streams and wait for the child: the wait is not held up by a mount.
+///
+/// A program this process just wrote (an update, say) is tried again for up
+/// to [`BUSY`] while the system says that it is being written: a program
+/// started by another thread at that moment holds the file for as long as
+/// it takes to become that program, although it was closed here.
 pub fn spawn(cmd: &mut Command) -> io::Result<Child> {
-    let _starting = STARTING.read().unwrap_or_else(|e| e.into_inner());
-    cmd.spawn()
+    let until = Instant::now() + BUSY;
+    loop {
+        let started = {
+            let _starting = STARTING.read().unwrap_or_else(|e| e.into_inner());
+            cmd.spawn()
+        };
+        match started {
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
 }
+
+/// How long [`spawn`] tries a program that is being written.
+const BUSY: Duration = Duration::from_secs(1);
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::thread;
-    use std::time::Duration;
+
+    #[test]
+    fn a_program_still_held_by_its_writer_is_started_once_it_is_let_go_of() {
+        let at = std::env::temp_dir().join(format!("floe-child-busy-{}", std::process::id()));
+        std::fs::copy("/bin/sh", &at).unwrap();
+        let writer = std::fs::File::options().append(true).open(&at).unwrap();
+        let let_go = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let started = spawn(Command::new(&at).args(["-c", "exit 7"]));
+        let_go.join().unwrap();
+        let ended = started.map(|mut c| c.wait().unwrap().code());
+        std::fs::remove_file(&at).unwrap();
+        assert_eq!(ended.unwrap(), Some(7));
+    }
 
     #[test]
     fn a_program_starts_only_once_the_mount_is_made() {
