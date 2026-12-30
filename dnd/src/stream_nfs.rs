@@ -1151,18 +1151,22 @@ impl Server {
             return self.fail(NFS3ERR_NOTDIR, Some(dir));
         }
         let node = &self.tree.nodes[dir as usize];
-        let mut list: Vec<(u32, &str)> = vec![(dir, "."), (node.parent, "..")];
-        list.extend(
-            node.children
-                .iter()
-                .map(|&c| (c, self.tree.nodes[c as usize].name.as_str())),
-        );
+        // Asked for a page at a time: only what is on this one is looked at.
+        let listed = |at: usize| match at {
+            0 => (dir, "."),
+            1 => (node.parent, ".."),
+            _ => {
+                let c = node.children[at - 2];
+                (c, self.tree.nodes[c as usize].name.as_str())
+            }
+        };
+        let len = node.children.len() + 2;
         let mut b = self.ok(dir);
         b.extend_from_slice(&[0; 8]);
-        let start = usize::try_from(cookie).map_or(list.len(), |c| c.min(list.len()));
+        let start = usize::try_from(cookie).map_or(len, |c| c.min(len));
         let mut at = start;
-        while at < list.len() {
-            let (n, name) = list[at];
+        while at < len {
+            let (n, name) = listed(at);
             let mut e = Vec::new();
             e.put_bool(true);
             e.put_u64(u64::from(n) + 1);
@@ -1180,11 +1184,11 @@ impl Server {
             b.extend_from_slice(&e);
             at += 1;
         }
-        if at == start && at < list.len() {
+        if at == start && at < len {
             return self.fail(NFS3ERR_TOOSMALL, Some(dir));
         }
         b.put_bool(false);
-        b.put_bool(at == list.len());
+        b.put_bool(at == len);
         b
     }
 

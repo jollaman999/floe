@@ -200,6 +200,22 @@ impl Tree {
     fn child(&self, parent: u64, name: &OsStr) -> Option<u64> {
         self.node(parent)?.by_name.get(name).copied()
     }
+
+    /// The listing of the folder `node` (inode `ino`) from its place `from`
+    /// on, `.` and `..` first: each entry's place, inode and name.
+    fn listed<'a>(
+        &'a self,
+        ino: u64,
+        node: &'a Node,
+        from: u64,
+    ) -> impl Iterator<Item = (u64, (u64, &'a OsStr))> {
+        let dots = [(ino, OsStr::new(".")), (node.parent, OsStr::new(".."))];
+        let from = usize::try_from(from).unwrap_or(usize::MAX);
+        let children = node.children.get(from.saturating_sub(dots.len())..);
+        let children = children.unwrap_or_default().iter();
+        let named = children.filter_map(|&c| Some((c, self.node(c)?.name.as_os_str())));
+        (from as u64..).zip(dots.into_iter().skip(from).chain(named))
+    }
 }
 
 /// Reads `len` bytes of entry `index` (of `size` bytes) at `offset`, fewer
@@ -450,20 +466,13 @@ impl Filesystem for Fs {
         if node.kind != Kind::Dir {
             return reply.error(Errno::ENOTDIR);
         }
-        let mut list = vec![
-            (ino.0, FileType::Directory, OsStr::new(".")),
-            (node.parent, FileType::Directory, OsStr::new("..")),
-        ];
-        for &c in &node.children {
-            let child = &self.tree.nodes[c as usize - 1];
-            let kind = match child.kind {
-                Kind::Dir => FileType::Directory,
-                Kind::File { .. } => FileType::RegularFile,
+        // Asked for a page at a time: only what is on this one is looked at.
+        for (i, (ino, name)) in self.tree.listed(ino.0, node, offset) {
+            let kind = match self.tree.node(ino).map(|n| n.kind) {
+                Some(Kind::File { .. }) => FileType::RegularFile,
+                _ => FileType::Directory,
             };
-            list.push((c, kind, child.name.as_os_str()));
-        }
-        for (i, (ino, kind, name)) in list.into_iter().enumerate().skip(offset as usize) {
-            if reply.add(INodeNo(ino), i as u64 + 1, kind, name) {
+            if reply.add(INodeNo(ino), i + 1, kind, name) {
                 break;
             }
         }
@@ -682,6 +691,58 @@ mod tests {
         assert!(Tree::build(&[entry("a", 1, false), entry("a", 1, false)]).is_err());
         assert!(Tree::build(&[entry("a", 1, false), entry("a/b", 1, false)]).is_err());
         assert!(Tree::build(&[entry("a", 0, true), entry("a", 0, true)]).is_ok());
+    }
+
+    #[test]
+    fn a_folder_is_listed_from_any_place_on() {
+        let tree = Tree::build(&[
+            entry("d/a", 1, false),
+            entry("d/b/c", 1, false),
+            entry("e", 1, false),
+        ])
+        .unwrap();
+        let d = tree.child(1, OsStr::new("d")).unwrap();
+        let listed = |from| -> Vec<(u64, u64, &OsStr)> {
+            tree.listed(d, tree.node(d).unwrap(), from)
+                .map(|(at, (ino, name))| (at, ino, name))
+                .collect()
+        };
+        let ino = |name| tree.child(d, OsStr::new(name)).unwrap();
+        let all = [
+            (0, d, OsStr::new(".")),
+            (1, 1, OsStr::new("..")),
+            (2, ino("a"), OsStr::new("a")),
+            (3, ino("b"), OsStr::new("b")),
+        ];
+        for from in 0..=all.len() {
+            assert_eq!(listed(from as u64), all[from..], "from {from}");
+        }
+        assert_eq!(listed(i64::MAX as u64), []);
+    }
+
+    /// Takes as long as its pages do, not as the whole folder for each: the
+    /// kernel asks for a folder of tens of thousands of files in hundreds.
+    #[test]
+    fn a_large_folder_is_listed_a_page_at_a_time() {
+        if !can_mount() {
+            return;
+        }
+        const FILES: usize = 50_000;
+        let root = scratch("many");
+        let entries = (0..FILES).map(|i| entry(&format!("{i:06}"), 1, false));
+        let m = mount(&root, 9, FakeStream::new(entries.collect())).unwrap();
+        let at = Instant::now();
+        let mut names: Vec<_> = fs::read_dir(m.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let took = at.elapsed();
+        names.sort();
+        assert_eq!(names.len(), FILES);
+        assert!((0..FILES).all(|i| names[i] == *format!("{i:06}")));
+        eprintln!("{FILES} files listed in {took:?}");
+        drop(m);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
