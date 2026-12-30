@@ -87,7 +87,9 @@ const BUSY_RETRY: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 /// Most reads held at once; more are told to ask again at once.
 const MAX_HELD: usize = 64;
-/// Most connections at once; more are closed at once.
+/// Most connections at once. One more takes the place of the oldest that did
+/// not show yet that it is the system's ([`PROVE_WITHIN`]); it is closed at
+/// once when all did.
 const MAX_CONNS: usize = 16;
 /// How long a connection has to show that it is the system's before it is
 /// closed, so that ones left open by others on this computer do not take up
@@ -1276,8 +1278,14 @@ impl Server {
                     break;
                 }
                 if conns.len() >= MAX_CONNS {
-                    // Dropping it closes it.
-                    continue;
+                    // The oldest has the lowest number.
+                    let oldest = conns.iter().filter(|(_, c)| !c.proven).map(|(n, _)| *n);
+                    let Some(gone) = oldest.min().and_then(|n| conns.remove(&n)) else {
+                        // Dropping it closes it.
+                        continue;
+                    };
+                    // Its thread then ends.
+                    let _ = gone.stream.shutdown(Shutdown::Both);
                 }
                 conns.insert(
                     n,
@@ -1381,7 +1389,6 @@ impl Server {
         }
     }
 
-    /// Closes every connection and stops listening.
     /// Whether `msg` is an NFS call with a handle of this server.
     fn has_handle(&self, msg: &[u8]) -> bool {
         let Msg::Call(c) = parse(msg) else {
@@ -1411,6 +1418,7 @@ impl Server {
         }
     }
 
+    /// Closes every connection and stops listening.
     fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
         for (_, c) in lock(&self.conns).drain() {
@@ -2889,6 +2897,11 @@ mod tests {
         };
         let mut first = open(MAX_CONNS);
         assert!(soon(|| lock(&s.conns).len() == MAX_CONNS));
+        // They show that they are the system's: none of them gives way.
+        let root = fh_args(&s.handle_of(0), &[]);
+        for c in &mut first {
+            assert!(!c.call(9, NFSPROC3_GETATTR, &root).is_empty());
+        }
         let mut over = open(1).pop().unwrap();
         let mut buf = [0u8; 1];
         let got = over.0.read(&mut buf);
@@ -2918,6 +2931,32 @@ mod tests {
         assert_eq!(lock(&s.conns).len(), MAX_CONNS - 4);
         s.stop();
         assert!(lock(&s.conns).is_empty());
+    }
+
+    /// Others on this computer that keep opening connections do not keep the
+    /// system from the mount.
+    #[test]
+    fn one_more_takes_the_place_of_the_oldest_that_showed_nothing() {
+        let s = Arc::new(server(&[file("a", 1)], FakeSource::new(vec![vec![1]])));
+        let addr = s.start().unwrap();
+        let connect = || {
+            let c = TcpStream::connect(addr).unwrap();
+            c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            Client(c)
+        };
+        let root = fh_args(&s.handle_of(0), &[]);
+        let mut system = connect();
+        assert!(!system.call(1, NFSPROC3_GETATTR, &root).is_empty());
+        let mut others: Vec<Client> = (1..MAX_CONNS).map(|_| connect()).collect();
+        assert!(soon(|| lock(&s.conns).len() == MAX_CONNS));
+        let mut again = connect();
+        assert!(!again.call(2, NFSPROC3_GETATTR, &root).is_empty());
+        assert_eq!(lock(&s.conns).len(), MAX_CONNS);
+        let mut buf = [0u8; 1];
+        assert!(matches!(others[0].0.read(&mut buf), Ok(0) | Err(_)));
+        assert!(others[1].call(3, NFSPROC3_NULL, &[]).is_empty(), "stays");
+        assert!(!system.call(4, NFSPROC3_GETATTR, &root).is_empty());
+        s.stop();
     }
 
     #[test]
