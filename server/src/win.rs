@@ -135,6 +135,9 @@ const UNHELD_TIMER: usize = 3;
 /// the change is told, Windows may still let the cursor be put anywhere.
 const UNHELD_LOOKS: u32 = 16;
 
+/// See [`jumps`].
+const JUMP: i32 = 100;
+
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
 /// Makes cursor and monitor coordinates physical pixels on every monitor.
@@ -713,7 +716,7 @@ impl Ctx {
         true
     }
 
-    fn on_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT) -> bool {
+    fn on_mouse(&mut self, msg: u32, info: &MSLLHOOKSTRUCT, hooked: bool) -> bool {
         if msg != WM_MOUSEMOVE {
             // Then it is a click here, as any while the cursor is local.
             self.let_go_unheld((info.pt.x, info.pt.y));
@@ -739,7 +742,10 @@ impl Ctx {
                     // Not swallowing it keeps Windows' sub-pixel remainder,
                     // which a cursor held in place loses.
                     let pt = (info.pt.x, info.pt.y);
-                    let from = measure_from(pt, self.last_pt, self.anchor.held());
+                    let mut from = measure_from(pt, self.last_pt, self.anchor.held());
+                    if hooked && jumps(pt, from) {
+                        from = put_since(from, cursor_pos());
+                    }
                     self.last_pt = Some(pt);
                     let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
                     if dx != 0 || dy != 0 {
@@ -999,6 +1005,21 @@ fn can_hold(at: (i32, i32)) -> bool {
 /// Whether `pt` is far enough from the anchor `at` to put the cursor back.
 fn far_from(pt: (i32, i32), at: (i32, i32)) -> bool {
     (pt.0 - at.0).abs() > RECENTER_AT || (pt.1 - at.1).abs() > RECENTER_AT
+}
+
+/// Whether the mouse hardly goes from `from` to `pt` in one move, so that it
+/// is looked whether a program put the cursor elsewhere in between.
+fn jumps(pt: (i32, i32), from: (i32, i32)) -> bool {
+    (pt.0 - from.0).abs() >= JUMP || (pt.1 - from.1).abs() >= JUMP
+}
+
+/// Where a hooked move is measured from that would be from `from`, with the
+/// cursor at `now` as the hook runs, before the move: a program here put the
+/// cursor there since, which moved no mouse. Measured from `from`, its way
+/// there took the cursor off the client's screen.
+fn put_since(from: (i32, i32), now: Option<(i32, i32)>) -> (i32, i32) {
+    now.filter(|&at| moved_unseen(at, Some(from)))
+        .unwrap_or(from)
 }
 
 /// Where a hooked move to `pt` while remote is measured from: the last
@@ -1307,7 +1328,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if info.dwExtraInfo != INJECTED
             && info.dwExtraInfo != INJECTED_SINK
             && !handed_on_already(mouse_event_of(wparam as u32, info))
-            && mouse_event(wparam as u32, info) == Some(true)
+            && mouse_event(wparam as u32, info, true) == Some(true)
         {
             return 1;
         }
@@ -1335,10 +1356,11 @@ fn key_event_of(info: &KBDLLHOOKSTRUCT) -> helper::Event {
 }
 
 /// The user's mouse event `msg`, from the hook or handed on by the helper:
-/// whether it is swallowed; `None` without the capture state.
-fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<bool> {
+/// whether it is swallowed; `None` without the capture state. `hooked` from
+/// the hook: Windows moves the cursor only after it.
+fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT, hooked: bool) -> Option<bool> {
     let (swallow, to) = with_ctx(|c| {
-        let s = c.on_mouse(msg, info);
+        let s = c.on_mouse(msg, info, hooked);
         if c.engine.take_waiting_click() {
             c.log(
                 "file drag from a client: a click while the drop waits for the files, swallowed"
@@ -1709,7 +1731,9 @@ unsafe extern "system" fn wnd_proc(
                 time: 0,
                 dwExtraInfo: 0,
             };
-            return answer_handed_on(mouse_event_of(msg, &info), || mouse_event(msg, &info));
+            return answer_handed_on(mouse_event_of(msg, &info), || {
+                mouse_event(msg, &info, false)
+            });
         }
         helper::KEY => {
             let (vk, scan) = helper::unpack_key(wparam);
@@ -2575,5 +2599,18 @@ mod tests {
             (1280, 720)
         );
         assert_eq!(measure_from((5, 6), None, None), (5, 6));
+    }
+
+    #[test]
+    fn a_cursor_a_program_put_elsewhere_moved_no_mouse() {
+        let last = (960, 540);
+        assert!(!jumps((1000, 500), last), "the mouse");
+        // Put at (140, 220), then moved 3 to the right.
+        assert!(jumps((143, 220), last));
+        assert_eq!(put_since(last, Some((140, 220))), (140, 220));
+        // A quick mouse.
+        assert!(jumps((1100, 540), last));
+        assert_eq!(put_since(last, Some(last)), last);
+        assert_eq!(put_since(last, None), last);
     }
 }
