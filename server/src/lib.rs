@@ -1349,7 +1349,8 @@ const RESEND_COARSE: Duration = Duration::from_millis(100);
 /// positions, the newest [`QUEUE_MAX`], and [`MotionOut::flush`], called
 /// once the input read so far is handled, sends them in order on the
 /// calling thread, as soon as the moves are read and without waking another
-/// thread for every move.
+/// thread for every move. It hands them to the thread too where they would
+/// have to wait: the buttons and keys are read by the same loop.
 ///
 /// Either way, when positions stop, the thread sends the last one again at
 /// [`RESEND_AFTER`], unless a session is selected first; after that it waits
@@ -1436,11 +1437,8 @@ struct Pending {
     /// their number, when they were made, `count` then and where, oldest
     /// first, at most [`TRAIL_MOST`].
     trail: VecDeque<(u64, Instant, u8, Spot)>,
-    /// Positions are sent by the capture's thread (see
-    /// [`MotionOut::set_direct`]).
-    direct: bool,
-    /// The thread sends a position with `pending` let go: one sent by
-    /// [`MotionOut::send`] meanwhile would go out before it.
+    /// The thread sends a position with `pending` let go: one sent by the
+    /// capture's thread meanwhile would go out before it.
     sending: bool,
     /// The thread waits without a timeout.
     idle: bool,
@@ -1543,6 +1541,21 @@ struct MotionShared {
     sent_now: AtomicU64,
 }
 
+impl MotionShared {
+    /// Leaves `q` to the thread, after the positions not sent yet. The
+    /// caller wakes it.
+    fn queue(&self, p: &mut Pending, q: Queued) {
+        if !p.queue.is_empty() {
+            self.behind.fetch_add(1, Ordering::Relaxed);
+        }
+        if p.queue.len() == QUEUE_MAX {
+            p.queue.pop_front();
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        p.queue.push_back(q);
+    }
+}
+
 impl MotionOut {
     fn start(targets: Motions, status: Arc<Status>) -> io::Result<MotionOut> {
         Self::start_with(targets, status, timer_period)
@@ -1584,13 +1597,11 @@ impl MotionOut {
     /// From now on [`MotionOut::send`] only keeps the position, and
     /// [`MotionOut::flush`] sends what it kept on the calling thread. For a capture
     /// that reads its input in a loop of its own and calls `flush` each time
-    /// it has handled what it read; not for a hook that must not wait on the
-    /// socket.
+    /// it has handled what it read.
     // Unused where only hooks capture (Windows, macOS).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn set_direct(&mut self) {
         self.direct = true;
-        lock(&self.shared.pending).direct = true;
     }
 
     /// Later motion goes to the client of session `id`.
@@ -1713,29 +1724,24 @@ impl MotionOut {
             count_sent(&self.shared, &self.status, sent, false);
             return;
         }
-        if !p.queue.is_empty() {
-            self.shared.behind.fetch_add(1, Ordering::Relaxed);
-        }
-        if p.queue.len() == QUEUE_MAX {
-            p.queue.pop_front();
-            self.shared.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        p.queue.push_back(q);
+        self.shared.queue(&mut p, q);
         drop(p);
         self.shared.ready.notify_one();
     }
 
-    /// Sends the positions [`MotionOut::send`] kept, if any, in order on
-    /// this thread (after [`MotionOut::set_direct`]; else there are none).
+    /// Sends the positions [`MotionOut::send`] kept, if any, in order
+    /// (after [`MotionOut::set_direct`]; else there are none): on this
+    /// thread as far as that cannot wait, the rest on the other one.
     pub fn flush(&mut self) {
         if self.held.is_empty() {
             return;
         }
-        // Sent with `pending` held, as the thread's re-sends are: a re-send
-        // of an older position cannot go out in between and be taken for the
-        // newest one.
+        // With `pending` held the thread starts no send of its own: a
+        // re-send of an older position cannot go out in between and be taken
+        // for the newest one.
         let mut p = lock(&self.shared.pending);
         let mut last = None;
+        let mut queued = false;
         let made = Instant::now();
         let over = self.over.drain(..);
         if let Some(id) = self.current
@@ -1748,18 +1754,25 @@ impl MotionOut {
         for (id, at, frac) in self.held.drain(..) {
             let q = p.number(id, at, frac, made);
             p.trail_of(&q, &mut self.trail);
-            let sent = send_queued(&self.targets, &q, &self.trail);
-            if sent.is_some() {
-                last = Some(q);
+            if p.queue.is_empty()
+                && !p.sending
+                && let Some(sent) = send_now(&self.targets, &q, &self.trail)
+            {
+                if sent.is_some() {
+                    last = Some(q);
+                }
+                count_sent(&self.shared, &self.status, sent, false);
+                continue;
             }
-            count_sent(&self.shared, &self.status, sent, false);
+            self.shared.queue(&mut p, q);
+            queued = true;
         }
+        let sent = Instant::now();
         if let Some(q) = last {
-            let sent = Instant::now();
             p.last = Some((q, sent, 0));
-            if p.sleeps_past(sent) {
-                self.shared.ready.notify_one();
-            }
+        }
+        if queued || last.is_some() && p.sleeps_past(sent) {
+            self.shared.ready.notify_one();
         }
     }
 
@@ -2056,19 +2069,13 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             shared.wakes.fetch_add(1, Ordering::Relaxed);
         };
         p.trail_of(&q, &mut trail);
-        // With direct sends a re-send goes out with `pending` held (see
-        // `MotionOut::flush`); otherwise only this thread sends, and the
-        // capture is not kept waiting on the socket.
-        let sent = if again && p.direct {
-            send_queued(targets, &q, &trail)
-        } else {
-            p.sending = true;
-            drop(p);
-            let sent = send_queued(targets, &q, &trail);
-            p = lock(&shared.pending);
-            p.sending = false;
-            sent
-        };
+        // With `pending` let go: the capture is not kept waiting on the
+        // socket.
+        p.sending = true;
+        drop(p);
+        let sent = send_queued(targets, &q, &trail);
+        p = lock(&shared.pending);
+        p.sending = false;
         if !again {
             p.last = Some((q, Instant::now(), 0));
         } else if sent.is_none() {
@@ -2980,13 +2987,20 @@ mod motion_tests {
         out.flush();
         log_through(None);
         assert_eq!(out.sent(), 1);
+        assert!(logged.try_recv().is_err(), "logged here");
+        // The thread takes it with the first re-send.
+        let resent = || out.shared.resent.load(Ordering::Relaxed) > 0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !resent() {
+            assert!(Instant::now() < deadline, "no re-send");
+            thread::sleep(Duration::from_millis(1));
+        }
         let failed = lock(&out.targets.targets)
             .get_mut(&1)
             .unwrap()
             .sender
             .take_source_failure();
         assert!(failed.is_none(), "taken to be logged");
-        assert!(logged.try_recv().is_err(), "logged here");
     }
 
     #[test]
@@ -3143,6 +3157,41 @@ mod motion_tests {
         lock(&out.targets.targets).get_mut(&1).unwrap().full = false;
         out.send(5, 7, (0, 0));
         assert_eq!(sent_now(&out), 1);
+    }
+
+    #[test]
+    fn a_flush_does_not_wait_for_the_socket() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        out.send(1, 7, (0, 0));
+        out.flush();
+        assert_eq!(out.sent(), 1);
+        // As the thread holds them while a send waits for room.
+        let targets = out.targets.clone();
+        let (go, wait) = mpsc::channel::<()>();
+        let (stuck, is_stuck) = mpsc::channel();
+        let sending = thread::spawn(move || {
+            let _held = lock(&targets.targets);
+            stuck.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(2));
+        });
+        is_stuck.recv().unwrap();
+        let start = Instant::now();
+        for x in 2..=4 {
+            out.send(x, 7, (0, 0));
+            out.flush();
+        }
+        let took = start.elapsed();
+        go.send(()).unwrap();
+        sending.join().unwrap();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+        let got = arrivals(&mut rx, &out, 0);
+        let mut order = xs(&got);
+        order.dedup();
+        assert_eq!(order, [1, 2, 3, 4], "{got:?}");
+        assert_eq!(out.sent(), 4);
     }
 
     #[test]
