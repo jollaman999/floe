@@ -59,7 +59,7 @@ pub mod wlr;
 pub mod x11;
 
 pub use files::list::said;
-pub use gate::{Delivery, Gate, Sharing, files_not_shared, fingerprint, offer_len};
+pub use gate::{Delivery, Gate, Here, Sharing, files_not_shared, fingerprint, offer_len};
 
 /// UTF-8 text with LF line ends.
 pub const MIME_TEXT: &str = "text/plain;charset=utf-8";

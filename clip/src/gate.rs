@@ -187,6 +187,23 @@ enum Held {
     Peer(u64),
 }
 
+/// A change a program here made: also of what is not shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Here {
+    pub at: Instant,
+    /// It left the clipboard empty.
+    pub emptied: bool,
+}
+
+impl Here {
+    pub fn new(emptied: bool) -> Here {
+        Here {
+            at: Instant::now(),
+            emptied,
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Fingerprint of what both sides are taken to hold.
@@ -202,6 +219,8 @@ struct State {
     /// What a program here copied last, sent or not, while the clipboard
     /// holds it.
     mine: Option<u64>,
+    /// The change made here last, unless the peer put something since.
+    here: Option<Here>,
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
@@ -334,6 +353,12 @@ impl Sharing {
     /// while the clipboard holds it.
     pub fn mine(&self) -> Option<u64> {
         lock(&self.0).mine
+    }
+
+    /// The change a program here made last, unless the peer put something
+    /// since.
+    pub fn here(&self) -> Option<Here> {
+        lock(&self.0).here
     }
 
     /// `formats`, of fingerprint `fp`, are about to go to the peer though
@@ -473,6 +498,7 @@ impl Gate {
         }
         s.held = fp.map_or(Held::Other, Held::Peer);
         s.mine = None;
+        s.here = None;
     }
 
     /// Whether the clipboard still holds what the peer put last, of
@@ -529,6 +555,7 @@ impl Gate {
         }
         s.held = Held::Other;
         s.mine = None;
+        s.here = Some(Here::new(false));
         true
     }
 
@@ -640,6 +667,7 @@ impl Gate {
             s.reported = Some(now);
             s.held = Held::Sent(fp);
             s.mine = Some(fp);
+            s.here = Some(Here::new(false));
             before
         };
         if cb(formats) {
@@ -683,7 +711,10 @@ impl Gate {
             if s.generation != generation {
                 return Delivery::Stale;
             }
-            s.mine = None;
+            // Not the peer's emptying seen here.
+            if s.mine.take().is_some() || s.held != Held::Other {
+                s.here = Some(Here::new(true));
+            }
             let Held::Sent(fp) = std::mem::take(&mut s.held) else {
                 return Delivery::Empty;
             };
@@ -774,6 +805,15 @@ mod tests {
             copy("a");
             gate.secret(gate.begin_read(), "x", b"s".to_vec());
             assert!(!sharing.sending(fp, &text("a")));
+            assert!(sharing.here().is_some_and(|h| !h.emptied), "a secret");
+            gate.peer_set(&text("theirs"));
+            assert_eq!(sharing.here(), None);
+            assert!(gate.peer_clear(fingerprint(&text("theirs")).unwrap()));
+            gate.emptied(gate.begin_read());
+            assert_eq!(sharing.here(), None, "emptied there");
+            gate.peer_set(&text("theirs"));
+            gate.emptied(gate.begin_read());
+            assert!(sharing.here().is_some_and(|h| h.emptied), "emptied here");
         }
     }
 

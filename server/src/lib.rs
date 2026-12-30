@@ -4142,6 +4142,9 @@ struct Hub<F, C> {
     /// for the server's own) and its `seq` there, for a `ClipClear` of it
     /// to reach a client that got it as it connected.
     clip_origin: Option<(Option<u64>, u32)>,
+    /// The session and the name of the client whose offer came last, which
+    /// may empty it on a later connection.
+    clip_by: Option<(u64, String)>,
     /// The `seq` of the next clipboard change the clients hear of from
     /// here: the server's own, a copy of files sent to them, and a client's
     /// offer passed on to the others, numbered anew. Each client numbers
@@ -4260,6 +4263,7 @@ where
             clip_jobs: ClipJobs::start(),
             clip_local: None,
             clip_origin: None,
+            clip_by: None,
             clip_seq: Arc::default(),
             files_root: None,
             files: None,
@@ -5399,6 +5403,7 @@ where
         }
         // Before anyone hears of the client: what is copied again once it
         // is there goes to it.
+        self.clip_by_joined(j.id);
         self.clip_to_joined(j.id);
         self.settle();
         let (early, rest) = std::mem::take(&mut self.early_files)
@@ -6372,6 +6377,31 @@ where
         }
     }
 
+    /// Client `id` just connected: what it offered on a connection before is
+    /// its own still, for it to empty (`ClipClear`).
+    fn clip_by_joined(&mut self, id: u64) {
+        let Some((by, name)) = &mut self.clip_by else {
+            return;
+        };
+        let is_it = |m: &Member| m.id == id && !m.helper && m.name.eq_ignore_ascii_case(name);
+        if !self.members.iter().any(is_it) {
+            return;
+        }
+        let old = std::mem::replace(by, id);
+        if let Some((from, _)) = self.clip_local.as_mut().filter(|c| c.0 == old) {
+            *from = id;
+        }
+        let origins = self.members.iter_mut().filter_map(|m| m.clip_last.as_mut());
+        for from in origins
+            .map(|c| &mut c.0)
+            .chain(self.clip_origin.as_mut().map(|c| &mut c.0))
+        {
+            if *from == Some(old) {
+                *from = Some(id);
+            }
+        }
+    }
+
     /// Sends client `id`, which just connected, what the local clipboard
     /// holds, when it is what went to the clients last: pasting there
     /// right away pastes it. Its own clipboard is not taken: it sends only
@@ -6502,6 +6532,9 @@ where
             );
         }
         let to = self.clip_to(Some(id), out, (Some(id), seq));
+        if let Some(m) = self.members.iter().find(|m| m.id == id) {
+            self.clip_by = Some((id, m.name.clone()));
+        }
         // Newer than the copies passed on between the clients.
         if let Some(f) = &self.files {
             f.cancel_relays();
@@ -7484,6 +7517,41 @@ mod tests {
         a.send(&Msg::Ping { t_us: 2 }).unwrap();
         assert_eq!(next(&mut a), Msg::Pong { t_us: 2 });
         assert_eq!(fake.wait_sets(5)[4], text("b's"));
+    }
+
+    #[test]
+    fn a_client_empties_what_it_offered_on_a_connection_before() {
+        use cliplink::tests::{Boxed, FakeClipboard, text};
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        let (addr, watch) = start(cfg, fake_capture(Arc::default()), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let mut a = hello(addr, "a", 100, 100);
+        assert_eq!(next(&mut a), Msg::Enter { x: 0, y: 7 });
+        let mut b = hello(addr, "b", 100, 100);
+        wait_for("two clients", || watch.get().clients.len() == 2);
+        a.send(&Msg::ClipOffer {
+            seq: 3,
+            formats: text("pw"),
+        })
+        .unwrap();
+        let Msg::ClipOffer { seq, .. } = next(&mut b) else {
+            panic!("not passed on");
+        };
+        assert_eq!(fake.wait_sets(1), vec![text("pw")]);
+        drop(a);
+        wait_for("a to go", || watch.get().clients.len() == 1);
+
+        let mut a = hello(addr, "A", 100, 100);
+        wait_for("a to be back", || watch.get().clients.len() == 2);
+        a.send(&Msg::ClipClear { seq: 3 }).unwrap();
+        assert_eq!(next(&mut b), Msg::ClipClear { seq });
+        assert_eq!(fake.wait_sets(2), vec![text("pw"), Formats::new()]);
     }
 
     #[test]
