@@ -8,7 +8,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -62,9 +62,9 @@ const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
 /// How often a connected client asks whether it is still its turn ([`Turn`]).
 const TURN_POLL: Duration = Duration::from_millis(200);
 /// [`QUIT_POLL`] and [`TURN_POLL`] where the turn changes
-/// ([`Turn::changes`]): a Windows client's Floe and its input helper hand
-/// the turn to each other within a few of these. Elsewhere waking this
-/// often would only keep the processor from resting.
+/// ([`Turn::changes`]) and no event tells of it: a Windows client's Floe
+/// and its input helper hand the turn to each other within a few of these.
+/// Elsewhere waking this often would only keep the processor from resting.
 const TAKING_TURNS_POLL: Duration = Duration::from_millis(25);
 /// How long a connection stays up after its turn ended, for the side whose
 /// turn it is to connect in its place: the server then hands the cursor
@@ -107,6 +107,13 @@ pub(crate) trait Turn: Send + Sync {
     fn changes(&self) -> bool {
         true
     }
+
+    /// Whether [`Event::Look`] comes as [`Turn::mine_helped`] and
+    /// [`Turn::stays`] change, and none did of late: while the turn hangs on
+    /// these alone, asking every [`QUIT_POLL`] is then enough.
+    fn quiet(&self) -> bool {
+        false
+    }
 }
 
 /// Always this side's turn: a client alone on its desktop.
@@ -126,9 +133,12 @@ impl Turn for Always {
 /// How often the main loop looks for a quit request, and how often a
 /// connected client asks whether it is still its turn: see
 /// [`TAKING_TURNS_POLL`]. Asked anew at each wait: the turn of a user's
-/// client may change only while the input helper's service runs.
-fn polls(mode: &Mode) -> (Duration, Duration) {
-    if mode.turn.changes() {
+/// client may change only while the input helper's service runs. `told`: an
+/// event comes with all that this wait is for (see [`Turn::quiet`]).
+fn polls(mode: &Mode, told: bool) -> (Duration, Duration) {
+    if mode.turn.changes() && told && mode.turn.quiet() {
+        (QUIT_POLL, Duration::ZERO)
+    } else if mode.turn.changes() {
         (TAKING_TURNS_POLL, TAKING_TURNS_POLL)
     } else {
         (QUIT_POLL, TURN_POLL)
@@ -160,6 +170,10 @@ pub(crate) enum Event {
     InjectorFailed(String),
     /// Connection number `id` ended.
     ConnEnded { id: u64, reason: String },
+    /// Something the main loop otherwise looks for now and then may have
+    /// changed: it looks at once.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Look,
     /// Ends `serve`; used by tests.
     #[cfg_attr(not(test), allow(dead_code))]
     Stop,
@@ -207,7 +221,7 @@ pub(crate) fn wait_screen(
                 log("quit");
                 return Ok(None);
             }
-            Err(RecvTimeoutError::Timeout) | Ok(Event::ConnEnded { .. }) => {}
+            Err(RecvTimeoutError::Timeout) | Ok(Event::ConnEnded { .. } | Event::Look) => {}
             Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 return Err(ClientError::Injector("stopped".into()));
             }
@@ -403,14 +417,19 @@ fn serve_turns(
         }
         let until = Instant::now() + RECONNECT_DELAY;
         loop {
-            let (quit_poll, _) = polls(mode);
+            // Without a connection the windows have no say in the turn.
+            let (quit_poll, _) = polls(mode, true);
             let left = until.saturating_duration_since(Instant::now());
             let wait = if waited {
                 quit_poll
             } else {
                 left.min(quit_poll)
             };
-            match events.recv_timeout(wait) {
+            let event = match events.recv_timeout(wait) {
+                Ok(Event::Look) => Err(RecvTimeoutError::Timeout),
+                e => e,
+            };
+            match event {
                 Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
                     log("quit");
                     return Ok(());
@@ -425,7 +444,7 @@ fn serve_turns(
                 }
                 Ok(Event::InjectorFailed(r)) => return Err(ClientError::Injector(r)),
                 Ok(Event::Stop) => return Ok(()),
-                Ok(Event::ConnEnded { .. }) => {}
+                Ok(Event::ConnEnded { .. } | Event::Look) => {}
             }
         }
     }
@@ -490,7 +509,11 @@ fn wait_conn(
     tell_turn(conn, mode, &mut said);
     let mut settle = Settle::new(screen.clone());
     loop {
-        let (quit_poll, turn_poll) = polls(mode);
+        // While the helper takes the input, the windows have no say in the
+        // turn, and only a drag here is waited for.
+        let told = conn.helped.on() && conn.drags.came() == drags_told;
+        let (quit_poll, turn_poll) = polls(mode, told);
+        let quit_poll = quit_poll.min(conn.beat_in(&beat));
         if settle.due(Instant::now()) {
             log(format!(
                 "screen {screen} held for {} s, reconnecting to send it",
@@ -499,7 +522,13 @@ fn wait_conn(
             conn.shutdown();
             return Wait::ScreenChanged;
         }
-        let event = match events.recv_timeout(quit_poll) {
+        let event = events.recv_timeout(quit_poll);
+        let look = matches!(event, Ok(Event::Look));
+        let event = match event {
+            Ok(Event::Look) => Err(RecvTimeoutError::Timeout),
+            e => e,
+        };
+        let event = match event {
             Ok(e) => Ok(e),
             Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
                 log("quit, releasing what is held down");
@@ -507,7 +536,7 @@ fn wait_conn(
                 return Wait::Exit(Ok(()));
             }
             Err(RecvTimeoutError::Timeout) => {
-                if turn_at.elapsed() < turn_poll {
+                if !look && turn_at.elapsed() < turn_poll {
                     continue;
                 }
                 turn_at = Instant::now();
@@ -547,7 +576,7 @@ fn wait_conn(
             Ok(Event::ConnEnded { id: ended, reason }) if ended == id => {
                 return Wait::Ended(Some(reason));
             }
-            Ok(Event::ConnEnded { .. }) => {}
+            Ok(Event::ConnEnded { .. } | Event::Look) => {}
             Ok(Event::Screen(s)) => {
                 if s == *screen {
                     continue;
@@ -590,6 +619,8 @@ struct Helped {
     /// as it is done: odd while it is at one.
     control: AtomicU64,
     pings: Mutex<Pings>,
+    /// To the main loop, for [`Event::Look`].
+    events: OnceLock<Sender<Event>>,
 }
 
 /// The pings of the server while the helper takes the input.
@@ -613,17 +644,41 @@ const BEATS_FOR: Duration = Duration::from_secs(3);
 const BEATS_EVERY: Duration = Duration::from_millis(100);
 
 impl Pings {
-    fn came(&mut self, now: Instant) {
+    /// A ping came at `now`; whether the server watches this side from it on.
+    fn came(&mut self, now: Instant) -> bool {
+        let watched = self.watched(now);
         let last = self.last.replace(now);
         if last.is_some_and(|at| now.saturating_duration_since(at) < QUICK_PINGS) {
             self.quick = Some(now);
         }
+        !watched && self.watched(now)
     }
 
     /// Whether the server watches this side at `now`.
     fn watched(&self, now: Instant) -> bool {
         self.quick
             .is_some_and(|at| now.saturating_duration_since(at) < BEATS_FOR)
+    }
+
+    /// In how long after `now` the next beat goes, or `beat` looks again
+    /// whether this side gets on; not at once, however late it is.
+    fn beat_in(&self, beat: &Beat, now: Instant) -> Duration {
+        if !self.watched(now) {
+            return Duration::MAX;
+        }
+        let left = |at: Option<Instant>, every: Duration| {
+            at.map_or(Duration::ZERO, |at| {
+                (at + every).saturating_duration_since(now)
+            })
+        };
+        let look = left(beat.last.map(|(at, _)| at), BEAT);
+        // None goes while it hangs.
+        let next = if beat.hung {
+            look
+        } else {
+            look.min(left(self.beat, BEATS_EVERY))
+        };
+        next.max(Duration::from_millis(1))
     }
 
     /// Whether a beat goes at `now`.
@@ -647,6 +702,14 @@ impl Helped {
         self.on.store(on, Ordering::Release);
         self.set_rate(None);
         *self.pings() = Pings::default();
+        self.look();
+    }
+
+    /// Has the main loop look at once.
+    fn look(&self) {
+        if let Some(events) = self.events.get() {
+            let _ = events.send(Event::Look);
+        }
     }
 
     fn pings(&self) -> MutexGuard<'_, Pings> {
@@ -1033,6 +1096,7 @@ impl Connection {
         drag_out.set_screen(b.w, b.h, screen.monitors());
         let count: Arc<DragCount> = Arc::default();
         let helped: Arc<Helped> = Arc::default();
+        let _ = helped.events.set(events_tx.clone());
         let order = Arc::new(Mutex::new(Order::default()));
         let drag = {
             let out = out_tx.clone();
@@ -1220,6 +1284,15 @@ impl Connection {
             // One lost is as good as one that failed.
             let _ = sender.send(x, proto::KEEPALIVE_BEAT);
         }
+    }
+
+    /// In how long [`Connection::beat`] has something to do, while the server
+    /// looks for a side that hangs.
+    fn beat_in(&self, beat: &Beat) -> Duration {
+        if !self.helped.on() {
+            return Duration::MAX;
+        }
+        self.helped.pings().beat_in(beat, Instant::now())
     }
 
     /// Sends `m` to the server after what is queued.
@@ -1748,6 +1821,7 @@ fn control_loop(
                     .map(|f| f.dir_of(*transfer_id));
                 last_drag.store(*transfer_id, Ordering::Release);
                 drag.files(*transfer_id, names, dir.as_deref());
+                helped.look();
                 continue;
             }
             Msg::DragCancel { transfer_id } => {
@@ -1765,7 +1839,12 @@ fn control_loop(
             Msg::Helper(HelperNote::Kept) => {
                 log("the input goes to this client's other connection, with what is held")
             }
-            Msg::Ping { .. } if helped.on() => helped.pings().came(Instant::now()),
+            Msg::Ping { .. } if helped.on() => {
+                let watched = helped.pings().came(Instant::now());
+                if watched {
+                    helped.look();
+                }
+            }
             _ => {}
         }
         match &msg {
@@ -5071,8 +5150,10 @@ mod tests {
     const SCHED_SLACK: Duration = Duration::from_millis(300);
 
     /// A turn that is always this side's, counting how often it is asked.
+    #[derive(Default)]
     struct Counted {
         changes: AtomicBool,
+        quiet: AtomicBool,
         asked: AtomicUsize,
     }
 
@@ -5085,16 +5166,47 @@ mod tests {
         fn changes(&self) -> bool {
             self.changes.load(Ordering::Relaxed)
         }
+
+        fn quiet(&self) -> bool {
+            self.quiet.load(Ordering::Relaxed)
+        }
     }
 
     #[test]
-    fn only_a_client_whose_turn_changes_asks_for_it_often() {
-        const OVER: Duration = Duration::from_millis(1500);
+    fn a_turn_is_asked_for_often_only_where_it_may_change_unheard() {
+        let turn = Counted::default();
+        let polled = |changes, quiet, told| {
+            turn.changes.store(changes, Ordering::Relaxed);
+            turn.quiet.store(quiet, Ordering::Relaxed);
+            let mode = Mode {
+                turn: &turn,
+                grace: TURN_GRACE,
+                drags: false,
+                helper: false,
+                remote: &|| false,
+            };
+            polls(&mode, told)
+        };
         assert!(!Always.changes(), "a client alone on its desktop");
+        for (quiet, told) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(polled(false, quiet, told), (QUIT_POLL, TURN_POLL));
+        }
+        let often = (TAKING_TURNS_POLL, TAKING_TURNS_POLL);
+        assert_eq!(polled(true, false, false), often);
+        assert_eq!(polled(true, false, true), often, "it changed of late");
+        assert_eq!(polled(true, true, false), often, "the windows count");
+        // Each time it wakes it asks.
+        assert_eq!(polled(true, true, true), (QUIT_POLL, Duration::ZERO));
+    }
+
+    #[test]
+    fn a_client_whose_turn_stays_is_left_to_rest_and_looks_when_told() {
+        const OVER: Duration = Duration::from_millis(1500);
+        const LOOKS: usize = 50;
         for changes in [false, true] {
             let (listener, _udp) = loopback_ports();
             let addr = listener.local_addr().unwrap();
-            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
             let (ev_tx, ev_rx) = mpsc::channel();
             let cfg = ClientConfig {
                 server: addr.into(),
@@ -5105,6 +5217,7 @@ mod tests {
             // As the input helper's service starts, or stops, meanwhile.
             let turn = Arc::new(Counted {
                 changes: AtomicBool::new(!changes),
+                quiet: AtomicBool::new(true),
                 asked: AtomicUsize::new(0),
             });
             let client = {
@@ -5125,24 +5238,111 @@ mod tests {
                     serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
                 })
             };
-            let conn = accept(&listener);
-            thread::sleep(QUIT_POLL);
+            let mut conn = accept(&listener);
             turn.changes.store(changes, Ordering::Relaxed);
-            thread::sleep(QUIT_POLL);
+            if changes {
+                conn.send(&Msg::Helper(HelperNote::On)).unwrap();
+                while cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap() != Cmd::Helped(true) {}
+            }
+            thread::sleep(QUIT_POLL * 2);
+            // At most as often as it wakes for a quit request, or the turn:
+            // a slow computer only asks less.
+            let since = Instant::now();
             let from = turn.asked.load(Ordering::Relaxed);
             thread::sleep(OVER);
             let asked = turn.asked.load(Ordering::Relaxed) - from;
-            let most = (OVER.as_millis() / TURN_POLL.as_millis()) as usize + 2;
-            let fewest = (OVER.as_millis() / (TAKING_TURNS_POLL * 4).as_millis()) as usize;
-            if changes {
-                assert!(asked >= fewest, "asked {asked} times in {OVER:?}");
-            } else {
-                assert!(asked <= most, "asked {asked} times in {OVER:?}");
+            let every = if changes { QUIT_POLL } else { TURN_POLL };
+            let most = (since.elapsed().as_millis() / every.as_millis()) as usize + 2;
+            assert!(asked <= most, "{changes}: asked {asked} times, not {most}");
+
+            // It looks for each event, without waiting.
+            let from = turn.asked.load(Ordering::Relaxed);
+            for _ in 0..LOOKS {
+                ev_tx.send(Event::Look).unwrap();
             }
             ev_tx.send(Event::Stop).unwrap();
             assert!(client.join().unwrap().is_ok());
+            let asked = turn.asked.load(Ordering::Relaxed) - from;
+            assert!(asked >= LOOKS, "{changes}: asked {asked} times");
             drop(conn);
         }
+    }
+
+    #[test]
+    fn a_change_no_event_told_of_is_seen_all_the_same() {
+        /// A turn that ends while it is taken for quiet.
+        struct Unheard(AtomicBool);
+        impl Turn for Unheard {
+            fn mine(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn stays(&self) -> bool {
+                true
+            }
+            fn quiet(&self) -> bool {
+                true
+            }
+        }
+        let (listener, _udp) = loopback_ports();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap().into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let turn = Arc::new(Unheard(AtomicBool::new(true)));
+        let client = {
+            let (ev_tx, turn) = (ev_tx.clone(), turn.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                let mode = Mode {
+                    turn: &*turn,
+                    grace: TURN_GRACE,
+                    drags: false,
+                    helper: false,
+                    remote: &|| false,
+                };
+                serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+            })
+        };
+        let mut conn = accept(&listener);
+        conn.send(&Msg::Helper(HelperNote::On)).unwrap();
+        for mine in [false, true] {
+            turn.0.store(mine, Ordering::Relaxed);
+            assert_eq!(next(&mut conn), Msg::Turn { mine });
+        }
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn the_main_loop_wakes_for_the_next_beat_and_look_at_the_injector() {
+        let t = Instant::now();
+        let at = |n| t + Duration::from_millis(n);
+        let ms = Duration::from_millis;
+        let mut pings = Pings::default();
+        let mut beat = Beat::default();
+        assert_eq!(pings.beat_in(&beat, t), Duration::MAX, "not watched");
+        assert!(!pings.came(at(0)));
+        assert!(pings.came(at(200)), "watched from here on");
+        assert!(!pings.came(at(400)), "still");
+        // Nothing went yet: soon, but not without a pause.
+        assert_eq!(pings.beat_in(&beat, at(400)), ms(1));
+        assert!(!beat.hangs([Some(1), None, None], at(400)));
+        assert!(pings.beat_due(at(400)));
+        assert_eq!(pings.beat_in(&beat, at(400)), BEATS_EVERY);
+        assert!(pings.beat_due(at(500)));
+        assert_eq!(pings.beat_in(&beat, at(500)), ms(50), "the injector");
+        // It hangs: no beat goes, so none is waited for.
+        assert!(beat.hangs([Some(1), None, None], at(550)));
+        assert_eq!(pings.beat_in(&beat, at(650)), ms(50));
+        assert_eq!(pings.beat_in(&beat, at(400) + BEATS_FOR), Duration::MAX);
     }
 
     // macOS has no 127.0.0.2 without setting it up.

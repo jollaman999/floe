@@ -240,6 +240,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
             return Ok(());
         };
         // Takes turns with the input helper when its service runs.
+        windesk::tell_turns(events_tx.clone(), false);
         let mode = session::Mode {
             turn: &windesk::UserTurn::new(),
             grace: session::TURN_GRACE,
@@ -275,6 +276,7 @@ pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErr
     let Some(screen) = session::wait_screen(&events, &status)? else {
         return Ok(());
     };
+    windesk::tell_turns(events_tx.clone(), true);
     // The helper takes its turn only in the session at the console
     // (`AgentTurn`), not in one used from another computer.
     let mode = session::Mode {

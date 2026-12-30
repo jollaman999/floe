@@ -6,8 +6,9 @@
 //! input desktop on the injecting threads (the helper).
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, POINT};
@@ -38,14 +39,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WindowFromPoint,
 };
 
-use crate::session::Turn;
-use crate::turn::{self, Opens, Who};
+use crate::session::{Event, Turn};
+use crate::turn::{self, Heard, Opens, Who};
 
 /// The service that starts the input helper.
 pub const SERVICE: &str = "Floe";
 
-/// How long the user's client takes the service's state as it last saw it.
-const SERVICE_CHECK_EVERY: Duration = Duration::from_secs(2);
+/// How long the user's client takes the service's state as it last saw it:
+/// with the main loop looking every 100 ms at the longest, a service that
+/// ended is known within 2 s.
+const SERVICE_CHECK_EVERY: Duration = Duration::from_millis(1800);
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
@@ -544,6 +547,10 @@ impl Turn for UserTurn {
     fn changes(&self) -> bool {
         self.service.running()
     }
+
+    fn quiet(&self) -> bool {
+        turns().heard.quiet(Instant::now())
+    }
 }
 
 /// The input helper's turn: while the service that started it runs and
@@ -603,6 +610,53 @@ impl Turn for AgentTurn {
             on_console(),
         )
     }
+
+    fn quiet(&self) -> bool {
+        // One that does not open for a moment is looked at until it does, or
+        // has not for long enough.
+        turns().heard.quiet(Instant::now()) && REACHED.load(Ordering::Acquire)
+    }
+}
+
+/// What the main loop is told of the turns.
+struct Turns {
+    heard: Heard,
+    /// To the main loop, for [`Event::Look`].
+    events: Option<Sender<Event>>,
+}
+
+static TURNS: Mutex<Turns> = Mutex::new(Turns {
+    heard: Heard {
+        told: false,
+        at: None,
+    },
+    events: None,
+});
+
+fn turns() -> MutexGuard<'static, Turns> {
+    TURNS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The input desktop switched, or opens or does not: the main loop looks at
+/// once whose turn it is, and often for a while.
+fn stir() {
+    let mut t = turns();
+    t.heard.at = Some(Instant::now());
+    if let Some(events) = &t.events {
+        let _ = events.send(Event::Look);
+    }
+}
+
+/// Has the main loop that takes `events` hear of what may change the turn.
+/// The user's client, not the helper (`agent`), which watches them already
+/// ([`watch_switches`]), starts to watch the switches of the input desktop.
+pub(crate) fn tell_turns(events: Sender<Event>, agent: bool) {
+    turns().events = Some(events);
+    stir();
+    static WATCHING: Once = Once::new();
+    if !agent {
+        WATCHING.call_once(|| watch_with(on_user_switch));
+    }
 }
 
 /// Counts the switches of the input desktop, heard of ([`watch_switches`])
@@ -656,15 +710,33 @@ unsafe extern "system" fn on_switch(
     _: u32,
 ) {
     switched();
+    stir();
+}
+
+/// [`on_switch`] in the user's client, whose injection does not go by them.
+unsafe extern "system" fn on_user_switch(
+    _: *mut core::ffi::c_void,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    stir();
 }
 
 /// The input helper: hears of switches of the input desktop as Windows
 /// tells them, on a thread of its own, whose messages hold no injection up.
 /// The injecting thread looks now and then all the same.
 pub(crate) fn watch_switches() {
+    watch_with(on_switch);
+}
+
+fn watch_with(told: WinEventProc) {
     let spawned = std::thread::Builder::new()
         .name("desktops".into())
-        .spawn(|| {
+        .spawn(move || {
             // SAFETY: the hook's procedure lives as long as the program, and
             // this thread takes the messages it comes with.
             unsafe {
@@ -672,7 +744,7 @@ pub(crate) fn watch_switches() {
                     EVENT_SYSTEM_DESKTOPSWITCH,
                     EVENT_SYSTEM_DESKTOPSWITCH,
                     std::ptr::null_mut(),
-                    Some(on_switch),
+                    Some(told),
                     0,
                     0,
                     WINEVENT_OUTOFCONTEXT,
@@ -686,6 +758,7 @@ pub(crate) fn watch_switches() {
                     );
                     return;
                 }
+                turns().heard.told = true;
                 let mut msg: MSG = std::mem::zeroed();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     DispatchMessageW(&msg);
@@ -803,7 +876,9 @@ impl Follow {
         let before = std::mem::take(&mut self.moved);
         self.on = self.to_input();
         self.failed = (!self.on).then(Instant::now);
-        REACHED.store(self.on, Ordering::Release);
+        if REACHED.swap(self.on, Ordering::AcqRel) != self.on {
+            stir();
+        }
         let moved = self.moved;
         self.moved |= before;
         if moved && heard == self.seen {

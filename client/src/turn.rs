@@ -48,6 +48,12 @@
 //! seen by the one and not the other, and the helper would take the turn
 //! while the user's client still holds it. Both sides take a change only
 //! once it held for [`STEADY`] ([`Steady`]).
+//!
+//! No event tells what is under the cursor, short of one for each move of
+//! it. While the helper takes all of the input, only the desktop, the
+//! session at the console and the service count: Windows tells of a switch
+//! of the desktop, which a change of the session comes with, so the two look
+//! that often only for a while after one ([`Heard`]).
 
 use std::time::{Duration, Instant};
 
@@ -210,6 +216,30 @@ impl Opens {
     }
 }
 
+/// How long after a switch of the input desktop was heard of the turn may
+/// still change: the new desktop does not open for a moment, and the session
+/// at the console, or its use from another computer, changes after it.
+pub(crate) const UNSETTLED: Duration = Duration::from_secs(5);
+
+/// What is heard of the switches of the input desktop.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Heard {
+    /// Windows tells of them.
+    pub(crate) told: bool,
+    /// The last one.
+    pub(crate) at: Option<Instant>,
+}
+
+impl Heard {
+    /// Whether at `now` the turn stays as it is until the next one.
+    pub(crate) fn quiet(&self, now: Instant) -> bool {
+        self.told
+            && self
+                .at
+                .is_none_or(|at| now.saturating_duration_since(at) >= UNSETTLED)
+    }
+}
+
 /// How long after a failed move to the input desktop a thread tries again,
 /// unless that switched since.
 pub(crate) const MOVE_AGAIN: Duration = Duration::from_millis(200);
@@ -338,6 +368,19 @@ mod tests {
         // Once it opens, the next time counts anew.
         assert!(o.step(true, t + ms(5001)));
         assert!(o.step(false, t + ms(5002)));
+    }
+
+    #[test]
+    fn the_turn_is_quiet_a_while_after_a_switch_where_windows_tells_of_them() {
+        let t = Instant::now();
+        let heard = |told, at| Heard { told, at };
+        assert!(heard(true, None).quiet(t));
+        assert!(!heard(true, Some(t)).quiet(t));
+        assert!(!heard(true, Some(t)).quiet(t + ms(4999)));
+        assert!(heard(true, Some(t)).quiet(t + UNSETTLED));
+        // Not told of any: it may change unheard.
+        assert!(!heard(false, None).quiet(t));
+        assert!(!heard(false, Some(t)).quiet(t + UNSETTLED));
     }
 
     #[test]

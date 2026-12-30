@@ -122,6 +122,11 @@ impl DragCount {
     pub fn over(&self) -> u32 {
         self.over.load(Ordering::Acquire)
     }
+
+    /// The last drag that came, counted from 1; 0 before any.
+    pub fn came(&self) -> u32 {
+        self.came.load(Ordering::Acquire)
+    }
 }
 
 /// The host of the drag core of one connection: the injector, and the
