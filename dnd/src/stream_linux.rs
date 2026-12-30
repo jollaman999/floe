@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -280,6 +280,9 @@ impl std::fmt::Display for NotUnmounted {
     }
 }
 
+/// Longest the mount helper may take to unmount.
+const RUN_LIMIT: Duration = Duration::from_secs(20);
+
 /// Unmounts `dir` through the mount helper: lazily when `lazy`, else only
 /// when nothing in it is open.
 fn unmount(dir: &Path, lazy: bool) -> Result<(), NotUnmounted> {
@@ -289,21 +292,47 @@ fn unmount(dir: &Path, lazy: bool) -> Result<(), NotUnmounted> {
     if lazy {
         cmd.arg("-z");
     }
-    cmd.arg("--")
-        .arg(dir)
-        .stdin(Stdio::null())
+    cmd.arg("--").arg(dir);
+    run_helper(cmd, RUN_LIMIT)
+}
+
+/// Runs the mount helper `cmd`, for up to `limit`.
+fn run_helper(mut cmd: Command, limit: Duration) -> Result<(), NotUnmounted> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
+    let failed = |e| NotUnmounted::NoHelper(format!("cannot run {name}: {e}"));
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let out = proto::child::spawn(&mut cmd)
-        .and_then(|c| c.wait_with_output())
-        .map_err(|e| NotUnmounted::NoHelper(format!("cannot run {}: {e}", bin.display())))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        Err(NotUnmounted::Refused(
-            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-        ))
+    let mut child = proto::child::spawn(&mut cmd).map_err(failed)?;
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait().map_err(failed)? {
+            Some(s) => break s,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            None => {
+                let _ = child.kill();
+                // One stuck in the kernel does not end at once: waited for
+                // on a thread of its own.
+                let _ = thread::Builder::new()
+                    .name("stream-helper".into())
+                    .spawn(move || child.wait());
+                return Err(NotUnmounted::Refused(format!(
+                    "{name} did not end in {} s",
+                    limit.as_secs()
+                )));
+            }
+        }
+    };
+    if status.success() {
+        return Ok(());
     }
+    let mut err = Vec::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_end(&mut err);
+    }
+    Err(NotUnmounted::Refused(
+        String::from_utf8_lossy(&err).trim().to_owned(),
+    ))
 }
 
 /// What the target did with a mount.
@@ -1455,6 +1484,25 @@ mod tests {
         writer.join().unwrap();
         assert_eq!(feed.state(), State::Done);
         drop(m);
+    }
+
+    #[test]
+    fn a_mount_helper_that_hangs_is_given_up_on() {
+        let run = |program: &str, args: &[&str], limit| {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            run_helper(cmd, limit)
+        };
+        let begun = Instant::now();
+        let r = run("sleep", &["20"], Duration::from_millis(200));
+        assert!(matches!(r, Err(NotUnmounted::Refused(_))), "{r:?}");
+        assert!(begun.elapsed() < Duration::from_secs(10));
+
+        assert!(run("true", &[], RUN_LIMIT).is_ok());
+        let r = run("sh", &["-c", "echo busy >&2; exit 1"], RUN_LIMIT);
+        assert!(matches!(r, Err(NotUnmounted::Refused(e)) if e == "busy"));
+        let r = run("/no/such/helper", &[], RUN_LIMIT);
+        assert!(matches!(r, Err(NotUnmounted::NoHelper(_))));
     }
 
     #[test]
