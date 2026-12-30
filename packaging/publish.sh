@@ -4,9 +4,10 @@
 #  1. rewrites the manifests with bump.sh, commits them here and pushes,
 #  2. pushes the formula to the Homebrew tap (its CI installs it on macOS),
 #  3. pushes the manifest to the Scoop bucket (its CI installs it on Windows),
-#  4. opens a pull request with the winget manifests on microsoft/winget-pkgs,
+#  4. puts the winget manifests into this account's oldest open pull request for
+#     Floe on microsoft/winget-pkgs, or opens one when there is none,
 #  5. pushes the AUR package when the AUR takes this machine's SSH key.
-# A step that is already done (same files, or an open pull request) is skipped.
+# A step that is already done (same files, or a pull request with them) is skipped.
 # When bump.sh fails (SHA256SUMS not signed by the release key, say) nothing
 # else is done: the manifests are not those of this release. Any other failed
 # step does not stop the others; the script exits 1 when any failed.
@@ -79,13 +80,21 @@ push_copy scoop-floe "$here/scoop/floe.json" bucket/floe.json || fail "Scoop buc
 
 winget() {
     local up=microsoft/winget-pkgs fork="$owner/winget-pkgs" dir="manifests/j/jollaman999/Floe"
-    local branch="$pkg-$ver" open title base basetree tree commit
+    local branch="$pkg-$ver" open="" branch_open="" was="" title parent basetree tree commit
     if gh api "repos/$up/contents/$dir/$ver" --silent 2>/dev/null; then
         echo "winget-pkgs already has $ver"
         return 0
     fi
-    open="$(gh pr list -R "$up" --state open --search "$pkg $ver in:title" --json url --jq '.[0].url // empty')" || return 1
-    if [ -n "$open" ]; then
+    # Reviewers take the oldest pull requests first, and a new package waits
+    # for weeks: a release takes over the one that waits, where a new one
+    # would start at the end of the line.
+    gh pr list -R "$up" --state open --author "$owner" --search "$pkg in:title sort:created-asc" \
+        --limit 1 --json url,title,headRefName,files > "$tmp/open.json" || return 1
+    { read -r open; read -r branch_open; read -r was; } < <(python3 -I -c '
+import json, sys
+for pr in json.load(open(sys.argv[1], encoding="utf-8")):
+    print(pr["url"], pr["headRefName"], pr["title"], sep="\n")' "$tmp/open.json")
+    if [ -n "$open" ] && [ "${was%" $ver"}" != "$was" ]; then
         echo "already open: $open"
         return 0
     fi
@@ -96,26 +105,27 @@ winget() {
     else
         title="New package: $pkg version $ver"
     fi
-    # The branch starts from the fork's own master, however old: the pull
+    # A new branch starts from the fork's own master, however old: the pull
     # request only adds files, and bringing the fork up to date needs a token
     # with the workflow scope whenever upstream changed one of its workflows.
-    base="$(gh api "repos/$fork/git/ref/heads/master" --jq .object.sha)" || return 1
-    basetree="$(gh api "repos/$fork/git/commits/$base" --jq .tree.sha)" || return 1
-    python3 -I - "$here/winget" "$dir/$ver" "$basetree" > "$tmp/tree.json" <<'EOF' || return 1
+    if [ -n "$open" ]; then branch="$branch_open"; fi
+    parent="$(gh api "repos/$fork/git/ref/heads/$([ -n "$open" ] && echo "$branch" || echo master)" --jq .object.sha)" || return 1
+    basetree="$(gh api "repos/$fork/git/commits/$parent" --jq .tree.sha)" || return 1
+    # The files of the version the pull request had go: it takes one version.
+    python3 -I - "$here/winget" "$dir/$ver" "$basetree" "$tmp/open.json" > "$tmp/tree.json" <<'EOF' || return 1
 import json, os, sys
-src, dest, base = sys.argv[1:4]
+src, dest, base, open_pr = sys.argv[1:5]
 tree = [{"path": f"{dest}/{f}", "mode": "100644", "type": "blob",
          "content": open(os.path.join(src, f), encoding="utf-8").read()}
         for f in sorted(os.listdir(src)) if f.endswith(".yaml")]
+new = {t["path"] for t in tree}
+for pr in json.load(open(open_pr, encoding="utf-8")):
+    tree += [{"path": f["path"], "mode": "100644", "type": "blob", "sha": None}
+             for f in pr["files"] if f["path"] not in new]
 print(json.dumps({"base_tree": base, "tree": tree}))
 EOF
     tree="$(gh api "repos/$fork/git/trees" --input "$tmp/tree.json" --jq .sha)" || return 1
-    commit="$(gh api "repos/$fork/git/commits" -f message="$title" -f tree="$tree" -f "parents[]=$base" --jq .sha)" || return 1
-    if gh api "repos/$fork/git/ref/heads/$branch" --silent 2>/dev/null; then
-        gh api -X PATCH "repos/$fork/git/refs/heads/$branch" -f sha="$commit" -F force=true --silent || return 1
-    else
-        gh api "repos/$fork/git/refs" -f ref="refs/heads/$branch" -f sha="$commit" --silent || return 1
-    fi
+    commit="$(gh api "repos/$fork/git/commits" -f message="$title" -f tree="$tree" -f "parents[]=$parent" --jq .sha)" || return 1
     cat > "$tmp/body.md" <<EOF
 ## 📖 Description
 $title: the portable exe from the GitHub release https://github.com/$owner/floe/releases/tag/v$ver.
@@ -133,6 +143,18 @@ $title: the portable exe from the GitHub release https://github.com/$owner/floe/
 - [ ] Tested manifest locally with \`winget install --manifest <path>\`
 - [ ] Manifest conforms to the [1.28 schema](https://github.com/microsoft/winget-pkgs/tree/master/doc/manifest/schema/1.28.0)
 EOF
+    if [ -n "$open" ]; then
+        # The title last: it says the pull request is at this version.
+        gh api -X PATCH "repos/$fork/git/refs/heads/$branch" -f sha="$commit" --silent &&
+            gh api -X PATCH "repos/$up/pulls/${open##*/}" -f title="$title" -F body=@"$tmp/body.md" --silent || return 1
+        echo "$open now has $ver, in place of: $was"
+        return 0
+    fi
+    if gh api "repos/$fork/git/ref/heads/$branch" --silent 2>/dev/null; then
+        gh api -X PATCH "repos/$fork/git/refs/heads/$branch" -f sha="$commit" -F force=true --silent || return 1
+    else
+        gh api "repos/$fork/git/refs" -f ref="refs/heads/$branch" -f sha="$commit" --silent || return 1
+    fi
     local url
     url="$(gh pr create -R "$up" --head "$owner:$branch" --base master --title "$title" --body-file "$tmp/body.md")" || return 1
     echo "$url"

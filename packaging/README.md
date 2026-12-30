@@ -28,12 +28,13 @@ X.Y.Z` on this machine once the release is up. It rewrites the manifests with
 `bump.sh` and commits them here, pushes the formula to the Homebrew tap and the
 manifest to the Scoop bucket (their workflows install them on macOS and
 Windows), opens the winget pull request (and answers its CLA bot with the
-agreement), and pushes the AUR package when the AUR takes this machine's SSH
-key. When `bump.sh` fails, as for a `SHA256SUMS` without the release key's
-signature, it stops there and nothing is pushed or submitted. Otherwise a step
-already done is skipped, and a failed step does not stop the others: run
-`make packages` again to retry. The winget pull request still needs a
-reviewer to merge it.
+agreement) or puts the new version into the one still open, and pushes the AUR
+package when the AUR takes this machine's SSH key. When `bump.sh` fails, as for
+a `SHA256SUMS` without the release key's signature, it stops there and nothing
+is pushed or submitted. Otherwise a step already done is skipped, and a failed
+step does not stop the others: run `make packages` again to retry. The winget
+pull request still needs a reviewer to merge it, and those take the oldest
+first: keep one open, the oldest.
 
 ## Linux packages
 
