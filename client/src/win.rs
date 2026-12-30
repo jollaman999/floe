@@ -62,7 +62,7 @@ use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, Picked, Pos, Rect, Screen, Shared,
-    State, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
+    State, Steps, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -168,6 +168,7 @@ pub(crate) fn start(
             taken: Taken::default(),
             first_in: None,
             cost: INPUT_COST,
+            steps: rx.steps(),
             turns: winmap::Turns::default(),
             places: Vec::new(),
             chosen: Vec::new(),
@@ -365,6 +366,8 @@ struct Injector {
     first_in: Option<(Instant, &'static str)>,
     /// What one input takes `SendInput` here, averaged as it goes.
     cost: InputCost,
+    /// Told of each `SendInput`.
+    steps: Steps,
     /// Picks the moves of a stroke that go in as messages of their own.
     turns: winmap::Turns,
     /// Kept from path to path, so a path allocates only when it is longer.
@@ -738,9 +741,13 @@ impl Injector {
     /// take as the input desktop switched goes in on the one it switched to.
     fn send(&mut self, records: &[INPUT]) {
         let switches = crate::windesk::switches();
-        let started = Instant::now();
-        let mut sent = send_input(records);
-        self.cost.measured_call(started.elapsed(), records.len());
+        let cost = &mut self.cost;
+        let mut sent = self.steps.put(records.len(), *cost, |piece| {
+            let started = Instant::now();
+            let sent = send_input(&records[piece.clone()]);
+            cost.measured_call(started.elapsed(), piece.len());
+            sent
+        });
         if self.agent && self.whole {
             match turn::sent(switches, crate::windesk::switches(), sent, records.len()) {
                 Sent::In => {}

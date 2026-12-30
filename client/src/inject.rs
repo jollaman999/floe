@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -686,11 +687,57 @@ pub struct CmdSender {
     went: Arc<Went>,
 }
 
+/// Counts what an injector put in of a batch that is not all in yet, so that
+/// one that is slow is not taken for one that hangs.
+#[derive(Debug, Clone, Default)]
+pub struct Steps(Arc<AtomicU64>);
+
+impl Steps {
+    /// Puts in `n` inputs with `put`, given which, how many of them went in:
+    /// the first few on their own, as `cost` has it, and then twice as many
+    /// as before while that took no longer than [`STEP`], half as many when
+    /// it did. Returns how many went in; it ends where not all did.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn put(
+        &self,
+        n: usize,
+        cost: InputCost,
+        mut put: impl FnMut(Range<usize>) -> usize,
+    ) -> usize {
+        let mut at = 0;
+        let fit = STEP.as_micros() as f64 / cost.us;
+        let mut most = (fit as usize).clamp(1, STEP_FIRST);
+        while at < n {
+            let to = n.min(at + most);
+            let started = Instant::now();
+            let went = put(at..to);
+            self.0.fetch_add(1, Ordering::AcqRel);
+            if went < to - at {
+                return at + went;
+            }
+            at = to;
+            most = if started.elapsed() <= STEP {
+                most * 2
+            } else {
+                (most / 2).max(1)
+            };
+        }
+        n
+    }
+}
+
+/// See [`Steps::put`]. Well within what two looks at the injector are apart,
+/// also where the next inputs take several times as long.
+const STEP: Duration = Duration::from_millis(20);
+const STEP_FIRST: usize = 8;
+
 /// How the injector gets on with the commands sent.
 #[derive(Debug, Default)]
 struct Went {
     /// Commands applied so far.
     applied: AtomicU64,
+    /// See [`Steps`].
+    steps: Arc<AtomicU64>,
     /// See [`CmdSender::set_hung`].
     hung: AtomicBool,
     /// How many [`Cmd::Kept`] were queued, and how many of them the injector
@@ -731,9 +778,12 @@ impl CmdSender {
             .is_none_or(|b| b.load(Ordering::Acquire) == 0)
     }
 
-    /// While commands wait to be applied: how many were so far.
+    /// While commands wait to be applied: how many were so far, and how many
+    /// steps the injector took with them ([`Steps`]).
     pub fn waiting(&self) -> Option<u64> {
-        (!self.idle()).then(|| self.went.applied.load(Ordering::Acquire))
+        (!self.idle()).then(|| {
+            self.went.applied.load(Ordering::Acquire) + self.went.steps.load(Ordering::Acquire)
+        })
     }
 
     /// The injector does not get on (`on`): what waits may be out of date by
@@ -836,6 +886,11 @@ impl CmdReceiver {
         {
             batch.retain(|c| !is_input(c));
         }
+    }
+
+    /// To tell of what goes in while a batch does.
+    pub fn steps(&self) -> Steps {
+        Steps(self.went.steps.clone())
     }
 
     /// The count a [`Shared`] checks before injecting a motion itself.
@@ -965,6 +1020,8 @@ pub struct Shared<T> {
     backlog: Arc<AtomicUsize>,
     /// How many times it was locked.
     locked: AtomicU64,
+    /// See [`Steps`].
+    steps: Steps,
 }
 
 impl<T> Shared<T> {
@@ -974,6 +1031,7 @@ impl<T> Shared<T> {
             turn: Mutex::new(()),
             backlog: rx.backlog(),
             locked: AtomicU64::new(0),
+            steps: rx.steps(),
         }
     }
 
@@ -1091,7 +1149,7 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
 
     fn working(&self) -> Option<u64> {
         matches!(self.inner.try_lock(), Err(TryLockError::WouldBlock))
-            .then(|| self.locked.load(Ordering::Relaxed))
+            .then(|| self.locked.load(Ordering::Relaxed) + self.steps.0.load(Ordering::Acquire))
     }
 
     fn fractions(&self) -> bool {
@@ -2064,6 +2122,57 @@ mod tests {
         drop(first);
         let _next = shared.lock();
         assert!(shared.working() > at);
+    }
+
+    #[test]
+    fn a_batch_that_is_slow_to_go_in_is_seen_to_get_on() {
+        let (tx, rx) = cmd_channel();
+        let shared = Shared::new(Moves(Vec::new()), &rx);
+        tx.send(Cmd::Leave).unwrap();
+        let _at_it = shared.lock();
+        let steps = rx.steps();
+        let quickly = InputCost::new(Duration::from_micros(10));
+        let mut seen = vec![(tx.waiting(), shared.working())];
+        let mut sizes = Vec::new();
+        let slow = |r: Range<usize>| {
+            sizes.push(r.len());
+            thread::sleep(STEP + Duration::from_millis(1));
+            seen.push((tx.waiting(), shared.working()));
+            r.len()
+        };
+        assert_eq!(steps.put(17, quickly, slow), 17);
+        assert_eq!(sizes, [8, 4, 2, 1, 1, 1]);
+        // The first is the look from inside the first piece.
+        assert!(
+            seen[1..]
+                .windows(2)
+                .all(|w| w[0].0 < w[1].0 && w[0].1 < w[1].1),
+            "{seen:?}"
+        );
+
+        // In as few pieces as may be where it is quick, each once, in order.
+        let mut next = 0;
+        let mut pieces = 0;
+        let quick = |r: Range<usize>| {
+            assert_eq!(r.start, next);
+            next = r.end;
+            pieces += 1;
+            r.len()
+        };
+        assert_eq!(steps.put(1000, quickly, quick), 1000);
+        assert!(next == 1000 && pieces < 20, "{pieces}");
+        // Not past what the system does not take.
+        let refused = |r: Range<usize>| if r.start == 0 { 8 } else { 3 };
+        assert_eq!(steps.put(20, quickly, refused), 11);
+        assert_eq!(steps.put(0, quickly, |_| panic!()), 0);
+        // One by one from the start where each is known to take that long.
+        let mut first = None;
+        let slowly = InputCost::new(STEP);
+        steps.put(9, slowly, |r| {
+            first.get_or_insert(r.len());
+            r.len()
+        });
+        assert_eq!(first, Some(1));
     }
 
     #[test]
