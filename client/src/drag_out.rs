@@ -59,6 +59,10 @@ const NEAR: i32 = 320;
 /// Longest the sources of before are waited for to stop, all together: one
 /// may be waiting for the compositor, the X server or a network folder.
 const STOP_WAIT: Duration = Duration::from_millis(200);
+/// Longest the control thread, which brings the keys and buttons in, waits
+/// for the sources to start: each asks the compositor or the X server, which
+/// may not answer. What starts later is taken in at a later message.
+const START_WAIT: Duration = Duration::from_millis(200);
 /// [`Shared::at`] when the cursor position is not known.
 const NOWHERE: u64 = u64::MAX;
 
@@ -68,6 +72,27 @@ fn log(msg: impl AsRef<str>) {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What `work` tells, on a thread `name` of its own; hung up on once it is
+/// done. `None`, logged, when there is no thread to be had.
+fn apart<T: Send + 'static>(
+    name: &str,
+    work: impl FnOnce(mpsc::Sender<T>) + Send + 'static,
+) -> Option<Receiver<T>> {
+    let (tell, told) = mpsc::channel();
+    let begun = thread::Builder::new()
+        .name(name.into())
+        .spawn(move || work(tell));
+    match begun {
+        Ok(_) => Some(told),
+        Err(e) => {
+            log(format!(
+                "file drag out is off: no thread to start it on: {e}"
+            ));
+            None
+        }
+    }
 }
 
 /// The number of `side` in `DragExits` and `DragOver`.
@@ -299,12 +324,12 @@ impl Outbox for Option<&ClipLink> {
 /// How this system watches for drags.
 pub(crate) struct System {
     /// A new, unstarted source; `None` when this system has none.
-    pub source: Box<dyn Fn() -> Option<Box<dyn DragSource>> + Send>,
+    pub source: Box<dyn Fn() -> Option<Box<dyn DragSource>> + Send + Sync>,
     /// The monitors, in the order [`Edge::server_monitor`] numbers them.
-    pub monitors: Box<dyn Fn() -> Vec<Rect> + Send>,
+    pub monitors: Box<dyn Fn() -> Vec<Rect> + Send + Sync>,
     /// Where else than in its copy's folder the sink's drag of copy `id`
     /// has its files: where a copy still coming is mounted.
-    pub sink_dirs: Box<dyn Fn(u64) -> Vec<PathBuf> + Send>,
+    pub sink_dirs: Box<dyn Fn(u64) -> Vec<PathBuf> + Send + Sync>,
     /// Where the cursor is, as the server's positions see it, and whether a
     /// button is down, asked for while the input helper moves it here.
     pub local: Local,
@@ -636,6 +661,46 @@ impl Shared {
         }
     }
 
+    /// Starts `source`, one of `of` ([`Seen::watching`]), on the borders
+    /// `mine` on `side`; `None` when it does not, or is not wanted any more.
+    fn start(
+        self: &Arc<Shared>,
+        mut source: Box<dyn DragSource>,
+        side: Side,
+        of: u64,
+        mine: Vec<Edge>,
+    ) -> Option<Started> {
+        let report = {
+            let shared = self.clone();
+            Box::new(move |paths: Vec<PathBuf>| shared.report(side, of, paths))
+        };
+        let watch = Arc::new(Watch {
+            side,
+            of,
+            shared: self.clone(),
+        });
+        let n = mine.len();
+        {
+            let mut seen = lock(&self.seen);
+            if seen.watching != of {
+                return None;
+            }
+            seen.caught[usize::from(number(side))] = source.catches_up().then_some(0);
+        }
+        match source.start(mine, OnFiles::new(report, watch)) {
+            Ok(()) => Some(Started::Source(side, n, source)),
+            Err(e) => {
+                let mut seen = lock(&self.seen);
+                if seen.watching == of {
+                    seen.caught[usize::from(number(side))] = None;
+                    seen.sweep();
+                    log(format!("file drag out at the {side} border is off: {e}"));
+                }
+                None
+            }
+        }
+    }
+
     /// The source on `side`, one of `of` ([`Seen::watching`]), reports the
     /// drag over it (`paths` empty: gone). Sent with the lock held, so
     /// reports of two sides go out in order.
@@ -694,8 +759,11 @@ impl Shared {
 /// The drags out of this screen for one connection; see the module comment.
 /// Its sources stop when it is dropped.
 pub(crate) struct DragOut {
-    system: System,
+    system: Arc<System>,
     shared: Arc<Shared>,
+    /// What [`DragOut::watch`] began on a thread of its own and has not
+    /// heard the end of.
+    starting: Option<Starting>,
     /// The running sources, one per side.
     sources: Vec<(Side, Box<dyn DragSource>)>,
     /// The edges they watch.
@@ -710,6 +778,22 @@ pub(crate) struct DragOut {
     no_source: bool,
 }
 
+/// How far [`DragOut::watch`] got.
+enum Starting {
+    /// The monitors are asked for, to watch these borders of them.
+    Monitors(Vec<DragExit>, Receiver<Vec<Rect>>),
+    /// The sources start, one after the other: how many borders each that
+    /// did watches.
+    Sources(Vec<String>, Receiver<Started>),
+}
+
+/// What the thread that starts the sources tells.
+enum Started {
+    Source(Side, usize, Box<dyn DragSource>),
+    /// This system has none.
+    NoSource,
+}
+
 impl DragOut {
     /// The leases that keep the drags of copies from the server, which this
     /// takes in `DragFiles`, its own.
@@ -721,7 +805,8 @@ impl DragOut {
     pub fn new(mut system: System, send: Box<dyn Fn(Msg) + Send + Sync>) -> DragOut {
         let local = std::mem::replace(&mut system.local, Box::new(|| None));
         DragOut {
-            system,
+            system: Arc::new(system),
+            starting: None,
             shared: Arc::new(Shared {
                 seen: Mutex::new(Seen {
                     away: true,
@@ -756,6 +841,9 @@ impl DragOut {
     /// A control message from the server, in order: true when it was for
     /// the drags out only. `files` sends the files of a drag that crossed.
     pub fn msg(&mut self, msg: &Msg, files: &dyn Outbox) -> bool {
+        if self.starting.is_some() {
+            self.go_on(Instant::now());
+        }
         match msg {
             Msg::DragExits { exits } => {
                 self.watch(exits);
@@ -849,11 +937,77 @@ impl DragOut {
         }
     }
 
-    /// Watches the borders of `exits`, in place of the ones before.
+    /// Watches the borders of `exits`, in place of the ones before: at once,
+    /// or where the system takes longer than [`START_WAIT`] to answer, as
+    /// soon as a message comes after it did.
     fn watch(&mut self, exits: &[DragExit]) {
         lock(&self.shared.seen).borders = borders(exits, &self.hello);
-        let source = (self.system.monitors)();
-        if !exits.is_empty() && !source.is_empty() && numbering(&self.hello, &source).is_none() {
+        // Sources of borders before that still start are not wanted.
+        if let Some(Starting::Sources(..)) = self.starting {
+            self.stop();
+        }
+        let system = self.system.clone();
+        self.starting = apart("drag-out-look", move |tell| {
+            let _ = tell.send((system.monitors)());
+        })
+        .map(|told| Starting::Monitors(exits.to_vec(), told));
+        self.go_on(Instant::now() + START_WAIT);
+        if self.starting.is_some() {
+            log(
+                "file drag out: the system does not answer yet; the borders are watched once it does",
+            );
+        }
+    }
+
+    /// Takes in what of [`DragOut::watch`] is done, waiting for the rest
+    /// until `until`, not counting how long the sources of before take to stop.
+    fn go_on(&mut self, mut until: Instant) {
+        while let Some(starting) = self.starting.take() {
+            let left = until.saturating_duration_since(Instant::now());
+            match starting {
+                Starting::Monitors(exits, told) => match told.recv_timeout(left) {
+                    Ok(source) => {
+                        let at = Instant::now();
+                        self.start(&exits, &source);
+                        until += at.elapsed();
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.starting = Some(Starting::Monitors(exits, told));
+                        return;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {}
+                },
+                Starting::Sources(mut watching, told) => match told.recv_timeout(left) {
+                    Ok(Started::Source(side, n, source)) => {
+                        watching.push(format!("{side} ({n})"));
+                        self.sources.push((side, source));
+                        self.starting = Some(Starting::Sources(watching, told));
+                    }
+                    Ok(Started::NoSource) => {
+                        if !self.no_source {
+                            log("file drag out is not supported on this system yet");
+                            self.no_source = true;
+                        }
+                        self.starting = Some(Starting::Sources(watching, told));
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.starting = Some(Starting::Sources(watching, told));
+                        return;
+                    }
+                    Err(RecvTimeoutError::Disconnected) if watching.is_empty() => {}
+                    Err(RecvTimeoutError::Disconnected) => log(format!(
+                        "file drag out: watching the borders {}",
+                        watching.join(", ")
+                    )),
+                },
+            }
+        }
+    }
+
+    /// Has sources start on the borders of `exits`, on a desktop the source
+    /// sees as `source`.
+    fn start(&mut self, exits: &[DragExit], source: &[Rect]) {
+        if !exits.is_empty() && !source.is_empty() && numbering(&self.hello, source).is_none() {
             log(format!(
                 "file drag out: the {} monitor(s) told to the server are not the {} the drag \
                  source sees; watching the outer borders on the sides that lead on",
@@ -861,7 +1015,7 @@ impl DragOut {
                 source.len()
             ));
         }
-        let edges = edges(exits, &self.hello, &source);
+        let edges = edges(exits, &self.hello, source);
         if edges == self.edges {
             return;
         }
@@ -870,52 +1024,35 @@ impl DragOut {
             log("file drag out: no side of this screen leads to another screen");
             return;
         }
-        let of = lock(&self.shared.seen).watching;
-        let mut watching = Vec::new();
-        for side in SIDES {
-            let mine: Vec<Edge> = edges.iter().copied().filter(|e| e.side == side).collect();
-            if mine.is_empty() {
-                continue;
-            }
-            let Some(mut source) = (self.system.source)() else {
-                if !self.no_source {
-                    log("file drag out is not supported on this system yet");
-                    self.no_source = true;
+        self.edges = edges.clone();
+        let (system, shared) = (self.system.clone(), self.shared.clone());
+        let of = lock(&shared.seen).watching;
+        self.starting = apart("drag-out-start", move |tell| {
+            for side in SIDES {
+                let mine: Vec<Edge> = edges.iter().copied().filter(|e| e.side == side).collect();
+                if mine.is_empty() {
+                    continue;
                 }
-                break;
-            };
-            let report = {
-                let shared = self.shared.clone();
-                Box::new(move |paths: Vec<PathBuf>| shared.report(side, of, paths))
-            };
-            let watch = Arc::new(Watch {
-                side,
-                of,
-                shared: self.shared.clone(),
-            });
-            let n = mine.len();
-            let caught = source.catches_up().then_some(0);
-            lock(&self.shared.seen).caught[usize::from(number(side))] = caught;
-            match source.start(mine, OnFiles::new(report, watch)) {
-                Ok(()) => {
-                    watching.push(format!("{side} ({n})"));
-                    self.sources.push((side, source));
-                }
-                Err(e) => {
-                    let mut seen = lock(&self.shared.seen);
-                    seen.caught[usize::from(number(side))] = None;
-                    seen.sweep();
-                    log(format!("file drag out at the {side} border is off: {e}"));
+                let told = match (system.source)() {
+                    Some(source) => match shared.start(source, side, of, mine) {
+                        Some(started) => tell.send(started),
+                        None => Ok(()),
+                    },
+                    None => {
+                        let _ = tell.send(Started::NoSource);
+                        return;
+                    }
+                };
+                if told.is_err() {
+                    // Not wanted any more: a source not taken stops here.
+                    return;
                 }
             }
+        })
+        .map(|told| Starting::Sources(Vec::new(), told));
+        if self.starting.is_none() {
+            self.edges.clear();
         }
-        if !watching.is_empty() {
-            log(format!(
-                "file drag out: watching the borders {}",
-                watching.join(", ")
-            ));
-        }
-        self.edges = edges;
     }
 
     /// `Msg::DragSend`: the drag over a border crossed as copy `id`.
@@ -989,7 +1126,9 @@ impl DragOut {
     /// drag reported over a border is gone with them.
     fn stop(&mut self) {
         self.end_crossed();
-        if !self.sources.is_empty() {
+        // One that started and was not taken in yet is let go of beside them.
+        let starting = self.starting.take();
+        if !self.sources.is_empty() || starting.is_some() {
             let mut gone = std::mem::take(&mut self.sources);
             let (stopping, stopped) = mpsc::channel::<()>();
             // Not started, it stops them here as it lets go of them.
@@ -999,6 +1138,7 @@ impl DragOut {
                     for (_, s) in &mut gone {
                         s.stop();
                     }
+                    drop(starting);
                     drop(stopping);
                 });
             if stopped.recv_timeout(STOP_WAIT) == Err(RecvTimeoutError::Timeout) {
@@ -1198,6 +1338,10 @@ mod tests {
         declined: Option<Receiver<()>>,
         /// The next stop of a source lasts until this tells.
         stuck: Option<Receiver<()>>,
+        /// The next start of a source lasts until this tells.
+        slow: Option<Receiver<()>>,
+        /// The monitors are told once this tells.
+        unseen: Option<Receiver<()>>,
     }
 
     struct FakeSource {
@@ -1207,6 +1351,10 @@ mod tests {
 
     impl DragSource for FakeSource {
         fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
+            let slow = lock(&self.made).slow.take();
+            if let Some(slow) = slow {
+                let _ = slow.recv_timeout(Duration::from_secs(5));
+            }
             let mut made = lock(&self.made);
             made.calls[self.n].push(Call::Start(edges));
             made.on_files[self.n] = Some(Arc::new(on_files));
@@ -1242,6 +1390,15 @@ mod tests {
 
         fn catches_up(&self) -> bool {
             lock(&self.made).catches_up
+        }
+    }
+
+    impl Drop for FakeSource {
+        fn drop(&mut self) {
+            let stopped = matches!(lock(&self.made).calls[self.n].last(), Some(Call::Stop));
+            if !stopped {
+                self.stop();
+            }
         }
     }
 
@@ -1307,7 +1464,16 @@ mod tests {
                     }) as Box<dyn DragSource>)
                 })
             },
-            monitors: Box::new(move || monitors.clone()),
+            monitors: {
+                let made = made.clone();
+                Box::new(move || {
+                    let unseen = lock(&made).unseen.take();
+                    if let Some(unseen) = unseen {
+                        let _ = unseen.recv_timeout(Duration::from_secs(5));
+                    }
+                    monitors.clone()
+                })
+            },
             sink_dirs: Box::new(|id| vec![PathBuf::from(format!("/stream/{id:016x}"))]),
             local: {
                 let here = here.clone();
@@ -1514,6 +1680,66 @@ mod tests {
             }
             drop(decline);
         }
+    }
+
+    /// Has `r` take messages until `done`.
+    fn until(r: &mut Rig, done: impl Fn(&Rig) -> bool) {
+        let since = Instant::now();
+        while !done(r) {
+            assert!(since.elapsed() < Duration::from_secs(5));
+            r.msg(Msg::Ping { t_us: 1 });
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_system_that_does_not_answer_holds_no_message_up() {
+        for monitors in [true, false] {
+            let mut r = rig();
+            let (answer, waits) = mpsc::channel();
+            if monitors {
+                lock(&r.made).unseen = Some(waits);
+            } else {
+                lock(&r.made).slow = Some(waits);
+            }
+            let asked = Instant::now();
+            r.msg(exits(0b0010));
+            r.msg(Msg::Enter { x: 1, y: 1 });
+            assert!(
+                asked.elapsed() < Duration::from_secs(2),
+                "{:?}",
+                asked.elapsed()
+            );
+            assert!(r.out.sources.is_empty());
+            // It answers: the border is watched, and a drag crosses there.
+            answer.send(()).unwrap();
+            until(&mut r, |r| r.out.sources.len() == 1);
+            r.report(0, &["/home/u/a"]);
+            r.msg(Msg::DragSend { transfer_id: 7 });
+            assert_eq!(
+                r.calls(0),
+                [Call::Start(vec![edge(Side::Right, Some(0))]), Call::Crossed]
+            );
+        }
+    }
+
+    #[test]
+    fn a_source_that_starts_too_late_is_stopped() {
+        let mut r = rig();
+        let (answer, waits) = mpsc::channel();
+        lock(&r.made).slow = Some(waits);
+        r.msg(exits(0b0010));
+        // The borders changed meanwhile.
+        r.msg(exits(0b0001));
+        until(&mut r, |r| r.out.sources.len() == 1);
+        assert_eq!(r.calls(1), [Call::Start(vec![edge(Side::Left, Some(0))])]);
+        answer.send(()).unwrap();
+        until(&mut r, |r| r.calls(0).last() == Some(&Call::Stop));
+        assert_eq!(r.out.sources.len(), 1);
+        // What it still sees is not told.
+        lock(&r.to_server).clear();
+        r.report(0, &["/home/u/a"]);
+        assert!(lock(&r.to_server).is_empty());
     }
 
     #[test]
