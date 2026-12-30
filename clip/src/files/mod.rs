@@ -436,14 +436,44 @@ pub type Watcher = Box<dyn Fn(&Finished) -> bool + Send + Sync>;
 /// A copy waiting for its turn to be sent; `drag` when it is a drag's,
 /// which a newer clipboard change leaves. `seq` places one for the
 /// clipboard among the clipboard changes here (see `Msg::FileOffer`). One
-/// with a `feed` is sent from it as it comes in ([`Files::send_fed`]):
-/// `paths` are its top-level items there.
+/// from a feed is sent as that comes in ([`Files::send_fed`]).
 struct Queued {
     id: u64,
-    paths: Vec<PathBuf>,
     drag: bool,
     seq: u32,
-    feed: Option<Arc<Feed>>,
+    /// The folders its files are read in.
+    from: Vec<PathBuf>,
+    what: Source,
+}
+
+/// What a copy queued is sent from.
+enum Source {
+    /// Its files are still being listed: the writer leaves it.
+    Listing {
+        _stop: Listing,
+    },
+    Listed(Vec<Entry>),
+    Fed(Arc<Feed>),
+}
+
+/// The listing of a copy's files, on a thread of its own: a large folder on
+/// a slow disk takes long, and the copies being sent go on meanwhile. Told
+/// to stop when dropped: the copy is not to be sent any more.
+struct Listing(Arc<AtomicBool>);
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// A thread that lists, until it ends.
+struct Lists {
+    thread: JoinHandle<()>,
+    /// As in [`Listing`].
+    stop: Arc<AtomicBool>,
+    /// The folders it lists in.
+    from: Vec<PathBuf>,
 }
 
 /// Why a copy being sent is to stop.
@@ -481,7 +511,8 @@ struct Out {
     /// The channels up to this number are over or left behind ([`leave`]):
     /// nothing here is theirs any more.
     past: u64,
-    /// Copies the writer did not take yet, oldest first.
+    /// Copies the writer did not take yet, oldest first: those being
+    /// listed too, which it passes over.
     queue: VecDeque<Queued>,
     /// The copies the writer has: offered, and sent piece by piece in turn
     /// once they have a slot.
@@ -751,6 +782,8 @@ struct Shared {
     swap: Mutex<()>,
     /// The threads left behind ([`leave`]).
     left: Mutex<Vec<Left>>,
+    /// The threads that list copies.
+    lists: Mutex<Vec<Lists>>,
     /// This program is ending ([`quit_all`]): copies dropped as the channel
     /// closes are told as dropped for that.
     quitting: AtomicBool,
@@ -769,6 +802,9 @@ struct Shared {
     /// Run by the write thread before it reads the next piece of a copy.
     #[cfg(test)]
     before_read: Mutex<Option<Box<dyn FnMut(u64) + Send>>>,
+    /// Run by the thread that lists a copy before it does.
+    #[cfg(test)]
+    before_list: Mutex<Option<Hook>>,
     /// Gets the notices in place of the process's reporter.
     #[cfg(test)]
     reporter: Mutex<Option<Reporter>>,
@@ -804,16 +840,28 @@ impl Shared {
     /// Whether [`LEFT_MAX`] threads left behind hang at a place `at` says
     /// yes to.
     fn hangs(&self, at: impl Fn(&Left) -> bool) -> bool {
+        self.hanging(at) >= LEFT_MAX
+    }
+
+    /// How many threads left behind hang at a place `at` says yes to.
+    fn hanging(&self, at: impl Fn(&Left) -> bool) -> usize {
         let mut left = lock(&self.left);
         left.retain(|l| !(l.reader.is_finished() && l.writer.is_finished()));
-        left.iter().filter(|l| at(l)).count() >= LEFT_MAX
+        left.iter().filter(|l| at(l)).count()
     }
 
     /// Whether too many threads hang sending files next to one of `paths`,
-    /// in one or above.
+    /// in one or above, or listing them for a copy no longer wanted.
     fn hangs_at(&self, paths: &[PathBuf]) -> bool {
         let near = |f: &PathBuf| paths.iter().any(|p| p.starts_with(f) || f.starts_with(p));
-        self.hangs(|l| !l.writer.is_finished() && l.from.iter().any(near))
+        let sending = self.hanging(|l| !l.writer.is_finished() && l.from.iter().any(near));
+        let mut lists = lock(&self.lists);
+        lists.retain(|l| !l.thread.is_finished());
+        let listing = lists
+            .iter()
+            .filter(|l| l.stop.load(Ordering::Acquire) && l.from.iter().any(near))
+            .count();
+        sending + listing >= LEFT_MAX
     }
 
     /// Starts the channel thread `name`, running `f`.
@@ -1170,6 +1218,7 @@ impl Files {
                 pasting: Mutex::new(Pasting::default()),
                 swap: Mutex::new(()),
                 left: Mutex::new(Vec::new()),
+                lists: Mutex::new(Vec::new()),
                 quitting: AtomicBool::new(false),
                 paced: AtomicBool::new(false),
                 link: Mutex::new(None),
@@ -1178,6 +1227,8 @@ impl Files {
                 after_write: Mutex::new(None),
                 #[cfg(test)]
                 before_read: Mutex::new(None),
+                #[cfg(test)]
+                before_list: Mutex::new(None),
                 #[cfg(test)]
                 reporter: Mutex::new(None),
                 #[cfg(test)]
@@ -1359,7 +1410,8 @@ impl Files {
     /// Those offered before go on: the peer calls them off as this one
     /// starts there, but one a paste reads (see [`replace_older`]). Returns
     /// at once with the id of the copy, `None` when there is no file
-    /// channel; listing and reading happen on the channel's thread.
+    /// channel; they are listed on a thread of their own, and read on the
+    /// channel's.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
         let id = new_id();
         self.queue(id, paths, false, None).then_some(id)
@@ -1395,6 +1447,22 @@ impl Files {
         // under as it takes what is queued: nothing queued after is left.
         let there = lock(&self.shared.chan).is_some();
         let hangs = self.shared.hangs_at(&paths);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (from, what) = match feed {
+            Some(f) => (vec![f.dir().to_path_buf()], Source::Fed(f)),
+            None => {
+                let mut from: Vec<_> = paths.iter().filter_map(|p| p.parent()).collect();
+                from.dedup();
+                let from = from.into_iter().map(Path::to_path_buf).collect();
+                (
+                    from,
+                    Source::Listing {
+                        _stop: Listing(stop.clone()),
+                    },
+                )
+            }
+        };
+        let lists = matches!(what, Source::Listing { .. }).then(|| from.clone());
         let mut out = lock(&self.shared.out);
         let open = out.coming || there && out.open;
         if !open || hangs {
@@ -1438,12 +1506,15 @@ impl Files {
         }
         out.queue.push_back(Queued {
             id,
-            paths,
             drag,
             seq,
-            feed,
+            from,
+            what,
         });
         drop(out);
+        if let Some(from) = lists {
+            self.list(id, paths, from, stop);
+        }
         self.shared.wake.notify_all();
         for old in replaced {
             self.shared.finished(&Finished::SendFailed {
@@ -1452,6 +1523,20 @@ impl Files {
             });
         }
         true
+    }
+
+    /// Lists `paths`, in the folders `from`, for copy `id`, queued already,
+    /// on a thread of its own, until `stop`.
+    fn list(&self, id: u64, paths: Vec<PathBuf>, from: Vec<PathBuf>, stop: Arc<AtomicBool>) {
+        let (s, stopped) = (self.shared.clone(), stop.clone());
+        let run = move || list_queued(&s, id, &paths, &stopped);
+        match self.shared.start("files-list", run) {
+            Ok(thread) => lock(&self.shared.lists).push(Lists { thread, stop, from }),
+            Err(e) => {
+                let why = Fault::Listing(e.to_string());
+                got_list(&self.shared, id, Err(Reason::Failed(why)));
+            }
+        }
     }
 
     /// Calls `watcher` with every copy that ends from now on, in place of the
@@ -1767,6 +1852,10 @@ fn leave(s: &Shared, c: Chan) {
         from: sending.into_iter().flat_map(|a| a.from).collect(),
     });
 }
+
+/// What a test has a thread run for a copy, given its id.
+#[cfg(test)]
+type Hook = Box<dyn FnMut(u64) + Send>;
 
 /// Runs `hook` for copy `id`, not locked meanwhile: it may hold this thread
 /// up.
@@ -2719,21 +2808,18 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
                 None => i += 1,
             }
         }
-        while let Some(q) = out.queue.pop_front() {
-            let from = match &q.feed {
-                Some(f) => vec![f.dir().to_path_buf()],
-                None => {
-                    let mut from: Vec<_> = q.paths.iter().filter_map(|p| p.parent()).collect();
-                    from.dedup();
-                    from.into_iter().map(Path::to_path_buf).collect()
-                }
-            };
+        // One still being listed keeps none after it waiting: only a
+        // drag's can be there with others, and those go in any order.
+        let ready = |q: &Queued| !matches!(q.what, Source::Listing { .. });
+        while let Some(i) = out.queue.iter().position(ready)
+            && let Some(mut q) = out.queue.remove(i)
+        {
             out.active.push(Active {
                 id: q.id,
                 drag: q.drag,
                 stop: None,
                 moved: 0,
-                from,
+                from: std::mem::take(&mut q.from),
             });
             w.start.push(q);
         }
@@ -2881,11 +2967,7 @@ fn send_all(
                 }
             }
         }
-        for q in w.start {
-            if let Some(g) = start(s, q, stop, channel) {
-                going.push(g);
-            }
-        }
+        going.extend(w.start.into_iter().filter_map(start));
         if left() {
             return Ok(());
         }
@@ -3087,27 +3169,16 @@ fn give_slots(going: &mut [Going], slots: usize) {
     }
 }
 
-/// Lists copy `q` to start sending it; `None`, said so, when there is
-/// nothing to send in it, or the channel closes (`stop`) while it is
-/// listed; `None` without a word when channel number `channel` was left
-/// behind meanwhile ([`leave`]).
-fn start(s: &Shared, q: Queued, stop: &AtomicBool, channel: u64) -> Option<Going> {
-    if let Some(feed) = q.feed {
-        let total = feed.total();
-        note(&format!(
-            "sending copy {:016x} as copy {:016x} comes in: {} entries, {}",
-            q.id,
-            feed.id(),
-            feed.entries().len(),
-            mib(total)
-        ));
-        return Some(going(Outgoing::fed(q.id, q.seq, feed), total));
+/// Lists `paths` for copy `id` in the queue, until `stop`.
+fn list_queued(s: &Shared, id: u64, paths: &[PathBuf], stop: &AtomicBool) {
+    #[cfg(test)]
+    run_hook(&s.before_list, id);
+    let l = list::list_until(paths, stop);
+    if stop.load(Ordering::Acquire) {
+        // Not to be sent any more, and told so.
+        return;
     }
-    let listed = list::list_until(&q.paths, stop);
-    if stop.load(Ordering::Acquire) && s.left_behind(channel) {
-        return None;
-    }
-    let listed = match listed {
+    let l = match l {
         Ok(l) if l.entries.is_empty() => {
             note("nothing to send in the copied files");
             Err(Reason::NothingToSend)
@@ -3115,7 +3186,7 @@ fn start(s: &Shared, q: Queued, stop: &AtomicBool, channel: u64) -> Option<Going
         Ok(l) => {
             if l.renamed > 0 || l.left_out > 0 {
                 s.notice_for(
-                    q.id,
+                    id,
                     Notice::Renamed {
                         renamed: l.renamed,
                         left_out: l.left_out,
@@ -3123,15 +3194,6 @@ fn start(s: &Shared, q: Queued, stop: &AtomicBool, channel: u64) -> Option<Going
                 );
             }
             Ok(l.entries)
-        }
-        Err(e) if list::is_stopped(&e) => {
-            let (why, reason) = if s.quitting.load(Ordering::Acquire) {
-                (WHY_QUIT, Reason::Quit)
-            } else {
-                (WHY_CLOSED, Reason::ConnectionLost)
-            };
-            note(&format!("copy {:016x} not sent: {why}", q.id));
-            Err(reason)
         }
         Err(e) => {
             note(&format!("copied files not sent: {e}"));
@@ -3146,22 +3208,61 @@ fn start(s: &Shared, q: Queued, stop: &AtomicBool, channel: u64) -> Option<Going
             })
         }
     };
-    let entries = match listed {
-        Ok(e) => e,
-        Err(why) => {
-            lock(&s.out).active.retain(|a| a.id != q.id);
-            s.not_sent(q.id, why);
-            return None;
+    got_list(s, id, l);
+}
+
+/// Copy `id` in the queue was listed: the writer may take it, or it is not
+/// sent. Nothing when it went meanwhile, and was told so: replaced, called
+/// off, refused, or gone with the channel.
+fn got_list(s: &Shared, id: u64, l: Result<Vec<Entry>, Reason>) {
+    let failed = {
+        let mut out = lock(&s.out);
+        let Some(i) = out.queue.iter().position(|q| q.id == id) else {
+            return;
+        };
+        match l {
+            Ok(entries) => {
+                out.queue[i].what = Source::Listed(entries);
+                None
+            }
+            Err(why) => {
+                out.queue.remove(i);
+                Some(why)
+            }
         }
     };
-    let total = list::total_size(&entries);
-    note(&format!(
-        "sending copy {:016x}: {} entries, {}",
-        q.id,
-        entries.len(),
-        mib(total)
-    ));
-    Some(going(Outgoing::new(q.id, q.drag, q.seq, entries), total))
+    match failed {
+        None => s.wake.notify_all(),
+        Some(why) => s.not_sent(id, why),
+    }
+}
+
+/// Copy `q`, to start sending; `None` for one still being listed.
+fn start(q: Queued) -> Option<Going> {
+    match q.what {
+        Source::Listing { .. } => None,
+        Source::Fed(feed) => {
+            let total = feed.total();
+            note(&format!(
+                "sending copy {:016x} as copy {:016x} comes in: {} entries, {}",
+                q.id,
+                feed.id(),
+                feed.entries().len(),
+                mib(total)
+            ));
+            Some(going(Outgoing::fed(q.id, q.seq, feed), total))
+        }
+        Source::Listed(entries) => {
+            let total = list::total_size(&entries);
+            note(&format!(
+                "sending copy {:016x}: {} entries, {}",
+                q.id,
+                entries.len(),
+                mib(total)
+            ));
+            Some(going(Outgoing::new(q.id, q.drag, q.seq, entries), total))
+        }
+    }
 }
 
 /// Copy `out` of `total` bytes, to start sending.
@@ -3391,6 +3492,132 @@ pub(crate) mod tests {
         );
     }
 
+    /// Waits until the copies queued in `f` are listed, each on a thread of
+    /// its own, for a test in which the next one is to be offered after them.
+    fn until_listed(f: &Files) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let listing = |q: &Queued| matches!(q.what, Source::Listing { .. });
+        while lock(&f.shared.out).queue.iter().any(listing) {
+            assert!(Instant::now() < deadline, "never listed");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Holds the listing of the copies of `f` until the sender goes; says
+    /// which as it begins.
+    fn slow_disk(f: &Files) -> (mpsc::Receiver<u64>, mpsc::Sender<()>) {
+        let (began, at) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        *lock(&f.shared.before_list) = Some(Box::new(move |id| {
+            let _ = began.send(id);
+            let _ = wait.recv();
+        }));
+        (at, go)
+    }
+
+    #[test]
+    fn a_folder_long_to_list_holds_up_no_other_copy() {
+        let t = TempDir::new("slow-list");
+        let src = t.path().join("src");
+        fs::create_dir_all(src.join("folder")).unwrap();
+        fs::write(src.join("folder/in.txt"), b"in").unwrap();
+        fs::write(src.join("two.txt"), b"two").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let heard = watched(&b, true);
+        let (at, go) = slow_disk(&a);
+        let drag = copy_id();
+        assert!(a.send_as(drag, vec![src.join("folder")]));
+        assert_eq!(at.recv_timeout(Duration::from_secs(10)).unwrap(), drag);
+        assert_eq!(a.sending(drag), Some(0));
+        // The hook is taken by the one it holds.
+        let two = a.send(vec![src.join("two.txt")]).unwrap();
+        let got = |id: u64| loop {
+            match heard.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Finished::Received { id: i, paths } if i == id => return paths,
+                Finished::ReceiveFailed { id: i, why } if i == id => panic!("{why}"),
+                _ => {}
+            }
+        };
+        assert_eq!(fs::read(&got(two)[0]).unwrap(), b"two");
+        drop(go);
+        assert_eq!(fs::read(got(drag)[0].join("in.txt")).unwrap(), b"in");
+        drop(b_rx);
+    }
+
+    #[test]
+    fn a_copy_still_listed_gives_way_to_a_newer_one_and_the_peer_hears_nothing_of_it() {
+        let t = TempDir::new("list-replaced");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            fs::write(src.join(name), name).unwrap();
+        }
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let (a_heard, b_heard) = (watched(&a, false), watched(&b, false));
+        let failed = |id: u64| loop {
+            match a_heard.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Finished::SendFailed { id: i, why } if i == id => return why,
+                _ => {}
+            }
+        };
+        // For another copy of files, and for a change of anything else.
+        let (at, go) = slow_disk(&a);
+        let one = a.send(vec![src.join("one.txt")]).unwrap();
+        at.recv_timeout(Duration::from_secs(10)).unwrap();
+        a.send(vec![src.join("two.txt")]).unwrap();
+        assert_eq!(failed(one), notice::WHY_REPLACED);
+        comes(&b_rx, "two.txt");
+        drop(go);
+        let (at, go) = slow_disk(&a);
+        let three = a.send(vec![src.join("three.txt")]).unwrap();
+        at.recv_timeout(Duration::from_secs(10)).unwrap();
+        let text = vec![(crate::MIME_TEXT.to_owned(), b"t".to_vec())];
+        assert!(a.route(text).is_some());
+        assert_eq!(failed(three), WHY_CALLED_OFF);
+        drop(go);
+        assert!(b_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        for f in b_heard.try_iter() {
+            assert!(
+                !matches!(f, Finished::ReceiveFailed { id, .. } if id == one || id == three),
+                "{f:?}"
+            );
+        }
+        assert_eq!(going_in(&a.shared), 0);
+    }
+
+    #[test]
+    fn listings_that_hang_at_one_place_have_copies_from_there_given_up() {
+        let t = TempDir::new("list-hangs");
+        let [slow, fast] = ["slow", "fast"].map(|d| t.path().join(d));
+        for d in [&slow, &fast] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("a.txt"), "a").unwrap();
+        }
+        let (a, _a_rx, _b, b_rx) = pair(&t);
+        let mut held = Vec::new();
+        for _ in 0..LEFT_MAX {
+            let (at, go) = slow_disk(&a);
+            a.send(vec![slow.join("a.txt")]).unwrap();
+            at.recv_timeout(Duration::from_secs(10)).unwrap();
+            held.push(go);
+        }
+        // The last is still wanted.
+        assert!(!a.shared.hangs_at(&[slow.join("a.txt")]));
+        a.send(vec![fast.join("a.txt")]).unwrap();
+        comes(&b_rx, "a.txt");
+        assert_eq!(a.send(vec![slow.join("a.txt")]), None);
+        a.send(vec![fast.join("a.txt")]).unwrap();
+        comes(&b_rx, "a.txt");
+        held.clear();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while a.shared.hangs_at(&[slow.join("a.txt")]) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        a.send(vec![slow.join("a.txt")]).unwrap();
+        comes(&b_rx, "a.txt");
+    }
+
     #[test]
     fn the_copies_going_are_those_queued_sent_and_coming_in() {
         let t = TempDir::new("going");
@@ -3398,10 +3625,10 @@ pub(crate) mod tests {
         assert_eq!(going_in(&f.shared), 0);
         lock(&f.shared.out).queue.push_back(Queued {
             id: 1,
-            paths: Vec::new(),
             drag: false,
             seq: 0,
-            feed: None,
+            from: Vec::new(),
+            what: Source::Listed(Vec::new()),
         });
         lock(&f.shared.out).active.push(Active {
             id: 2,
@@ -3713,10 +3940,12 @@ pub(crate) mod tests {
         let heard = watched(&b, true);
         let (held, go) = stuck(&b);
         assert!(a.send_as(42, vec![src.join("d.txt")]));
+        until_listed(&a);
         held.recv_timeout(Duration::from_secs(10)).unwrap();
         b.detach();
         let (c, _c_rx) = joined(&b, t.path().join("c"));
         assert!(c.send_as(42, vec![src.join("d.txt")]));
+        until_listed(&c);
         let paths = loop {
             let f = heard.recv_timeout(Duration::from_secs(10)).unwrap();
             if let Finished::Received { paths, .. } = f {
@@ -3889,7 +4118,9 @@ pub(crate) mod tests {
         // It does not come.
         f.expect();
         let id = f.send(one()).unwrap();
+        until_listed(&f);
         assert!(f.send_as(77, vec![src.join("drag.txt")]));
+        until_listed(&f);
         assert!(heard.try_recv().is_err());
         assert_eq!(f.expected(), [77]);
         let failed: Vec<u64> = heard
@@ -3912,7 +4143,9 @@ pub(crate) mod tests {
         // It comes: both go over it.
         f.expect();
         f.send(one()).unwrap();
+        until_listed(&f);
         assert!(f.send_as(78, vec![src.join("drag.txt")]));
+        until_listed(&f);
         let ((far, far_socket), (near, near_socket)) = ends();
         let c = Files::new(t.path().join("c-in"), Box::new(|_| {}));
         let got = watched(&c, false);
@@ -4417,10 +4650,10 @@ pub(crate) mod tests {
         };
         let queued = |id, drag| Queued {
             id,
-            paths: Vec::new(),
             drag,
             seq: 0,
-            feed: None,
+            from: Vec::new(),
+            what: Source::Listed(Vec::new()),
         };
         // Refused by the peer: being sent, queued and sent.
         {
@@ -4474,8 +4707,10 @@ pub(crate) mod tests {
         };
         assert_eq!(a.sending(1), None);
         assert!(a.send_as(1, vec![big("one.bin")]));
+        until_listed(&a);
         receiving_other_than(&b, None);
         assert!(a.send_as(2, vec![big("two.bin")]));
+        until_listed(&a);
         let two = |more: u64| {
             let until = Instant::now() + Duration::from_secs(10);
             while a.sending(2).is_none_or(|n| n <= more) {
@@ -4559,6 +4794,7 @@ pub(crate) mod tests {
             let _got = watched_drag(&b, if drag { id } else { 0 });
             let id = if drag {
                 assert!(a.send_as(id, vec![src.join("big.bin")]));
+                until_listed(&a);
                 id
             } else {
                 a.send(vec![src.join("big.bin")]).unwrap()
@@ -4731,6 +4967,7 @@ pub(crate) mod tests {
             } else {
                 let id = copy_id();
                 assert!(f.send_as(id, vec![src.join("big.bin")]));
+                until_listed(&f);
                 id
             };
             let started = Instant::now();
@@ -5059,6 +5296,7 @@ pub(crate) mod tests {
             _ => false,
         }));
         assert!(a.send_as(drag, vec![src.join("a.bin")]));
+        until_listed(&a);
         let paths = took.recv_timeout(wait).unwrap();
         assert_eq!(fs::read(&paths[0]).unwrap(), vec![3u8; 300_000]);
         assert!(b_rx.recv_timeout(Duration::from_millis(200)).is_err());
@@ -6264,6 +6502,7 @@ pub(crate) mod tests {
         ));
         let wait = Duration::from_secs(10);
         assert!(a.send_as(copy_id(), vec![src.join("a.txt")]));
+        until_listed(&a);
         assert!(b_rx.recv_timeout(wait).is_ok(), "the drag's came in");
         // One for the clipboard is called off.
         a.send(vec![src.join("a.txt")]).unwrap();
@@ -6591,7 +6830,9 @@ pub(crate) mod tests {
         *lock(&b.shared.after_write) = Some(Box::new(move |id| lock(&o).push(id)));
         let (x, y) = (copy_id(), copy_id());
         assert!(a.send_as(x, vec![src.join("one.bin")]));
+        until_listed(&a);
         assert!(a.send_as(y, vec![src.join("two.bin")]));
+        until_listed(&a);
         assert_eq!(
             ends_of(&sent, &[x, y]),
             [Finished::Sent { id: x }, Finished::Sent { id: y }]
@@ -6651,7 +6892,9 @@ pub(crate) mod tests {
                 }
             }));
             assert!(a.send_as(x, vec![src.join("big.bin")]));
+            until_listed(&a);
             assert!(a.send_as(y, vec![src.join("small.bin")]));
+            until_listed(&a);
             queued_tx.send(()).unwrap();
             both_rx
                 .recv_timeout(Duration::from_secs(10))
@@ -6738,6 +6981,7 @@ pub(crate) mod tests {
             }
         }));
         assert!(a.send_as(drag, vec![src.join("big.bin")]));
+        until_listed(&a);
         let first = a.send(vec![src.join("big.bin")]).unwrap();
         queued_tx.send(()).unwrap();
         both_rx
@@ -6901,6 +7145,7 @@ pub(crate) mod tests {
         b.paste_to(Some(paste.clone()));
         slowed(&b);
         assert!(a.send_as(drag, vec![src.join("big.bin")]));
+        until_listed(&a);
         coming_in(&b, &[drag], |t| !t.entries.is_empty());
         let clip = a.send(vec![src.join("small.txt")]).unwrap();
         assert_eq!(
@@ -7026,6 +7271,7 @@ pub(crate) mod tests {
         }
         let drag = copy_id();
         assert!(f.send_as(drag, vec![src.join("small.txt")]));
+        until_listed(&f);
         f.cancel_outgoing(f.shared.changes.fetch_add(1, Ordering::Relaxed));
         let second = f.send(vec![src.join("small.txt")]).unwrap();
         f.shared.hold.store(false, Ordering::Release);
@@ -7073,6 +7319,7 @@ pub(crate) mod tests {
             true
         }));
         assert!(a.send_as(drag, vec![src.join("big.bin")]));
+        until_listed(&a);
         let clip = a.send(vec![src.join("big.bin")]).unwrap();
         coming_in(&b, &[drag], |t| t.drag);
         coming_in(&b, &[clip], |t| t.inc.is_some() || t.total > 0);
@@ -7365,13 +7612,16 @@ pub(crate) mod tests {
         let sent = watched(&f, false);
         lock(&f.shared.out).fixed_slots = Some(3);
         // Nobody reads the far end yet, so the writer is stuck with the
-        // copies it took.
+        // copies it took: all of them, listed before it starts.
         let (conn, far) = channel();
-        f.attach(conn.0, conn.1).unwrap();
+        f.expect();
         let ids: Vec<u64> = (0..10).map(|_| copy_id()).collect();
         for &id in &ids {
             assert!(f.send_as(id, vec![src.join("big.bin")]));
+            until_listed(&f);
         }
+        f.attach(conn.0, conn.1).unwrap();
+        f.expected();
         let deadline = Instant::now() + Duration::from_secs(10);
         let taken = || {
             let out = lock(&f.shared.out);
@@ -7669,6 +7919,7 @@ pub(crate) mod tests {
         f.attach(conn.0, conn.1).unwrap();
         let first = copy_id();
         assert!(f.send_as(first, big()));
+        until_listed(&f);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !lock(&f.shared.out).active.iter().any(|a| a.id == first) && Instant::now() < deadline
         {
@@ -7677,6 +7928,7 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(300));
         let second = copy_id();
         assert!(f.send_as(second, big()));
+        until_listed(&f);
         assert!(lock(&f.shared.out).queue.iter().any(|q| q.id == second));
         // The peer goes.
         far.shutdown(Shutdown::Both).unwrap();
@@ -7699,6 +7951,7 @@ pub(crate) mod tests {
         f.attach(conn.0, conn.1).unwrap();
         assert!(f.attached());
         assert!(f.send_as(copy_id(), big()));
+        until_listed(&f);
     }
 
     #[test]
