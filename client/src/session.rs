@@ -6079,6 +6079,9 @@ mod tests {
 
     #[test]
     fn a_drag_slow_to_begin_holds_no_other_input_up_and_its_buttons_keep_their_place() {
+        // Of this test alone: a copy is called off by number, whichever
+        // connection of the process brings it.
+        const DRAG: u64 = 0x510e_0001;
         /// Waits in `begin` for a go.
         struct Slow(Receiver<()>);
         impl dnd::sink::DragSink for Slow {
@@ -6138,7 +6141,7 @@ mod tests {
         let (mut control, (mut files, _raw)) = server.join().unwrap();
         files
             .send(&Msg::FileOffer {
-                transfer_id: 7,
+                transfer_id: DRAG,
                 drag: true,
                 seq: 0,
                 files: vec![("a.txt".into(), 6)],
@@ -6158,7 +6161,7 @@ mod tests {
         for m in [
             Msg::Enter { x: 5, y: 5 },
             Msg::DragFiles {
-                transfer_id: 7,
+                transfer_id: DRAG,
                 names,
             },
             button(true, 10, 1),
