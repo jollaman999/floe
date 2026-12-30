@@ -821,7 +821,16 @@ mod tests {
         let (mut first, mut buf) = (0, vec![0; 1 << 16]);
         b.says();
         let mut ms = 0;
-        while (sent.len() as u32) < count || !segments.is_empty() {
+        let numbered = |came: &[Msg]| came.iter().filter(|m| is_numbered(m)).count();
+        // The system may hand the last bytes over a moment after they were
+        // sent, on macOS above all.
+        let mut until = None;
+        while (sent.len() as u32) < count
+            || !segments.is_empty()
+            || numbered(&came) < sent.len()
+                && Instant::now()
+                    < *until.get_or_insert_with(|| Instant::now() + Duration::from_secs(10))
+        {
             ms += 1;
             let now = t0 + MS * ms as u32;
             let gone = net.gone.1 > 0 && ms % net.gone.1 < net.gone.0;
@@ -884,11 +893,6 @@ mod tests {
                 let (_, bytes) = segments.pop_front().unwrap();
                 b.to_client.write_all(&bytes).unwrap();
             }
-            came.extend(b.came());
-        }
-        let until = Instant::now() + Duration::from_secs(10);
-        let numbered = |came: &[Msg]| came.iter().filter(|m| is_numbered(m)).count();
-        while numbered(&came) < sent.len() && Instant::now() < until {
             came.extend(b.came());
         }
         // Nothing more comes, whatever is still on its way.
