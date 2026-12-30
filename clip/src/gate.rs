@@ -22,10 +22,11 @@ use crate::{Formats, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, canonical
 pub(crate) const READ_MAX: Duration = Duration::from_secs(5);
 /// How often it asks meanwhile whether what is to be put is still wanted.
 const ASK_EVERY: Duration = Duration::from_millis(20);
-/// A file list this side sent, reported again within this long of the time
-/// before, is the same copy: a clipboard manager put it back, or a program
-/// told of it twice. Later the files were copied again, and may have been
-/// changed since.
+/// What this side sent, reported again within this long of the time before,
+/// is the same copy: a clipboard manager put it back, or a program told of it
+/// twice. Later it was copied again: files may have been changed since, and
+/// the other side may hold something else since that it did not tell of (it
+/// emptied its clipboard, or a copy marked secret is there).
 pub(crate) const SAME_COPY: Duration = Duration::from_secs(2);
 
 /// Bytes `proto::Msg::ClipOffer` takes for `formats`: tag, seq, count, then
@@ -153,8 +154,8 @@ pub fn files_not_shared(paths: &[PathBuf]) {
 pub enum Delivery {
     Sent,
     /// The other side holds this already: it sent it, or it was sent last,
-    /// with the same HTML and image. Of files sent last only right after
-    /// ([`SAME_COPY`]).
+    /// with the same HTML and image, or less of them. The whole of what was
+    /// sent last is that only right after ([`SAME_COPY`]).
     Echo,
     /// The clipboard was set, or read again, after this read began.
     Stale,
@@ -242,15 +243,16 @@ impl State {
     /// Whether what was read, of fingerprint `fp` with `along`, is what the
     /// peer holds already. Of what the peer put, only `fp` says: the system
     /// or a clipboard manager may give its HTML back in other words, which
-    /// sent back would go on from one side to the other. Of files this side
-    /// sent (`files`), what is in them may have changed: they are the same
-    /// copy only right after.
+    /// sent back would go on from one side to the other. All of what this
+    /// side sent is the same copy only right after ([`SAME_COPY`]); less of
+    /// it is put back by a clipboard manager, not copied. Of `files`, `along`
+    /// says nothing.
     fn holds(&self, fp: u64, along: &Along, files: bool, now: Instant) -> bool {
         if self.shared != Some(fp) {
             false
         } else if self.shared_by_peer {
             true
-        } else if files {
+        } else if files || *along == self.along {
             self.reported
                 .is_some_and(|at| now.saturating_duration_since(at) < SAME_COPY)
         } else {
@@ -1476,6 +1478,35 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, files("file:///tmp/c\n")), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_text_copied_again_goes_again_but_not_as_it_is_put_back() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let t0 = Instant::now();
+        let copy = |f: &Formats, ms: u64| {
+            let g = gate.begin_read();
+            gate.deliver_at(g, f.clone(), Vec::new(), t0 + Duration::from_millis(ms))
+        };
+        let mut with_html = text("t");
+        with_html.push((MIME_HTML.to_owned(), b"<b>t</b>".to_vec()));
+        assert_eq!(copy(&with_html, 0), Delivery::Sent);
+        for ms in [300, 1500, 3000] {
+            assert_eq!(copy(&with_html, ms), Delivery::Echo, "{ms} ms");
+        }
+        // The other side emptied its clipboard since, say.
+        assert_eq!(copy(&with_html, 20_000), Delivery::Sent);
+        // Less of it is a clipboard manager's.
+        assert_eq!(copy(&text("t"), 40_000), Delivery::Echo);
+        assert_eq!(copy(&text("u"), 41_000), Delivery::Sent);
+        assert_eq!(copy(&text("u"), 60_000), Delivery::Sent);
+        // The peer's own never goes back, whenever that is.
+        gate.peer_set(&text("u"));
+        for ms in [61_000, 600_000] {
+            assert_eq!(copy(&text("u"), ms), Delivery::Echo, "{ms} ms");
+        }
+        assert_eq!(got.lock().unwrap().len(), 4);
     }
 
     #[cfg(unix)]
