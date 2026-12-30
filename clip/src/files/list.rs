@@ -657,6 +657,26 @@ fn gone(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::NotFound
 }
 
+/// What `ask` says of an item of a folder just read. Windows refuses one that
+/// another program is deleting as it does one that may not be read, until it
+/// is gone: refused, it is asked for a moment longer.
+fn settled<T>(ask: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let mut wait = std::time::Duration::from_millis(1);
+    loop {
+        match ask() {
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == io::ErrorKind::PermissionDenied
+                    && wait.as_millis() <= 32 =>
+            {
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            r => return r,
+        }
+    }
+}
+
 impl Lister<'_> {
     /// Fails once told to stop.
     fn go_on(&self) -> io::Result<()> {
@@ -714,7 +734,7 @@ impl Lister<'_> {
         if depth >= DEPTH_MAX {
             return Err(invalid(Fault::TooDeep(p.to_path_buf())));
         }
-        let inside = match fs::read_dir(p) {
+        let inside = match settled(|| fs::read_dir(p)) {
             Err(e) if depth > 0 && gone(&e) => {
                 self.skipped(p, GONE);
                 return Ok(());
@@ -755,7 +775,7 @@ impl Lister<'_> {
                 );
                 continue;
             }
-            let meta = match fs::symlink_metadata(&child) {
+            let meta = match settled(|| fs::symlink_metadata(&child)) {
                 Err(e) if gone(&e) => {
                     self.skipped(&child, GONE);
                     continue;
