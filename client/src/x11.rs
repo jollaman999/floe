@@ -23,7 +23,7 @@ use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::protocol::xtest::ConnectionExt as _;
-use x11rb::reexports::x11rb_protocol::parse_display::parse_display;
+use x11rb::reexports::x11rb_protocol::parse_display::{ConnectAddress, parse_display};
 use x11rb::reexports::x11rb_protocol::xauth::get_auth;
 use x11rb::rust_connection::{DefaultStream, PollMode, RustConnection, Stream};
 use x11rb::utils::RawFdContainer;
@@ -220,6 +220,12 @@ fn connect() -> Result<(XConn, usize), String> {
     for addr in display.connect_instruction() {
         match DefaultStream::connect(&addr) {
             Ok((stream, (family, address))) => {
+                // A full socket holds the motion thread up until there is
+                // room, and the newest motion of those that came goes in
+                // then. Over TCP a short buffer would only slow it down.
+                if matches!(addr, ConnectAddress::Socket(_)) {
+                    crate::ei::keep_queue_short(&stream);
+                }
                 // As x11rb does: without a cookie, try without authorization.
                 let (name, data) = get_auth(family, &address, display.display)
                     .unwrap_or(None)

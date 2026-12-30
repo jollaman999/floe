@@ -159,6 +159,7 @@ pub(crate) fn start(
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
     let conn = Connection::connect_to_env()
         .map_err(|e| ClientError::Injector(format!("Wayland display: {e}")))?;
+    crate::ei::keep_queue_short(&conn);
     let injector = open(conn, events, status)?;
     let clip = match clip::wlr::WlrClipboard::new()
         .map_err(|e| e.to_string())
