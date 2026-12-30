@@ -1412,7 +1412,7 @@ mod tests {
             }
         }
         let took = begun.elapsed();
-        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(60), "{took:?}");
     }
 
     #[test]

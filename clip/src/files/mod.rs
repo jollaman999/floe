@@ -4603,7 +4603,7 @@ pub(crate) mod tests {
         let src = t.path().join("src");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("small.txt"), b"small").unwrap();
-        let (a, _a_rx, b, _b_rx) = pair(&t);
+        let (a, _a_rx, b, b_rx) = pair(&t);
         // A received copy of many files, removed when the next one is in.
         let big = t.path().join("b-in").join(dir_name(7));
         fs::create_dir_all(&big).unwrap();
@@ -4616,6 +4616,8 @@ pub(crate) mod tests {
         let mut calls = 0u32;
         let started = Instant::now();
         a.send(vec![src.join("small.txt")]);
+        // Called off before it is in, it would leave the copy before alone.
+        comes(&b_rx, "small.txt");
         // Waited for while files of it go: a loaded disk takes long.
         let left = || fs::read_dir(&big).map(|d| d.count()).unwrap_or(0);
         let (mut was, mut moved, mut looked) = (left(), Instant::now(), Instant::now());
@@ -5120,11 +5122,17 @@ pub(crate) mod tests {
             end_of(&sent, third),
             Finished::SendFailed { why, .. } if why == WHY_CALLED_OFF
         ));
+        let copied_at = Instant::now();
         assert_eq!(copy(), crate::Delivery::Sent);
         let fourth = receiving_other_than(&b, Some(third));
         assert_eq!(end_of(&sent, fourth), Finished::Sent { id: fourth });
-        // Whole on the other side now: taken again, it is not sent again.
-        assert_eq!(copy(), crate::Delivery::Echo);
+        // Whole on the other side now: taken again right after, it is not
+        // sent again. On a loaded computer it may have taken too long.
+        let again = copy();
+        assert!(
+            again == crate::Delivery::Echo || copied_at.elapsed() >= crate::gate::SAME_COPY,
+            "{again:?}"
+        );
     }
 
     #[test]

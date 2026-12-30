@@ -26,7 +26,7 @@ const ASK_EVERY: Duration = Duration::from_millis(20);
 /// before, is the same copy: a clipboard manager put it back, or a program
 /// told of it twice. Later the files were copied again, and may have been
 /// changed since.
-const SAME_COPY: Duration = Duration::from_secs(2);
+pub(crate) const SAME_COPY: Duration = Duration::from_secs(2);
 
 /// Bytes `proto::Msg::ClipOffer` takes for `formats`: tag, seq, count, then
 /// per format a length-prefixed MIME type and a length-prefixed body.
