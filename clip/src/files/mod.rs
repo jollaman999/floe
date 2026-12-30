@@ -72,7 +72,7 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -461,12 +461,29 @@ enum Source {
 
 /// The listing of a copy's files, on a thread of its own: a large folder on
 /// a slow disk takes long, and the copies being sent go on meanwhile. Told
-/// to stop when dropped: the copy is not to be sent any more.
-struct Listing(Arc<AtomicBool>);
+/// to stop when dropped: it is over, or the copy is not to be sent any more.
+struct Listing(Arc<Told>);
 
 impl Drop for Listing {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        let _ = self.0.at.set(Instant::now());
+        self.0.stop.store(true, Ordering::Release);
+    }
+}
+
+/// Tells a thread that lists to stop.
+#[derive(Default)]
+struct Told {
+    stop: AtomicBool,
+    at: OnceLock<Instant>,
+}
+
+impl Told {
+    /// Whether the thread, not ended yet, was told so long ago that it
+    /// hangs. Right after it is only on its way out, as many are when many
+    /// copies come one after another.
+    fn hangs(&self) -> bool {
+        self.at.get().is_some_and(|at| at.elapsed() >= CLOSE_WAIT)
     }
 }
 
@@ -474,7 +491,7 @@ impl Drop for Listing {
 struct Lists {
     thread: JoinHandle<()>,
     /// As in [`Listing`].
-    stop: Arc<AtomicBool>,
+    stop: Arc<Told>,
     /// The folders it lists in.
     from: Vec<PathBuf>,
 }
@@ -898,7 +915,7 @@ impl Shared {
         lists.retain(|l| !l.thread.is_finished());
         let listing = lists
             .iter()
-            .filter(|l| l.stop.load(Ordering::Acquire) && l.from.iter().any(near))
+            .filter(|l| l.stop.hangs() && l.from.iter().any(near))
             .count();
         sending + listing >= LEFT_MAX
     }
@@ -1558,7 +1575,7 @@ impl Files {
         // under as it takes what is queued: nothing queued after is left.
         let there = lock(&self.shared.chan).is_some();
         let hangs = self.shared.hangs_at(&paths);
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(Told::default());
         let (from, what) = match feed {
             Some(f) => (vec![f.dir().to_path_buf()], Source::Fed(f)),
             None => {
@@ -1638,9 +1655,9 @@ impl Files {
 
     /// Lists `paths`, in the folders `from`, for copy `id`, queued already,
     /// on a thread of its own, until `stop`.
-    fn list(&self, id: u64, paths: Vec<PathBuf>, from: Vec<PathBuf>, stop: Arc<AtomicBool>) {
+    fn list(&self, id: u64, paths: Vec<PathBuf>, from: Vec<PathBuf>, stop: Arc<Told>) {
         let (s, stopped) = (self.shared.clone(), stop.clone());
-        let run = move || list_queued(&s, id, &paths, &stopped);
+        let run = move || list_queued(&s, id, &paths, &stopped.stop);
         match self.shared.start("files-list", run) {
             Ok(thread) => lock(&self.shared.lists).push(Lists { thread, stop, from }),
             Err(e) => {
@@ -3823,10 +3840,16 @@ pub(crate) mod tests {
             at.recv_timeout(Duration::from_secs(10)).unwrap();
             held.push(go);
         }
-        // The last is still wanted.
-        assert!(!a.shared.hangs_at(&[slow.join("a.txt")]));
-        a.send(vec![fast.join("a.txt")]).unwrap();
-        comes(&b_rx, "a.txt");
+        // Told to stop just now, they may end any moment.
+        for _ in 0..2 {
+            a.send(vec![slow.join("a.txt")]).unwrap();
+            comes(&b_rx, "a.txt");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !a.shared.hangs_at(&[slow.join("a.txt")]) {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(a.send(vec![slow.join("a.txt")]), None);
         a.send(vec![fast.join("a.txt")]).unwrap();
         comes(&b_rx, "a.txt");
