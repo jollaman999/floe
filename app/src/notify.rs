@@ -475,6 +475,13 @@ impl Planner {
         self.lang = lang;
     }
 
+    /// Notifications were turned off: the copies coming in are told no more.
+    /// Their progress on screen goes, as nothing would take it away.
+    fn turned_off(&mut self) -> Option<Show> {
+        let shown = self.batch.take()?.shown.is_some();
+        shown.then_some(Show::Close)
+    }
+
     /// Takes copy `id` out of the copies coming in: received (`in_whole`),
     /// it still counts in their progress until they are all in.
     fn ended(&mut self, id: u64, in_whole: Option<Arrived>) -> Left {
@@ -2117,6 +2124,9 @@ fn run(rx: Receiver<Msg>, mut backend: Box<dyn Backend>, cancel: impl Fn(u64)) {
             Some(Msg::Settings { on: o, lang }) => {
                 on = o;
                 planner.set_lang(lang);
+                if !on && let Some(s) = planner.turned_off() {
+                    backend.show(&s, planner.cancel_text());
+                }
             }
             Some(Msg::Notice(n)) if on => {
                 if let Some(s) = planner.plan(&n, Instant::now()) {
@@ -4702,6 +4712,49 @@ mod tests {
         let called = Mutex::new(Vec::new());
         run(rx, Box::new(Nowhere), |id| lock(&called).push(id));
         assert_eq!(*lock(&called), [a, c, ID + 9]);
+    }
+
+    #[test]
+    fn notifications_turned_off_take_the_progress_away() {
+        struct Seen(std::sync::Arc<Mutex<Vec<Show>>>);
+        impl Backend for Seen {
+            fn show(&mut self, s: &Show, _: &str) {
+                lock(&self.0).push(s.clone());
+            }
+            fn pace(&self) -> Pace {
+                Pace {
+                    first: Duration::ZERO,
+                    ..PACE
+                }
+            }
+        }
+        let off = || Msg::Settings {
+            on: false,
+            lang: Lang::En,
+        };
+        let shown = |msgs: Vec<Msg>| {
+            let (tx, rx) = mpsc::channel();
+            for m in msgs {
+                tx.send(m).unwrap();
+            }
+            drop(tx);
+            let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+            run(rx, Box::new(Seen(seen.clone())), |_| {});
+            let seen = lock(&seen);
+            seen.iter()
+                .map(|s| matches!(s, Show::Close))
+                .collect::<Vec<_>>()
+        };
+        let coming = || {
+            Msg::Notice(Notice::Receiving {
+                id: ID,
+                items: 1,
+                got: 50,
+                total: 100,
+            })
+        };
+        assert_eq!(shown(vec![coming(), off(), off()]), [false, true]);
+        assert!(shown(vec![off(), coming()]).is_empty(), "nothing on screen");
     }
 
     #[test]
