@@ -1728,14 +1728,23 @@ fn refresh_own_entries() {}
 /// Copies this program to `to`, unless it already runs from there.
 #[cfg(not(target_os = "macos"))]
 fn copy_self(to: &Path) -> std::io::Result<()> {
-    let me = std::env::current_exe()?;
-    if fs::canonicalize(&me).ok() == fs::canonicalize(to).ok() {
+    let me = proto::exe::current_exe()?;
+    if same_file(&me, to) {
         return Ok(());
     }
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }
     put_copy(&me, to)
+}
+
+/// Whether `a` and `b` lead to the same file; not when either is not there.
+#[cfg(not(target_os = "macos"))]
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
 }
 
 /// Puts a copy of the program `from` in place at `to`. It is written whole
@@ -5349,6 +5358,22 @@ mod mac_bundle_tests {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_that_are_not_there_are_not_the_same() {
+        let dir = std::env::temp_dir().join(format!("floe-same-file-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        // Neither there: taken as the same, install would copy nothing and
+        // say it did.
+        let neither = same_file(&a, &b);
+        fs::write(&a, b"program").unwrap();
+        let one = same_file(&a, &b);
+        std::os::unix::fs::symlink(&a, &b).unwrap();
+        let linked = same_file(&a, &b);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((neither, one, linked), (false, false, true));
+    }
 
     #[test]
     fn a_copy_that_fails_leaves_the_installed_program() {
