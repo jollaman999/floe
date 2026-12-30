@@ -73,8 +73,8 @@ windows = { version = "0.101", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "6.9", default-features = false, features = ["default-rt"] }
+zbus = { version = "6.10", default-features = false, features = ["default-rt"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The stand-in notification servers of the tests in notify.rs.
-zbus = { version = "6.9", default-features = false, features = ["default-rt", "service"] }
+zbus = { version = "6.10", default-features = false, features = ["default-rt", "service"] }

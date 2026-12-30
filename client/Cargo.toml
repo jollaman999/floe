@@ -19,7 +19,7 @@ wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", features = ["client", "unstable"] }
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
-zbus = { version = "6.9", default-features = false, features = ["default-rt"] }
+zbus = { version = "6.10", default-features = false, features = ["default-rt"] }
 x11rb = { version = "0.14", features = ["randr", "xtest"] }
 
 [target.'cfg(windows)'.dependencies]
