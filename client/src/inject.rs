@@ -427,6 +427,13 @@ impl Order {
         self.waiting.is_some()
     }
 
+    /// Whether positions of the stroke going on did not go in that a button
+    /// made after those numbered below `before` does not bring along: its
+    /// trail holds but the last `trail` of them.
+    pub fn lacks(&self, before: u64, trail: usize) -> bool {
+        self.buttons != 0 && trail != 0 && before.saturating_sub(trail as u64) > self.undrawn
+    }
+
     /// Before `button` goes down or up at `at`, as number `count`, after the
     /// positions numbered below `before`, the last of which are `trail`:
     /// those to go in first into `path`, the end of a stroke that did not go
@@ -2313,6 +2320,20 @@ mod tests {
         assert_eq!(button(&mut o, 16, 10..16, RELEASE), (vec![], vec![18]));
         assert!(!o.waits());
         assert_eq!(taken(&mut o, &steps(19..20, false)), [19]);
+    }
+
+    #[test]
+    fn a_release_lacks_what_neither_it_nor_the_motions_brought() {
+        let mut o = Order::default();
+        taken(&mut o, &steps(0..3, false));
+        assert!(!o.lacks(9, 2), "no button down");
+        button(&mut o, 3, 0..0, PRESS);
+        taken(&mut o, &steps(3..5, true));
+        assert!(!o.lacks(9, 4), "5 to 8 are in its trail");
+        assert!(o.lacks(9, 3));
+        assert!(!o.lacks(9, 0), "from a server that sends no strokes");
+        taken(&mut o, &steps(5..6, true));
+        assert!(!o.lacks(9, 3));
     }
 
     #[test]

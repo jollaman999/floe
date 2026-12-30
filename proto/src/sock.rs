@@ -639,6 +639,32 @@ fn not_inherited(socket: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether a datagram waits on `socket`; not when the OS does not say.
+pub fn has_waiting(socket: &UdpSocket) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: an open socket and a pointer to a live c_int.
+        let r = unsafe { libc::ioctl(socket.as_raw_fd(), libc::FIONREAD, &mut waiting) };
+        r == 0 && waiting > 0
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{FIONREAD, ioctlsocket};
+        let mut waiting = 0u32;
+        // SAFETY: as above, to a live u32.
+        let r = unsafe { ioctlsocket(socket.as_raw_socket() as _, FIONREAD, &mut waiting) };
+        r == 0 && waiting > 0
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = socket;
+        false
+    }
+}
+
 /// How many bytes of the motion wait on its socket while the program that
 /// takes them is held up. What an OS gives a socket (64 KB on Windows, 208 KB
 /// on Linux, 0.75 MB on macOS) is full after 7 to 100 ms of a stroke of a
@@ -900,6 +926,21 @@ pub(crate) mod tests {
         let (level, kind, tos) =
             unsafe { ((*cm).cmsg_level, (*cm).cmsg_type, *libc::CMSG_DATA(cm)) };
         assert_eq!((level, kind, tos), (libc::IPPROTO_IP, libc::IP_TOS, 0xb8));
+    }
+
+    #[test]
+    fn a_datagram_waits_until_it_is_read() {
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        assert!(!has_waiting(&rx));
+        tx.send_to(b"here", rx.local_addr().unwrap()).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !has_waiting(&rx) && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(has_waiting(&rx));
+        rx.recv(&mut [0; 8]).unwrap();
+        assert!(!has_waiting(&rx));
     }
 
     /// 0.25 s of a stroke at 8000 Hz while nothing takes it.

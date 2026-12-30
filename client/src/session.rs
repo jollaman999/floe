@@ -1069,6 +1069,7 @@ impl Connection {
         let udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
         proto::sock::expedite(&udp);
         proto::sock::hold_motion(&udp);
+        let motions = Arc::new(Reading::new(udp.try_clone_private()?));
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
         let keepalive = Arc::new(Mutex::new(conn.motion_sender(udp, server)));
         // A socket of its own, which the control thread waits on beside the
@@ -1148,12 +1149,13 @@ impl Connection {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             let (order, pointer) = (order.clone(), pointer.clone());
             let (out, sender, acks) = (out_tx.clone(), keepalive.clone(), acks.clone());
+            let motions = motions.clone();
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
                     motion_loop(
-                        receiver, &sender, &acks, server, cmds, direct, &order, &pointer, &out,
-                        &stop,
+                        receiver, &motions, &sender, &acks, server, cmds, direct, &order, &pointer,
+                        &out, &stop,
                     )
                 })?
         };
@@ -1224,6 +1226,7 @@ impl Connection {
                         &last_drag,
                         &mut drag_out,
                         &order,
+                        &motions,
                         &pointer,
                         direct.as_deref(),
                         &helped,
@@ -1668,6 +1671,7 @@ fn control_loop(
     last_drag: &AtomicU64,
     drag_out: &mut DragOut,
     order: &Mutex<Order>,
+    reading: &Reading,
     pointer: &Pointer,
     direct: Option<&dyn DirectMotion>,
     helped: &Helped,
@@ -1815,6 +1819,7 @@ fn control_loop(
                 if !placed {
                     drag_out.msg(&msg, &clip);
                 }
+                reading.catch_up(order, before, trail.len());
                 if !inject.put((!placed).then_some(c), place) {
                     return "injector stopped".into();
                 }
@@ -2205,9 +2210,55 @@ fn keepalive_x(direct: Option<&dyn DirectMotion>) -> i32 {
     fractions | proto::KEEPALIVE_STROKES | helper
 }
 
+/// Whether the motion thread took what came, for the control thread to tell
+/// before a button: this side held up (the computer busy, say) during a
+/// stroke, both have it all at once when it goes on, and a button that went
+/// in first would leave out what its trail does not hold.
+struct Reading {
+    /// The motion's.
+    socket: UdpSocket,
+    /// From taking a datagram off the socket until what came went in.
+    at_it: AtomicBool,
+}
+
+/// How long a button waits at most for the motions made before it.
+const CATCH_UP: Duration = Duration::from_millis(100);
+
+impl Reading {
+    fn new(socket: UdpSocket) -> Reading {
+        Reading {
+            socket,
+            at_it: AtomicBool::new(false),
+        }
+    }
+
+    fn at_it(&self, on: bool) {
+        self.at_it.store(on, Ordering::Release);
+    }
+
+    /// Waits, if the stroke lacks positions a button does not bring along
+    /// (see [`Order::lacks`]), for as long as the motion thread may still
+    /// have them, up to [`CATCH_UP`]. Lost ones are not waited for.
+    fn catch_up(&self, order: &Mutex<Order>, before: u64, trail: usize) {
+        let until = Instant::now() + CATCH_UP;
+        let mut done = false;
+        while lock_order(order).lacks(before, trail) && Instant::now() < until {
+            // Twice, as the thread may just have taken the last one.
+            let nothing =
+                !proto::sock::has_waiting(&self.socket) && !self.at_it.load(Ordering::Acquire);
+            if nothing && done {
+                break;
+            }
+            done = nothing;
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn motion_loop(
     mut rx: MotionReceiver,
+    reading: &Reading,
     keepalive: &Mutex<MotionSender>,
     acks: &InputAcks,
     server: SocketAddr,
@@ -2286,6 +2337,7 @@ fn motion_loop(
         };
         match got {
             Ok((m, from)) => {
+                reading.at_it(true);
                 if first {
                     first = false;
                     log(first_motion_note(from, server));
@@ -2326,6 +2378,7 @@ fn motion_loop(
             }
             read.clear();
         }
+        reading.at_it(false);
         if want == MOTION_POLL_MOVING {
             stats.brief_wakes += 1;
             stats.brief += now.elapsed();
@@ -4422,6 +4475,7 @@ mod tests {
                 &AtomicU64::new(0),
                 &mut drag_out,
                 &Mutex::default(),
+                &Reading::new(UdpSocket::bind("127.0.0.1:0").unwrap()),
                 &pointer,
                 None,
                 &super::Helped::default(),
@@ -4671,6 +4725,66 @@ mod tests {
         })
         .unwrap();
         Some(conn)
+    }
+
+    /// A button went in first and left out the stroke that waited on the
+    /// socket, but for its last 400 positions: with this side held up for
+    /// 1.2 s, a circle of 240 pixels was missing.
+    #[test]
+    fn a_button_waits_for_the_stroke_that_came_and_not_for_a_lost_one() {
+        let steps = |r: std::ops::Range<u64>| -> Vec<Motion> {
+            r.map(|index| Motion {
+                seq: index as u32,
+                index,
+                t_us: 0,
+                x: index as i32,
+                y: 0,
+                frac: (0, 0),
+                held: true,
+                count: 1,
+            })
+            .collect()
+        };
+        let order = Mutex::new(Order::default());
+        let at = |x| proto::Spot {
+            x,
+            y: 0,
+            frac: (0, 0),
+        };
+        let press = (BUTTON_LEFT, true, 1);
+        lock_order(&order).before_button(press, at(0), 0, &[], &mut Vec::new());
+        lock_order(&order).after_button(&mut Vec::new());
+        let reading = Reading::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        let to = reading.socket.local_addr().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let waited = |before, trail| {
+            let start = Instant::now();
+            reading.catch_up(&order, before, trail);
+            start.elapsed()
+        };
+
+        // Nothing there: lost.
+        assert!(waited(10, 2) < CATCH_UP / 2);
+        // Read a while later, and put in a while after that.
+        tx.send_to(b"motion", to).unwrap();
+        let mut path = Vec::new();
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                reading.at_it(true);
+                reading.socket.recv(&mut [0; 8]).unwrap();
+                thread::sleep(Duration::from_millis(20));
+                lock_order(&order).moved(&steps(0..9), &mut path);
+                reading.at_it(false);
+            });
+            assert!(waited(10, 2) >= Duration::from_millis(30));
+        });
+        assert_eq!(path.len(), 9);
+        assert!(!lock_order(&order).lacks(10, 2));
+        // One that is never read does not keep the button out.
+        tx.send_to(b"motion", to).unwrap();
+        let long = waited(20, 2);
+        assert!(long >= CATCH_UP && long < CATCH_UP * 3, "{long:?}");
     }
 
     #[test]
