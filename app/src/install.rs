@@ -1934,10 +1934,37 @@ fn desktop_entry(bin: &Path, command: Option<&str>, autostart: bool) -> String {
     s
 }
 
-/// Whether Floe starts at login.
+/// Whether Floe starts at login: its entry is there, and not turned off in
+/// the desktop's own startup settings.
 #[cfg(target_os = "linux")]
 pub fn autostart_enabled() -> bool {
-    paths::autostart().exists()
+    match fs::read(paths::autostart()) {
+        Ok(text) => !turned_off(&String::from_utf8_lossy(&text)),
+        Err(_) => false,
+    }
+}
+
+/// Whether the desktop's startup settings turned the autostart entry `text`
+/// off: they leave the file and say `Hidden=true` in it (KDE and the
+/// Autostart specification, for which it is as good as removed) or
+/// `X-GNOME-Autostart-enabled=false` (GNOME and the desktops after it).
+#[cfg(any(target_os = "linux", test))]
+// Its tests run on Linux only.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn turned_off(text: &str) -> bool {
+    let mut ours = false;
+    let mut off = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            ours = line == "[Desktop Entry]";
+        } else if ours && let Some((key, value)) = line.split_once('=') {
+            off |= matches!(
+                (key.trim_end(), value.trim_start()),
+                ("Hidden", "true") | ("X-GNOME-Autostart-enabled", "false")
+            );
+        }
+    }
+    off
 }
 
 /// Makes Floe start at login, as the role the settings file says, or not.
@@ -5522,6 +5549,32 @@ mod tests {
         let menu = desktop_entry(Path::new("/x"), None, false);
         assert!(menu.contains("Exec=\"/x\"\n"), "{menu}");
         assert!(!menu.contains("Autostart"));
+    }
+
+    #[test]
+    fn an_entry_turned_off_in_the_desktop_s_settings_does_not_start_floe() {
+        let on = desktop_entry(Path::new("/x"), Some(LOGIN_COMMAND), true);
+        assert!(!turned_off(&on));
+        assert!(!turned_off(""));
+        assert!(!turned_off(&format!("{on}Hidden=false\n")));
+        for off in [
+            on.replace("enabled=true", "enabled=false"),
+            on.replace("enabled=true", "enabled = false"),
+            format!("{on}Hidden=true\n"),
+            format!("{on}Hidden=true\r\n[Desktop Action x]\nName=x\n"),
+        ] {
+            assert!(turned_off(&off), "{off}");
+            // Still so once the role an older Floe wrote is out of it.
+            let old = off.replace(&format!(" {LOGIN_COMMAND}\n"), " server\n");
+            assert!(turned_off(&role_free_entry(&old, true).unwrap()), "{old}");
+        }
+        // Said of something else, or in a comment.
+        for on in [
+            format!("{on}#Hidden=true\n"),
+            format!("{on}[Desktop Action x]\nHidden=true\n"),
+        ] {
+            assert!(!turned_off(&on), "{on}");
+        }
     }
 
     #[test]
