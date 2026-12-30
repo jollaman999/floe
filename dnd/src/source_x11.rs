@@ -503,6 +503,9 @@ struct Xdnd {
     atoms: Atoms,
     /// The strip windows, with where they lie.
     strips: Vec<(u32, Rect)>,
+    /// The borders they lie along, and how thick they are.
+    edges: Vec<Edge>,
+    thick: i32,
     mapped: bool,
     /// On Xwayland (see [`X11Source::on_xwayland`]).
     wayland: Option<OnWayland>,
@@ -576,6 +579,8 @@ impl Xdnd {
             root,
             atoms,
             strips: Vec::new(),
+            edges: edges.to_vec(),
+            thick,
             mapped: false,
             wayland: on_wayland,
         };
@@ -684,7 +689,40 @@ impl Xdnd {
         Ok(w)
     }
 
+    /// Puts the strips, not mapped now, where the borders are if the
+    /// monitors changed.
+    fn place(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let rects = strips(&self.edges, &monitors_of(&self.conn, self.root), self.thick);
+        if (self.strips.iter().map(|(_, r)| r)).eq(&rects) {
+            return Ok(());
+        }
+        (self.log)(format_args!(
+            "file drag: the monitors changed: placing the drop targets again"
+        ));
+        for (w, _) in self.strips.drain(..) {
+            self.conn.destroy_window(w)?;
+        }
+        for r in rects {
+            let w = self.strip_window(r)?;
+            self.strips.push((w, r));
+        }
+        if let Some(cover) = self.cover() {
+            let g = self.conn.get_geometry(self.root)?.reply()?;
+            let aux = xproto::ConfigureWindowAux::new()
+                .width(u32::from(g.width))
+                .height(u32::from(g.height));
+            self.conn.configure_window(cover, &aux)?;
+        }
+        Ok(())
+    }
+
     fn map(&mut self, on: bool) {
+        if on
+            && !self.mapped
+            && let Err(e) = self.place()
+        {
+            (self.log)(format_args!("file drag: placing the drop targets: {e}"));
+        }
         if on {
             for (w, _) in &self.strips {
                 let aux = xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
@@ -1698,6 +1736,50 @@ mod tests {
         // No word of a drag: up for a short while only.
         assert!(cover_stays(false, false, false, t, t + SWEEP_MAX / 2));
         assert!(!cover_stays(false, false, false, t, t + SWEEP_MAX));
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose monitors it changes.
+    #[test]
+    #[ignore]
+    fn the_strips_come_up_where_the_monitors_are_then() {
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let mut x = Xdnd::open(&[edge], |a| eprintln!("{a}"), None, false).unwrap();
+        let whole = monitors_of(&x.conn, x.root)[0];
+        // The left half of the screen, named after an atom there is.
+        let half = randr::MonitorInfo {
+            name: xproto::AtomEnum::STRING.into(),
+            primary: false,
+            automatic: false,
+            x: 0,
+            y: 0,
+            width: (whole.width() / 2) as u16,
+            height: whole.height() as u16,
+            width_in_millimeters: 0,
+            height_in_millimeters: 0,
+            outputs: Vec::new(),
+        };
+        let at = |x: &Xdnd| -> Vec<(i32, i32)> {
+            (x.strips.iter())
+                .map(|(w, _)| x.conn.get_geometry(*w).unwrap().reply().unwrap())
+                .map(|g| (i32::from(g.x), i32::from(g.height)))
+                .collect()
+        };
+        let before = at(&x);
+        assert_eq!(before, [(whole.right - STRIP, whole.height())]);
+        randr::set_monitor(&x.conn, x.root, half).unwrap();
+        let now = monitors_of(&x.conn, x.root);
+        assert_ne!(now, [whole]);
+        x.map(true);
+        let want = strips(&[edge], &now, STRIP);
+        let want: Vec<_> = want.iter().map(|r| (r.left, r.height())).collect();
+        assert_eq!(at(&x), want);
+        x.map(false);
+        randr::delete_monitor(&x.conn, x.root, xproto::AtomEnum::STRING.into()).unwrap();
+        x.map(true);
+        assert_eq!(at(&x), before);
     }
 
     #[test]

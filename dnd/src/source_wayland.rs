@@ -13,6 +13,10 @@
 //! drag moving several pixels at a time still lands on one) and a drag that
 //! leaves one toward the edge counts as over it for `PANEL_GRACE`.
 //!
+//! A layer surface goes with its monitor. When the monitors change, or the
+//! compositor closed a strip, the layer strips are placed again, numbered as
+//! the monitors are then.
+//!
 //! When a drag that offers `text/uri-list` enters a strip, the list is read
 //! (`receive`, before any drop and also while the input capture holds the
 //! pointer) and its local paths go to the hub. A drop on a strip is never
@@ -116,6 +120,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zx
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles};
+use crate::source_mac::edge_screens;
 use crate::source_x11::{STRIP, X11Source, parse_uri_list};
 use crate::{Log, Rect as Monitor, Side};
 
@@ -157,6 +162,11 @@ const LINGER: Duration = Duration::from_millis(500);
 /// How long a drag source may take to write its file list and close the
 /// pipe.
 const LIST_READ: Duration = Duration::from_secs(30);
+/// How long after the monitors changed the strips are placed again: a change
+/// comes as several events.
+const SETTLE: Duration = Duration::from_millis(100);
+/// The least time from placing the strips to placing them again.
+const PLACE_EVERY: Duration = Duration::from_secs(1);
 /// How long a catch-up waits at most for the file list being read.
 const LIST_WAIT: Duration = Duration::from_secs(2);
 
@@ -474,8 +484,15 @@ struct St {
     ddm: Option<wl_data_device_manager::WlDataDeviceManager>,
     wm: Option<xdg_wm_base::XdgWmBase>,
     layer_shell: Option<zwlr_layer_shell_v1::ZwlrLayerShellV1>,
-    outputs: Vec<wl_output::WlOutput>,
+    /// The monitors, by the names of their globals.
+    outputs: Vec<(u32, wl_output::WlOutput)>,
+    /// The borders the layer strips lie along.
+    edges: Vec<Edge>,
     strips: Vec<Strip>,
+    /// The monitors changed or a strip was closed: when last.
+    changed: Option<Instant>,
+    /// When the layer strips were placed last.
+    placed: Option<Instant>,
     /// Mime types of the offers announced, by offer.
     offers: Vec<(wl_data_offer::WlDataOffer, Vec<String>)>,
     over: Option<Over>,
@@ -550,7 +567,10 @@ impl St {
             wm: None,
             layer_shell: None,
             outputs: Vec::new(),
+            edges: Vec::new(),
             strips: Vec::new(),
+            changed: None,
+            placed: None,
             offers: Vec::new(),
             over: None,
             left: None,
@@ -596,14 +616,13 @@ impl St {
         conn.display().get_registry(&qh, ());
         let mut st = St::new(on_files, log, late_drag, hold)?;
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
-        let (Some(compositor), Some(_), Some(seat), Some(ddm)) =
+        let (Some(_), Some(_), Some(seat), Some(ddm)) =
             (&st.compositor, &st.shm, &st.seat, &st.ddm)
         else {
             return Err(
                 "the compositor lacks wl_compositor, wl_shm, wl_seat or the data device".into(),
             );
         };
-        let compositor = compositor.clone();
         ddm.get_data_device(seat, &qh, ());
         let mut sides: Vec<Side> = Vec::new();
         for e in &edges {
@@ -611,31 +630,12 @@ impl St {
                 sides.push(e.side);
             }
         }
-        if let Some(shell) = st.layer_shell.clone() {
+        if st.layer_shell.is_some() {
             st.escape = escape.map(|open| open());
-            for e in &edges {
-                let surface = compositor.create_surface(&qh, ());
-                let output = e.server_monitor.and_then(|i| st.outputs.get(i));
-                let layer = shell.get_layer_surface(
-                    &surface,
-                    output,
-                    zwlr_layer_shell_v1::Layer::Overlay,
-                    "floe-drag".into(),
-                    &qh,
-                    (),
-                );
-                set_layer_strip(&layer, e.side);
-                surface.commit();
-                st.strips.push(Strip {
-                    surface,
-                    sides: vec![e.side],
-                    layer: Some(layer),
-                    xdg: None,
-                    toplevel: None,
-                    size: (0, 0),
-                    configured: false,
-                });
-            }
+            st.edges = edges;
+            // What the monitors tell comes now, not as a change.
+            queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
+            st.place(&qh);
         } else if st.wm.is_some() {
             st.toplevel = true;
             st.sides = sides;
@@ -649,6 +649,66 @@ impl St {
         st.crossings = st.on_files.crossings();
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         Ok((conn, queue, st))
+    }
+
+    /// Places the layer strips along the borders, on the monitors there are
+    /// now; a border of a monitor that is not there gets none.
+    fn place(&mut self, qh: &QueueHandle<St>) {
+        self.changed = None;
+        self.placed = Some(Instant::now());
+        for s in self.strips.drain(..) {
+            s.destroy();
+        }
+        let (Some(shell), Some(compositor)) = (&self.layer_shell, &self.compositor) else {
+            return;
+        };
+        let whole = self.edges.iter().any(|e| e.server_monitor.is_none());
+        let rects = match whole && self.outputs.len() > 1 {
+            true => outputs(),
+            false => Vec::new(),
+        };
+        let on = |e: &Edge| strip_outputs(*e, self.outputs.len(), &rects);
+        for (e, i) in (self.edges.iter()).flat_map(|e| on(e).into_iter().map(move |i| (e, i))) {
+            let output = i.and_then(|i| self.outputs.get(i)).map(|(_, o)| o);
+            let surface = compositor.create_surface(qh, ());
+            let layer = shell.get_layer_surface(
+                &surface,
+                output,
+                zwlr_layer_shell_v1::Layer::Overlay,
+                "floe-drag".into(),
+                qh,
+                (),
+            );
+            set_layer_strip(&layer, e.side);
+            surface.commit();
+            self.strips.push(Strip {
+                surface,
+                sides: vec![e.side],
+                layer: Some(layer),
+                xdg: None,
+                toplevel: None,
+                size: (0, 0),
+                configured: false,
+            });
+        }
+    }
+
+    /// The monitors changed: the layer strips, once placed, are placed again.
+    fn outputs_changed(&mut self) {
+        if self.placed.is_some() {
+            self.changed = Some(Instant::now());
+        }
+    }
+
+    /// How long until the layer strips are to be placed again; `None` while
+    /// they are not. A drag over them ends on them first.
+    fn place_in(&self) -> Option<Duration> {
+        let changed = self.changed?;
+        if self.over.is_some() || self.sweeping.is_some() {
+            return None;
+        }
+        let at = (changed + SETTLE).max(self.placed.map_or(changed, |t| t + PLACE_EVERY));
+        Some(at.saturating_duration_since(Instant::now()))
     }
 
     /// Maps the toplevel with the strips: GNOME puts it above the windows.
@@ -1023,7 +1083,11 @@ impl St {
             || self.crossed.is_some()
             || self.hole.is_some()
             || (self.toplevel && self.seen.is_some_and(|t| t.elapsed() < RECENT));
-        busy.then_some(POLL)
+        let place = self.place_in();
+        match busy {
+            true => Some(place.map_or(POLL, |t| t.min(POLL))),
+            false => place,
+        }
     }
 
     /// Reports the file lists read since, of the drag over the strips.
@@ -1479,6 +1543,27 @@ fn app_id(hold: bool) -> &'static str {
     if hold { "floe" } else { "floe-drag" }
 }
 
+/// Which of the `n` monitors get a strip for `edge`: the one it numbers, or
+/// for the border of the whole desktop each that lies on it. `rects` is
+/// where they lie; not known for each of them, the compositor chooses one
+/// (`None`).
+fn strip_outputs(edge: Edge, n: usize, rects: &[Monitor]) -> Vec<Option<usize>> {
+    if n == 0 {
+        return Vec::new();
+    }
+    if let Some(i) = edge.server_monitor {
+        return (i < n).then_some(Some(i)).into_iter().collect();
+    }
+    if rects.len() != n {
+        return vec![None];
+    }
+    let on = edge_screens(edge, rects);
+    (0..n)
+        .filter(|&i| on.contains(&rects[i]))
+        .map(Some)
+        .collect()
+}
+
 /// Anchors `layer` as a strip along `side`, over panels.
 fn set_layer_strip(layer: &zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, side: Side) {
     use zwlr_layer_surface_v1::Anchor;
@@ -1560,6 +1645,12 @@ fn run(
         } else if st.toplevel {
             st.watch_crossings(&qh);
         }
+        if st.place_in() == Some(Duration::ZERO) {
+            (st.log)(format_args!(
+                "file drag: the monitors changed: placing the drop targets again"
+            ));
+            st.place(&qh);
+        }
         // A stale drag on the surfaces keeps them up until it ends; with
         // none seen, they shrink back after a while.
         if st.over.is_none() && st.sweeping.is_some_and(|t| t.elapsed() >= SWEEP_MAX) {
@@ -1599,13 +1690,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for St {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = ev
-        {
-            match interface.as_str() {
+        match ev {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_compositor" => st.compositor = Some(reg.bind(name, version.min(4), qh, ())),
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "wl_subcompositor" => st.subcompositor = Some(reg.bind(name, 1, qh, ())),
@@ -1617,9 +1707,26 @@ impl Dispatch<wl_registry::WlRegistry, ()> for St {
                 "zwlr_layer_shell_v1" => {
                     st.layer_shell = Some(reg.bind(name, version.min(4), qh, ()))
                 }
-                "wl_output" => st.outputs.push(reg.bind(name, 1, qh, ())),
+                "wl_output" => {
+                    st.outputs
+                        .push((name, reg.bind(name, version.min(3), qh, ())));
+                    st.outputs_changed();
+                }
                 _ => {}
+            },
+            wl_registry::Event::GlobalRemove { name } => {
+                let before = st.outputs.len();
+                st.outputs.retain(|(n, o)| {
+                    if *n == name && o.version() >= 3 {
+                        o.release();
+                    }
+                    *n != name
+                });
+                if st.outputs.len() != before {
+                    st.outputs_changed();
+                }
             }
+            _ => {}
         }
     }
 }
@@ -1639,10 +1746,23 @@ ignore!(
     wl_shm_pool::WlShmPool,
     wl_surface::WlSurface,
     wl_region::WlRegion,
-    wl_output::WlOutput,
     wl_data_device_manager::WlDataDeviceManager,
     zwlr_layer_shell_v1::ZwlrLayerShellV1
 );
+
+// Moved, or of another size: another may lie on the desktop's border now.
+impl Dispatch<wl_output::WlOutput, ()> for St {
+    fn event(
+        st: &mut Self,
+        _: &wl_output::WlOutput,
+        _: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        st.outputs_changed();
+    }
+}
 
 // Each buffer is drawn once: let go of by the compositor, it is of no more
 // use, and undestroyed it would stay there, with its memory, until the
@@ -1788,7 +1908,14 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for St {
                 }
             }
             zwlr_layer_surface_v1::Event::Closed => {
-                st.strips.retain(|s| s.layer.as_ref() != Some(layer));
+                let (gone, kept) = std::mem::take(&mut st.strips)
+                    .into_iter()
+                    .partition(|s| s.layer.as_ref() == Some(layer));
+                st.strips = kept;
+                for s in gone {
+                    s.destroy();
+                }
+                st.outputs_changed();
             }
             _ => {}
         }
@@ -2325,6 +2452,54 @@ mod tests {
         out.extend(s.as_bytes());
         out.resize(4 + (s.len() + 1).next_multiple_of(4), 0);
         out
+    }
+
+    #[test]
+    fn a_border_gets_its_strips_on_the_monitors_there_are() {
+        let m = |left, top, right, bottom| Monitor {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let edge = |server_monitor| Edge {
+            side: Side::Top,
+            server_monitor,
+        };
+        let row = [m(0, 0, 1920, 1080), m(1920, 0, 3200, 800)];
+        assert_eq!(strip_outputs(edge(Some(1)), 2, &[]), [Some(1)]);
+        // Gone, and not on another monitor in its place.
+        assert!(strip_outputs(edge(Some(1)), 1, &[]).is_empty());
+        assert!(strip_outputs(edge(None), 0, &[]).is_empty());
+        // The whole desktop's: on each monitor that lies on it.
+        assert_eq!(strip_outputs(edge(None), 2, &row), [Some(0), Some(1)]);
+        let below = [m(0, 1080, 1920, 2160), m(0, 0, 1920, 1080)];
+        assert_eq!(strip_outputs(edge(None), 2, &below), [Some(1)]);
+        assert_eq!(strip_outputs(edge(None), 2, &row[..1]), [None]);
+    }
+
+    #[test]
+    fn strips_are_placed_again_once_the_monitors_settled_and_no_drag_is_there() {
+        let Some((_to, _conn, _queue, mut st, _told)) = wired(false) else {
+            return;
+        };
+        st.outputs_changed();
+        assert_eq!((st.place_in(), st.rest()), (None, None), "not placed yet");
+        let now = Instant::now();
+        st.placed = now.checked_sub(PLACE_EVERY);
+        st.outputs_changed();
+        assert!(st.place_in().is_some_and(|t| t > SETTLE / 2));
+        assert!(st.rest().is_some(), "wakes for it");
+        st.changed = now.checked_sub(SETTLE);
+        assert_eq!(st.place_in(), Some(Duration::ZERO));
+        st.sweeping = Some(now);
+        assert_eq!(st.place_in(), None, "the drag ends on them first");
+        st.sweeping = None;
+        st.placed = Some(now);
+        assert!(
+            st.place_in().is_some_and(|t| t > SETTLE),
+            "not over and over"
+        );
     }
 
     #[test]

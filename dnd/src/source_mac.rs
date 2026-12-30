@@ -114,7 +114,7 @@ fn around((x, y): (f64, f64), size: f64) -> CocoaRect {
 /// The monitors (from `monitors`, the list the capture uses) whose `side`
 /// border is the edge: the one numbered `server_monitor`, or, with none, each
 /// monitor that reaches the outer border of the whole desktop on that side.
-fn edge_screens(edge: Edge, monitors: &[Rect]) -> Vec<Rect> {
+pub(crate) fn edge_screens(edge: Edge, monitors: &[Rect]) -> Vec<Rect> {
     if let Some(i) = edge.server_monitor {
         return monitors.get(i).copied().into_iter().collect();
     }
