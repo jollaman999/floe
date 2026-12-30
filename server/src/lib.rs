@@ -33,9 +33,10 @@ use std::time::{Duration, Instant};
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::{Rate, Status};
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, HelperNote, Identity, KEEPALIVE_BEAT,
-    KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES, LastHeard, MOTION_PACKET_LEN,
-    MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError, Spot,
+    ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, HelperNote, Identity, InputPeer,
+    InputSender, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
+    LastHeard, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
+    Spot,
 };
 
 use crate::layout::Plan;
@@ -3045,6 +3046,8 @@ mod motion_tests {
                 notes: Arc::default(),
                 hub: mpsc::channel().0,
                 pulse: Arc::default(),
+                says: MotionFilter::new(client.input_rx_key()),
+                input: Arc::default(),
             },
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -3378,6 +3381,10 @@ struct Puncher {
     notes: Arc<AtomicBool>,
     hub: mpsc::Sender<Event>,
     pulse: Arc<Mutex<Pulse>>,
+    /// What it says of the control messages in datagrams, and where that
+    /// goes ([`InputSender`]).
+    says: MotionFilter,
+    input: Arc<InputPeer>,
 }
 
 type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
@@ -3388,7 +3395,9 @@ type Punchers = Arc<Mutex<HashMap<u64, Puncher>>>;
 /// the sender's address. A client that takes positions with fractions says
 /// so in these keepalives ([`KEEPALIVE_FRACTIONS`]), and so does one that
 /// takes strokes ([`KEEPALIVE_STROKES`]) and a connection that takes
-/// `Msg::Helper` ([`KEEPALIVE_HELPER`]).
+/// `Msg::Helper` ([`KEEPALIVE_HELPER`]). A client that takes the control
+/// messages in datagrams says so, and what of them it has, from another port
+/// and under another key.
 fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
     let mut buf = [0u8; MOTION_PACKET_LEN + 1];
     loop {
@@ -3421,6 +3430,14 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
             .filter(|(_, p)| p.ip == src.ip())
             .find_map(|(id, p)| p.filter.open(&buf[..n]).ok().map(|m| (*id, p, m)))
         else {
+            let new = punchers
+                .values_mut()
+                .filter(|p| p.ip == src.ip())
+                .find_map(|p| p.says.open(&buf[..n]).ok().map(|m| p.input.heard(src, &m)));
+            drop(punchers);
+            if new == Some(true) {
+                log!("keys and buttons go to {src} in datagrams too");
+            }
             continue;
         };
         let fine = m.x & KEEPALIVE_FRACTIONS != 0;
@@ -3502,7 +3519,9 @@ pub(crate) fn session(
         addr: Mutex::new(default_peer),
     });
     let mut sender = conn.motion_sender(net.udp.try_clone_private()?, default_peer);
-    sender.set_source(control.local_addr()?.ip());
+    let from = control.local_addr()?.ip();
+    sender.set_source(from);
+    let (mut inputs, input) = conn.input_sender(net.udp.try_clone_private()?, from);
     let fine = Arc::new(AtomicBool::new(false));
     let strokes = Arc::new(AtomicBool::new(false));
     let notes = Arc::new(AtomicBool::new(false));
@@ -3528,6 +3547,8 @@ pub(crate) fn session(
             notes: notes.clone(),
             hub: hub.clone(),
             pulse: pulse.clone(),
+            says: MotionFilter::new(conn.input_rx_key()),
+            input,
         },
     );
 
@@ -3670,7 +3691,14 @@ pub(crate) fn session(
         })
     };
 
-    let result = pump(&rx, &mut writer, &clip, &heard, &pulse, &name);
+    let result = pump(
+        &rx,
+        (&mut writer, &mut inputs),
+        &clip,
+        &heard,
+        &pulse,
+        &name,
+    );
     let _ = writer.shutdown();
     lock(&punchers).remove(&id);
     lock(&pulse).ended = true;
@@ -3689,11 +3717,12 @@ pub(crate) fn session(
 /// Messages from the hub go first; the clipboard goes in parts between them,
 /// so a key never waits for more than [`proto::CLIP_WINDOW`] bytes of it. A
 /// key, a button or the like with nothing after it gets a ping behind it (see
-/// [`proto::Tail`]). The client is gone once [`SILENCE_TIMEOUT`] passes
+/// [`proto::Tail`]). Each message goes through `inputs` too, for a client that
+/// takes them in datagrams. The client is gone once [`SILENCE_TIMEOUT`] passes
 /// without a byte from it.
 fn pump(
     rx: &mpsc::Receiver<Event>,
-    writer: &mut ConnWriter,
+    (writer, inputs): (&mut ConnWriter, &mut InputSender),
     clip: &ClipSlot,
     heard: &LastHeard,
     pulse: &Mutex<Pulse>,
@@ -3709,17 +3738,22 @@ fn pump(
     let mut fine = FineTimer::new(timer_period);
     loop {
         // A millisecond is one only with the fine timer.
-        fine.hold(tail.due().is_some());
+        let now = Instant::now();
+        let soon = inputs.due().filter(|at| *at < now + RESEND_COARSE);
+        fine.hold(tail.due().is_some() || soon.is_some());
         let wait = if out.ready() {
             Duration::ZERO
         } else {
-            let next = tail.due().map_or(next_ping, |at| at.min(next_ping));
-            next.saturating_duration_since(Instant::now())
+            let due = [tail.due(), inputs.due()].into_iter().flatten().min();
+            let next = due.map_or(next_ping, |at| at.min(next_ping));
+            next.saturating_duration_since(now)
         };
         match rx.recv_timeout(wait) {
             Ok(Event::Send(msg)) => {
                 writer.send(&msg)?;
-                tail.wrote(&msg, Instant::now());
+                let now = Instant::now();
+                inputs.wrote(&msg, now);
+                tail.wrote(&msg, now);
                 presses += u64::from(Press::of(&msg).is_some());
             }
             Ok(Event::PingEvery(d)) => {
@@ -3740,12 +3774,15 @@ fn pump(
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(m) = out.next() {
                     writer.send(&m)?;
-                    tail.wrote(&m, Instant::now());
+                    let now = Instant::now();
+                    inputs.wrote(&m, now);
+                    tail.wrote(&m, now);
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
         let now = Instant::now();
+        inputs.resend(now);
         if now >= next_ping {
             let silent = heard.since();
             if silent > SILENCE_TIMEOUT {
@@ -7078,6 +7115,110 @@ mod tests {
                 }
                 m => panic!("keepalives with {x}: {m:?}"),
             }
+        }
+    }
+
+    /// A connection to `to` that a test can hold up; whether it does.
+    fn held_link(to: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = l.local_addr().unwrap();
+        let held = Arc::new(AtomicBool::new(false));
+        let hold = held.clone();
+        thread::spawn(move || {
+            let (a, _) = l.accept().unwrap();
+            let b = TcpStream::connect(to).unwrap();
+            for s in [&a, &b] {
+                s.set_nodelay(true).unwrap();
+            }
+            let pass = |mut from: TcpStream, mut into: TcpStream, hold: Arc<AtomicBool>| {
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n @ 1..) = from.read(&mut buf) {
+                        while hold.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        if into.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = into.shutdown(std::net::Shutdown::Both);
+                })
+            };
+            pass(
+                a.try_clone().unwrap(),
+                b.try_clone().unwrap(),
+                Arc::default(),
+            );
+            pass(b, a, hold);
+        });
+        (at, held)
+    }
+
+    #[test]
+    fn keys_and_buttons_reach_a_client_while_its_control_channel_is_held_up() {
+        let (script, input) = mpsc::channel();
+        let input = Mutex::new(input);
+        let cap: Factory = fake(Arc::default(), move |p, stop| {
+            let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            let input = lock(&input);
+            while !stop.load(Ordering::Acquire) {
+                if let Ok(i) = input.recv_timeout(Duration::from_millis(10)) {
+                    apply(&mut e, i, &mut out);
+                    deliver(&mut out, &mut motion, &p.events);
+                }
+            }
+        });
+        let (addr, _server) = start(single(), cap, no_clipboard);
+        let (link, held) = held_link(addr);
+        let client = hello(link, "", 100, 100);
+        let _sock = punch_with(&client, addr, KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut reader, _writer) = client.split_with_input(socket, addr).unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(5)));
+        let acks = reader.acks();
+        for _ in 0..3 {
+            acks.send().unwrap();
+        }
+        let mut next = || loop {
+            match reader.recv().unwrap() {
+                Msg::Ping { .. } | Msg::DragExits { .. } => {}
+                m => return m,
+            }
+        };
+        script.send(Input::Local(1919, 76)).unwrap();
+        assert_eq!(next(), Msg::Enter { x: 0, y: 7 });
+        let key = |i: u32| Msg::Key {
+            code: 30,
+            down: i.is_multiple_of(2),
+        };
+        let press = |i: u32| {
+            script
+                .send(Input::Key(0x41, 0x1E, i.is_multiple_of(2)))
+                .unwrap();
+        };
+        // The server heard by now that the client takes the datagrams.
+        thread::sleep(Duration::from_millis(100));
+        for round in 0..3 {
+            held.store(true, Ordering::Release);
+            for i in 0..20 {
+                press(i);
+                assert_eq!(next(), key(i), "round {round}");
+            }
+            script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+            script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            for want in [true, false] {
+                let m = next();
+                assert!(
+                    matches!(m, Msg::Button { down, .. } | Msg::ButtonAt { down, .. } if down == want),
+                    "{m:?}"
+                );
+            }
+            // The control channel brings all of them again, and none counts.
+            held.store(false, Ordering::Release);
+            press(0);
+            press(1);
+            assert_eq!([next(), next()], [key(0), key(1)]);
         }
     }
 

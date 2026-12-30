@@ -1,0 +1,1160 @@
+//! The control messages of the server in datagrams beside the control
+//! channel, so that a click does not wait for TCP to send a lost segment
+//! again, a fifth of a second and more.
+//!
+//! Every message still goes over TCP. Both sides count them alike
+//! ([`is_numbered`]), so the number of one needs no room there. A client that
+//! takes the datagrams says so, and where to, in datagrams of its own under
+//! this channel's key: no other Floe has it, and a server that does not know
+//! it drops them unread. From then on the server puts each message that is
+//! short enough ([`InputSender`]) into a datagram too, with those before it
+//! the client did not say it has, and sends it again until the client does.
+//!
+//! The client ([`InputReader`]) takes each message once, from whichever
+//! channel brings it first, and only in the order of their numbers. One that
+//! goes over TCP alone (a long one) holds up those after it until TCP brings
+//! it. So what comes out is what TCP alone would have brought, only sooner.
+//!
+//! Server to client: `index:u64 | encrypted(first:u64 | entries) | tag`, each
+//! entry `len:u16 | message`, numbered from `first` on; an empty one goes over
+//! TCP only. `index` counts the datagrams and is the nonce. Client to server:
+//! a [`crate::MOTION_PACKET_LEN`] datagram, its two words the number of the
+//! first message the client does not have.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use crate::conn::ConnReader;
+use crate::crypto::{self, TAG_LEN};
+use crate::error::ProtoError;
+use crate::motion::{Motion, MotionKey, MotionSender};
+use crate::msg::{HelperNote, Msg};
+use crate::sock;
+
+const INDEX_LEN: usize = 8;
+const FIRST_LEN: usize = 8;
+const ENTRY_LEN: usize = 2;
+/// The longest datagram, which fits in one packet on any network.
+const PACKET_MAX: usize = 1200;
+/// The longest message that goes in one.
+const MSG_MAX: usize = PACKET_MAX - INDEX_LEN - FIRST_LEN - ENTRY_LEN - TAG_LEN;
+
+/// What the client did not say it has goes again this long after the last
+/// message, each time. The first is later than the answer on a wired network
+/// or a good wireless one; the later ones are for a network gone for a
+/// moment. After the last, TCP is left to it.
+const RESEND_AFTER: [Duration; 11] = [
+    Duration::from_millis(3),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(35),
+    Duration::from_millis(60),
+    Duration::from_millis(100),
+    Duration::from_millis(150),
+    Duration::from_millis(200),
+    Duration::from_millis(300),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+
+/// The most messages kept to send again, and how long: past the last
+/// re-send, TCP is ahead.
+const KEPT_MOST: usize = 256;
+const KEPT_FOR: Duration = Duration::from_secs(2);
+
+/// The most messages before a new one its own datagram takes along: a wheel
+/// turns a thousand times a second, and a network gone meanwhile would get
+/// all of them with each turn. The re-sends take all.
+const ALONG: usize = 16;
+
+/// How far ahead of the next message the client keeps one.
+const AHEAD_MOST: u64 = 2 * KEPT_MOST as u64;
+
+/// The most datagrams read before the messages in them go on.
+const AT_ONCE: usize = 64;
+
+/// How much is read off the control channel at once.
+const READ_LEN: usize = 16 * 1024;
+
+/// Whether `msg` has a number: its place among the others matters. Both sides
+/// have to agree, so this is part of the protocol: what a kind says here can
+/// not change once released.
+fn is_numbered(msg: &Msg) -> bool {
+    !matches!(
+        msg,
+        Msg::Ping { .. } | Msg::Pong { .. } | Msg::ClipAck { .. }
+    )
+}
+
+/// Whether `msg` is worth a datagram of its own. The others only fill their
+/// place in that of a later message.
+fn is_urgent(msg: &Msg) -> bool {
+    !matches!(
+        msg,
+        Msg::ClipOffer { .. }
+            | Msg::ClipPart { .. }
+            | Msg::ClipClear { .. }
+            | Msg::ClipRequest { .. }
+            | Msg::DragExits { .. }
+            | Msg::Helper(HelperNote::Rate { .. })
+    )
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Where a client takes the datagrams, once it said so, and the number of
+/// the first message it does not have.
+#[derive(Debug, Default)]
+pub struct InputPeer(Mutex<Option<(SocketAddr, u64)>>);
+
+impl InputPeer {
+    /// The client's datagram `m` came from `from`; whether that is new.
+    pub fn heard(&self, from: SocketAddr, m: &Motion) -> bool {
+        let has = u64::from(m.x as u32) << 32 | u64::from(m.y as u32);
+        let mut p = lock(&self.0);
+        let was = p.replace((from, has));
+        was.is_none_or(|(at, _)| at != from)
+    }
+}
+
+/// A message sent, as the re-sends need it.
+struct Kept {
+    number: u64,
+    at: Instant,
+    /// `None`: it goes over TCP only.
+    bytes: Option<Vec<u8>>,
+}
+
+/// The server's side of the datagrams of one connection.
+pub struct InputSender {
+    way: MotionSender,
+    key: MotionKey,
+    peer: Arc<InputPeer>,
+    /// The number of the next message.
+    next: u64,
+    /// The number of the next datagram.
+    index: u64,
+    /// Those the client did not say it has, oldest first.
+    kept: VecDeque<Kept>,
+    /// When the last message that is urgent went, which of [`RESEND_AFTER`]
+    /// comes next and when.
+    again: Option<(Instant, usize, Instant)>,
+    buf: Vec<u8>,
+}
+
+impl InputSender {
+    pub(crate) fn new(way: MotionSender, key: MotionKey, peer: Arc<InputPeer>) -> InputSender {
+        InputSender {
+            way,
+            key,
+            peer,
+            next: 0,
+            index: 0,
+            kept: VecDeque::new(),
+            again: None,
+            buf: Vec::with_capacity(PACKET_MAX),
+        }
+    }
+
+    /// `msg` was written to the control channel at `now`: sends it to a client
+    /// that takes the datagrams. Every message after `Welcome` has to go
+    /// through here, in order. After the channel, which is as fast where
+    /// nothing is lost, so that it is no slower for this.
+    pub fn wrote(&mut self, msg: &Msg, now: Instant) {
+        if !is_numbered(msg) {
+            return;
+        }
+        let number = self.next;
+        self.next += 1;
+        let Some(to) = self.has() else {
+            return;
+        };
+        while self.kept.len() == KEPT_MOST
+            || self
+                .kept
+                .front()
+                .is_some_and(|k| now.saturating_duration_since(k.at) > KEPT_FOR)
+        {
+            self.kept.pop_front();
+        }
+        // The clipboard may be large, and is not to be copied for this.
+        let long = matches!(msg, Msg::ClipOffer { .. } | Msg::ClipPart { .. });
+        let bytes = (!long)
+            .then(|| msg.encode().ok())
+            .flatten()
+            .filter(|b| b.len() <= MSG_MAX);
+        let sends = bytes.is_some() && is_urgent(msg);
+        self.kept.push_back(Kept {
+            number,
+            at: now,
+            bytes,
+        });
+        if !sends {
+            return;
+        }
+        self.pack(to, self.kept.len().saturating_sub(ALONG + 1), true);
+        let first = now + RESEND_AFTER[0];
+        // One due sooner stays: messages that keep coming do not put it off.
+        let due = self.again.map_or(first, |(.., due)| due.min(first));
+        self.again = Some((now, 0, due));
+    }
+
+    /// When to call [`InputSender::resend`], if at all.
+    pub fn due(&self) -> Option<Instant> {
+        self.again.map(|(.., due)| due)
+    }
+
+    /// Sends what the client does not have again, if that is due at `now`.
+    pub fn resend(&mut self, now: Instant) {
+        let Some((from, n, due)) = self.again else {
+            return;
+        };
+        if now < due {
+            return;
+        }
+        let to = self.has();
+        let Some(to) = to.filter(|_| self.kept.iter().any(|k| k.bytes.is_some())) else {
+            self.again = None;
+            return;
+        };
+        let mut at = 0;
+        while at < self.kept.len() {
+            at = self.pack(to, at, false);
+        }
+        self.again = (n..RESEND_AFTER.len())
+            .map(|n| (from, n, from + RESEND_AFTER[n]))
+            .find(|&(.., due)| due > now);
+    }
+
+    /// Where the client takes the datagrams, with those it has forgotten.
+    fn has(&mut self) -> Option<SocketAddr> {
+        let (to, has) = (*lock(&self.peer.0))?;
+        while self.kept.front().is_some_and(|k| k.number < has) {
+            self.kept.pop_front();
+        }
+        Some(to)
+    }
+
+    /// Sends one datagram with the messages kept from the `at`th on that fit,
+    /// or with the `newest` that do; returns where the next one starts.
+    fn pack(&mut self, to: SocketAddr, mut at: usize, newest: bool) -> usize {
+        let len = |k: &Kept| ENTRY_LEN + k.bytes.as_ref().map_or(0, Vec::len);
+        let room = MSG_MAX + ENTRY_LEN;
+        if newest {
+            let mut used = 0;
+            let fit = |k: &&Kept| {
+                used += len(k);
+                used <= room
+            };
+            let n = self.kept.range(at..).rev().take_while(fit).count();
+            at = self.kept.len() - n;
+        }
+        // What goes over TCP only says nothing in front.
+        while self.kept.get(at).is_some_and(|k| k.bytes.is_none()) {
+            at += 1;
+        }
+        let Some(first) = self.kept.get(at) else {
+            return at;
+        };
+        let header = self.index.to_be_bytes();
+        self.buf.clear();
+        self.buf.extend_from_slice(&header);
+        self.buf.extend_from_slice(&first.number.to_be_bytes());
+        let mut used = 0;
+        for k in self.kept.range(at..) {
+            used += len(k);
+            if used > room {
+                break;
+            }
+            let bytes = k.bytes.as_deref().unwrap_or_default();
+            self.buf
+                .extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            self.buf.extend_from_slice(bytes);
+            at += 1;
+        }
+        let sealed = crypto::seal(
+            self.key.aead(),
+            self.index,
+            &header,
+            &mut self.buf,
+            INDEX_LEN,
+        );
+        self.index += 1;
+        if sealed.is_ok() {
+            self.way.set_peer(to);
+            // One that fails is as good as one that is lost.
+            let _ = self.way.send_packet(&self.buf);
+        }
+        at
+    }
+}
+
+/// The datagrams taken so far, so that none is taken twice: any that is newer
+/// than all, or among the 64 before the newest and not seen.
+#[derive(Default)]
+struct Window {
+    /// One more than the newest.
+    end: u64,
+    /// Bit `n`: number `end - 1 - n` was taken.
+    seen: u64,
+}
+
+impl Window {
+    fn is_new(&self, index: u64) -> bool {
+        match self.end.checked_sub(index) {
+            None | Some(0) => index < u64::MAX,
+            Some(back) => back <= 64 && self.seen >> (back - 1) & 1 == 0,
+        }
+    }
+
+    /// Takes `index`, which is new.
+    fn take(&mut self, index: u64) {
+        if index >= self.end {
+            let by = index + 1 - self.end;
+            self.seen = u32::try_from(by)
+                .ok()
+                .and_then(|by| self.seen.checked_shl(by))
+                .unwrap_or(0);
+            self.end = index + 1;
+        }
+        self.seen |= 1 << (self.end - 1 - index);
+    }
+}
+
+/// The client's word to the server that it takes the datagrams, and how far
+/// it has the messages.
+pub struct InputAcks {
+    sender: Mutex<MotionSender>,
+    /// The number of the first message not here yet.
+    next: AtomicU64,
+    closing: AtomicBool,
+}
+
+impl InputAcks {
+    /// Sends it: as an answer, and with each keepalive.
+    pub fn send(&self) -> io::Result<()> {
+        let next = self.next.load(Ordering::Acquire);
+        lock(&self.sender).send((next >> 32) as i32, next as i32)?;
+        Ok(())
+    }
+
+    /// Ends the wait of [`InputReader::recv`], with the control channel shut
+    /// down: on Windows a shutdown through another handle may not.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::Release);
+        let sender = lock(&self.sender);
+        let socket = sender.socket();
+        if let Ok(at) = socket.local_addr() {
+            let own = if at.is_ipv6() {
+                Ipv6Addr::LOCALHOST.into()
+            } else {
+                Ipv4Addr::LOCALHOST.into()
+            };
+            let _ = socket.send_to(&[], SocketAddr::new(own, at.port()));
+        }
+    }
+}
+
+/// The client's receiving half of the control channel, with the datagrams
+/// beside it.
+pub struct InputReader {
+    reader: ConnReader,
+    socket: UdpSocket,
+    key: MotionKey,
+    window: Window,
+    /// Messages the datagrams brought, by number: those after one that is
+    /// not here yet, and those to go on next.
+    ahead: BTreeMap<u64, Msg>,
+    /// The number of the message to go on next.
+    next: u64,
+    /// The number of the next message TCP brings.
+    over_tcp: u64,
+    acks: Arc<InputAcks>,
+    /// Datagrams came that were not answered.
+    unanswered: bool,
+    /// Bytes off the control channel; those before `at` are done with.
+    bytes: Vec<u8>,
+    at: usize,
+    timeout: Option<Duration>,
+    /// Since when a message of the control channel is waited for.
+    since: Option<Instant>,
+}
+
+impl InputReader {
+    pub(crate) fn new(
+        reader: ConnReader,
+        socket: UdpSocket,
+        key: MotionKey,
+        sender: MotionSender,
+    ) -> io::Result<InputReader> {
+        socket.set_nonblocking(true)?;
+        Ok(InputReader {
+            reader,
+            socket,
+            key,
+            window: Window::default(),
+            ahead: BTreeMap::new(),
+            next: 0,
+            over_tcp: 0,
+            acks: Arc::new(InputAcks {
+                sender: Mutex::new(sender),
+                next: AtomicU64::new(0),
+                closing: AtomicBool::new(false),
+            }),
+            unanswered: false,
+            bytes: Vec::new(),
+            at: 0,
+            timeout: None,
+            since: None,
+        })
+    }
+
+    pub fn acks(&self) -> Arc<InputAcks> {
+        self.acks.clone()
+    }
+
+    /// The longest [`InputReader::recv`] waits for the control channel to
+    /// bring anything, whatever the datagrams do.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) {
+        self.timeout = timeout;
+    }
+
+    /// See [`ConnReader::raw_socket`].
+    #[cfg(windows)]
+    pub fn raw_socket(&self) -> std::os::windows::io::RawSocket {
+        self.reader.raw_socket()
+    }
+
+    /// Blocks for the next message, like [`ConnReader::recv`].
+    pub fn recv(&mut self) -> Result<Msg, ProtoError> {
+        loop {
+            if let Some(m) = self.ahead.remove(&self.next) {
+                self.go_on_after(self.next);
+                return Ok(m);
+            }
+            if std::mem::take(&mut self.unanswered) {
+                // One lost has the server send again, and is answered then.
+                let _ = self.acks.send();
+            }
+            if let Some(m) = self.frame()? {
+                self.since = None;
+                if !is_numbered(&m) {
+                    return Ok(m);
+                }
+                let number = self.over_tcp;
+                self.over_tcp += 1;
+                if number < self.next {
+                    continue;
+                }
+                self.go_on_after(number);
+                return Ok(m);
+            }
+            self.wait()?;
+        }
+    }
+
+    /// The message `number` goes on.
+    fn go_on_after(&mut self, number: u64) {
+        self.next = number + 1;
+        while let Some(e) = self.ahead.first_entry()
+            && *e.key() < self.next
+        {
+            e.remove();
+        }
+        self.acks.next.store(self.next, Ordering::Release);
+    }
+
+    /// The next whole message among the bytes read.
+    fn frame(&mut self) -> Result<Option<Msg>, ProtoError> {
+        let read = &mut self.bytes[self.at..];
+        let Some(len) = ConnReader::frame_len(read)? else {
+            return Ok(None);
+        };
+        let Some(frame) = read.get_mut(4..4 + len) else {
+            return Ok(None);
+        };
+        self.at += 4 + len;
+        self.reader.open(frame).map(Some)
+    }
+
+    /// Waits until either channel brings something, and reads it.
+    fn wait(&mut self) -> Result<(), ProtoError> {
+        let now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        let left = self
+            .timeout
+            .map(|t| t.saturating_sub(now.saturating_duration_since(since)));
+        let (control, datagrams) = if self.reader.has_read() {
+            (true, false)
+        } else {
+            sock::wait_either(self.reader.socket(), &self.socket, left)?
+        };
+        if control {
+            self.bytes.drain(..self.at);
+            self.at = 0;
+            let had = self.bytes.len();
+            self.bytes.resize(had + READ_LEN, 0);
+            let read = self.reader.read_some(&mut self.bytes[had..]);
+            self.bytes.truncate(had + *read.as_ref().unwrap_or(&0));
+            match read {
+                Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
+                Ok(_) => self.since = None,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else if self.acks.closing.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        } else {
+            // Only now: while TCP brings something, nothing it has yet to
+            // bring is held up, and what it brought goes on at once.
+            if datagrams {
+                self.take_waiting();
+            }
+            let silent = left.is_some_and(|left| left.is_zero());
+            if silent && !self.ahead.contains_key(&self.next) {
+                return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the datagrams that wait.
+    fn take_waiting(&mut self) {
+        let mut packet = [0; PACKET_MAX + 1];
+        for _ in 0..AT_ONCE {
+            match self.socket.recv(&mut packet) {
+                Ok(n) => {
+                    let _ = self.take(&mut packet[..n]);
+                }
+                // An answer of ours was refused, as the server was away.
+                Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Keeps the messages of one datagram that did not go on yet; `None` when
+    /// it is not one of the server's, or was taken before.
+    fn take(&mut self, packet: &mut [u8]) -> Option<()> {
+        if packet.len() > PACKET_MAX {
+            return None;
+        }
+        let (header, body) = packet.split_first_chunk_mut::<INDEX_LEN>()?;
+        let index = u64::from_be_bytes(*header);
+        if !self.window.is_new(index) {
+            return None;
+        }
+        let plain = crypto::open(self.key.aead(), index, header, body).ok()?;
+        self.window.take(index);
+        self.unanswered = true;
+        let (first, mut rest) = plain.split_first_chunk::<FIRST_LEN>()?;
+        let mut number = u64::from_be_bytes(*first);
+        while let Some((len, more)) = rest.split_first_chunk::<ENTRY_LEN>() {
+            let len = usize::from(u16::from_be_bytes(*len));
+            let (bytes, more) = more.split_at_checked(len)?;
+            rest = more;
+            let ahead = number.checked_sub(self.next);
+            if len > 0 && ahead.is_some_and(|n| n < AHEAD_MOST) && !self.ahead.contains_key(&number)
+            {
+                let msg = Msg::decode(bytes).ok().filter(is_numbered)?;
+                self.ahead.insert(number, msg);
+            }
+            number = number.checked_add(1)?;
+        }
+        Some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use super::*;
+    use crate::conn::{self, ConnWriter};
+    use crate::crypto::Cipher;
+    use crate::motion::MotionFilter;
+    use crate::trail::Spot;
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn key(n: u8) -> MotionKey {
+        MotionKey::new(crypto::aead_key(Cipher::ChaCha20Poly1305, &[n; 32]))
+    }
+
+    /// The keys of the two directions.
+    const S2C: u8 = 1;
+    const C2S: u8 = 2;
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        a.set_nodelay(true).unwrap();
+        (a, l.accept().unwrap().0)
+    }
+
+    /// A server's and a client's side with the test between them: whatever
+    /// one sends comes to the test, which passes it on or not.
+    struct Between {
+        inputs: InputSender,
+        writer: ConnWriter,
+        /// What the server hears the client say.
+        peer: Arc<InputPeer>,
+        filter: MotionFilter,
+        reader: InputReader,
+        /// Both sides' datagrams come here.
+        udp: UdpSocket,
+        client: SocketAddr,
+        from_server: TcpStream,
+        to_client: TcpStream,
+    }
+
+    fn between() -> Between {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        let here = udp.local_addr().unwrap();
+        let (write, from_server) = tcp_pair();
+        from_server.set_nonblocking(true).unwrap();
+        let (to_client, read) = tcp_pair();
+        let (reader, writer) = conn::halves(read, write);
+        let at = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer: Arc<InputPeer> = Arc::default();
+        let socket = at();
+        let client = socket.local_addr().unwrap();
+        let sender = MotionSender::new(socket.try_clone().unwrap(), here, key(C2S));
+        let mut reader = InputReader::new(reader, socket, key(S2C), sender).unwrap();
+        reader.set_read_timeout(Some(Duration::ZERO));
+        Between {
+            inputs: InputSender::new(
+                MotionSender::new(at(), here, key(S2C)),
+                key(S2C),
+                peer.clone(),
+            ),
+            writer,
+            peer,
+            filter: MotionFilter::new(key(C2S)),
+            reader,
+            udp,
+            client,
+            from_server,
+            to_client,
+        }
+    }
+
+    impl Between {
+        fn send(&mut self, m: &Msg, now: Instant) {
+            self.writer.send(m).unwrap();
+            self.inputs.wrote(m, now);
+        }
+
+        /// The datagrams that came here: the server's, and the client's.
+        fn datagrams(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let (mut server, mut client) = (Vec::new(), Vec::new());
+            let mut buf = [0; 2048];
+            while let Ok((n, from)) = self.udp.recv_from(&mut buf) {
+                let side = if from == self.client {
+                    &mut client
+                } else {
+                    &mut server
+                };
+                side.push(buf[..n].to_vec());
+            }
+            (server, client)
+        }
+
+        /// Waits for `n` datagrams of the server.
+        fn wait_for(&self, n: usize) -> Vec<Vec<u8>> {
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut got = Vec::new();
+            while got.len() < n {
+                assert!(Instant::now() < until, "{} of {n} datagrams", got.len());
+                got.extend(self.datagrams().0);
+            }
+            got
+        }
+
+        /// The client says how far it is, and the server hears it.
+        fn says(&mut self) {
+            self.reader.acks().send().unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                assert!(Instant::now() < until, "the client said nothing");
+                let said = self.datagrams().1;
+                said.iter().for_each(|d| self.hear(d));
+                if !said.is_empty() {
+                    return;
+                }
+            }
+        }
+
+        fn hear(&mut self, datagram: &[u8]) {
+            if let Ok(m) = self.filter.open(datagram) {
+                self.peer.heard(self.udp.local_addr().unwrap(), &m);
+            }
+        }
+
+        /// What the client takes of what is there.
+        fn came(&mut self) -> Vec<Msg> {
+            let mut out = Vec::new();
+            loop {
+                match self.reader.recv() {
+                    Ok(m) => out.push(m),
+                    Err(ProtoError::Io(e)) if e.kind() == io::ErrorKind::TimedOut => return out,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+
+        fn takes(&mut self, packet: &[u8]) -> bool {
+            self.reader.take(&mut packet.to_vec()).is_some()
+        }
+    }
+
+    fn press(code: u32, down: bool) -> Msg {
+        Msg::Key { code, down }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+
+        fn chance(&mut self, per_cent: u64) -> bool {
+            self.below(100) < per_cent
+        }
+    }
+
+    /// The `n`th message of a session, of every kind the input depends on.
+    fn nth(rng: &mut Rng, n: u32) -> Msg {
+        let trail = |n: u64| {
+            let spot = |i| Spot {
+                x: (i * 37) as i32 % 4000,
+                y: n as i32,
+                frac: (i as u8, 3),
+            };
+            (0..n).map(spot).collect()
+        };
+        match rng.below(20) {
+            0 => Msg::Enter { x: n as i32, y: 2 },
+            1 => Msg::Leave,
+            2 => Msg::DragFiles {
+                transfer_id: n.into(),
+                // At times too long for a datagram.
+                names: vec!["a".repeat(rng.below(3000) as usize)],
+            },
+            3 => Msg::Turn {
+                mine: n.is_multiple_of(2),
+            },
+            4 => Msg::Helper(HelperNote::Rate { hz: n, live: true }),
+            5 => Msg::Helper(HelperNote::HoldsKey {
+                code: n,
+                down: true,
+            }),
+            6 => Msg::ClipPart {
+                seq: n,
+                offset: 0,
+                total: 1 << 20,
+                data: vec![n as u8; rng.below(20_000) as usize],
+            },
+            7 => Msg::ClipOffer {
+                seq: n,
+                formats: vec![("text/plain".into(), n.to_be_bytes().to_vec())],
+            },
+            8 => Msg::DragCancel {
+                transfer_id: n.into(),
+            },
+            9 | 10 => Msg::Wheel {
+                dx: 0,
+                dy: n as i32,
+            },
+            11..=14 => Msg::ButtonAt {
+                button: 1,
+                down: n.is_multiple_of(2),
+                count: (n % 128) as u8,
+                at: Spot::default(),
+                before: 1000 + u64::from(n),
+                trail: trail(rng.below(256)),
+            },
+            _ => press(n, n.is_multiple_of(2)),
+        }
+    }
+
+    /// How a network treats one run of [`run_over`].
+    #[derive(Clone, Copy, Debug)]
+    struct Net {
+        loss: u64,
+        twice: u64,
+        /// Datagrams come up to this many ms late, so in another order.
+        late: u64,
+        /// Gone for the first of this many ms, every so many.
+        gone: (u64, u64),
+        /// Of the channels: the control channel, and the datagrams, work.
+        datagrams: bool,
+    }
+
+    /// Sends `count` messages through `net`, a millisecond at a time without
+    /// waiting for one, and checks that they come out as they went in.
+    /// Returns how many the datagrams brought first.
+    fn run_over(seed: u64, count: u32, net: Net) -> usize {
+        let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+        let mut b = between();
+        let t0 = Instant::now();
+        let (mut sent, mut came): (Vec<Msg>, Vec<Msg>) = Default::default();
+        // Bytes of the control channel, and when they get there: a lost
+        // segment holds up all behind it for TCP's timer.
+        let mut segments: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let mut held_until = 0;
+        let mut on_way: Vec<(u64, bool, Vec<u8>)> = Vec::new();
+        let mut indexes = Vec::new();
+        let (mut first, mut buf) = (0, vec![0; 1 << 16]);
+        b.says();
+        let mut ms = 0;
+        while (sent.len() as u32) < count || !segments.is_empty() {
+            ms += 1;
+            let now = t0 + MS * ms as u32;
+            let gone = net.gone.1 > 0 && ms % net.gone.1 < net.gone.0;
+            // In bursts, as a click or a shortcut comes.
+            let burst = if rng.chance(20) { rng.below(4) } else { 0 };
+            for _ in 0..burst {
+                if (sent.len() as u32) < count {
+                    let m = nth(&mut rng, sent.len() as u32);
+                    b.send(&m, now);
+                    // As it goes over the wire: a trail may be cut.
+                    sent.push(Msg::decode(&m.encode().unwrap()).unwrap());
+                }
+                if rng.chance(30) {
+                    b.send(&Msg::Ping { t_us: ms }, now);
+                }
+            }
+            b.inputs.resend(now);
+            let read = match b.from_server.read(&mut buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => 0,
+                Err(e) => panic!("{e}"),
+            };
+            // Cut anywhere, in the middle of a frame too.
+            for part in buf[..read].chunks(100 + rng.below(1348) as usize) {
+                if gone || rng.chance(net.loss) {
+                    held_until = held_until.max(ms + 200);
+                }
+                segments.push_back((held_until.max(ms), part.to_vec()));
+            }
+            let (server, client) = b.datagrams();
+            for d in &server {
+                indexes.push(u64::from_be_bytes(d[..8].try_into().unwrap()));
+            }
+            let server = server.into_iter().map(|d| (true, d));
+            for (to_client, d) in server.chain(client.into_iter().map(|d| (false, d))) {
+                for _ in 0..1 + u64::from(rng.chance(net.twice)) {
+                    if net.datagrams && !gone && !rng.chance(net.loss) {
+                        let at = ms + rng.below(net.late + 1);
+                        on_way.push((at, to_client, d.clone()));
+                    }
+                }
+            }
+            let mut i = 0;
+            while i < on_way.len() {
+                if on_way[i].0 > ms {
+                    i += 1;
+                    continue;
+                }
+                let (_, to_client, d) = on_way.swap_remove(i);
+                if to_client {
+                    b.udp.send_to(&d, b.client).unwrap();
+                } else {
+                    b.hear(&d);
+                }
+            }
+            let ahead = b.came();
+            first += ahead.len();
+            came.extend(ahead);
+            while segments.front().is_some_and(|(at, _)| *at <= ms) {
+                let (_, bytes) = segments.pop_front().unwrap();
+                b.to_client.write_all(&bytes).unwrap();
+            }
+            came.extend(b.came());
+        }
+        let until = Instant::now() + Duration::from_secs(10);
+        let numbered = |came: &[Msg]| came.iter().filter(|m| is_numbered(m)).count();
+        while numbered(&came) < sent.len() && Instant::now() < until {
+            came.extend(b.came());
+        }
+        // Nothing more comes, whatever is still on its way.
+        for (_, _, d) in on_way.iter().filter(|w| w.1) {
+            b.takes(d);
+        }
+        came.extend(b.came());
+        came.retain(is_numbered);
+        assert_eq!(came.len(), sent.len(), "seed {seed}, {net:?}");
+        for (i, (c, s)) in came.iter().zip(&sent).enumerate() {
+            assert_eq!(c, s, "message {i}, seed {seed}, {net:?}");
+        }
+        assert!(
+            indexes.windows(2).all(|w| w[0] < w[1]),
+            "a nonce was used twice"
+        );
+        first
+    }
+
+    #[test]
+    fn the_messages_come_out_as_they_went_in_whatever_the_network_does() {
+        let runs: u64 = std::env::var("FLOE_INPUT_RUNS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(24);
+        let mut first = 0;
+        for seed in 0..runs {
+            let net = Net {
+                loss: [0, 1, 5, 20, 50][seed as usize % 5],
+                twice: [0, 10, 40][seed as usize % 3],
+                late: [0, 2, 30][seed as usize / 3 % 3],
+                gone: [(0, 0), (30, 500), (80, 1000), (200, 2000)][seed as usize / 2 % 4],
+                datagrams: seed % 11 != 10,
+            };
+            let n = run_over(seed + 1, 200, net);
+            assert!(net.datagrams || n == 0);
+            first += n;
+        }
+        assert!(first > 0, "no datagram was of any use");
+    }
+
+    #[test]
+    fn a_press_whose_segment_was_lost_goes_on_with_its_datagram_and_only_once() {
+        let mut b = between();
+        let now = Instant::now();
+        b.says();
+        b.send(&press(30, true), now);
+        let packet = b.wait_for(1).remove(0);
+        assert!(b.takes(&packet));
+        assert_eq!(b.came(), [press(30, true)]);
+        // TCP brings it late.
+        let mut late = [0; 4096];
+        let n = b.from_server.read(&mut late).unwrap();
+        b.to_client.write_all(&late[..n]).unwrap();
+        thread::sleep(20 * MS);
+        assert_eq!(b.came(), []);
+        // The client said that it has it: nothing goes again.
+        b.says();
+        b.inputs.resend(now + RESEND_AFTER[0]);
+        assert_eq!(b.inputs.due(), None);
+        thread::sleep(5 * MS);
+        assert!(b.datagrams().0.is_empty());
+    }
+
+    #[test]
+    fn a_press_waits_for_what_goes_over_tcp_only() {
+        let long = Msg::DragFiles {
+            transfer_id: 1,
+            names: vec!["a".repeat(MSG_MAX)],
+        };
+        let clip = Msg::ClipOffer {
+            seq: 1,
+            formats: vec![("text/plain".into(), b"x".to_vec())],
+        };
+        for before in [long, clip] {
+            let mut b = between();
+            b.says();
+            b.send(&before, Instant::now());
+            b.send(&press(30, true), Instant::now());
+            for d in b.wait_for(1) {
+                assert!(b.takes(&d));
+            }
+            assert_eq!(b.came(), []);
+            let mut held = [0; 4096];
+            let until = Instant::now() + Duration::from_secs(5);
+            let mut came = Vec::new();
+            while came.len() < 2 && Instant::now() < until {
+                if let Ok(n) = b.from_server.read(&mut held) {
+                    b.to_client.write_all(&held[..n]).unwrap();
+                }
+                came.extend(b.came());
+            }
+            assert_eq!(came, [before, press(30, true)]);
+        }
+    }
+
+    #[test]
+    fn only_new_datagrams_of_the_server_are_taken() {
+        let mut b = between();
+        let now = Instant::now();
+        b.says();
+        b.send(&press(30, true), now);
+        let packet = b.wait_for(1).remove(0);
+        for i in 0..packet.len() {
+            let mut bad = packet.clone();
+            bad[i] ^= 1;
+            assert!(!b.takes(&bad), "byte {i} changed");
+        }
+        for n in 0..packet.len() {
+            assert!(!b.takes(&packet[..n]), "cut to {n}");
+        }
+        assert!(!b.takes(&[0; PACKET_MAX + 1]));
+        // Nor what is sealed with another key: the motion's, or the one the
+        // client itself seals with.
+        for other in [C2S, 3] {
+            let mut p = 9u64.to_be_bytes().to_vec();
+            p.extend_from_slice(&packet[8..packet.len() - TAG_LEN]);
+            crypto::seal(key(other).aead(), 9, &9u64.to_be_bytes(), &mut p, 8).unwrap();
+            assert!(!b.takes(&p));
+        }
+        assert!(!b.reader.unanswered, "one of them would be answered");
+        assert_eq!(b.came(), []);
+
+        assert!(b.takes(&packet));
+        assert_eq!(b.came(), [press(30, true)]);
+        // Again, at once and after others, up to far past the window.
+        assert!(!b.takes(&packet));
+        for i in 0..200 {
+            b.send(&press(31, i % 2 == 0), now + MS * i);
+            for d in b.wait_for(1) {
+                assert!(b.takes(&d));
+                assert!(!b.takes(&d));
+            }
+            assert_eq!(b.came(), [press(31, i % 2 == 0)]);
+            assert!(!b.takes(&packet));
+            b.says();
+        }
+        assert_eq!(b.came(), []);
+    }
+
+    #[test]
+    fn the_window_takes_each_number_once() {
+        let mut w = Window::default();
+        for i in [0, 3, 1, 70, 7, 69, 200, 137, 1 << 40] {
+            assert!(w.is_new(i), "{i}");
+            w.take(i);
+            assert!(!w.is_new(i), "{i} again");
+        }
+        for old in [0, 2, 3, 199, 200, (1 << 40) - 64] {
+            assert!(!w.is_new(old), "{old}");
+        }
+        assert!(w.is_new((1 << 40) - 63));
+        assert!(!w.is_new(u64::MAX));
+    }
+
+    #[test]
+    fn a_server_gone_wild_does_not_fill_the_memory() {
+        let mut b = between();
+        let mut sent = 0;
+        for far in [0, AHEAD_MOST, u64::MAX - 2 * AHEAD_MOST] {
+            for i in 1..AHEAD_MOST + 10 {
+                let header = u64::to_be_bytes(sent);
+                let mut p = header.to_vec();
+                p.extend_from_slice(&(far + i).to_be_bytes());
+                let m = press(1, true).encode().unwrap();
+                p.extend_from_slice(&(m.len() as u16).to_be_bytes());
+                p.extend_from_slice(&m);
+                crypto::seal(key(S2C).aead(), sent, &header, &mut p, 8).unwrap();
+                b.takes(&p);
+                sent += 1;
+            }
+        }
+        assert_eq!(b.reader.ahead.len() as u64, AHEAD_MOST - 1);
+        assert_eq!(b.came(), []);
+    }
+
+    #[test]
+    fn nothing_goes_to_a_client_that_did_not_say_it_takes_it() {
+        let mut b = between();
+        let now = Instant::now();
+        b.send(&press(30, true), now);
+        assert_eq!(b.inputs.due(), None);
+        // What it says under another key does not count.
+        let forged = key(S2C).seal(0, 0, 0, 0);
+        b.hear(&forged);
+        b.send(&press(30, false), now);
+        thread::sleep(5 * MS);
+        assert!(b.datagrams().0.is_empty());
+        // From then on, with the number the message has.
+        b.says();
+        b.send(&press(31, true), now);
+        assert!(b.takes(&b.wait_for(1)[0].clone()));
+        assert_eq!(b.came(), []);
+        assert_eq!(b.reader.ahead.keys().copied().collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn a_message_goes_again_until_the_last_re_send_and_no_wake_follows() {
+        let mut b = between();
+        let t0 = Instant::now();
+        b.says();
+        b.send(&Msg::Helper(HelperNote::Rate { hz: 1, live: true }), t0);
+        b.send(&Msg::Ping { t_us: 1 }, t0);
+        assert_eq!(b.inputs.due(), None, "not worth one of its own");
+        b.send(&press(30, true), t0);
+        for after in RESEND_AFTER {
+            let due = b.inputs.due().unwrap();
+            assert_eq!(due, t0 + after);
+            b.inputs.resend(due - MS);
+            assert_eq!(b.inputs.due(), Some(due));
+            b.inputs.resend(due);
+        }
+        assert_eq!(b.inputs.due(), None);
+        b.wait_for(1 + RESEND_AFTER.len());
+        // Messages that keep coming do not put the re-sends off.
+        for i in 0..100 {
+            b.send(&press(31, i % 2 == 0), t0 + MS * i);
+            let due = b.inputs.due().unwrap();
+            assert!(due <= t0 + MS * i + RESEND_AFTER[0]);
+            b.inputs.resend(t0 + MS * i);
+        }
+    }
+
+    #[test]
+    fn a_wait_ends_with_the_timeout_and_when_closed() {
+        let mut b = between();
+        b.reader.set_read_timeout(Some(50 * MS));
+        let t0 = Instant::now();
+        let e = b.reader.recv().unwrap_err();
+        assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(t0.elapsed() >= 49 * MS);
+        b.reader.set_read_timeout(None);
+        let acks = b.reader.acks();
+        let closer = thread::spawn(move || {
+            thread::sleep(50 * MS);
+            acks.close();
+        });
+        let e = b.reader.recv().unwrap_err();
+        assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn datagrams_of_others_do_not_keep_a_silent_connection() {
+        let mut b = between();
+        b.reader.set_read_timeout(Some(100 * MS));
+        let to = b.reader.socket.local_addr().unwrap();
+        let over = Arc::new(AtomicBool::new(false));
+        let noise = [(); 6].map(|()| {
+            let over = over.clone();
+            thread::spawn(move || {
+                let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let t0 = Instant::now();
+                while !over.load(Ordering::Acquire) && t0.elapsed() < 3000 * MS {
+                    let _ = from.send_to(&[1; 64], to);
+                }
+            })
+        });
+        let t0 = Instant::now();
+        let e = b.reader.recv().unwrap_err();
+        let took = t0.elapsed();
+        over.store(true, Ordering::Release);
+        for n in noise {
+            n.join().unwrap();
+        }
+        assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(took < 2000 * MS, "{took:?}");
+    }
+}

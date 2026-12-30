@@ -6,6 +6,9 @@
 //!   and pings are not held up behind it.
 //! - Motion channel (UDP): [`MotionSender`] / [`MotionReceiver`] carry absolute
 //!   cursor positions as encrypted datagrams; only the newest one is accepted.
+//! - Input datagrams (UDP): [`InputSender`] / [`InputReader`] carry the
+//!   server's control messages, the keys and buttons among them, beside the
+//!   control channel; each counts once, from whichever comes first.
 //! - [`log`]: log lines the threads the input goes through do not wait for.
 //! - [`status::Status`]: what a running server or client shows in its tray.
 //!
@@ -64,6 +67,7 @@ mod crypto;
 mod error;
 pub mod exe;
 mod identity;
+mod input;
 pub mod log;
 pub mod mac_keys;
 mod motion;
@@ -85,6 +89,7 @@ pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use crypto::Cipher;
 pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
+pub use input::{InputAcks, InputPeer, InputReader, InputSender};
 pub use motion::{
     Form, Frac, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
     MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE, Motion, MotionDrop,

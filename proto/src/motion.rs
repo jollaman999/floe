@@ -119,6 +119,10 @@ impl MotionKey {
         Self(key)
     }
 
+    pub(crate) fn aead(&self) -> &LessSafeKey {
+        &self.0
+    }
+
     /// Builds the datagram for packet number `index`. The nonce is the full 64-bit
     /// index; only its low 32 bits go on the wire as `seq`. Each index must be used
     /// at most once per key.
@@ -443,7 +447,7 @@ impl MotionSender {
         Ok(index as u32)
     }
 
-    fn send_packet(&mut self, packet: &[u8]) -> io::Result<()> {
+    pub(crate) fn send_packet(&mut self, packet: &[u8]) -> io::Result<()> {
         if let Some(ip) = self.source {
             match sock::send_from(&self.socket, packet, ip, self.peer) {
                 Ok(_) => return Ok(()),

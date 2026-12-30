@@ -18,21 +18,25 @@ pub(crate) const PAKE2_LEN: usize = STEP2_PACKET_BYTES;
 pub(crate) const SHARED_LEN: usize = 64;
 
 /// The labels of the keys a cipher is used with: tcp c2s, tcp s2c, udp s2c,
-/// udp c2s and identity. Each cipher has its own, so no key is ever used with
-/// both.
-const INFO_CHACHA: [&[u8]; 5] = [
+/// udp c2s, identity, input s2c and input c2s. Each cipher has its own, so no
+/// key is ever used with both.
+const INFO_CHACHA: [&[u8]; 7] = [
     b"floe v5 tcp c2s",
     b"floe v5 tcp s2c",
     b"floe v5 udp s2c",
     b"floe v5 udp c2s",
     b"floe v7 identity",
+    b"floe v8 input s2c",
+    b"floe v8 input c2s",
 ];
-const INFO_AES: [&[u8]; 5] = [
+const INFO_AES: [&[u8]; 7] = [
     b"floe v8 aes tcp c2s",
     b"floe v8 aes tcp s2c",
     b"floe v8 aes udp s2c",
     b"floe v8 aes udp c2s",
     b"floe v8 aes identity",
+    b"floe v8 aes input s2c",
+    b"floe v8 aes input c2s",
 ];
 const INFO_CONFIRM: &[u8] = b"floe v5 confirm";
 
@@ -150,6 +154,9 @@ pub(crate) struct SessionKeys {
     pub(crate) udp_c2s: LessSafeKey,
     /// Seals the server's key and signature, the handshake's last flight.
     pub(crate) identity: LessSafeKey,
+    /// The control messages in datagrams (see [`crate::input`]).
+    pub(crate) input_s2c: LessSafeKey,
+    pub(crate) input_c2s: LessSafeKey,
     confirm: hmac::Key,
 }
 
@@ -198,7 +205,15 @@ impl SessionKeys {
         salt[..RANDOM_LEN].copy_from_slice(client_random);
         salt[RANDOM_LEN..].copy_from_slice(server_random);
         let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &salt).extract(shared);
-        let [tcp_c2s, tcp_s2c, udp_s2c, udp_c2s, identity] = match cipher {
+        let [
+            tcp_c2s,
+            tcp_s2c,
+            udp_s2c,
+            udp_c2s,
+            identity,
+            input_s2c,
+            input_c2s,
+        ] = match cipher {
             Cipher::Aes256Gcm => INFO_AES,
             Cipher::ChaCha20Poly1305 => INFO_CHACHA,
         }
@@ -209,6 +224,8 @@ impl SessionKeys {
             udp_s2c,
             udp_c2s,
             identity,
+            input_s2c,
+            input_c2s,
             confirm: hmac::Key::new(hmac::HMAC_SHA256, &expand(&prk, INFO_CONFIRM)),
         }
     }
@@ -365,7 +382,14 @@ mod tests {
             let k = SessionKeys::derive(cipher, &[3; SHARED_LEN], &[1; 32], &[2; 32]);
             let mut buf = b"xyz".to_vec();
             seal(&k.tcp_c2s, 0, b"", &mut buf, 0).unwrap();
-            for other in [&k.tcp_s2c, &k.udp_s2c, &k.udp_c2s, &k.identity] {
+            for other in [
+                &k.tcp_s2c,
+                &k.udp_s2c,
+                &k.udp_c2s,
+                &k.identity,
+                &k.input_s2c,
+                &k.input_c2s,
+            ] {
                 let mut copy = buf.clone();
                 assert!(open(other, 0, b"", &mut copy).is_err());
             }

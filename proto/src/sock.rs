@@ -423,6 +423,65 @@ fn set_tos_os(_: &impl Marked, _: Level, _: u8) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Waits until `control` or `datagrams` has something to read, or its peer
+/// closed it, at most `wait`; which of them has.
+#[cfg(unix)]
+pub(crate) fn wait_either(
+    control: &TcpStream,
+    datagrams: &UdpSocket,
+    wait: Option<Duration>,
+) -> io::Result<(bool, bool)> {
+    use std::os::fd::AsRawFd;
+    let mut fds = [control.as_raw_fd(), datagrams.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    // SAFETY: two entries, alive for the call.
+    let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, poll_ms(wait)) };
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return match e.kind() {
+            io::ErrorKind::Interrupted => Ok((false, false)),
+            _ => Err(e),
+        };
+    }
+    Ok((fds[0].revents != 0, fds[1].revents != 0))
+}
+
+/// Waits until `control` or `datagrams` has something to read, or its peer
+/// closed it, at most `wait`; which of them has.
+#[cfg(windows)]
+pub(crate) fn wait_either(
+    control: &TcpStream,
+    datagrams: &UdpSocket,
+    wait: Option<Duration>,
+) -> io::Result<(bool, bool)> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLRDNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
+    let mut fds = [control.as_raw_socket(), datagrams.as_raw_socket()].map(|s| WSAPOLLFD {
+        fd: s as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    });
+    // SAFETY: two entries, alive for the call.
+    let n = unsafe { WSAPoll(fds.as_mut_ptr(), 2, poll_ms(wait)) };
+    if n < 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok((fds[0].revents != 0, fds[1].revents != 0))
+}
+
+/// `wait` for a poll, which counts whole milliseconds: not less, and for
+/// ever without one.
+fn poll_ms(wait: Option<Duration>) -> i32 {
+    wait.map_or(-1, |w| {
+        i32::try_from(w.as_micros().div_ceil(1000)).unwrap_or(i32::MAX)
+    })
+}
+
 /// What a TCP connection has on its way to the peer ([`backlog`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Backlog {

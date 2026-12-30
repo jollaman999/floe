@@ -1,5 +1,5 @@
 use std::io::{self, BufReader, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, UdpSocket};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -13,6 +13,7 @@ use crate::crypto::{
 };
 use crate::error::ProtoError;
 use crate::identity::{Fingerprint, Identity, PUBLIC_LEN, SIGNATURE_LEN, ServerKey};
+use crate::input::{InputPeer, InputReader, InputSender};
 use crate::motion::{MotionKey, MotionReceiver, MotionSender};
 use crate::msg::Msg;
 use crate::sock::{self, PrivateClone};
@@ -112,6 +113,8 @@ pub struct Conn {
     writer: ConnWriter,
     udp_tx: MotionKey,
     udp_rx: MotionKey,
+    input_tx: MotionKey,
+    input_rx: MotionKey,
     cipher: Cipher,
     server_key: Option<ServerKey>,
 }
@@ -306,6 +309,13 @@ fn write_frame<W: Write>(
 fn read_frame<R: Read>(r: &mut R, key: &LessSafeKey, counter: &mut u64) -> Result<Msg, ProtoError> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
+    let mut buf = vec![0u8; wire_len(len)?];
+    r.read_exact(&mut buf)?;
+    open_frame(&mut buf, key, counter)
+}
+
+/// The length of a frame, from the four bytes in front of it.
+fn wire_len(len: [u8; 4]) -> Result<usize, ProtoError> {
     let len = u32::from_be_bytes(len) as usize;
     if len > MAX_WIRE_LEN {
         return Err(ProtoError::TooLarge {
@@ -316,9 +326,11 @@ fn read_frame<R: Read>(r: &mut R, key: &LessSafeKey, counter: &mut u64) -> Resul
     if len < TAG_LEN {
         return Err(ProtoError::Truncated);
     }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    let plain = crypto::open(key, next_counter(counter)?, &[], &mut buf)?;
+    Ok(len)
+}
+
+fn open_frame(buf: &mut [u8], key: &LessSafeKey, counter: &mut u64) -> Result<Msg, ProtoError> {
+    let plain = crypto::open(key, next_counter(counter)?, &[], buf)?;
     Msg::decode(plain)
 }
 
@@ -419,6 +431,7 @@ impl Conn {
             keys.tcp_c2s,
             keys.udp_c2s,
             keys.udp_s2c,
+            (keys.input_c2s, keys.input_s2c),
             cipher,
         )?;
         conn.server_key = Some(server_key);
@@ -498,6 +511,7 @@ impl Conn {
             keys.tcp_s2c,
             keys.udp_s2c,
             keys.udp_c2s,
+            (keys.input_s2c, keys.input_c2s),
             cipher,
         )
     }
@@ -508,6 +522,7 @@ impl Conn {
         tx: LessSafeKey,
         udp_tx: LessSafeKey,
         udp_rx: LessSafeKey,
+        (input_tx, input_rx): (LessSafeKey, LessSafeKey),
         cipher: Cipher,
     ) -> Result<Conn, ProtoError> {
         let read_half = stream.try_clone_private()?;
@@ -527,6 +542,8 @@ impl Conn {
             },
             udp_tx: MotionKey::new(udp_tx),
             udp_rx: MotionKey::new(udp_rx),
+            input_tx: MotionKey::new(input_tx),
+            input_rx: MotionKey::new(input_rx),
             cipher,
             server_key: None,
         })
@@ -595,9 +612,41 @@ impl Conn {
         MotionReceiver::new(socket, self.udp_rx_key())
     }
 
+    /// The server's side of the control messages in datagrams (see
+    /// [`crate::input`]): what sends them on `socket`, from the local address
+    /// `from`, and where a client says that it takes them, in datagrams of
+    /// [`Conn::input_rx_key`].
+    pub fn input_sender(&self, socket: UdpSocket, from: IpAddr) -> (InputSender, Arc<InputPeer>) {
+        let nobody = SocketAddr::new(from, 0);
+        let mut way = MotionSender::new(socket, nobody, self.input_tx.clone());
+        way.set_source(from);
+        let peer: Arc<InputPeer> = Arc::default();
+        let sender = InputSender::new(way, self.input_tx.clone(), peer.clone());
+        (sender, peer)
+    }
+
+    /// Key for what the client says of the control messages in datagrams.
+    pub fn input_rx_key(&self) -> MotionKey {
+        self.input_rx.clone()
+    }
+
     /// Splits into halves that can be moved to separate threads.
     pub fn split(self) -> (ConnReader, ConnWriter) {
         (self.reader, self.writer)
+    }
+
+    /// [`Conn::split`] on the client, with `Welcome` read and nothing after
+    /// it: the reading half also takes the control messages that come to
+    /// `socket` in datagrams of the server, at `server` (see
+    /// [`crate::input`]).
+    pub fn split_with_input(
+        self,
+        socket: UdpSocket,
+        server: SocketAddr,
+    ) -> io::Result<(InputReader, ConnWriter)> {
+        let sender = MotionSender::new(socket.try_clone_private()?, server, self.input_tx);
+        let reader = InputReader::new(self.reader, socket, self.input_rx, sender)?;
+        Ok((reader, self.writer))
     }
 }
 
@@ -610,6 +659,35 @@ impl ConnReader {
             let _ = self.stream.get_ref().stream.shutdown(Shutdown::Both);
         }
         r
+    }
+
+    /// The length of the frame `read` starts with, what is behind its four
+    /// bytes of length; `None` while these are not all there.
+    pub(crate) fn frame_len(read: &[u8]) -> Result<Option<usize>, ProtoError> {
+        read.first_chunk().map(|len| wire_len(*len)).transpose()
+    }
+
+    /// Opens the next frame, all of `frame`, as [`ConnReader::recv`] does.
+    pub(crate) fn open(&mut self, frame: &mut [u8]) -> Result<Msg, ProtoError> {
+        let r = open_frame(frame, &self.key, &mut self.counter);
+        if matches!(r, Err(ProtoError::Decrypt)) {
+            let _ = self.stream.get_ref().stream.shutdown(Shutdown::Both);
+        }
+        r
+    }
+
+    /// Whether [`ConnReader::read_some`] has bytes without the socket.
+    pub(crate) fn has_read(&self) -> bool {
+        !self.stream.buffer().is_empty()
+    }
+
+    /// Reads what there is, once.
+    pub(crate) fn read_some(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+
+    pub(crate) fn socket(&self) -> &TcpStream {
+        &self.stream.get_ref().stream
     }
 
     /// Sets the read timeout of the socket handle this half reads from (see
@@ -657,6 +735,27 @@ impl ConnWriter {
     pub fn shutdown(&self) -> Result<(), ProtoError> {
         Ok(self.stream.shutdown(Shutdown::Both)?)
     }
+}
+
+/// The two halves of a control channel that writes to `write` and reads from
+/// `read`, for a test that stands between the two.
+#[cfg(test)]
+pub(crate) fn halves(read: TcpStream, write: TcpStream) -> (ConnReader, ConnWriter) {
+    let key = || crypto::aead_key(Cipher::ChaCha20Poly1305, &[7; 32]);
+    let reader = ConnReader {
+        stream: BufReader::new(Heard {
+            stream: read,
+            last: LastHeard::new(),
+        }),
+        key: key(),
+        counter: 0,
+    };
+    let writer = ConnWriter {
+        stream: write,
+        key: key(),
+        counter: 0,
+    };
+    (reader, writer)
 }
 
 #[cfg(test)]

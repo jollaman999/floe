@@ -18,8 +18,8 @@ use dnd::sink::{Beginner, Drag, DragCtl};
 use proto::repeat::Repeats;
 use proto::status::{Failure, Rate, Status};
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnReader, ConnWriter, HelperNote, Motion, MotionReceiver,
-    MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
+    ClipJoiner, ClipSender, Conn, ConnWriter, HelperNote, InputAcks, InputReader, Motion,
+    MotionReceiver, MotionSender, Msg, PROTOCOL_VERSION, ProtoError,
 };
 
 use crate::cliplink::{ClipLink, Offered};
@@ -801,7 +801,7 @@ struct Connection {
     /// The control socket, to shut down without waiting for the writer.
     stream: TcpStream,
     /// The handle the control thread reads from (see
-    /// [`ConnReader::raw_socket`]).
+    /// [`InputReader::raw_socket`]).
     #[cfg(windows)]
     reading: std::os::windows::io::RawSocket,
     /// The server's Floe version, as its Welcome said.
@@ -819,12 +819,15 @@ struct Connection {
     direct: Option<Arc<dyn DirectMotion>>,
     /// Sends the keepalives, on the motion thread but for the beats.
     keepalive: Arc<Mutex<MotionSender>>,
+    /// Tells the server that this side takes the control messages in
+    /// datagrams too, and what of them it has.
+    acks: Arc<InputAcks>,
     /// The drags from the server.
     drags: Arc<DragCount>,
     stop: Arc<AtomicBool>,
     /// The control thread; it hands its reader back as it ends, so the socket
     /// handle a read is blocked in stays open until the join.
-    control: Option<JoinHandle<(String, ConnReader)>>,
+    control: Option<JoinHandle<(String, InputReader)>>,
     writer: Option<JoinHandle<()>>,
     motion: Option<JoinHandle<()>>,
     /// What opens the file channel, and again when it closes while this
@@ -1067,8 +1070,13 @@ impl Connection {
         proto::sock::expedite(&udp);
         let receiver = conn.motion_receiver(udp.try_clone_private()?);
         let keepalive = Arc::new(Mutex::new(conn.motion_sender(udp, server)));
-        let (mut reader, writer) = conn.split();
-        reader.set_read_timeout(Some(SERVER_SILENCE))?;
+        // A socket of its own, which the control thread waits on beside the
+        // control channel: the motion thread has no part in it.
+        let input = UdpSocket::bind(SocketAddr::new(local, 0))?;
+        proto::sock::expedite(&input);
+        let (mut reader, writer) = conn.split_with_input(input, server)?;
+        reader.set_read_timeout(Some(SERVER_SILENCE));
+        let acks = reader.acks();
         #[cfg(windows)]
         let reading = reader.raw_socket();
         writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
@@ -1138,12 +1146,13 @@ impl Connection {
         let motion = {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             let (order, pointer) = (order.clone(), pointer.clone());
-            let (out, sender) = (out_tx.clone(), keepalive.clone());
+            let (out, sender, acks) = (out_tx.clone(), keepalive.clone(), acks.clone());
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
                     motion_loop(
-                        receiver, &sender, server, cmds, direct, &order, &pointer, &out, &stop,
+                        receiver, &sender, &acks, server, cmds, direct, &order, &pointer, &out,
+                        &stop,
                     )
                 })?
         };
@@ -1247,6 +1256,7 @@ impl Connection {
             helped,
             direct: inj.direct.clone(),
             keepalive,
+            acks,
             drags: count,
             stop,
             control: Some(control),
@@ -1346,9 +1356,10 @@ impl Connection {
             link.detach_files();
         }
         // On Windows a shutdown from another handle does not end a read
-        // blocked in the socket: the join would wait for the server's
-        // silence to run out. The read is called off on its own handle,
-        // open until the join.
+        // blocked in the socket, nor need it end the wait for one: the join
+        // would wait for the server's silence to run out. The read is called
+        // off on its own handle, open until the join.
+        self.acks.close();
         #[cfg(windows)]
         proto::sock::cancel_reads(self.reading);
         let reason = self
@@ -1648,7 +1659,7 @@ fn not_put(seq: u32, offered: &Offered) {
 /// Reads control messages until the channel ends; returns why.
 #[allow(clippy::too_many_arguments)]
 fn control_loop(
-    reader: &mut ConnReader,
+    reader: &mut InputReader,
     out: &Sender<Out>,
     cmds: &CmdSender,
     clip: Option<&ClipLink>,
@@ -2197,6 +2208,7 @@ fn keepalive_x(direct: Option<&dyn DirectMotion>) -> i32 {
 fn motion_loop(
     mut rx: MotionReceiver,
     keepalive: &Mutex<MotionSender>,
+    acks: &InputAcks,
     server: SocketAddr,
     cmds: CmdSender,
     direct: Option<Arc<dyn DirectMotion>>,
@@ -2241,6 +2253,9 @@ fn motion_loop(
         if now >= next_keepalive {
             if let Err(e) = lock_keepalive(keepalive).send(keepalive_x, 0) {
                 log(format!("motion keepalive: {e}"));
+            }
+            if let Err(e) = acks.send() {
+                log(format!("input keepalive: {e}"));
             }
             next_keepalive = now + first_waits.next().unwrap_or(KEEPALIVE_EVERY);
         }
@@ -2960,7 +2975,9 @@ mod tests {
                     }
                     udp.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 }
-                Err(MotionDrop::Stale) => {}
+                // `BadTag`: what the client says of the input datagrams, to
+                // a server that does not know them.
+                Err(MotionDrop::Stale | MotionDrop::BadTag) => {}
                 Err(e) => panic!("keepalive rejected: {e:?}"),
             }
         };
@@ -4267,6 +4284,173 @@ mod tests {
     }
 
     #[test]
+    fn input_goes_in_from_the_datagrams_once_while_the_control_channel_brings_nothing() {
+        let (listener, udp) = loopback_ports();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap().into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "t".into(),
+        };
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let stop = ev_tx.clone();
+        let client = thread::spawn(move || {
+            let inj = InjectorHandle {
+                cmds: cmd_tx.into(),
+                direct: None,
+                clip: None,
+            };
+            serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+        });
+        let mut conn = accept(&listener);
+        let here = udp.local_addr().unwrap().ip();
+        let (mut inputs, peer) = conn.input_sender(udp.try_clone().unwrap(), here);
+        let mut says = MotionFilter::new(conn.input_rx_key());
+        let mut buf = [0; 64];
+        loop {
+            let (n, from) = udp.recv_from(&mut buf).unwrap();
+            if let Ok(m) = says.open(&buf[..n]) {
+                assert_eq!((m.x, m.y), (0, 0));
+                assert!(peer.heard(from, &m));
+                break;
+            }
+        }
+        let key = |code, down| Msg::Key { code, down };
+        let sent = [
+            Msg::Enter { x: 0, y: 400 },
+            key(29, true),
+            key(46, true),
+            key(46, false),
+            key(29, false),
+            Msg::Wheel { dx: 0, dy: 120 },
+            Msg::Button {
+                button: BUTTON_LEFT,
+                down: true,
+            },
+        ];
+        let want: Vec<Cmd> = sent.iter().filter_map(command_of).collect();
+        for m in &sent {
+            inputs.wrote(m, Instant::now());
+        }
+        let took = |n: usize| -> Vec<Cmd> {
+            (0..n)
+                .map(|_| cmds.recv_timeout(Duration::from_secs(5)).unwrap())
+                .collect()
+        };
+        assert_eq!(took(want.len()), want);
+        // It says that it has them, so none goes again.
+        while udp
+            .recv_from(&mut buf)
+            .map(|(n, _)| says.open(&buf[..n]).map(|m| m.y))
+            .unwrap()
+            != Ok(sent.len() as i32)
+        {}
+        // Then TCP brings them, and what comes after.
+        for m in sent.iter().chain([&key(30, true)]) {
+            conn.send(m).unwrap();
+        }
+        assert_eq!(took(1), [command_of(&key(30, true)).unwrap()]);
+        stop.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_button_from_the_datagrams_waits_for_a_drag_called_off_too() {
+        /// Hands the holder of its drag core out.
+        struct Held(mpsc::Sender<Cmd>, mpsc::Sender<dnd::sink::Holder>);
+        impl dnd::sink::Host for Held {
+            fn button(&self, button: u8, down: bool) {
+                let _ = self.0.send(Cmd::Button { button, down });
+            }
+            fn holder(&self, holder: dnd::sink::Holder) {
+                let _ = self.1.send(holder);
+            }
+            fn log(&self, _: std::fmt::Arguments<'_>) {}
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            Conn::server(listener.accept().unwrap().0, "pw", server_id()).unwrap()
+        });
+        let client = Conn::client(std::net::TcpStream::connect(addr).unwrap(), "pw", None).unwrap();
+        let server = server.join().unwrap();
+        // Nothing goes over TCP here.
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut inputs, peer) = server.input_sender(udp.try_clone().unwrap(), addr.ip());
+        let own = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = own.local_addr().unwrap();
+        let (mut reader, _writer) = client
+            .split_with_input(own, udp.local_addr().unwrap())
+            .unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(10)));
+        let acks = reader.acks();
+        acks.send().unwrap();
+        let mut buf = [0; 64];
+        let n = udp.recv(&mut buf).unwrap();
+        let says = MotionFilter::new(server.input_rx_key()).open(&buf[..n]);
+        assert!(peer.heard(to, &says.unwrap()));
+
+        let (cmd_tx, cmds) = mpsc::channel();
+        let (holder_tx, holder) = mpsc::channel();
+        let sink: dnd::sink::SharedSink = Arc::new(Mutex::new(Box::new(crate::drag::NoSink)));
+        let core = Drag::new(
+            sink.clone(),
+            Held(cmd_tx.clone(), holder_tx),
+            Box::new(|_| {}),
+        )
+        .apart(&Beginner::start(sink).unwrap());
+        let drag = DragCtl::start(core).unwrap();
+        let holder = holder.try_recv().unwrap();
+        let control = thread::spawn(move || {
+            let system = crate::drag_out::System {
+                source: Box::new(|| None),
+                monitors: Box::new(Vec::new),
+                sink_dirs: Box::new(|_| Vec::new()),
+                local: Box::new(|| None),
+            };
+            let mut drag_out = DragOut::new(system, Box::new(|_| {}));
+            let pointer = drag_out.pointer();
+            control_loop(
+                &mut reader,
+                &mpsc::channel().0,
+                &cmd_tx.into(),
+                None,
+                &drag,
+                &AtomicU64::new(0),
+                &mut drag_out,
+                &Mutex::default(),
+                &pointer,
+                None,
+                &super::Helped::default(),
+            )
+        });
+        let button = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let key = Msg::Key {
+            code: 30,
+            down: true,
+        };
+        let next = || cmds.recv_timeout(Duration::from_secs(5)).unwrap();
+        inputs.wrote(&button(true), Instant::now());
+        assert_eq!(Some(next()), command_of(&button(true)));
+        let (declined, wait) = mpsc::channel();
+        assert!(holder.hold(wait).is_none());
+        for m in [&button(false), &key] {
+            inputs.wrote(m, Instant::now());
+        }
+        assert_eq!(Some(next()), command_of(&key), "the button-up did not wait");
+        assert!(cmds.try_recv().is_err());
+        declined.send(()).unwrap();
+        assert_eq!(Some(next()), command_of(&button(false)));
+        acks.close();
+        control.join().unwrap();
+    }
+
+    #[test]
     fn keys_and_the_wheel_go_in_without_the_injector_thread_in_order() {
         use crate::inject::{Shared, cmd_channel};
         let (listener, _udp) = loopback_ports();
@@ -4977,8 +5161,10 @@ mod tests {
                 .unwrap();
             let (since, mut n, mut buf) = (Instant::now(), 0, [0u8; 64]);
             while since.elapsed() < Duration::from_millis(ms) {
-                if let Ok((len, _)) = udp.recv_from(&mut buf) {
-                    let m = filter.open(&buf[..len]).unwrap();
+                // What it says of the input datagrams is under another key.
+                if let Ok((len, _)) = udp.recv_from(&mut buf)
+                    && let Ok(m) = filter.open(&buf[..len])
+                {
                     n += u32::from(m.y == proto::KEEPALIVE_BEAT);
                 }
             }

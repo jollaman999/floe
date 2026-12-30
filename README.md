@@ -95,7 +95,7 @@ Against Deskflow and Lan Mouse in more detail:
 | | Floe | Deskflow (and Synergy, built on it) | Lan Mouse |
 |---|---|---|---|
 | Cursor moves | UDP, each move as the new position; a late or lost packet holds nothing up | TCP: one late packet holds up every move behind it | UDP (DTLS), each move as a step; a lost step is lost |
-| Keys, buttons | TCP, on a connection of their own: none lost or repeated | TCP, with the moves | UDP, with the moves, no resend |
+| Keys, buttons | TCP on a connection of their own, and UDP beside it; the first to arrive counts: a lost packet holds none up, none lost or repeated | TCP, with the moves | UDP, with the moves, no resend |
 | Encryption | AES-256-GCM when both CPUs have AES acceleration, ChaCha20-Poly1305 otherwise, always on | TLS 1.2+ (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on |
 | How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | The receiver checks the sender's certificate fingerprint; the sender does not check the receiver |
 | Clipboard | Text, HTML, images, both ways | Text, HTML, images; on Wayland text and images only, if the portal allows | None |
@@ -594,11 +594,15 @@ in the process list, where other users of the computer may see it.
 - **Scale.** A move is scaled by the ratio of the client screen's size to
   the server's, so on equal screens one pixel is one pixel.
 - **Keys, clipboard, files.** Keys, buttons, the wheel and the clipboard go
-  over the TCP connection, and files over a second connection beside it. A
-  button says where the cursor was, so it goes in there even when it
-  overtakes the cursor's position. While the cursor is on a client, the server
-  sends files at three quarters of the measured link speed, so the cursor and
-  keys never wait behind them.
+  over the TCP connection, and files over a second connection beside it. Keys,
+  buttons and the wheel also go over UDP, again and again until the client says
+  it has them, so a click does not wait for TCP to notice a lost packet. The
+  client numbers what comes, takes each one once, from whichever brings it
+  first, and keeps the order. With an earlier Floe on either side they go over
+  TCP only. A button says where the cursor was, so it goes in there even when
+  it overtakes the cursor's position. While the cursor is on a client, the
+  server sends files at three quarters of the measured link speed, so the
+  cursor and keys never wait behind them.
   Files copied on a client go on to the other clients through the server as
   they arrive.
 - **Pasting from a terminal (Linux with FUSE).** A copy is on the clipboard
