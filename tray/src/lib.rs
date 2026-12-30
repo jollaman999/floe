@@ -212,16 +212,23 @@ pub(crate) fn press_update() {
     }
 }
 
+/// Starts this program again with `args`, a window of its own. Waited for on
+/// a thread, so it leaves no zombie behind when it is closed.
+fn open_window(args: &[String]) -> std::io::Result<()> {
+    let mut child = proto::child::spawn(
+        std::process::Command::new(proto::exe::current_exe()?)
+            .args(args)
+            .stdin(std::process::Stdio::null()),
+    )?;
+    let _ = std::thread::Builder::new()
+        .name("window".into())
+        .spawn(move || child.wait());
+    Ok(())
+}
+
 /// Starts this program again as `floe info`, the info window.
 pub fn open_info() {
-    let started = proto::exe::current_exe().and_then(|exe| {
-        proto::child::spawn(
-            std::process::Command::new(exe)
-                .arg("info")
-                .stdin(std::process::Stdio::null()),
-        )
-    });
-    if let Err(e) = started {
+    if let Err(e) = open_window(&["info".into()]) {
         eprintln!("floe: opening the info window: {e}");
     }
 }
@@ -230,16 +237,9 @@ pub fn open_info() {
 pub fn open_settings() {
     // With the command and options this one runs with, so the window shows
     // what runs.
-    let running = settings_args(std::env::args().skip(1));
-    let started = proto::exe::current_exe().and_then(|exe| {
-        proto::child::spawn(
-            std::process::Command::new(exe)
-                .arg("settings")
-                .args(running)
-                .stdin(std::process::Stdio::null()),
-        )
-    });
-    if let Err(e) = started {
+    let mut args = vec!["settings".to_owned()];
+    args.extend(settings_args(std::env::args().skip(1)));
+    if let Err(e) = open_window(&args) {
         eprintln!("floe: opening the settings window: {e}");
     }
 }
@@ -552,6 +552,33 @@ pub fn spawn(role: Role, status: Arc<Status>, exit: Arc<AtomicBool>) -> Result<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The window is this test program here, which finds no test to run by
+    /// that name and ends.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_window_that_was_closed_leaves_no_zombie() {
+        use std::time::{Duration, Instant};
+        // The children of this process that run this program, zombies too.
+        let windows = || {
+            let own = std::fs::read_to_string("/proc/self/comm").unwrap();
+            let parent = format!("PPid:\t{}", std::process::id());
+            std::fs::read_dir("/proc")
+                .unwrap()
+                .filter_map(|e| std::fs::read_to_string(e.ok()?.path().join("status")).ok())
+                .filter(|s| s.lines().any(|l| l == parent))
+                .filter(|s| s.lines().next() == Some(&format!("Name:\t{}", own.trim_end())))
+                .count()
+        };
+        for _ in 0..3 {
+            open_info();
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while windows() > 0 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(windows(), 0, "left behind");
+    }
 
     #[test]
     fn the_secret_is_not_passed_to_the_settings_window() {
