@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 /// The suffix of a file still being written.
 const PART_SUFFIX: &str = ".floe-part";
+/// The longest file name macOS takes, in UTF-16 units.
+const NAME_LONG: usize = 255;
 /// How many names (`<name>`, `<name> 2`, ...) are tried before giving up.
 const MAX_TRIES: u32 = 10_000;
 /// How much is read and written at a time.
@@ -35,21 +37,50 @@ pub(crate) fn checked_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `text` cut at its end to at most `max` UTF-16 units.
+fn cut(text: &str, max: usize) -> &str {
+    let mut units = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        units += c.len_utf16();
+        units > max
+    });
+    end.map_or(text, |(at, _)| &text[..at])
+}
+
 /// `name` with ` n` before its extension, as Finder names a second file of
-/// the same name: `a.txt` -> `a 2.txt`. `n` 1 is `name` itself.
+/// the same name: `a.txt` -> `a 2.txt`. `n` 1 is `name` itself. What goes
+/// before the number is cut when it would be longer than a name can be.
 fn numbered(name: &str, n: u32) -> String {
     if n <= 1 {
         return name.to_string();
     }
-    match name.rfind('.') {
-        Some(i) if i > 0 => format!("{} {n}{}", &name[..i], &name[i..]),
-        _ => format!("{name} {n}"),
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let end = format!(" {n}{ext}");
+    match NAME_LONG.checked_sub(end.encode_utf16().count()) {
+        Some(room) if room > 0 => format!("{}{end}", cut(stem, room)),
+        // All extension.
+        _ => {
+            let n = format!(" {n}");
+            format!("{}{n}", cut(name, NAME_LONG - n.len()))
+        }
     }
 }
 
-/// The path of the part file of try `n` (see [`numbered`]).
+/// The path of the part file of try `n` (see [`numbered`]). A name that
+/// leaves no room for the suffix is cut, its number kept.
 fn part_path(dir: &Path, name: &str, n: u32) -> PathBuf {
-    dir.join(format!("{}{PART_SUFFIX}", numbered(name, n)))
+    let whole = format!("{}{PART_SUFFIX}", numbered(name, n));
+    if whole.encode_utf16().count() <= NAME_LONG {
+        return dir.join(whole);
+    }
+    let end = match n {
+        0 | 1 => PART_SUFFIX.to_string(),
+        _ => format!(" {n}{PART_SUFFIX}"),
+    };
+    dir.join(format!("{}{end}", cut(name, NAME_LONG - end.len())))
 }
 
 /// The first of `name`, `name 2`, ... in `dir` that `taken` says is free.
@@ -579,6 +610,49 @@ mod tests {
 
     fn data(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn names_as_long_as_they_can_be_leave_room_for_what_is_added() {
+        let units = |s: &str| s.encode_utf16().count();
+        let file = |p: PathBuf| p.file_name().unwrap().to_str().unwrap().to_string();
+        for name in [
+            "a".repeat(255),
+            format!("{}.txt", "a".repeat(251)),
+            format!("{}.txt", "\u{d55c}".repeat(251)),
+            // Two units each: never cut in the middle of one.
+            format!("{}.txt", "\u{1f600}".repeat(125)),
+            format!("a.{}", "b".repeat(253)),
+            format!("{}.txt", "a".repeat(242)),
+        ] {
+            assert_eq!(numbered(&name, 1), name);
+            let mut seen = std::collections::HashSet::new();
+            for n in [1, 2, 10, MAX_TRIES] {
+                let (whole, part) = (
+                    numbered(&name, n),
+                    file(part_path(Path::new("/x"), &name, n)),
+                );
+                assert!(units(&whole) <= 255, "{n}: {}", units(&whole));
+                assert!(units(&part) <= 255, "{n}: {}", units(&part));
+                assert!(part.ends_with(PART_SUFFIX), "{part}");
+                assert!(seen.insert(whole) && seen.insert(part), "{name} {n} twice");
+            }
+        }
+        let long = format!("{}.txt", "a".repeat(251));
+        assert_eq!(numbered(&long, 2), format!("{} 2.txt", "a".repeat(249)));
+    }
+
+    /// Written on Linux too, whose names are as long in bytes.
+    #[test]
+    fn a_file_with_a_name_as_long_as_it_can_be_is_written() {
+        let dir = Dir::new("longest");
+        let name = format!("{}.txt", "a".repeat(251));
+        for n in [1, 2] {
+            let seen = Seen::default();
+            let r = fill_with(&dir.0, &name, 3, &b"abc"[..], || Ok(()), |_| Ok(&seen));
+            assert_eq!(r, Ok(dir.0.join(numbered(&name, n))));
+        }
+        assert_eq!(dir.names().len(), 2);
     }
 
     #[test]
