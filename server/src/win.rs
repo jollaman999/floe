@@ -45,16 +45,17 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW,
     GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, HHOOK,
     HWND_MESSAGE, HWND_TOPMOST, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP,
-    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    PostThreadMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor,
-    SetCursorPos, SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WindowFromPoint, XBUTTON1, XBUTTON2,
+    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
+    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE,
+    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WindowFromPoint, XBUTTON1,
+    XBUTTON2,
 };
 
 use crate::crossing;
@@ -1370,16 +1371,45 @@ fn put_nothing_key() {
 
 /// Input marked [`INJECTED`] goes on without the engine seeing it.
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        if info.dwExtraInfo != INJECTED
-            && !handed_on_already(key_event_of(info))
-            && key_event(info) == Some(true)
-        {
-            return 1;
-        }
+    if code != HC_ACTION as i32 {
+        return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
     }
-    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+    let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+    pass_key_once(
+        info,
+        || {
+            info.dwExtraInfo != INJECTED
+                && !handed_on_already(key_event_of(info))
+                && key_event(info) == Some(true)
+        },
+        || unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) },
+    )
+}
+
+/// Swallows the key `info` if `take` says so, else hands it to the `next`
+/// hook. That one may be this capture's own: [`hook_again`] leaves the old
+/// one in for a moment behind the new one, and it is not to take the key
+/// again.
+fn pass_key_once(
+    info: &KBDLLHOOKSTRUCT,
+    take: impl FnOnce() -> bool,
+    next: impl FnOnce() -> LRESULT,
+) -> LRESULT {
+    thread_local! {
+        /// The key now with the hooks behind this one.
+        static PASSING: std::cell::Cell<Option<[u32; 4]>> = const { std::cell::Cell::new(None) };
+    }
+    let key = Some([info.vkCode, info.scanCode, info.flags, info.time]);
+    if PASSING.get() == key {
+        return next();
+    }
+    if take() {
+        return 1;
+    }
+    let before = PASSING.replace(key);
+    let result = next();
+    PASSING.set(before);
+    result
 }
 
 /// The cursor went over to the client carrying a file drag whose buttons
@@ -1639,13 +1669,33 @@ fn rehook_keyboard() {
     if hinstance.is_null() {
         return;
     }
-    let new = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0) };
+    hook_again(keyboard_hook, old, hinstance, |new| {
+        KBD_HOOK.with(|k| k.set((new, hinstance)))
+    });
+}
+
+/// Installs the low-level keyboard hook `proc_` in front, tells `put` of it
+/// and removes `old`, which is this thread's too.
+///
+/// Keys that came before the new one was in wait for this thread to call
+/// `old`. Removed first, it would take them along: Windows goes on as if no
+/// hook had wanted them, so a key typed for the client would go to the
+/// window in front here, and one let go of would stay down on the client.
+/// So they are handled first, as in any call that looks for messages.
+fn hook_again(proc_: HookProc, old: HHOOK, hinstance: *mut c_void, put: impl FnOnce(HHOOK)) {
+    let new = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_), hinstance, 0) };
     if new.is_null() {
         return;
     }
-    KBD_HOOK.with(|k| k.set((new, hinstance)));
+    put(new);
     if !old.is_null() {
-        unsafe { UnhookWindowsHookEx(old) };
+        // SAFETY: plain calls; `msg` is written into, and nothing is taken
+        // off the queue.
+        unsafe {
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+            UnhookWindowsHookEx(old);
+        }
     }
 }
 
@@ -2275,6 +2325,88 @@ fn capture_thread(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_this_captures_other_hook_passed_on_is_not_taken_again() {
+        let key = |time| KBDLLHOOKSTRUCT {
+            vkCode: 0x41,
+            scanCode: 0x1E,
+            flags: 0,
+            time,
+            dwExtraInfo: 0,
+        };
+        let taken = std::cell::Cell::new(0);
+        let take = |swallow| {
+            taken.set(taken.get() + 1);
+            swallow
+        };
+        // Passed on, it comes to the old hook behind the new one.
+        let behind = || pass_key_once(&key(5), || take(true), || 7);
+        assert_eq!(pass_key_once(&key(5), || take(false), behind), 7);
+        assert_eq!(taken.get(), 1);
+        // Another key that comes meanwhile is one of its own.
+        let other = || pass_key_once(&key(6), || take(true), || 7);
+        assert_eq!(pass_key_once(&key(5), || take(false), other), 1);
+        assert_eq!(taken.get(), 3);
+        // The same one again later too, as with a clock that stands.
+        assert_eq!(pass_key_once(&key(5), || take(true), || 7), 1);
+        assert_eq!(taken.get(), 4);
+    }
+
+    /// Needs a desktop that takes input; puts in keys that mean nothing.
+    #[test]
+    #[ignore]
+    fn keys_that_wait_for_the_old_hook_are_handled_before_it_goes() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        const MARK: usize = 0x466C_6F31;
+        const KEYS: u32 = 300;
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn count(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+            if code == HC_ACTION as i32 && info.dwExtraInfo == MARK {
+                SEEN.fetch_add(1, Ordering::SeqCst);
+                return 1;
+            }
+            unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+        }
+        let (ready, hooked) = mpsc::channel();
+        let hooks = thread::spawn(move || {
+            let module = unsafe { GetModuleHandleW(null()) };
+            let mut now = null_mut();
+            hook_again(count, null_mut(), module, |h| now = h);
+            ready.send(!now.is_null()).unwrap();
+            while !DONE.load(Ordering::SeqCst) {
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_NOREMOVE) };
+                // The next key comes now, and waits for the hook there is.
+                thread::sleep(Duration::from_millis(3));
+                hook_again(count, now, module, |h| now = h);
+            }
+            unsafe { UnhookWindowsHookEx(now) };
+        });
+        assert!(hooked.recv().unwrap(), "no hook");
+        for n in 0..KEYS {
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_NOTHING,
+                        wScan: 0,
+                        dwFlags: if n % 2 == 0 { 0 } else { KEYEVENTF_KEYUP },
+                        time: 0,
+                        dwExtraInfo: MARK,
+                    },
+                },
+            };
+            let put = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+            assert_eq!(put, 1, "no desktop that takes input");
+            thread::sleep(Duration::from_micros(300));
+        }
+        DONE.store(true, Ordering::SeqCst);
+        hooks.join().unwrap();
+        assert_eq!(SEEN.load(Ordering::SeqCst), KEYS);
+    }
 
     #[test]
     fn moves_are_measured_from_the_last_position_else_the_anchor() {
