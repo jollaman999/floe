@@ -9,7 +9,8 @@
 //!
 //! A compositor that does not read for a moment lets the socket fill up.
 //! Input is then kept on this side, only the newest position of moves in a
-//! row, and the `wayland` thread sends it once the socket takes more.
+//! row, and the `wayland` thread sends it once the socket takes more. A
+//! compositor that stays behind gets moves further apart (see [`Pace`]).
 //!
 //! These desktops have no RemoteDesktop portal with libei, so input goes in
 //! through `zwlr_virtual_pointer_v1` (absolute motion over the whole output
@@ -56,6 +57,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 
 use crate::ClientError;
 use crate::cliplink::ClipLink;
+use crate::ei::{Pace, Turn, only_moves};
 use crate::inject::{
     Cmd, CmdReceiver, CmdSender, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
     cmd_channel, coalesce,
@@ -291,6 +293,7 @@ fn open(
         pending: VecDeque::new(),
         unsent: 0,
         full: false,
+        pace: Pace::default(),
         refused: 0,
         wake,
     })
@@ -332,7 +335,8 @@ fn spawn(
             let why = run(&shared, &rx);
             // The `wayland` thread sends what is left, unless it ended.
             let end = Instant::now() + LAST_WAIT;
-            while shared.lock().full && !reading.is_finished() && Instant::now() < end {
+            let waits = |inj: &Injector| inj.full || !inj.pending.is_empty();
+            while waits(&shared.lock()) && !reading.is_finished() && Instant::now() < end {
                 thread::sleep(Duration::from_millis(5));
             }
             stop.store(true, Ordering::Release);
@@ -1018,8 +1022,8 @@ struct Injector {
     ops: Vec<Op>,
     places: Vec<Pos>,
     /// Operations not written to the connection yet, in order, with when
-    /// they came ([`now_ms`]); empty unless `full`. A scroll in it is whole
-    /// notches.
+    /// they came ([`now_ms`]); empty unless `full` or moves go apart (see
+    /// [`Pace`]). A scroll in it is whole notches.
     pending: VecDeque<(u32, Op)>,
     /// Most bytes the library may still hold; at most [`BUFFER`].
     unsent: usize,
@@ -1027,6 +1031,7 @@ struct Injector {
     /// reading. Until the `wayland` thread has it all sent, input waits in
     /// `pending`.
     full: bool,
+    pace: Pace,
     /// Flushes in a row that a writable socket refused (see [`REFUSALS`]).
     refused: u32,
     /// Wakes the `wayland` thread, to wait for room in the socket or to end.
@@ -1078,25 +1083,24 @@ fn watch(
         if stop.load(Ordering::Acquire) {
             return None;
         }
-        let full = {
-            let mut inj = shared.lock();
-            if let Err(why) = inj.step() {
-                return Some(why);
-            }
-            inj.full
+        let turn = match shared.lock().step() {
+            Ok(turn) => turn,
+            Err(why) => return Some(why),
         };
-        if let Err(e) = wait(conn, wake, full) {
+        if let Err(e) = wait(conn, wake, turn) {
             return Some(format!("Wayland poll: {e}"));
         }
     }
 }
 
 /// Blocks until the compositor sent something (or went away), a wake came
-/// or, with `room`, the socket takes more.
-fn wait(conn: &Connection, wake: &Wake, room: bool) -> std::io::Result<()> {
+/// or it is the turn of what waits.
+fn wait(conn: &Connection, wake: &Wake, turn: Turn) -> std::io::Result<()> {
     let fd = conn.as_fd();
-    if !room {
-        return wake.wait(fd, None).map(|_| ());
+    match turn {
+        Turn::Send => return wake.wait(fd, None).map(|_| ()),
+        Turn::After(left) => return wake.wait(fd, Some(left)).map(|_| ()),
+        Turn::Room => {}
     }
     let mut fds = [
         PollFd::new(&fd, PollFlags::IN | PollFlags::OUT),
@@ -1110,7 +1114,7 @@ fn wait(conn: &Connection, wake: &Wake, room: bool) -> std::io::Result<()> {
     wake.wait(fd, Some(Duration::ZERO)).map(|_| ())
 }
 
-fn writable(conn: &Connection) -> bool {
+pub(crate) fn writable(conn: impl AsFd) -> bool {
     let fd = conn.as_fd();
     let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
     poll(&mut fds, Some(&Default::default())).is_ok_and(|n| n > 0)
@@ -1129,16 +1133,32 @@ fn size(op: &Op) -> usize {
 
 impl Injector {
     /// What the `wayland` thread does each time it wakes up: reads the
-    /// compositor's events and sends what waits for room in the socket.
-    fn step(&mut self) -> Result<(), String> {
+    /// compositor's events and sends what waits, as far as it is its turn.
+    /// [`Turn::Send`]: nothing is left.
+    fn step(&mut self) -> Result<Turn, String> {
         self.read_wayland()?;
         self.check_screen();
         if self.full {
             self.flush()?;
         }
+        if !self.full {
+            self.pace.room(Instant::now());
+        }
         self.check_outputs()?;
         self.check_keymap()?;
-        self.send_pending()
+        if !self.full && !self.pending.is_empty() && self.moves_wait() {
+            let turn = self.pace.turn(|| writable(&self.conn));
+            if turn != Turn::Send {
+                return Ok(turn);
+            }
+        }
+        self.send_pending()?;
+        Ok(if self.full { Turn::Room } else { Turn::Send })
+    }
+
+    /// Whether nothing but moves is in `pending`.
+    fn moves_wait(&self) -> bool {
+        only_moves(self.pending.iter().map(|(_, op)| op))
     }
 
     /// Hands what is written to the compositor. A socket with no room is no
@@ -1162,6 +1182,7 @@ impl Injector {
                 }
                 if !self.full {
                     self.full = true;
+                    self.pace.full(Instant::now());
                     self.wake.wake();
                 }
             }
@@ -1170,17 +1191,31 @@ impl Injector {
         Ok(())
     }
 
-    /// Queues `op` behind what waits. While the socket is full, a move
-    /// replaces the move right before it.
+    /// Queues `op` behind what waits. While the socket is full or moves go
+    /// apart, a move replaces the move right before it, unless both are of a
+    /// stroke (see [`Pace::picked`]).
     fn queue_op(&mut self, t: u32, op: Op) {
-        if self.full
+        self.pace.came(&op);
+        if (self.full || self.pace.apart())
             && matches!(op, Op::MoveTo { .. })
             && let Some(last @ (_, Op::MoveTo { .. })) = self.pending.back_mut()
+            && !self.pace.keeps()
         {
             *last = (t, op);
             return;
         }
         self.pending.push_back((t, op));
+        if self.pace.many() {
+            self.pick_pending();
+        }
+    }
+
+    /// Leaves out the moves of a stroke its shape does not take.
+    fn pick_pending(&mut self) {
+        if let Some(goes) = self.pace.picked(self.pending.iter().map(|(_, op)| op)) {
+            let mut goes = goes.into_iter();
+            self.pending.retain(|_| goes.next() == Some(true));
+        }
     }
 
     /// Whether requests of `bytes` may be written now; counts them.
@@ -1195,15 +1230,34 @@ impl Injector {
         Ok(true)
     }
 
+    /// [`Injector::send_pending`] for what was just queued, but moves alone
+    /// are left to the `wayland` thread while they go apart.
+    fn send_queued(&mut self) -> Result<(), String> {
+        if !self.full && self.pace.apart() && self.moves_wait() {
+            if self.pace.ask() {
+                self.wake.wake();
+            }
+            return Ok(());
+        }
+        self.send_pending()?;
+        self.pace.moved(|| writable(&self.conn));
+        Ok(())
+    }
+
     /// Writes and flushes what waits, until the socket is full.
     fn send_pending(&mut self) -> Result<(), String> {
+        if !self.full {
+            self.pick_pending();
+        }
         while let Some(&(t, op)) = self.pending.front() {
             if !self.reserve(size(&op))? {
                 return Ok(());
             }
             self.pending.pop_front();
+            self.pace.goes(&op);
             self.write(t, op);
         }
+        self.pace.sent();
         if self.full { Ok(()) } else { self.flush() }
     }
 
@@ -1319,7 +1373,7 @@ impl Injector {
             }
         }
         self.ops = ops;
-        self.send_pending()
+        self.send_queued()
     }
 
     /// Writes the requests for an operation of [`Injector::pending`].
@@ -1419,7 +1473,7 @@ impl MoveNow for Injector {
             return true;
         };
         self.queue_op(now_ms(), p.move_to());
-        let sent = self.send_pending().is_ok();
+        let sent = self.send_queued().is_ok();
         self.log_stats();
         sent
     }
@@ -1435,7 +1489,7 @@ impl MoveNow for Injector {
             self.queue_op(t, p.move_to());
         }
         self.places = places;
-        let sent = self.send_pending().is_ok();
+        let sent = self.send_queued().is_ok();
         self.log_stats();
         sent
     }
@@ -1756,22 +1810,24 @@ xkb_symbols \"pc_de_inet(evdev)\" {
 
         /// Reads until nothing more came for `quiet`.
         fn read(&mut self, quiet: Duration) {
-            self.stream.set_read_timeout(Some(quiet)).unwrap();
+            while self.read_once(quiet) {}
+        }
+
+        /// Reads what comes within `wait`, once; whether anything did.
+        fn read_once(&mut self, wait: Duration) -> bool {
+            self.stream.set_read_timeout(Some(wait)).unwrap();
             let mut buf = [0u8; 4096];
-            while let Ok(n) = self.stream.read(&mut buf) {
-                if n == 0 {
-                    return;
+            let n = self.stream.read(&mut buf).unwrap_or(0);
+            self.unread.extend(&buf[..n]);
+            while self.unread.len() >= 8 {
+                let len = (word(&self.unread, 1) >> 16) as usize;
+                if self.unread.len() < len {
+                    break;
                 }
-                self.unread.extend(&buf[..n]);
-                while self.unread.len() >= 8 {
-                    let len = (word(&self.unread, 1) >> 16) as usize;
-                    if self.unread.len() < len {
-                        break;
-                    }
-                    let m: Vec<u8> = self.unread.drain(..len).collect();
-                    self.request(word(&m, 0), word(&m, 1) & 0xffff, &m[8..]);
-                }
+                let m: Vec<u8> = self.unread.drain(..len).collect();
+                self.request(word(&m, 0), word(&m, 1) & 0xffff, &m[8..]);
             }
+            n > 0
         }
     }
 
@@ -1924,6 +1980,48 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         cmds.send(Cmd::Disconnected).unwrap();
         drop(cmds);
         read_until(&mut comp, |c| c.got.contains(&Got::Key(31, false)));
+        thread.join().unwrap();
+    }
+
+    /// A compositor that takes longer for each move than they come draws all
+    /// the same, and the last move gets there (see [`Pace`]).
+    #[test]
+    fn a_compositor_that_stays_behind_gets_time_to_draw() {
+        let _threads = threads();
+        let Some((inj, mut comp, events)) = injector() else {
+            return;
+        };
+        crate::ei::keep_queue_short(&inj.conn);
+        let (cmds, direct, thread) = spawn(inj).unwrap();
+        cmds.send(Cmd::Enter { x: 5, y: 5 }).unwrap();
+        read_until(&mut comp, |c| c.got.last() == Some(&Got::Move(5, 5)));
+        let done = AtomicBool::new(false);
+        let drawn = thread::scope(|s| {
+            s.spawn(|| {
+                let start = Instant::now();
+                for i in 1..=2000 {
+                    put(&direct, &cmds, i % 1900, 100 + i / 1900);
+                    let next = Duration::from_millis(i as u64);
+                    thread::sleep(next.saturating_sub(start.elapsed()));
+                }
+                done.store(true, Ordering::Release);
+            });
+            let (mut drawn, mut last) = (0, Instant::now());
+            while !done.load(Ordering::Acquire) {
+                let had = comp.got.len();
+                if comp.read_once(Duration::from_millis(1)) {
+                    thread::sleep(Duration::from_millis(2) * (comp.got.len() - had) as u32);
+                } else if last.elapsed() >= Duration::from_millis(16) {
+                    drawn += 1;
+                    last = Instant::now();
+                }
+            }
+            drawn
+        });
+        read_until(&mut comp, |c| c.got.last() == Some(&Got::Move(100, 101)));
+        assert!(drawn >= 5, "drew {drawn} times in 2 s");
+        still_running(&events);
+        drop(cmds);
         thread.join().unwrap();
     }
 
