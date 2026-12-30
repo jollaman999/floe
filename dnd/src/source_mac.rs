@@ -7,7 +7,10 @@
 //! `NSFilenamesPboardType`). When a drag enters it, the file URLs on the
 //! dragging pasteboard are read and reported. The view answers "copy" while
 //! the drag is over it, so the drag goes on, and refuses the drop: files let
-//! go on the strip stay where they are.
+//! go on the strip stay where they are. The windows are on the screen only
+//! while a mouse button is down with the cursor near the edge ([`Look`]), so
+//! that a click at the very edge goes to what is there, and are put where the
+//! edges are then: the monitors may have changed.
 //!
 //! A drag that crossed to a client stays alive here: its button-up went to
 //! the client. When it is over there ([`DragSource::end_drag`]) a small
@@ -31,12 +34,25 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::source::Edge;
 use crate::{Rect, Side};
 
 /// How wide the strip along the edge is, in points.
 const STRIP: f64 = 1.0;
+/// How near the edge the cursor has to be with a button down for the strips
+/// to come up, in points: further than it goes in a [`POLL`].
+const NEAR: f64 = 300.0;
+/// How often the buttons and the cursor are looked at while a drag may begin
+/// or go on; not at all otherwise.
+const POLL: Duration = Duration::from_millis(50);
+/// How long after a press was told of they are looked at: on a client the
+/// press may go in a little later.
+const STIRRED: Duration = Duration::from_secs(1);
+/// How long the strips stay up after the button-up of a drag that is over
+/// them or crossed: it is theirs to decline.
+const DROP_WAIT: Duration = Duration::from_millis(500);
 
 /// A rectangle in Cocoa screen coordinates: points, origin at the bottom
 /// left of the main display, y growing upward.
@@ -115,6 +131,83 @@ fn edge_screens(edge: Edge, monitors: &[Rect]) -> Vec<Rect> {
             Side::Bottom => m.bottom == desk.bottom,
         })
         .collect()
+}
+
+/// The strips for `edges` on `monitors`: the side, the monitor and where the
+/// strip goes. An edge on a monitor that is not there has none.
+fn strips_on(edges: &[Edge], monitors: &[Rect], main_height: f64) -> Vec<(Side, Rect, CocoaRect)> {
+    edges
+        .iter()
+        .flat_map(|&edge| {
+            edge_screens(edge, monitors)
+                .into_iter()
+                .map(move |m| (edge.side, m, strip(edge.side, m, main_height, STRIP)))
+        })
+        .collect()
+}
+
+/// Whether `(x, y)` is within [`NEAR`] of `strip`.
+fn near((x, y): (f64, f64), strip: CocoaRect) -> bool {
+    x >= strip.x - NEAR
+        && x <= strip.x + strip.w + NEAR
+        && y >= strip.y - NEAR
+        && y <= strip.y + strip.h + NEAR
+}
+
+/// What is seen of the mouse in one look at it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Sight {
+    /// A button is down.
+    down: bool,
+    /// The cursor is near an edge.
+    near: bool,
+    /// On a client: the server holds a button near the border
+    /// ([`crate::source::OnFiles::near`]).
+    held: bool,
+    /// A file drag is over a strip, or crossed to a client.
+    drag: bool,
+    /// On a client: the cursor is on this screen. No press is told of there.
+    here: bool,
+}
+
+/// When the strips are on the screen, and whether the mouse is looked at.
+#[derive(Debug, Default)]
+struct Look {
+    /// A look is to come.
+    going: bool,
+    /// The strips are up.
+    shown: bool,
+    /// When it was last told that a drag may begin.
+    stirred: Option<Instant>,
+    /// When a button was last seen down.
+    down: Option<Instant>,
+    /// [`Sight::held`] of the look before.
+    held: bool,
+}
+
+impl Look {
+    /// A drag may begin: true when nothing looks yet, and a look is to come.
+    fn stir(&mut self, now: Instant) -> bool {
+        self.stirred = Some(now);
+        !std::mem::replace(&mut self.going, true)
+    }
+
+    /// What `sight` at `now` means: whether the strips are to be up. Another
+    /// look is to come while `going`.
+    fn look(&mut self, sight: Sight, now: Instant) -> bool {
+        let within = |t: Option<Instant>, d| t.is_some_and(|t| now.duration_since(t) < d);
+        // Held for two looks, so that the press has gone in before a strip
+        // comes up under it.
+        let held = std::mem::replace(&mut self.held, sight.held) && sight.held;
+        if sight.down || held {
+            self.down = Some(now);
+            self.shown |= sight.near || held;
+        } else {
+            self.shown &= sight.drag && within(self.down, DROP_WAIT);
+        }
+        self.going = sight.down || self.shown || sight.here || within(self.stirred, STIRRED);
+        self.shown
+    }
 }
 
 /// The rectangle around all of `monitors`; `None` when there are none.
@@ -200,6 +293,11 @@ impl<T> Windows<T> {
         self.stopped.load(Ordering::Acquire)
     }
 
+    /// `f` of the windows made.
+    fn with<R>(&self, f: impl FnOnce(&[T]) -> R) -> R {
+        f(&self.made.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     fn add(&self, window: T) {
         self.made
             .lock()
@@ -229,9 +327,9 @@ mod imp {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{CocoaRect, STRIP, Watch, Windows, around, edge_screens, strip};
+    use super::{CocoaRect, Look, POLL, Sight, Watch, Windows, around, near, strips_on};
     use crate::source::{DragSource, Edge, OnFiles};
-    use crate::{Log, Rect, Side};
+    use crate::{Log, Rect};
 
     /// Where the log lines go: set by the last source made.
     static LOG: Mutex<Option<Log>> = Mutex::new(None);
@@ -757,7 +855,7 @@ mod imp {
 
     /// Makes a window at `frame` whose view takes file drags and refuses the
     /// drop: a strip reporting to `shared`, or with `None` a cover that only
-    /// refuses.
+    /// refuses. It is not on the screen yet ([`show_window`]).
     ///
     /// # Safety
     /// Main thread only.
@@ -813,11 +911,21 @@ mod imp {
             }
             // The window keeps the view.
             msg!((); view, c"release");
+            Ok(window)
+        }
+    }
+
+    /// Puts a window of `open_window` on the screen, above the others.
+    ///
+    /// # Safety
+    /// Main thread only; `window` from `open_window`.
+    unsafe fn show_window(window: Id) {
+        let _pool = Pool::new();
+        unsafe {
             msg!((); window, c"orderFrontRegardless");
             // Drawn now: until its background is drawn the window is not
             // there for the pointer.
             msg!((); window, c"display");
-            Ok(window)
         }
     }
 
@@ -886,11 +994,131 @@ mod imp {
         }
     }
 
+    /// The strips of one start, made, shown and hidden on the main thread.
+    struct Strips {
+        edges: Vec<Edge>,
+        shared: Arc<Shared>,
+        /// Where each is, and its window.
+        windows: Windows<(CocoaRect, Window)>,
+        look: Mutex<Look>,
+        /// On a client (see [`MacDragSource::holding`]).
+        hold: bool,
+    }
+
+    impl Strips {
+        fn look(&self) -> MutexGuard<'_, Look> {
+            self.look.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// A drag may begin: the mouse is looked at from now on until none
+        /// does. Not at once, for the press to reach the window it is on.
+        /// Called with locks of the caller's held.
+        fn stir(self: &Arc<Strips>) {
+            if self.look().stir(Instant::now()) {
+                let strips = self.clone();
+                on_main_after(POLL, move || strips.look_now());
+            }
+        }
+
+        /// Looks at the mouse and has the strips up or not; on the main
+        /// thread.
+        fn look_now(self: &Arc<Strips>) {
+            if self.windows.stopped() {
+                return;
+            }
+            // Asked before `look` is locked, as `stir` locks it last.
+            let here = self.hold && !self.shared.on_files.away();
+            // SAFETY: a plain query.
+            let down = unsafe { msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") } != 0;
+            let held = self.hold && self.shared.on_files.near();
+            let was = self.look().shown;
+            if (down || held) && !was {
+                self.place();
+            }
+            // SAFETY: on the main thread.
+            let at = unsafe { cursor() };
+            let sight = Sight {
+                down,
+                held,
+                near: down && self.windows.with(|w| w.iter().any(|(r, _)| near(at, *r))),
+                drag: {
+                    let watch = self.shared.watch();
+                    watch.over || watch.crossed
+                },
+                here,
+            };
+            let (shown, going) = {
+                let mut look = self.look();
+                (look.look(sight, Instant::now()), look.going)
+            };
+            if shown != was {
+                self.show(shown);
+            }
+            if going {
+                let strips = self.clone();
+                on_main_after(POLL, move || strips.look_now());
+            }
+        }
+
+        fn show(&self, up: bool) {
+            self.windows.with(|w| {
+                for (_, w) in w {
+                    // SAFETY: on the main thread; made by `open_window`.
+                    unsafe {
+                        if up {
+                            show_window(w.id());
+                        } else {
+                            msg!((); w.id(), c"orderOut:", null_mut::<c_void>() => Id);
+                        }
+                    }
+                }
+            });
+        }
+
+        /// Makes the windows where the edges are now, unless they are there
+        /// already; on the main thread.
+        fn place(&self) {
+            let wanted = strips_on(&self.edges, &monitors(), main_height());
+            let there = self.windows.with(|made| {
+                made.iter()
+                    .map(|(r, _)| *r)
+                    .eq(wanted.iter().map(|(_, _, r)| *r))
+            });
+            if there {
+                return;
+            }
+            self.close();
+            for (side, s, frame) in wanted {
+                // SAFETY: on the main thread.
+                match unsafe { open_window(frame, Some(&self.shared), STATUS_LEVEL) } {
+                    Ok(w) => {
+                        log!(
+                            "file drags watched at the {side:?} edge of ({}, {})-({}, {})",
+                            s.left,
+                            s.top,
+                            s.right,
+                            s.bottom
+                        );
+                        self.windows.add((frame, Window(w)));
+                    }
+                    Err(e) => log!("file drags not watched at the {side:?} edge: {e}"),
+                }
+            }
+        }
+
+        /// Takes the windows away; on the main thread.
+        fn close(&self) {
+            for (_, w) in self.windows.take() {
+                // SAFETY: on the main thread; made by `open_window`.
+                unsafe { close_window(w.id()) };
+            }
+        }
+    }
+
     /// The macOS drag source: a strip window along each edge while started.
     pub struct MacDragSource {
         /// Those of the last start, until it is stopped.
-        windows: Option<Arc<Windows<Window>>>,
-        shared: Option<Arc<Shared>>,
+        strips: Option<Arc<Strips>>,
         /// A crossed drag ends by itself (see [`MacDragSource::holding`]).
         hold: bool,
     }
@@ -899,8 +1127,7 @@ mod imp {
         pub fn new(log: Log) -> MacDragSource {
             *LOG.lock().unwrap_or_else(|e| e.into_inner()) = Some(log);
             MacDragSource {
-                windows: None,
-                shared: None,
+                strips: None,
                 hold: false,
             }
         }
@@ -924,47 +1151,40 @@ mod imp {
     impl DragSource for MacDragSource {
         fn start(&mut self, edges: Vec<Edge>, on_files: OnFiles) -> Result<(), String> {
             self.stop();
-            let monitors = monitors();
-            let main_height = main_height();
-            let mut strips: Vec<(Side, Rect, CocoaRect)> = Vec::new();
-            for edge in edges {
-                for screen in edge_screens(edge, &monitors) {
-                    strips.push((
-                        edge.side,
-                        screen,
-                        strip(edge.side, screen, main_height, STRIP),
-                    ));
+            if strips_on(&edges, &monitors(), main_height()).is_empty() {
+                if edges.is_empty() {
+                    return Err("no edge leads to a client".into());
                 }
+                log!("no monitor on the edges that lead to a client now");
             }
-            if strips.is_empty() {
-                return Err("no monitor on the edges that lead to a client".into());
-            }
-            let shared = Arc::new(Shared {
-                on_files,
-                watch: Mutex::new(Watch::default()),
+            let strips = Arc::new(Strips {
+                edges,
+                shared: Arc::new(Shared {
+                    on_files,
+                    watch: Mutex::new(Watch::default()),
+                }),
+                windows: Windows::default(),
+                look: Mutex::default(),
+                hold: self.hold,
             });
-            self.shared = Some(shared.clone());
-            let windows = Arc::<Windows<Window>>::default();
-            self.windows = Some(windows.clone());
+            self.strips = Some(strips.clone());
+            // What is told is kept by what the source reports into, which
+            // the strips hold on to.
+            let stirred = Arc::downgrade(&strips);
+            let told = strips.shared.on_files.on_stir(Arc::new(move || {
+                if let Some(strips) = stirred.upgrade() {
+                    strips.stir();
+                }
+            }));
             let (made_tx, made) = mpsc::channel();
             on_main(move || {
-                for (side, s, frame) in strips {
-                    if windows.stopped() {
-                        break;
-                    }
-                    // SAFETY: on the main thread.
-                    match unsafe { open_window(frame, Some(&shared), STATUS_LEVEL) } {
-                        Ok(w) => {
-                            log!(
-                                "file drags watched at the {side:?} edge of ({}, {})-({}, {})",
-                                s.left,
-                                s.top,
-                                s.right,
-                                s.bottom
-                            );
-                            windows.add(Window(w));
-                        }
-                        Err(e) => log!("file drags not watched at the {side:?} edge: {e}"),
+                if !strips.windows.stopped() {
+                    strips.place();
+                    if told {
+                        // One may be going on already.
+                        strips.stir();
+                    } else {
+                        strips.show(true);
                     }
                 }
                 let _ = made_tx.send(());
@@ -985,8 +1205,8 @@ mod imp {
         }
 
         fn crossed(&mut self) {
-            if let Some(s) = &self.shared {
-                s.watch().crossed();
+            if let Some(s) = &self.strips {
+                s.shared.watch().crossed();
             }
         }
 
@@ -1004,6 +1224,8 @@ mod imp {
                         return;
                     }
                 };
+                // SAFETY: on the main thread; made above.
+                unsafe { show_window(cover.id()) };
                 // Once the cover is on screen, the release goes onto it.
                 on_main_after(COVER_SETTLE, move || {
                     // SAFETY: plain event calls.
@@ -1017,18 +1239,12 @@ mod imp {
         }
 
         fn stop(&mut self) {
-            self.shared = None;
-            let Some(windows) = self.windows.take() else {
+            let Some(strips) = self.strips.take() else {
                 return;
             };
-            windows.stop();
+            strips.windows.stop();
             // Taken in the job: the one making them may not have run yet.
-            on_main(move || {
-                for w in windows.take() {
-                    // SAFETY: on the main thread; made by `open_window`.
-                    unsafe { close_window(w.id()) };
-                }
-            });
+            on_main(move || strips.close());
         }
     }
 
@@ -1161,6 +1377,102 @@ mod tests {
             vec![monitors[0]]
         );
         assert!(edge_screens(edge(Side::Top), &[]).is_empty());
+    }
+
+    #[test]
+    fn the_strips_go_where_the_edges_are_once_the_monitors_changed() {
+        let edges = [Edge {
+            side: Side::Right,
+            server_monitor: None,
+        }];
+        let at = |monitors: &[Rect]| -> Vec<CocoaRect> {
+            let strips = strips_on(&edges, monitors, MAIN);
+            strips.into_iter().map(|(_, _, r)| r).collect()
+        };
+        let main = rect(0, 0, 1920, 1080);
+        let second = rect(1920, 0, 3200, 1080);
+        assert_eq!(at(&[main]), [cocoa(1919.0, 0.0, 1.0, 1080.0)]);
+        assert_eq!(at(&[main, second]), [cocoa(3199.0, 0.0, 1.0, 1080.0)]);
+        // None for the while without any, and there again after.
+        assert!(at(&[]).is_empty());
+        assert_eq!(at(&[main]), [cocoa(1919.0, 0.0, 1.0, 1080.0)]);
+    }
+
+    #[test]
+    fn the_strips_are_up_only_while_a_button_is_down_near_the_edge() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let up = Sight::default();
+        let away = Sight { down: true, ..up };
+        let close = Sight { near: true, ..away };
+        let mut l = Look::default();
+        assert!(l.stir(at));
+        assert!(!l.stir(ms(10)), "one look is to come already");
+        // A click elsewhere, and none for a while after it: no more looks.
+        assert!(!l.look(away, ms(50)));
+        assert!(!l.look(up, ms(100)) && l.going);
+        assert!(!l.look(up, ms(1200)) && !l.going);
+        // A press that goes in late, dragged to the edge and let go there.
+        assert!(l.stir(ms(2000)));
+        assert!(!l.look(up, ms(2050)) && l.going);
+        assert!(!l.look(away, ms(2100)));
+        assert!(l.look(close, ms(4000)));
+        assert!(l.look(away, ms(4050)) && l.going, "up until it is let go");
+        assert!(!l.look(up, ms(4100)), "gone for the next click");
+        assert!(!l.going);
+    }
+
+    #[test]
+    fn the_strips_wait_to_decline_the_drop_of_a_file_drag() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let held = Sight {
+            down: true,
+            near: true,
+            drag: true,
+            ..Sight::default()
+        };
+        let dropped = Sight {
+            down: false,
+            ..held
+        };
+        let mut l = Look::default();
+        l.stir(at);
+        assert!(l.look(held, ms(50)));
+        assert!(l.look(dropped, ms(100)) && l.going);
+        assert!(l.look(dropped, ms(500)));
+        assert!(!l.look(dropped, ms(600)));
+        // One that crossed before does not bring them up without a button.
+        assert!(!l.look(dropped, ms(650)));
+    }
+
+    #[test]
+    fn a_client_looks_at_the_mouse_while_the_cursor_is_there() {
+        let at = Instant::now();
+        let here = Sight {
+            here: true,
+            ..Sight::default()
+        };
+        let mut l = Look::default();
+        assert!(l.stir(at));
+        let late = at + Duration::from_secs(60);
+        assert!(!l.look(here, late) && l.going);
+        assert!(!l.look(Sight::default(), late) && !l.going);
+        assert!(l.stir(late), "the cursor came back");
+        // The server holds a button near the border, the press on its way.
+        let held = Sight { held: true, ..here };
+        assert!(!l.look(held, late), "not under the press");
+        assert!(l.look(held, late));
+        assert!(!l.look(here, late));
+    }
+
+    #[test]
+    fn a_cursor_is_near_a_strip_within_reach_of_it() {
+        let s = strip(Side::Right, rect(0, 0, 1920, 1080), MAIN, STRIP);
+        assert!(near((1919.5, 500.0), s));
+        assert!(near((1919.0 - NEAR, 1080.0 + NEAR), s));
+        assert!(!near((1918.0 - NEAR, 500.0), s));
+        assert!(!near((1919.0, -1.0 - NEAR), s));
     }
 
     #[test]
