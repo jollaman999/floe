@@ -1034,6 +1034,7 @@ impl FileShare {
 
     /// Closes the file channel of the client of `session`, calling off its
     /// copies, without waiting for it to close ([`close_aside`]).
+    #[cfg(test)]
     pub(crate) fn forget(&self, session: u64) {
         self.forget_in(lock(&self.peers), session);
     }
