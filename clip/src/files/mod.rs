@@ -16,8 +16,11 @@
 //! The receiver writes them into `<incoming>/<transfer id>/` (see
 //! [`incoming_root`]), checks the size and SHA-256, and puts the received
 //! items on its clipboard as a file list; pasting makes the file manager
-//! copy them from there. The folder of the copy before is removed when a new
-//! one starts; that of a copy put on the clipboard as it came in (see
+//! copy them from there. The folder of the copy before is removed once a
+//! new one is on the clipboard in its place ([`placed`]), so a copy that is
+//! refused or called off, or a drag's, leaves it to be pasted; sooner when
+//! the new one has no room beside it. That of a drag goes when the next copy
+//! starts, and that of a copy put on the clipboard as it came in (see
 //! [`paste`]) once the clipboard no longer holds it and no paste reads it.
 //! Folders older than [`STALE_AFTER`], or never completed and left alone for
 //! [`UNFINISHED_AFTER`] (those of this computer at once after
@@ -68,7 +71,7 @@ use std::fs;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -618,9 +621,12 @@ struct In {
     copies: Vec<Taking>,
     /// When the copies coming in were last told to be going (see `piece`).
     swept: Option<Instant>,
-    /// The copies received since one started last, whose folders go when
-    /// the next one starts.
-    last: Vec<u64>,
+    /// The copies received that went to the clipboard, oldest first, whose
+    /// folders go once another is there ([`placed`]).
+    last: Vec<Kept>,
+    /// The other copies received since one started last (a drag's), whose
+    /// folders go when the next one starts.
+    dropped: Vec<u64>,
     /// The serial of the copy that started last.
     serials: u64,
     /// The copies that started last by id and serial, newest last: a folder
@@ -633,7 +639,40 @@ struct In {
     past: u64,
 }
 
+/// A received copy kept for the clipboard.
+struct Kept {
+    id: u64,
+    /// Its bytes.
+    size: u64,
+    /// Which of those of the process went to the clipboard first
+    /// ([`next_order`]).
+    order: u64,
+    /// It got there.
+    placed: bool,
+}
+
+/// Numbers the copies of the process as they go to the clipboard.
+fn next_order() -> u64 {
+    static ORDER: AtomicU64 = AtomicU64::new(0);
+    ORDER.fetch_add(1, Ordering::Relaxed)
+}
+
 impl In {
+    /// Keeps copy `id` of `size` bytes, about to go to the clipboard.
+    /// Returns those before it that did not get there, whose folders go.
+    fn keep(&mut self, id: u64, size: u64) -> Vec<u64> {
+        self.dropped.retain(|d| *d != id);
+        let gone = self.last.extract_if(.., |k| !k.placed || k.id == id);
+        let gone = gone.map(|k| k.id).filter(|k| *k != id).collect();
+        self.last.push(Kept {
+            id,
+            size,
+            order: next_order(),
+            placed: false,
+        });
+        gone
+    }
+
     /// Takes the peer's clipboard change `seq` as the newest; false when a
     /// newer one came before it.
     fn newer(&mut self, seq: u32) -> bool {
@@ -921,6 +960,7 @@ impl Shared {
         };
         #[cfg(not(test))]
         let feed = Feed::new(id, dir, entries.clone());
+        let order = next_order();
         // Asked under the locks, so a call-off before it finds the copy gone
         // and an ask to take it off comes after. A copy on the clipboard
         // before it goes off it but goes on coming in: one a newer
@@ -959,9 +999,12 @@ impl Shared {
             }
         }
         match answered {
-            Ok(()) => note(&format!(
-                "copy {id:016x} on the clipboard while it comes in: a paste reads it as it comes"
-            )),
+            Ok(()) => {
+                note(&format!(
+                    "copy {id:016x} on the clipboard while it comes in: a paste reads it as it comes"
+                ));
+                let_go(&self.root, |k| k.order < order);
+            }
             Err(e) => {
                 lock(&self.pasting).forget(id);
                 note(&format!(
@@ -1112,20 +1155,53 @@ impl Shared {
         let root = || self.root.clone();
         transfer::make_root(&self.root)
             .map_err(|e| Reason::Failed(Fault::Making(root(), e.to_string())))?;
-        let free = free(&self.root)
-            .map_err(|e| Reason::Failed(Fault::FreeSpace(root(), e.to_string())))?;
-        space::check(total, total.saturating_add(others), free, limit)?;
+        self.with_room(|more| {
+            let free = free(&self.root)
+                .map_err(|e| Reason::Failed(Fault::FreeSpace(root(), e.to_string())))?;
+            let free = free.saturating_add(more);
+            space::check(total, total.saturating_add(others), free, limit)
+        })?;
         Ok(total)
+    }
+
+    /// What `fits` says of the room there is, given how many bytes more
+    /// there would be. When it is short of only what the copies kept for the
+    /// clipboard take ([`In::last`]), they go first, here: what comes in now
+    /// is what the user wants, and there is no room for both.
+    fn with_room(&self, fits: impl Fn(u64) -> Result<(), Reason>) -> Result<(), Reason> {
+        let short = |r: &Result<(), Reason>| matches!(r, Err(Reason::NoSpace { .. }));
+        let r = fits(0);
+        if !short(&r) {
+            return r;
+        }
+        let last = {
+            let mut st = lock(&self.incoming);
+            let size = st.last.iter().fold(0u64, |n, k| n.saturating_add(k.size));
+            if size == 0 || fits(size).is_err() {
+                return r;
+            }
+            std::mem::take(&mut st.last)
+        };
+        for k in last {
+            note(&format!(
+                "copy {:016x} removed: no room for a newer one beside it",
+                k.id
+            ));
+            transfer::remove_dir(&self.root.join(dir_name(k.id)));
+        }
+        fits(0)
     }
 
     /// Whether what is left of a copy of `total` bytes, `got` in, still
     /// fits besides the `others` bytes still to come of the other copies.
     fn still_fits(&self, got: u64, total: u64, others: u64) -> Result<(), Reason> {
         let (free, limit) = self.room();
-        let free = free(&self.root)
-            .map_err(|e| Reason::Failed(Fault::FreeSpace(self.root.clone(), e.to_string())))?;
         let left = (total - got.min(total)).saturating_add(others);
-        space::check(total, left, free, limit)
+        self.with_room(|more| {
+            let free = free(&self.root)
+                .map_err(|e| Reason::Failed(Fault::FreeSpace(self.root.clone(), e.to_string())))?;
+            space::check(total, left, free.saturating_add(more), limit)
+        })
     }
 
     /// Tells the peer that its copy `id` was refused or stopped here.
@@ -1189,6 +1265,41 @@ pub fn cancel_copy(id: u64) {
     for s in all {
         drop_copy(&s, id);
     }
+}
+
+/// The clipboard holds the files at `paths` now. When they are of a received
+/// copy, the copies it held before go with their folders, whichever
+/// [`Files`] of this process that receives into the same folder brought
+/// them. Returns at once: the folders are removed on another thread.
+pub fn placed(paths: &[PathBuf]) {
+    let Some(path) = paths.first() else {
+        return;
+    };
+    let all: Vec<Arc<Shared>> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    let found = all.iter().find_map(|s| {
+        let dir = path.strip_prefix(&s.root).ok()?.components().next()?;
+        let mut st = lock(&s.incoming);
+        let of = |k: &&mut Kept| dir.as_os_str() == dir_name(k.id).as_str();
+        let k = st.last.iter_mut().find(of)?;
+        k.placed = true;
+        Some((&s.root, k.order))
+    });
+    if let Some((root, order)) = found {
+        let_go(root, |k| k.order < order);
+    }
+}
+
+/// Removes the folders of the copies under `root` kept for the clipboard of
+/// which `which` says so: something else is there.
+fn let_go(root: &Path, which: impl Fn(&Kept) -> bool) {
+    let all: Vec<Arc<Shared>> = lock(&ALL).iter().filter_map(Weak::upgrade).collect();
+    let mut dirs = Vec::new();
+    for s in all.iter().filter(|s| s.root == root) {
+        let mut st = lock(&s.incoming);
+        let gone = st.last.extract_if(.., |k| which(k));
+        dirs.extend(gone.map(|k| root.join(dir_name(k.id))));
+    }
+    remove_later(dirs);
 }
 
 impl Files {
@@ -2279,7 +2390,8 @@ fn offered(
             drag,
             ..Taking::starting(id, serial, seq, files)
         });
-        (serial, others, std::mem::take(&mut st.last), again, over)
+        // Those kept for the clipboard stay until this one is there.
+        (serial, others, std::mem::take(&mut st.dropped), again, over)
     };
     // Offered again: what came of it before goes.
     if let Some(inc) = again.and_then(|t| t.inc) {
@@ -2584,7 +2696,7 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32], channel: u64) {
             return;
         }
     };
-    st.last.push(id);
+    st.dropped.push(id);
     drop(st);
     let taken = s.finished(&Finished::Received {
         id,
@@ -2609,7 +2721,7 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32], channel: u64) {
     // then. One replaced there while it came is held by its paste alone.
     // One the watcher took is the drop's.
     if !taken && matches!(landed, Landed::On | Landed::Replaced) {
-        lock(&s.incoming).last.retain(|l| *l != id);
+        lock(&s.incoming).dropped.retain(|l| *l != id);
         transfer::remove_dir(&dir);
     }
     if landed == Landed::TakeOff {
@@ -2635,7 +2747,9 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32], channel: u64) {
             "copy {id:016x} received, SHA-256 matches: {} item(s) on the clipboard",
             paths.len()
         ));
+        let before = lock(&s.incoming).keep(id, total);
         (s.deliver)(vec![(MIME_FILES.to_owned(), uri_list(&paths))]);
+        remove_later(before.iter().map(|p| s.root.join(dir_name(*p))).collect());
     }
     s.notice(Notice::Received {
         id,
@@ -3308,7 +3422,6 @@ pub(crate) mod tests {
     use super::*;
     use proto::Channel;
     use std::net::TcpListener;
-    use std::sync::atomic::AtomicU64;
 
     /// The `seq` of a clipboard change of a sender driven by hand: each
     /// newer than the one before.
@@ -3501,6 +3614,115 @@ pub(crate) mod tests {
             assert!(Instant::now() < deadline, "never listed");
             thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// What is on the clipboard of a computer that a copy came to.
+    fn on_clipboard(rx: &mpsc::Receiver<Formats>) -> PathBuf {
+        let got = files_of(&rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        placed(&got);
+        got[0].clone()
+    }
+
+    fn goes(p: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.exists() {
+            assert!(Instant::now() < deadline, "{} is still there", p.display());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_files_on_the_clipboard_stay_until_others_are_there() {
+        let t = TempDir::new("kept");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        for (name, len) in [("one", 5), ("drag", 5), ("big", 100_000), ("two", 5)] {
+            fs::write(src.join(name), vec![1u8; len]).unwrap();
+        }
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        a.send(vec![src.join("one")]).unwrap();
+        let one = on_clipboard(&b_rx);
+        assert!(one.exists());
+
+        // Not for a drag, nor for a copy refused.
+        let heard = watched(&b, true);
+        let ended = |id: u64| loop {
+            match heard.recv_timeout(Duration::from_secs(10)).unwrap() {
+                Finished::Received { id: i, .. } if i == id => return true,
+                Finished::ReceiveFailed { id: i, .. } if i == id => return false,
+                _ => {}
+            }
+        };
+        let drag = copy_id();
+        assert!(a.send_as(drag, vec![src.join("drag")]));
+        until_listed(&a);
+        assert!(ended(drag));
+        thread::sleep(Duration::from_millis(100));
+        assert!(one.exists(), "a drag took them away");
+        b.set_room(fixed(1 << 40), Some(50_000));
+        assert!(!ended(a.send(vec![src.join("big")]).unwrap()));
+        thread::sleep(Duration::from_millis(100));
+        assert!(one.exists(), "a refused copy took them away");
+        b.unwatch();
+
+        // Another is in, but not on the clipboard yet.
+        a.send(vec![src.join("two")]).unwrap();
+        let got = files_of(&b_rx.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert!(one.exists(), "before another was there");
+        placed(&got);
+        goes(one.parent().unwrap());
+        assert!(got[0].exists());
+    }
+
+    #[test]
+    fn the_files_on_the_clipboard_go_once_a_copy_coming_in_is_there() {
+        let t = TempDir::new("kept-paste");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("one"), "one").unwrap();
+        fs::write(src.join("two"), "two").unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        a.send(vec![src.join("one")]).unwrap();
+        let one = on_clipboard(&b_rx);
+        b.paste_to(Some(Arc::new(FakePaste::default())));
+        a.send(vec![src.join("two")]).unwrap();
+        goes(one.parent().unwrap());
+    }
+
+    #[test]
+    fn the_files_on_the_clipboard_go_first_when_there_is_no_room_for_both() {
+        let t = TempDir::new("no-room-for-both");
+        let src = t.path().join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("one"), vec![1u8; 300_000]).unwrap();
+        fs::write(src.join("two"), vec![2u8; 400_000]).unwrap();
+        fs::write(src.join("large"), vec![3u8; 600_000]).unwrap();
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        // A volume of 500 kB besides the margin.
+        let used = t.path().join("b-in");
+        let free: FreeSpace = Arc::new(move |_| {
+            let mut n = 0;
+            for d in fs::read_dir(&used)?.flatten() {
+                for f in fs::read_dir(d.path()).into_iter().flatten().flatten() {
+                    n += f.metadata().map_or(0, |m| m.len());
+                }
+            }
+            Ok((1 << 30) + 500_000 - n.min(500_000))
+        });
+        b.set_room(free, None);
+        a.send(vec![src.join("one")]).unwrap();
+        let one = on_clipboard(&b_rx);
+
+        // Would not fit without them either: they stay.
+        a.send(vec![src.join("large")]).unwrap();
+        assert!(b_rx.recv_timeout(Duration::from_millis(500)).is_err());
+        assert!(one.exists());
+
+        a.send(vec![src.join("two")]).unwrap();
+        let two = on_clipboard(&b_rx);
+        assert!(!one.exists());
+        assert_eq!(fs::read(two).unwrap(), vec![2u8; 400_000]);
     }
 
     /// Holds the listing of the copies of `f` until the sender goes; says
@@ -4359,13 +4581,13 @@ pub(crate) mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("small.txt"), b"small").unwrap();
         let (a, _a_rx, b, _b_rx) = pair(&t);
-        // A received copy of many files, removed when the next copy starts.
+        // A received copy of many files, removed when the next one is in.
         let big = t.path().join("b-in").join(dir_name(7));
         fs::create_dir_all(&big).unwrap();
         for i in 0..20_000 {
             fs::write(big.join(format!("f{i:05}")), b"x").unwrap();
         }
-        lock(&b.shared.incoming).last.push(7);
+        lock(&b.shared.incoming).keep(7, 20_000);
 
         let mut longest = Duration::ZERO;
         let mut calls = 0u32;

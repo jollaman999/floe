@@ -255,12 +255,14 @@ impl Inner {
     /// for a while when the clipboard cannot be set ([`AGAIN`]).
     fn set(&self, mut formats: Formats, fp: Option<u64>, here: u64) {
         let newer = || note("not put on the clipboard: something newer came");
+        let files = files::files_of(&formats);
         for wait in AGAIN.map(Some).into_iter().chain([None]) {
             let again = wait.map(|w| (w, formats.clone()));
             match (self.put(formats, fp, here, false), again) {
                 (Ok(true), _) => {
                     (self.releaser())();
-                    return;
+                    // The copies the clipboard held before may go.
+                    return files::placed(&files.unwrap_or_default());
                 }
                 (Ok(false), _) => return newer(),
                 (Err(e), Some((wait, kept))) if may_work_later(&e) => {
@@ -1150,6 +1152,72 @@ pub(crate) mod tests {
                 formats: text("c")
             }]
         );
+    }
+
+    /// A new file channel over loopback: this side's end, and the peer's.
+    fn file_channel() -> [(proto::Conn, std::net::TcpStream); 2] {
+        use proto::{Channel, Conn};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            Channel::peek(&s, Duration::from_secs(5)).unwrap();
+            s.set_read_timeout(None).unwrap();
+            let socket = s.try_clone().unwrap();
+            let id = proto::Identity::generate().unwrap();
+            let conn = Conn::server_for(s, "pw", &id, Channel::Files).unwrap();
+            (conn, socket)
+        });
+        let s = std::net::TcpStream::connect(addr).unwrap();
+        let socket = s.try_clone().unwrap();
+        let conn = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
+        [accept.join().unwrap(), (conn, socket)]
+    }
+
+    #[test]
+    fn received_files_stay_until_the_clipboard_took_the_next_ones() {
+        let dir = std::env::temp_dir().join(format!("floe-server-placed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        let share = Arc::new(FileShare::new(dir.join("in")));
+        link.share_files(share.clone(), |_| None);
+        // The next ones come from another client.
+        let peers = [1, 2].map(|session| {
+            let peer = files::Files::new(dir.join("peer"), Box::new(|_| {}));
+            let [here, there] = file_channel();
+            share.attach(session, here.0, here.1);
+            peer.attach(there.0, there.1).unwrap();
+            peer
+        });
+        let comes = |i: usize, name: &str| {
+            peers[i - 1].send(vec![dir.join(name)]).unwrap();
+            // Another program holds the clipboard for a while.
+            if i == 2 {
+                wait_failed(&fake);
+                assert_eq!(lock(&fake.sets).len(), 1);
+            }
+        };
+        let path = |i: usize| files::files_of(&fake.wait_sets(i)[i - 1]).unwrap()[0].clone();
+        comes(1, "one.txt");
+        let one = path(1);
+        *lock(&fake.fails) = 1;
+        comes(2, "two.txt");
+        assert!(one.exists(), "gone before the next ones were there");
+        let two = path(2);
+        for _ in 0..500 {
+            if !one.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!one.exists());
+        assert_eq!(std::fs::read(two).unwrap(), b"two.txt");
+        share.close_all();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
