@@ -733,7 +733,8 @@ impl Injector {
 
 impl Core {
     /// Writes `ops` for the devices that take them, a frame on each device
-    /// used, to be flushed. Moves one after the other (a path) go in a frame
+    /// used, to be flushed. What libei takes once in a frame (see [`again`])
+    /// starts another one the second time: the moves of a path go in a frame
     /// each. Returns how many moves there were.
     fn write_ops(
         &mut self,
@@ -744,19 +745,19 @@ impl Core {
     ) -> u64 {
         touched.clear();
         let mut moves = 0;
-        // A move is in the frame being filled.
-        let mut moved = false;
-        for op in ops.iter() {
+        // Where in `ops` the frame being filled starts.
+        let mut frame = 0;
+        for (n, op) in ops.iter().enumerate() {
+            if ops[frame..n].iter().any(|o| again(o, op)) {
+                end_frame(conn, self, touched);
+                frame = n;
+            }
             let Some(i) = pick(&self.infos, op) else {
                 if self.unroutable.insert(op_kind(op)) {
                     log(format!("no resumed {} device, dropping input", op_kind(op)));
                 }
                 continue;
             };
-            let is_move = matches!(op, Op::MoveTo { .. });
-            if is_move && moved {
-                end_frame(conn, self, touched);
-            }
             let dev = &self.devices[i].dev;
             let sent = match *op {
                 Op::MoveTo { x, y } => {
@@ -789,15 +790,24 @@ impl Core {
                     )
                 }),
             };
-            if sent.is_some() {
-                moved |= is_move;
-                if !touched.contains(&i) {
-                    touched.push(i);
-                }
+            if sent.is_some() && !touched.contains(&i) {
+                touched.push(i);
             }
         }
         end_frame(conn, self, touched);
         moves
+    }
+}
+
+/// Whether `b` may not go in the frame `a` is in: libei takes one move, one
+/// turn of the wheel and one change of each key and button in a frame, and a
+/// compositor may drop them all when there are more.
+fn again(a: &Op, b: &Op) -> bool {
+    match (a, b) {
+        (Op::MoveTo { .. }, Op::MoveTo { .. }) | (Op::Scroll { .. }, Op::Scroll { .. }) => true,
+        (Op::Button { code: a, .. }, Op::Button { code: b, .. })
+        | (Op::Key { code: a, .. }, Op::Key { code: b, .. }) => a == b,
+        _ => false,
     }
 }
 
@@ -1000,6 +1010,8 @@ mod tests {
         keys: Vec<(u32, bool)>,
         /// All the input, in order.
         seen: Vec<Op>,
+        /// How much of `seen` had come at the end of each frame.
+        frames: Vec<usize>,
     }
 
     impl Compositor {
@@ -1012,6 +1024,7 @@ mod tests {
                 device: None,
                 keys: Vec::new(),
                 seen: Vec::new(),
+                frames: Vec::new(),
             }
         }
 
@@ -1066,6 +1079,7 @@ mod tests {
                             dx: s.discrete_dx,
                             dy: s.discrete_dy,
                         }),
+                        EisRequest::Frame(_) => self.frames.push(self.seen.len()),
                         _ => {}
                     }
                 }
@@ -1291,6 +1305,35 @@ mod tests {
             r.comp.read(Duration::from_millis(20));
         }
         assert_eq!(r.comp.keys, [(30, true), (30, false)]);
+        r.end();
+    }
+
+    /// A click or a key pressed and let go in one batch is not in one frame,
+    /// where a compositor may take it for nothing.
+    #[test]
+    fn a_frame_has_one_change_of_each_key_and_button_at_most() {
+        let mut r = Running::new();
+        let at = |x| Op::MoveTo { x, y: 5.0 };
+        let button = |code, down| Op::Button { code, down };
+        let key = |code, down| Op::Key { code, down };
+        let wheel = Op::Scroll { dx: 0, dy: 120 };
+        let frames: [&[Op]; 5] = [
+            &[at(1.0), button(0x110, true), key(30, true), key(31, true)],
+            &[button(0x110, false), key(30, false)],
+            &[key(30, true), key(31, false), wheel],
+            &[wheel, at(2.0)],
+            &[at(3.0), key(30, false)],
+        ];
+        let ops = frames.concat();
+        let core = r.inj.core.clone();
+        r.inj.ops.clone_from(&ops);
+        r.inj.send_ops(&mut lock(&core));
+        let end = Instant::now() + Duration::from_secs(10);
+        while r.comp.frames.last() != Some(&ops.len()) && Instant::now() < end {
+            r.comp.read(Duration::from_millis(20));
+        }
+        assert_eq!(r.comp.seen, ops);
+        assert_eq!(r.comp.frames, [4, 6, 9, 11, 13]);
         r.end();
     }
 
