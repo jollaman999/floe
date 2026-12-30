@@ -143,7 +143,10 @@ target/tools/rcodesign:
 
 # release-check looks at everything a release needs before anything is
 # built: the signing key, the version, the tag, the notes and the tools the
-# Linux packages are built with. The tag is v
+# Linux packages are built with. The programs are built from the files here,
+# not from the commit: a tracked file changed since HEAD is refused, or the
+# release would hold what no tag names, and the macOS programs, which CI
+# builds, would be of another source. The tag is v
 # and the version in Cargo.toml, the version the programs say they are. It
 # has to be on HEAD and pushed, as CI builds the macOS programs from it; a
 # commit tagged with another v tag is refused first, as either the version
@@ -157,6 +160,11 @@ release-check: $(RCODESIGN)
 	fi; \
 	if [ -z "$(VERSION)" ]; then \
 		echo "no version in [workspace.package] of Cargo.toml: the tag a release is signed under is v and that version" >&2; \
+		exit 1; \
+	fi; \
+	changed=$$(git status --porcelain --untracked-files=no) || exit 1; \
+	if [ -n "$$changed" ]; then \
+		printf '%s\n' "files are changed and not committed: the release would be built from them, not from $(TAG); commit them or put them back" "$$changed" >&2; \
 		exit 1; \
 	fi; \
 	head_tags=$$(git tag --list 'v*' --points-at HEAD); \
