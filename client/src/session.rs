@@ -2346,7 +2346,8 @@ fn motion_loop(
                 }
                 let came = Instant::now();
                 took(&rx, m, &mut read);
-                let superseded = drain_waiting(&mut rx, &mut waiting, &mut read);
+                let until = came + READ_ON;
+                let superseded = drain_waiting(&mut rx, &mut waiting, &mut read, until);
                 stats.accepted += read.len() as u64;
                 stats.superseded += superseded;
                 stats.made_up += read.len() as u64 - 1 - superseded;
@@ -2445,10 +2446,22 @@ fn took(rx: &MotionReceiver, m: Motion, read: &mut Vec<Motion>) {
     read.push(m);
 }
 
+/// How long the motion thread reads on while more waits, before it puts in
+/// what it has: read more slowly than they come, on a busy computer, they
+/// never end, and the cursor stood still for as long (1.5 s seen on macOS at
+/// 8000 Hz). All that waits after a second held up takes less.
+const READ_ON: Duration = Duration::from_millis(50);
+
 /// Reads whatever accepted datagrams are already waiting, their positions
 /// into `read` behind those there (see [`took`]), and returns how many; with
-/// `waiting` to read them to.
-fn drain_waiting(rx: &mut MotionReceiver, waiting: &mut Waiting, read: &mut Vec<Motion>) -> u64 {
+/// `waiting` to read them to. Past `until` the rest is left for the next
+/// call.
+fn drain_waiting(
+    rx: &mut MotionReceiver,
+    waiting: &mut Waiting,
+    read: &mut Vec<Motion>,
+    until: Instant,
+) -> u64 {
     let mut superseded = 0;
     loop {
         let more = loop {
@@ -2461,7 +2474,7 @@ fn drain_waiting(rx: &mut MotionReceiver, waiting: &mut Waiting, read: &mut Vec<
             }
         };
         superseded += rx.accept_waiting(waiting, read);
-        if !more {
+        if !more || Instant::now() >= until {
             return superseded;
         }
     }
@@ -2654,7 +2667,7 @@ mod tests {
         let (mut latest, mut superseded, mut path) = (first, 0, vec![first]);
         loop {
             let mut read = Vec::new();
-            superseded += drain_waiting(rx, &mut Waiting::default(), &mut read);
+            superseded += drain_waiting(rx, &mut Waiting::default(), &mut read, deadline);
             path.extend(read.into_iter().map(Pos::from));
             latest = path.last().copied().unwrap_or(latest);
             if done(rx, latest) || Instant::now() >= deadline {
@@ -2663,6 +2676,28 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         (latest, superseded, path)
+    }
+
+    #[test]
+    fn a_drain_ends_though_more_keeps_coming() {
+        const SENT: i32 = 200;
+        let (mut rx, key, tx, to) = motion_pair();
+        for i in 0..SENT {
+            tx.send_to(&key.seal(i as u64, 0, i, 1), to).unwrap();
+        }
+        thread::sleep(Duration::from_millis(50));
+        let mut read = Vec::new();
+        let mut drain = |read: &mut Vec<Motion>| {
+            drain_waiting(&mut rx, &mut Waiting::default(), read, Instant::now())
+        };
+        let first = drain(&mut read);
+        assert!((1..SENT as u64).contains(&first), "{first} at once");
+        // The rest is there for the next ones, in order.
+        for _ in 0..10 {
+            drain(&mut read);
+        }
+        let xs: Vec<i32> = read.iter().map(|m| m.x).collect();
+        assert_eq!(xs, (0..SENT).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2724,7 +2759,7 @@ mod tests {
         let t = Instant::now();
         let mut fine = Vec::new();
         assert_eq!(
-            drain_waiting(&mut rx, &mut Waiting::default(), &mut fine),
+            drain_waiting(&mut rx, &mut Waiting::default(), &mut fine, t + READ_ON),
             0
         );
         assert_eq!(fine, []);
