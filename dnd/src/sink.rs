@@ -81,7 +81,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clip::files::{Entry, Finished, Notice, Reason};
-use proto::{Msg, Spot};
+use proto::{BUTTON_LEFT, Msg, Spot};
 
 use crate::source::DECLINE_WAIT;
 use crate::stream::Feed;
@@ -193,6 +193,13 @@ pub trait DragSink: Send {
     /// window is under the cursor) and injects the button-down after it.
     /// False: the button-down is injected first, then `begin` runs.
     fn press_after_begin(&self) -> bool {
+        false
+    }
+
+    /// Whether this system drags with the left button alone. The core then
+    /// puts the button of a drag, whichever it is, in as the left one, down
+    /// and up. Asked once.
+    fn left_only(&self) -> bool {
         false
     }
 
@@ -615,14 +622,15 @@ pub struct Beginner {
     /// begins.
     streams: bool,
     press_after: bool,
+    left_only: bool,
 }
 
 impl Beginner {
     pub fn start(sink: SharedSink) -> std::io::Result<Beginner> {
         let (tx, todo) = mpsc::channel();
-        let (streams, press_after) = {
+        let (streams, press_after, left_only) = {
             let s = lock(&sink);
-            (s.streams(), s.press_after_begin())
+            (s.streams(), s.press_after_begin(), s.left_only())
         };
         {
             let sink = sink.clone();
@@ -635,6 +643,7 @@ impl Beginner {
             todo: tx,
             streams,
             press_after,
+            left_only,
         })
     }
 
@@ -903,11 +912,21 @@ pub enum Input {
 /// or holds back.
 pub trait Command: Copy {
     fn input(&self) -> Input;
+
+    /// This command, of a mouse button, for `button` instead.
+    fn with_button(self, button: u8) -> Self;
 }
 
 impl Command for Input {
     fn input(&self) -> Input {
         *self
+    }
+
+    fn with_button(self, button: u8) -> Input {
+        match self {
+            Input::Button { down, .. } => Input::Button { button, down },
+            other => other,
+        }
     }
 }
 
@@ -1089,6 +1108,13 @@ pub struct Drag {
     early: VecDeque<(u64, bool)>,
     /// What a drag refused before its press went in holds back.
     refused: Option<Refused>,
+    /// The button whose press went in as the left one, for a drag of a sink
+    /// that drags with that alone ([`DragSink::left_only`]): its button-up
+    /// goes in as the left one's, however the drag ended.
+    as_left: Option<u8>,
+    /// The left button itself went down meanwhile, which stayed out: its
+    /// button-up does too.
+    left_out: bool,
     /// What became of the copies of the drags that came, to remove them.
     copies: Arc<Mutex<Copies>>,
 }
@@ -1119,6 +1145,8 @@ impl Drag {
             press: None,
             early: VecDeque::new(),
             refused: None,
+            as_left: None,
+            left_out: false,
             copies: Arc::new(Mutex::new(Copies {
                 copies: VecDeque::new(),
                 remove: Arc::new(|_, dir| remove_later(dir)),
@@ -1156,6 +1184,13 @@ impl Drag {
         }
     }
 
+    fn left_only(&self) -> bool {
+        match &self.apart {
+            Some(b) => b.left_only,
+            None => lock(&self.sink).left_only(),
+        }
+    }
+
     fn copy(&self, id: u64, f: impl FnOnce(&mut Leftover)) {
         lock(&self.copies).with(id, f);
     }
@@ -1181,12 +1216,69 @@ impl Drag {
             || self.after_enter.is_some()
             || self.refused.is_some()
             || self.ending.is_some()
+            || self.as_left.is_some()
+            || self.left_out
     }
 
-    fn button(&self, button: u8, down: bool) {
+    fn button(&mut self, button: u8, down: bool) {
+        if let Some(button) = self.put_as(button, down) {
+            self.put_in(button, down);
+        }
+    }
+
+    fn put_in(&self, button: u8, down: bool) {
         match self.late {
             Some(at) => self.host.late_button(button, down, at),
             None => self.host.button(button, down),
+        }
+    }
+
+    /// The press of the active drag, `button`, is about to go in: as the
+    /// left one where the sink drags with that alone.
+    fn drag_press(&mut self, button: u8) {
+        if self.as_left.is_some_and(|b| b != button) {
+            // The button-up of a drag before was missed.
+            self.left_up();
+        }
+        if button != BUTTON_LEFT && self.left_only() {
+            self.host.log(format_args!(
+                "button {button} of the drag goes in as the left one, which drags here"
+            ));
+            self.as_left = Some(button);
+        }
+    }
+
+    /// The button that `button`, on its way in, goes in as; `None`: it stays
+    /// out. While the button of a drag is in as the left one, the left one
+    /// itself stays out: let go of, it would drop.
+    fn put_as(&mut self, button: u8, down: bool) -> Option<u8> {
+        if self.as_left == Some(button) {
+            if down && self.active.is_none() {
+                // Pressed anew, for no drag: its button-up was missed.
+                self.left_up();
+                return Some(button);
+            }
+            if !down {
+                self.as_left = None;
+            }
+            return Some(BUTTON_LEFT);
+        }
+        if button != BUTTON_LEFT {
+            return Some(button);
+        }
+        if self.as_left.is_some() {
+            self.left_out = down;
+            return None;
+        }
+        // Down since before the drag's button went up.
+        let out = std::mem::take(&mut self.left_out) && !down;
+        (!out).then_some(button)
+    }
+
+    /// Lets go of the left button, if the button of a drag is in as it.
+    fn left_up(&mut self) {
+        if self.as_left.take().is_some() {
+            self.put_in(BUTTON_LEFT, false);
         }
     }
 
@@ -1350,6 +1442,7 @@ impl Drag {
         }
         let ok = self.began(began.r, feed).is_ok();
         if ok && let Some(button) = b.press {
+            self.drag_press(button);
             self.button(button, true);
             self.pressed(button);
         } else if !ok && !b.pressed {
@@ -1372,7 +1465,7 @@ impl Drag {
         for Late { button, down, at } in after {
             self.late = Some(at);
             if let Some(Input::Button { button, down }) =
-                self.cmd(Input::Button { button, down }, now)
+                self.take(Input::Button { button, down }, now)
             {
                 self.button(button, down);
             }
@@ -1552,6 +1645,7 @@ impl Drag {
             && (after || press.is_some())
         {
             if let (Some(button), false) = (press, after) {
+                self.drag_press(button);
                 self.button(button, true);
             }
             let held = press.filter(|_| after);
@@ -1561,6 +1655,7 @@ impl Drag {
         match (press, after) {
             (Some(button), true) => {
                 if self.begin(paths, feed).is_ok() {
+                    self.drag_press(button);
                     self.button(button, true);
                     self.pressed(button);
                 } else {
@@ -1568,6 +1663,7 @@ impl Drag {
                 }
             }
             (Some(button), false) => {
+                self.drag_press(button);
                 self.button(button, true);
                 let _ = self.begin(paths, feed);
             }
@@ -1704,10 +1800,41 @@ impl Drag {
         }
     }
 
-    /// A command from the server on its way to the injector: returns it
-    /// when it goes on now, `None` when the drag holds it back or injected
-    /// it itself.
+    /// A command from the server on its way to the injector: returns it, or
+    /// what is to go in for it, when it goes on now, `None` when the drag
+    /// holds it back or injected it itself.
     pub fn cmd<C: Command>(&mut self, cmd: C, now: Instant) -> Option<C> {
+        let cmd = self.take(cmd, now)?;
+        match cmd.input() {
+            Input::Button { button, down } => {
+                let put = self.put_as(button, down)?;
+                Some(if put == button {
+                    cmd
+                } else {
+                    cmd.with_button(put)
+                })
+            }
+            // Nothing of before is down any more.
+            Input::Enter => {
+                self.left_up();
+                self.left_out = false;
+                Some(cmd)
+            }
+            _ => Some(cmd),
+        }
+    }
+
+    /// The button that `button` is down as here, for one who lets go of it
+    /// now without [`Drag::cmd`].
+    fn let_go(&mut self, button: u8) -> u8 {
+        match self.as_left.take_if(|b| *b == button) {
+            Some(_) => BUTTON_LEFT,
+            None => button,
+        }
+    }
+
+    /// [`Drag::cmd`], the button as the server says it.
+    fn take<C: Command>(&mut self, cmd: C, now: Instant) -> Option<C> {
         // Whatever comes after a held press goes after it.
         self.let_press_go();
         let after_enter = self.after_enter.take().filter(|t| now < *t);
@@ -1725,6 +1852,15 @@ impl Drag {
                 return None;
             }
             Input::Enter | Input::Leave | Input::Disconnected => self.end_over(),
+            // The left one itself, while a drag's button is in as it: let
+            // go of, it would drop. Not the press a new drag waits for.
+            Input::Button {
+                button: BUTTON_LEFT,
+                down,
+            } if self.as_left.is_some() && self.active.as_ref().is_none_or(|a| a.pressed) => {
+                self.left_out = down;
+                return None;
+            }
             _ => {}
         }
         if let Input::Enter = input {
@@ -1848,6 +1984,7 @@ impl Drag {
                 None
             }
             Input::Button { button, down: true } if !a.pressed => {
+                self.drag_press(button);
                 self.pressed(button);
                 Some(cmd)
             }
@@ -2366,6 +2503,11 @@ impl DragCtl {
         self.shared.with(|d| d.server_cancel(id));
     }
 
+    /// See [`Drag::let_go`].
+    pub fn let_go(&self, button: u8) -> u8 {
+        self.shared.with(|d| d.let_go(button))
+    }
+
     /// See [`Drag::hand_on`].
     pub fn hand_on(&self, id: u64) {
         self.shared.with(|d| d.hand_on(id));
@@ -2430,7 +2572,7 @@ fn timer_loop(s: &Shared) {
 pub(crate) mod tests {
     use super::Input as Cmd;
     use super::*;
-    use proto::{BUTTON_LEFT, BUTTON_RIGHT};
+    use proto::BUTTON_RIGHT;
     use std::fmt;
     use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -2461,6 +2603,7 @@ pub(crate) mod tests {
         pub calls: Arc<Mutex<Vec<Call>>>,
         pub refuse: bool,
         pub press_after: bool,
+        pub left_only: bool,
         pub streams: bool,
         pub refuse_stream: bool,
         pub feed: Arc<Mutex<Option<Arc<Feed>>>>,
@@ -2524,6 +2667,10 @@ pub(crate) mod tests {
 
         fn press_after_begin(&self) -> bool {
             self.press_after
+        }
+
+        fn left_only(&self) -> bool {
+            self.left_only
         }
 
         fn keep(&mut self, lease: Lease) {
@@ -2717,6 +2864,289 @@ pub(crate) mod tests {
                 assert_eq!(r.drag.cmd(c, now), Some(c), "a click after it");
             }
         }
+    }
+
+    const fn right(down: bool) -> Cmd {
+        Cmd::Button {
+            button: BUTTON_RIGHT,
+            down,
+        }
+    }
+
+    /// A sink that drags with the left button alone, as on macOS, and the
+    /// buttons down there as the injector has them.
+    struct LeftOnly {
+        r: Rig,
+        /// The buttons that went in, in order, and those down now.
+        put: Vec<Cmd>,
+        down: Vec<u8>,
+    }
+
+    impl LeftOnly {
+        fn new(sink: FakeSink) -> LeftOnly {
+            LeftOnly {
+                r: rig_with(FakeSink {
+                    press_after: true,
+                    left_only: true,
+                    ..sink
+                }),
+                put: Vec::new(),
+                down: Vec::new(),
+            }
+        }
+
+        /// Has the injector take what the drag puts in, and then `c`.
+        fn inject(&mut self, c: Option<Cmd>) {
+            for c in self.r.injected().into_iter().chain(c) {
+                match c {
+                    Cmd::Button { button, down } => {
+                        self.down.retain(|b| *b != button);
+                        if down {
+                            self.down.push(button);
+                        }
+                        self.put.push(c);
+                    }
+                    // It lets go of what it holds.
+                    Cmd::Leave | Cmd::Disconnected => self.down.clear(),
+                    _ => {}
+                }
+            }
+        }
+
+        fn cmd(&mut self, c: Cmd) {
+            let c = self.r.drag.cmd(c, Instant::now());
+            self.inject(c);
+        }
+
+        fn finished(&mut self, f: &Finished) {
+            assert!(self.r.drag.finished(f));
+            self.inject(None);
+        }
+
+        /// What went in since the last call.
+        fn put(&mut self) -> Vec<Cmd> {
+            std::mem::take(&mut self.put)
+        }
+
+        /// A drag with the right button comes over and begins.
+        fn begin(&mut self) {
+            self.r.drag.files(42, &names(), Some(&dir()));
+            self.cmd(right(true));
+            assert_eq!(self.put(), [DOWN], "the press of the drag");
+        }
+    }
+
+    #[test]
+    fn a_right_button_drag_drops_with_the_left_one_where_that_alone_drags() {
+        // The files in before the button goes up, and after.
+        for early in [true, false] {
+            let mut l = LeftOnly::new(FakeSink::default());
+            l.begin();
+            if early {
+                l.finished(&received(42));
+            }
+            l.cmd(right(false));
+            if !early {
+                assert_eq!(l.put(), [], "the drop waits for the files");
+                l.finished(&received(42));
+            }
+            assert_eq!(l.put(), [UP], "early {early}");
+            assert_eq!(l.r.calls().last(), Some(&Call::Dropped));
+            assert!(!l.r.drag.busy(), "nothing left over");
+        }
+        // The press comes before the drag, or the drag begins without it.
+        let mut l = LeftOnly::new(FakeSink::default());
+        l.cmd(ENTER);
+        l.cmd(right(true));
+        l.r.drag.files(42, &names(), Some(&dir()));
+        l.inject(None);
+        assert_eq!(l.put(), [DOWN]);
+        l.cmd(right(false));
+        l.finished(&received(42));
+        assert_eq!(l.put(), [UP]);
+        // Elsewhere the button goes in as it is.
+        let mut l = LeftOnly::new(FakeSink::default());
+        l.r = rig_with(FakeSink {
+            press_after: true,
+            ..FakeSink::default()
+        });
+        l.r.drag.files(42, &names(), Some(&dir()));
+        l.cmd(right(true));
+        l.finished(&received(42));
+        l.cmd(right(false));
+        assert_eq!(l.put(), [right(true), right(false)]);
+    }
+
+    #[test]
+    fn no_button_stays_down_however_a_right_button_drag_ends() {
+        const ESC: Cmd = Cmd::Key {
+            code: KEY_ESC,
+            down: true,
+        };
+        type End = fn(&mut LeftOnly);
+        let ends: [(&str, End); 8] = [
+            ("Escape", |l| l.cmd(ESC)),
+            ("called off by the server", |l| {
+                l.r.drag.server_cancel(42);
+                l.inject(None);
+            }),
+            ("handed on", |l| {
+                l.r.drag.hand_on(42);
+                l.inject(None);
+            }),
+            ("the copy failed", |l| l.finished(&failed(42))),
+            ("the cursor left", |l| l.cmd(Cmd::Leave)),
+            ("disconnected", |l| l.cmd(Cmd::Disconnected)),
+            ("entered again", |l| l.cmd(ENTER)),
+            ("the connection closed", |l| {
+                l.r.drag.close();
+                l.inject(None);
+            }),
+        ];
+        for (how, end) in ends {
+            // Before the button goes up, and while the drop waits.
+            for up_first in [false, true] {
+                let mut l = LeftOnly::new(FakeSink::default());
+                l.begin();
+                if up_first {
+                    l.cmd(right(false));
+                }
+                end(&mut l);
+                if !up_first {
+                    l.cmd(right(false));
+                }
+                assert_eq!(l.down, [], "{how}, up first: {up_first}");
+                let put = l.put();
+                assert!(!put.contains(&DOWN), "{how}: {put:?}");
+                assert_eq!(l.r.calls().last(), Some(&Call::Cancel), "{how}");
+                // Clicks after it are what they are.
+                l.cmd(ENTER);
+                l.put();
+                let clicks = [DOWN, UP, right(true), right(false)];
+                for c in clicks {
+                    l.cmd(c);
+                }
+                assert_eq!(l.put(), clicks, "{how}, up first: {up_first}");
+                assert_eq!(l.down, []);
+            }
+        }
+        // One whose button-up was missed, with a click after: let go first.
+        let mut l = LeftOnly::new(FakeSink::default());
+        l.begin();
+        l.cmd(ESC);
+        l.cmd(right(true));
+        assert_eq!(l.put(), [UP, right(true)]);
+        // And one refused puts nothing in.
+        let mut l = LeftOnly::new(FakeSink {
+            refuse: true,
+            ..FakeSink::default()
+        });
+        l.r.drag.files(42, &names(), Some(&dir()));
+        for c in [right(true), right(false)] {
+            l.cmd(c);
+        }
+        assert_eq!(l.put(), []);
+    }
+
+    #[test]
+    fn the_left_button_does_not_let_a_drag_made_with_the_right_one_go() {
+        for files_in in [false, true] {
+            let mut l = LeftOnly::new(FakeSink::default());
+            l.begin();
+            if files_in {
+                l.finished(&received(42));
+            }
+            // Clicked meanwhile, and let go of having been down before.
+            for c in [DOWN, UP, UP] {
+                l.cmd(c);
+                assert_eq!(l.put(), [], "files in: {files_in}");
+            }
+            assert!(l.r.drag.active());
+            assert_eq!(l.down, [BUTTON_LEFT]);
+            // Down as the drag drops, it goes up after.
+            l.cmd(DOWN);
+            l.cmd(right(false));
+            if !files_in {
+                l.finished(&received(42));
+            }
+            assert_eq!(l.put(), [UP]);
+            assert_eq!(l.r.calls().last(), Some(&Call::Dropped));
+            l.cmd(UP);
+            assert_eq!(l.put(), [], "its press stayed out");
+            for c in [DOWN, UP] {
+                l.cmd(c);
+            }
+            assert_eq!(l.put(), [DOWN, UP]);
+        }
+        // Nor once it was called off, its button still down.
+        let mut l = LeftOnly::new(FakeSink::default());
+        l.begin();
+        l.r.drag.server_cancel(42);
+        l.inject(None);
+        l.put();
+        for c in [DOWN, UP] {
+            l.cmd(c);
+        }
+        assert_eq!((l.put(), l.down.clone()), (vec![], vec![BUTTON_LEFT]));
+        // Nor let go of as the next drag waits for its press.
+        l.cmd(DOWN);
+        l.r.drag.files(43, &names(), Some(&dir()));
+        l.cmd(UP);
+        l.finished(&received(43));
+        assert_eq!((l.put(), l.down.clone()), (vec![], vec![BUTTON_LEFT]));
+        l.cmd(right(false));
+        assert_eq!(l.put(), [UP]);
+    }
+
+    #[test]
+    fn a_click_right_after_a_right_button_drag_called_off_goes_in() {
+        let (refuses, refused) = mpsc::channel();
+        let a = apart_with(FakeSink {
+            press_after: true,
+            left_only: true,
+            refused: Arc::new(Mutex::new(Some(refused))),
+            ..FakeSink::default()
+        });
+        a.ctl.files(42, &names(), Some(&dir()));
+        a.began.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(a.ctl.cmd(right(true)), None);
+        a.go.send(Ok(())).unwrap();
+        let next = || {
+            let got = a.injected.recv_timeout(Duration::from_secs(5));
+            got.map(|(c, _)| c)
+        };
+        assert_eq!(next(), Ok(DOWN));
+        a.ctl.server_cancel(42);
+        // Its button-up waits for the refusal, and the click for that.
+        for c in [right(false), DOWN, UP, right(true), right(false)] {
+            assert_eq!(a.ctl.cmd(c), None, "{c:?}");
+        }
+        assert!(a.injected.try_recv().is_err());
+        refuses.send(()).unwrap();
+        for c in [UP, DOWN, UP, right(true), right(false)] {
+            assert_eq!(next(), Ok(c));
+        }
+    }
+
+    #[test]
+    fn buttons_of_no_right_button_drag_are_left_as_they_are() {
+        let mut l = LeftOnly::new(FakeSink::default());
+        let plain = [right(true), right(false), DOWN, right(true), right(false)];
+        for c in plain.into_iter().chain([UP]) {
+            l.cmd(c);
+        }
+        assert_eq!(l.put()[..5], plain);
+        // A right click while the left button drags.
+        l.put();
+        l.r.drag.files(42, &names(), Some(&dir()));
+        for c in [DOWN, right(true)] {
+            l.cmd(c);
+        }
+        assert_eq!(l.put(), [DOWN, right(true)]);
+        l.cmd(UP);
+        l.finished(&received(42));
+        l.cmd(right(false));
+        assert_eq!(l.put(), [UP, right(false)]);
     }
 
     #[test]
@@ -4262,6 +4692,10 @@ pub(crate) mod tests {
 
         fn press_after_begin(&self) -> bool {
             self.fake.press_after
+        }
+
+        fn left_only(&self) -> bool {
+            self.fake.left_only
         }
 
         fn cancel(&mut self) {

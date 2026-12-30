@@ -97,6 +97,13 @@ impl Command for Cmd {
             | Cmd::HoldsButton { .. } => Input::Other,
         }
     }
+
+    fn with_button(self, button: u8) -> Cmd {
+        match self {
+            Cmd::Button { down, .. } => Cmd::Button { button, down },
+            other => other,
+        }
+    }
 }
 
 impl Host for CmdSender {

@@ -393,6 +393,10 @@ impl DragSink for Tracked {
         self.inner.pressed(button);
     }
 
+    fn left_only(&self) -> bool {
+        self.inner.left_only()
+    }
+
     fn files_in(&mut self) {
         self.inner.files_in();
     }
@@ -596,8 +600,10 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         match self.ctl.cmd(Input::Button { button, down: true }) {
             // The core put the press in itself.
             None => self.pressed |= bit(button),
-            Some(_) if self.dragging.load(Ordering::Acquire) => {
-                self.host.button(button, true);
+            Some(cmd) if self.dragging.load(Ordering::Acquire) => {
+                if let Input::Button { button, down } = cmd {
+                    self.host.button(button, down);
+                }
                 self.pressed |= bit(button);
             }
             Some(_) => self.log(format_args!(
@@ -746,7 +752,7 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         let _ = self.ctl.cmd(Input::Leave);
         for button in 0..u32::BITS as u8 {
             if self.pressed & bit(button) != 0 {
-                self.host.button(button, false);
+                self.host.button(self.ctl.let_go(button), false);
             }
         }
         self.pressed = 0;
@@ -980,6 +986,10 @@ impl DragSink for Pressed {
         self.inner.press_after_begin()
     }
 
+    fn left_only(&self) -> bool {
+        self.inner.left_only()
+    }
+
     fn keep(&mut self, lease: dnd::sink::Lease) {
         self.inner.keep(lease);
     }
@@ -1104,6 +1114,7 @@ mod tests {
     struct FakeSink {
         calls: Arc<Mutex<Vec<SinkCall>>>,
         press_after: bool,
+        left_only: bool,
         /// Where to tell how the drag begun last ended.
         landing: Arc<Mutex<Option<Landing>>>,
     }
@@ -1124,6 +1135,10 @@ mod tests {
 
         fn press_after_begin(&self) -> bool {
             self.press_after
+        }
+
+        fn left_only(&self) -> bool {
+            self.left_only
         }
 
         fn landing(&mut self, landing: Landing) {
@@ -1213,12 +1228,17 @@ mod tests {
     }
 
     fn rig(press_after: bool) -> Rig {
+        rig_of(press_after, false)
+    }
+
+    fn rig_of(press_after: bool, left_only: bool) -> Rig {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let (tx, put) = mpsc::channel();
         let landing = Arc::new(Mutex::new(None));
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after,
+            left_only,
             landing: landing.clone(),
         });
         let (told, sinking) = recorder();
@@ -1793,6 +1813,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            left_only: false,
             landing: Arc::default(),
         });
         let (_, sinking) = recorder();
@@ -1867,6 +1888,48 @@ mod tests {
     }
 
     #[test]
+    fn a_right_button_drag_on_a_mac_lets_go_of_the_left_button_it_put_in() {
+        const RIGHT: u32 = 1 << BUTTON_RIGHT;
+        // Dropped, let go of after the cursor left, and as the capture stops.
+        type End = fn(&mut Rig);
+        let ends: [(End, SinkCall); 4] = [
+            (
+                |r| {
+                    r.d.files(42, paths());
+                    r.d.up(BUTTON_RIGHT);
+                },
+                SinkCall::Dropped,
+            ),
+            (
+                |r| {
+                    r.d.leave();
+                    r.d.up(BUTTON_RIGHT);
+                },
+                SinkCall::Cancel,
+            ),
+            (|r| r.d.stop(), SinkCall::Cancel),
+            (
+                |r| {
+                    r.d.leave();
+                    r.d.stop();
+                },
+                SinkCall::Cancel,
+            ),
+        ];
+        for (i, (end, call)) in ends.into_iter().enumerate() {
+            let mut r = rig_of(true, true);
+            r.d.start(42, names(), RIGHT);
+            assert_eq!(r.put(), [DOWN]);
+            end(&mut r);
+            assert_eq!(r.put(), [UP], "{i}");
+            assert_eq!(r.calls(), [SinkCall::Begin(paths()), call], "{i}");
+            // The next, with the left button, presses it.
+            r.d.start(43, names(), LEFT);
+            assert_eq!(r.put(), [DOWN], "{i}");
+        }
+    }
+
+    #[test]
     fn the_capture_stopping_calls_the_drag_off_and_lets_go() {
         // With the button still down: it goes up now, after the call-off.
         let mut r = rig(true);
@@ -1904,6 +1967,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            left_only: false,
             landing: Arc::default(),
         });
         let (told, sinking) = recorder();
@@ -1937,6 +2001,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            left_only: false,
             landing: Arc::default(),
         });
         let (told, sinking) = recorder();
@@ -2036,6 +2101,7 @@ mod tests {
             let sink = Box::new(FakeSink {
                 calls: Arc::default(),
                 press_after: true,
+                left_only: false,
                 landing: Arc::default(),
             });
             let (_, sinking) = recorder();
@@ -2074,6 +2140,7 @@ mod tests {
             inner: Box::new(FakeSink {
                 calls: calls.clone(),
                 press_after: true,
+                left_only: false,
                 landing: Arc::default(),
             }),
             drag: Arc::new(AtomicU64::new(42)),
@@ -2123,6 +2190,7 @@ mod tests {
         let sink = Box::new(FakeSink {
             calls: calls.clone(),
             press_after: true,
+            left_only: false,
             landing: Arc::default(),
         });
         let (told, sinking) = recorder();

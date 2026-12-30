@@ -1827,6 +1827,12 @@ mod imp {
             }
         }
 
+        /// The view starts the drag from a left press alone, and nothing
+        /// says that AppKit ends one when another button goes up.
+        fn left_only(&self) -> bool {
+            true
+        }
+
         /// Told by the main thread, once it refuses the drop.
         fn cancelling(&mut self) -> Option<mpsc::Receiver<()>> {
             let (tx, rx) = mpsc::channel();
