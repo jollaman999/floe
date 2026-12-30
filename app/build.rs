@@ -172,12 +172,15 @@ fn default_windres(arch: &str) -> &'static str {
 }
 
 /// The VERSIONINFO resource: US English strings in Unicode (0409, 04B0).
+/// FileDescription is the name Windows shows for the program, in the startup
+/// apps, Task Manager and the UAC prompt.
 /// FILEOS 0x40004 is VOS_NT_WINDOWS32, FILETYPE 1 is VFT_APP.
 fn version_info(info: &Info) -> String {
     let numbers = info.numeric.join(",");
     let strings = [
+        ("Comments", info.description.clone()),
         ("CompanyName", info.authors.clone()),
-        ("FileDescription", info.description.clone()),
+        ("FileDescription", PRODUCT.to_string()),
         ("FileVersion", info.version.clone()),
         ("InternalName", "floe".to_string()),
         ("LegalCopyright", info.copyright()),
@@ -419,7 +422,8 @@ mod tests {
         assert!(rc.contains("FILEVERSION 0,1,3,0\n"));
         assert!(rc.contains("PRODUCTVERSION 0,1,3,0\n"));
         assert!(rc.contains("VALUE \"ProductVersion\", \"0.1.3 (abc1234)\"\n"));
-        assert!(rc.contains("VALUE \"FileDescription\", \"A \"\"low\"\" latency KVM\"\n"));
+        assert!(rc.contains("VALUE \"FileDescription\", \"Floe\"\n"));
+        assert!(rc.contains("VALUE \"Comments\", \"A \"\"low\"\" latency KVM\"\n"));
         assert!(rc.contains(
             "VALUE \"LegalCopyright\", \"Copyright (c) 2026 jollaman999. Apache-2.0\"\n"
         ));
