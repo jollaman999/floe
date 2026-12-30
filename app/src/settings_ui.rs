@@ -10775,10 +10775,18 @@ mod tests {
         let rested = (app.helper_due, app.job.is_some());
         until_done(&ctx, &mut app);
 
+        // Drawn, the window looks at this computer's own helper on Windows.
+        let old = crate::service::State {
+            on: true,
+            running: true,
+            stale: true,
+            ..Default::default()
+        };
         app.start_job(&ctx, || {
             Did::HelperGiven(Some(Err(crate::service::Problem::Declined)))
         });
         until_done(&ctx, &mut app);
+        app.around.helper = old;
         app.mend_helper(&ctx);
         let declined = (app.job.is_some(), app.helper_left_old());
         let dot = app.needs_a_look(Tab::Program);
