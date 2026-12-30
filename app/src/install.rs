@@ -1791,20 +1791,21 @@ fn remove(p: &Path) -> std::io::Result<()> {
 /// this process runs go (the settings window's Uninstall, or `floe
 /// uninstall` of the installed program itself): it is moved aside, as an
 /// update moves a running copy ([`crate::update::clean_old`]), and a
-/// PowerShell takes it away once this process has ended.
+/// PowerShell takes it away once this process has ended, with the folder
+/// `folder` when that is empty then. What was moved aside, if it was.
 #[cfg(windows)]
-fn remove_program(bin: &Path) -> std::io::Result<()> {
+fn remove_program(bin: &Path, folder: Option<&Path>) -> std::io::Result<Option<PathBuf>> {
     match remove(bin) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && runs_here(bin) => {
             let aside = bin.with_extension("old.exe");
             let _ = fs::remove_file(&aside);
             fs::rename(bin, &aside)?;
-            if let Err(e) = remove_after_exit(&aside) {
+            if let Err(e) = remove_after_exit(&aside, folder) {
                 eprintln!("floe: {} stays: {e}", aside.display());
             }
-            Ok(())
+            Ok(Some(aside))
         }
-        r => r,
+        r => r.map(|()| None),
     }
 }
 
@@ -1816,12 +1817,13 @@ fn runs_here(bin: &Path) -> bool {
 }
 
 /// Starts a PowerShell without a window that removes the file at `path`
-/// once this process has ended. It gets a console of its own, which
-/// PowerShell needs, but none of this process's standard handles.
+/// once this process has ended, and the empty folder `folder`. It gets a
+/// console of its own, which PowerShell needs, but none of this process's
+/// standard handles.
 #[cfg(windows)]
-fn remove_after_exit(path: &Path) -> std::io::Result<()> {
+fn remove_after_exit(path: &Path, folder: Option<&Path>) -> std::io::Result<()> {
     use std::process::Stdio;
-    let script = remove_after_exit_script(std::process::id(), path);
+    let script = remove_after_exit_script(std::process::id(), path, folder);
     hidden(POWERSHELL)
         .args(["-NoProfile", "-Command", &system_modules(&script)])
         .stdin(Stdio::null())
@@ -1832,13 +1834,21 @@ fn remove_after_exit(path: &Path) -> std::io::Result<()> {
 }
 
 /// The PowerShell that waits for the process `pid` to end and removes the
-/// file at `path`.
+/// file at `path`, then the folder `folder`, which is refused while anything
+/// is in it.
 #[cfg(any(windows, test))]
-fn remove_after_exit_script(pid: u32, path: &Path) -> String {
+fn remove_after_exit_script(pid: u32, path: &Path, folder: Option<&Path>) -> String {
+    let quoted = |p: &Path| crate::service::ps_quoted(&p.display().to_string());
+    let folder = folder.map_or_else(String::new, |f| {
+        format!(
+            "; try {{ [IO.Directory]::Delete({}) }} catch {{ }}",
+            quoted(f)
+        )
+    });
     format!(
         "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
-         Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue",
-        crate::service::ps_quoted(&path.display().to_string())
+         Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue{folder}",
+        quoted(path)
     )
 }
 
@@ -3076,12 +3086,6 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
         Part::Helper,
         crate::service::turn_off_with_floe().map_err(Error::Helper),
     ));
-    if purge {
-        out.push((Part::ReceivedFiles, said(remove_dir(&paths::dir()))));
-        if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            out.push((Part::Settings, said(remove_dir(&dir))));
-        }
-    }
     // Asks for UAC only when a server installed rules, or the input helper
     // made the user's Floe's and was turned off before.
     let (found, gone) = uninstall_firewall();
@@ -3090,11 +3094,77 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     }
     // A package's program goes with the package. Last: the steps before
     // run this program as administrator, which may be the one going.
-    if managed().is_none() {
-        out.push((Part::Program, said(remove_program(&paths::bin()))));
+    let dir = paths::dir();
+    let program = managed().is_none().then_some(|| {
+        let left = remove_program(&paths::bin(), purge.then_some(dir.as_path()));
         let _ = remove(&paths::version());
+        left
+    });
+    out.extend(program_and_files(&dir, program, purge));
+    if purge && let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
+        out.push((Part::Settings, said(remove_dir(&dir))));
     }
     out
+}
+
+/// Removes the program with `program` (`None`: it goes with its package),
+/// then, with `purge`, what else is in its folder `dir`. In this order: a
+/// folder with a program in it that runs does not go, and what `program`
+/// leaves there until this process ends stays.
+#[cfg(any(windows, test))]
+// Its tests run where there is no `said`.
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", windows)),
+    allow(dead_code)
+)]
+fn program_and_files(
+    dir: &Path,
+    program: Option<impl FnOnce() -> std::io::Result<Option<PathBuf>>>,
+    purge: bool,
+) -> Vec<(Part, Result<(), Error>)> {
+    let mut out = Vec::new();
+    let mut left = None;
+    if let Some(program) = program {
+        let gone = program();
+        out.push((
+            Part::Program,
+            said(gone.map(|l| {
+                left = l;
+            })),
+        ));
+    }
+    if purge {
+        out.push((
+            Part::ReceivedFiles,
+            said(match &left {
+                Some(left) => clear_dir_but(dir, left),
+                None => remove_dir(dir),
+            }),
+        ));
+    }
+    out
+}
+
+/// Removes what is in the folder `dir` except `keep`; the first that could
+/// not go, after the others.
+#[cfg(any(windows, test))]
+fn clear_dir_but(dir: &Path, keep: &Path) -> std::io::Result<()> {
+    let mut failed = Ok(());
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let path = e.path();
+        if path == keep {
+            continue;
+        }
+        let gone = if e.file_type()?.is_dir() {
+            remove_dir(&path)
+        } else {
+            // A link to a folder goes as a folder on Windows.
+            remove(&path).or_else(|e| fs::remove_dir(&path).map_err(|_| e))
+        };
+        failed = failed.and(gone);
+    }
+    failed
 }
 
 /// Whether a server or client starting as `role`, this program being as
@@ -4017,6 +4087,53 @@ mod start_tests {
     }
 
     #[test]
+    fn removing_everything_takes_the_program_before_its_folder() {
+        let dir = std::env::temp_dir().join(format!("floe-purge-{}", std::process::id()));
+        let names = |dir: &Path| {
+            let mut n: Vec<_> = fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        };
+        let fill = || {
+            fs::create_dir_all(dir.join("incoming").join("1")).unwrap();
+            for f in ["floe.exe", "floe.log", "incoming/1/a"] {
+                fs::write(dir.join(f), b"x").unwrap();
+            }
+        };
+        let (bin, aside) = (dir.join("floe.exe"), dir.join("floe.old.exe"));
+        // The program running this: moved aside, it goes once this ends.
+        fill();
+        let r = program_and_files(
+            &dir,
+            Some(|| {
+                assert_eq!(names(&dir), ["floe.exe", "floe.log", "incoming"]);
+                fs::rename(&bin, &aside)?;
+                Ok(Some(aside.clone()))
+            }),
+            true,
+        );
+        let aside_left = names(&dir);
+        let r_aside = r.iter().all(|(_, r)| r.is_ok()) && r.len() == 2;
+        fs::remove_file(&aside).unwrap();
+        // One that went at once leaves no folder.
+        fill();
+        let r = program_and_files(&dir, Some(|| fs::remove_file(&bin).map(|()| None)), true);
+        let all_gone = !dir.exists() && r.iter().all(|(_, r)| r.is_ok());
+        // Without the settings and files, only the program goes.
+        fill();
+        program_and_files(&dir, Some(|| fs::remove_file(&bin).map(|()| None)), false);
+        let kept = names(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(aside_left, ["floe.old.exe"]);
+        assert!(r_aside && all_gone);
+        assert_eq!(kept, ["floe.log", "incoming"]);
+    }
+
+    #[test]
     fn a_program_is_started_with_its_arguments_quoted() {
         assert_eq!(
             command_line(r"C:\Program Files\Floe\floe.exe", &["client"]),
@@ -4502,11 +4619,24 @@ mod firewall_tests {
         assert_eq!(
             remove_after_exit_script(
                 4242,
-                Path::new(r"C:\Users\O'Neil\AppData\Local\floe\floe.old.exe")
+                Path::new(r"C:\Users\O'Neil\AppData\Local\floe\floe.old.exe"),
+                None
             ),
             "Wait-Process -Id 4242 -ErrorAction SilentlyContinue; \
              Remove-Item -LiteralPath 'C:\\Users\\O''Neil\\AppData\\Local\\floe\\floe.old.exe' \
              -Force -ErrorAction SilentlyContinue"
+        );
+        // With everything of Floe's, the folder it was in goes after it.
+        let with_folder = remove_after_exit_script(
+            4242,
+            Path::new(r"C:\Users\O'Neil\floe\floe.old.exe"),
+            Some(Path::new(r"C:\Users\O'Neil\floe")),
+        );
+        assert!(
+            with_folder.ends_with(
+                r"-ErrorAction SilentlyContinue; try { [IO.Directory]::Delete('C:\Users\O''Neil\floe') } catch { }"
+            ),
+            "{with_folder}"
         );
         // The name an update moves a running copy aside to, which the next
         // start of a Floe there takes away too.
