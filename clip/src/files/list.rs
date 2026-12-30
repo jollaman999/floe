@@ -761,16 +761,43 @@ impl Lister<'_> {
         })
     }
 
+    /// The names and paths of what `inside`, the reading of the folder `p`,
+    /// has. None when that is a folder in another and is gone: macOS says so
+    /// only as its items are read, where it went after it was opened.
+    fn children(
+        &self,
+        p: &Path,
+        depth: usize,
+        inside: io::Result<impl Iterator<Item = io::Result<PathBuf>>>,
+    ) -> io::Result<Option<Vec<(String, PathBuf)>>> {
+        let went = |e: &io::Error| depth > 0 && gone(e);
+        let inside = match inside {
+            Err(e) if went(&e) => return Ok(None),
+            r => r.map_err(|e| at(p, e))?,
+        };
+        let mut children = Vec::new();
+        for child in inside {
+            self.go_on()?;
+            let child = match child {
+                Err(e) if went(&e) => return Ok(None),
+                r => r.map_err(|e| at(p, e))?,
+            };
+            match file_name(&child) {
+                Some(n) => children.push((n, child)),
+                None => self.skipped(&child, "has no name"),
+            }
+        }
+        Ok(Some(children))
+    }
+
     fn dir(&mut self, p: &Path, name: String, depth: usize, meta: FileMeta) -> io::Result<()> {
         if depth >= DEPTH_MAX {
             return Err(invalid(Fault::TooDeep(p.to_path_buf())));
         }
-        let inside = match settled(|| fs::read_dir(p)) {
-            Err(e) if depth > 0 && gone(&e) => {
-                self.skipped(p, GONE);
-                return Ok(());
-            }
-            r => r.map_err(|e| at(p, e))?,
+        let inside = settled(|| fs::read_dir(p)).map(|i| i.map(|e| e.map(|e| e.path())));
+        let Some(mut children) = self.children(p, depth, inside)? else {
+            self.skipped(p, GONE);
+            return Ok(());
         };
         self.push(Entry {
             name: name.clone(),
@@ -779,16 +806,6 @@ impl Lister<'_> {
             src: Some(p.to_path_buf()),
             meta,
         })?;
-        let mut children: Vec<(String, PathBuf)> = Vec::new();
-        for e in inside {
-            self.go_on()?;
-            let e = e.map_err(|e| at(p, e))?;
-            let child = e.path();
-            match file_name(&child) {
-                Some(n) => children.push((n, child)),
-                None => self.skipped(&child, "has no name"),
-            }
-        }
         children.sort();
         let raw: Vec<Option<String>> = children.iter().map(|(n, _)| Some(n.clone())).collect();
         let given = give_names(&raw, &mut Names::new(Rules::WIRE));
@@ -1354,6 +1371,21 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_that_goes_while_its_items_are_read_is_left_out() {
+        let l = Lister::default();
+        let p = Path::new("/d/sub");
+        let read = |depth, kind: io::ErrorKind| {
+            let inside = [Ok(p.join("a")), Err(kind.into())];
+            l.children(p, depth, Ok(inside.into_iter()))
+        };
+        assert!(read(1, io::ErrorKind::NotFound).unwrap().is_none());
+        // The one that was copied, and what may not be read, are told of.
+        assert!(gone(&read(0, io::ErrorKind::NotFound).unwrap_err()));
+        let e = read(1, io::ErrorKind::PermissionDenied).unwrap_err();
+        assert!(e.to_string().contains("/d/sub"), "{e}");
+    }
+
+    #[test]
     fn listing_stops_when_told_to() {
         let t = super::super::tests::TempDir::new("list-stop");
         let root = t.path();
@@ -1378,7 +1410,7 @@ mod tests {
             .dir(&root.join("d"), "d".into(), 0, FileMeta::default())
             .unwrap_err();
         assert!(is_stopped(&e), "{e}");
-        assert_eq!(l.out.len(), 1, "only the folder itself");
+        assert!(l.out.is_empty(), "nothing that is in it");
     }
 
     #[test]
