@@ -23,7 +23,7 @@
 //! `OleFlushClipboard` is never called, as that would read every file whole
 //! first.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::io;
@@ -34,7 +34,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, S_OK, WPARAM};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, GetLastError, GlobalFree, HANDLE, HWND,
+    LPARAM, LRESULT, S_OK, SetLastError, WPARAM,
+};
 use windows_sys::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, CountClipboardFormats, EmptyClipboard,
     EnumClipboardFormats, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber,
@@ -53,8 +56,8 @@ use windows_sys::Win32::UI::Shell::CFSTR_FILEDESCRIPTORW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClassNameW, GetMessageW,
     GetWindowThreadProcessId, HWND_MESSAGE, KillTimer, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetTimer, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_TIMER,
-    WNDCLASSW,
+    RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW, SetTimer, WM_APP,
+    WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROY, WM_NULL, WM_TIMER, WNDCLASSW,
 };
 
 use crate::convert::{from_cf_html, text_to_utf16, to_cf_html, utf16_to_text};
@@ -92,6 +95,15 @@ const READ_AGAIN: [Duration; 4] = [
 ];
 /// The window's timer for [`READ_AGAIN`].
 const READ_TIMER: usize = 2;
+/// How long the program that copied has to answer before it is asked to make
+/// its data (see [`Open::get`]). Asked while it does not, it would keep this
+/// side waiting with the clipboard open, for up to 30 s: when it waits for
+/// the clipboard itself, as one that copies over and over does, for as long
+/// as that takes, and each of its copies fails.
+const ANSWER: Duration = Duration::from_millis(50);
+/// How often one that does not answer is tried again after [`READ_AGAIN`],
+/// each time after the longest wait there: for some 30 s.
+const BUSY_AGAIN: usize = 18;
 /// The class of the window OLE owns the clipboard with.
 const OLE_CLASS: &str = "CLIPBRDWNDCLASS";
 /// Largest DIB read: an 8K image at 32 bits, with room for any header.
@@ -188,6 +200,8 @@ struct Window {
     shared: Arc<Shared>,
     hwnd: HWND,
     last_seq: u32,
+    /// When it became that.
+    changed_at: Instant,
     /// The read to begin once the copy has settled ([`SETTLE`]): what
     /// `Gate::begin_read` gave, and when the first change waited for came.
     settling: Option<(u64, Instant)>,
@@ -362,6 +376,7 @@ fn run_window(shared: Arc<Shared>, tx: mpsc::Sender<Result<usize, ClipError>>) {
                 shared,
                 hwnd,
                 last_seq: GetClipboardSequenceNumber(),
+                changed_at: Instant::now(),
                 settling: None,
                 unread: None,
             })
@@ -425,14 +440,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 }
 
 /// The clipboard while open; closed on drop.
-struct Open;
+struct Open {
+    /// The window of the program that makes the data once it is asked for;
+    /// null when the data itself is there.
+    maker: Cell<HWND>,
+    /// That program did not answer: nothing more is asked for.
+    busy: Cell<bool>,
+}
 
 impl Open {
     fn new(hwnd: HWND) -> Result<Open, ClipError> {
         for i in 0..OPEN_TRIES {
             // SAFETY: plain call; a window of this process.
             if unsafe { OpenClipboard(hwnd) } != 0 {
-                return Ok(Open);
+                return Ok(Open {
+                    maker: Cell::new(null_mut()),
+                    busy: Cell::new(false),
+                });
             }
             if i + 1 < OPEN_TRIES {
                 thread::sleep(OPEN_PAUSE);
@@ -441,8 +465,20 @@ impl Open {
         Err(os_err("OpenClipboard"))
     }
 
-    /// The bytes of `format`, if there and at most `max` long.
+    /// The bytes of `format`, if there and at most `max` long. None, and
+    /// `busy` set, when the program that is to make them does not answer.
     fn get(&self, format: u32, max: usize) -> Result<Option<Vec<u8>>, ClipError> {
+        let maker = self.maker.get();
+        if !maker.is_null() {
+            // SAFETY: a plain call.
+            if self.busy.get() || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+                return Ok(None);
+            }
+            if !answers(maker) {
+                self.busy.set(true);
+                return Ok(None);
+            }
+        }
         // SAFETY: the clipboard is open; the handle stays valid until it is
         // closed, and is only read between lock and unlock.
         unsafe {
@@ -506,6 +542,8 @@ enum Read {
     /// A copy with this mark, and its `CF_UNICODETEXT` for its digest
     /// only (see `Gate::secret`).
     Secret(&'static str, Option<Vec<u8>>),
+    /// Data the program that copied is yet to make, and it is busy.
+    Busy,
 }
 
 /// What was read, before conversion (done with the clipboard closed).
@@ -531,6 +569,36 @@ fn ole_owned(owner: HWND) -> bool {
             .eq(OLE_CLASS.encode_utf16())
 }
 
+/// Whether the program of window `hwnd` handles its messages now.
+fn answers(hwnd: HWND) -> bool {
+    let mut result = 0;
+    // SAFETY: plain calls; a window gone fails. No message is handled here
+    // while it waits.
+    unsafe {
+        SetLastError(0);
+        SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            0,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            ANSWER.as_millis() as u32,
+            &mut result,
+        ) != 0
+            || matches!(
+                GetLastError(),
+                ERROR_ACCESS_DENIED | ERROR_INVALID_WINDOW_HANDLE
+            )
+    }
+}
+
+/// Whether the `DataObject` format holds a window: OLE leaves there the one
+/// of the program that is to make the data, and zero once the data itself is
+/// on the clipboard.
+fn made_on_demand(object: &[u8]) -> bool {
+    object.iter().any(|&b| b != 0)
+}
+
 impl Window {
     /// Whether `owner` is this window, or another of its thread (the OLE
     /// clipboard window, owning what `OleSetClipboard` put).
@@ -553,6 +621,7 @@ impl Window {
             return;
         }
         self.last_seq = seq;
+        self.changed_at = Instant::now();
         let waited = self.stop_settling();
         let unread = self.stop_reading_again();
         if self.own(owner) {
@@ -601,11 +670,14 @@ impl Window {
     }
 
     /// Reads the change of `generation`, `failed` tries of which failed
-    /// already, again a little later; false when it is given up on.
-    fn later(&mut self, generation: u64, failed: usize) -> bool {
-        let Some(wait) = READ_AGAIN.get(failed) else {
+    /// already, again a little later; false when it is given up on. One of a
+    /// `busy` program is waited for longer ([`BUSY_AGAIN`]).
+    fn later(&mut self, generation: u64, failed: usize, busy: bool) -> bool {
+        let last = READ_AGAIN.len() - 1;
+        if failed > last && !(busy && failed <= last + BUSY_AGAIN) {
             return false;
-        };
+        }
+        let wait = READ_AGAIN[failed.min(last)];
         // SAFETY: this thread's window; no callback.
         if unsafe { SetTimer(self.hwnd, READ_TIMER, wait.as_millis() as u32, None) } == 0 {
             return false;
@@ -646,7 +718,18 @@ impl Window {
                 gate.secret(generation, m, text);
                 return;
             }
-            Err(e) if self.later(generation, failed) => {
+            Ok(Read::Busy) if self.later(generation, failed, true) => {
+                if failed == 0 {
+                    proto::logln!("clip: the program that copied is busy; read once it is not");
+                }
+                return;
+            }
+            Ok(Read::Busy) => {
+                proto::logln!("clip: the program that copied does not answer; not sent");
+                gate.deliver(generation, Vec::new());
+                return;
+            }
+            Err(e) if self.later(generation, failed, false) => {
                 proto::logln!("clip: reading the clipboard: {e}; trying again");
                 return;
             }
@@ -669,6 +752,18 @@ impl Window {
         {
             return Ok(Read::Empty);
         }
+        // SAFETY: plain calls, with the clipboard open.
+        let (owner, seq) = unsafe { (GetClipboardOwner(), GetClipboardSequenceNumber()) };
+        if ole_owned(owner)
+            && let Some(object) = open.get(self.shared.ole_left[0], MARK_MAX).ok().flatten()
+            && made_on_demand(&object)
+        {
+            // It is about to leave the data itself there (see [`SETTLE`]).
+            if seq != self.last_seq || self.changed_at.elapsed() < SETTLE / 2 {
+                return Ok(Read::Busy);
+            }
+            open.maker.set(owner);
+        }
         let mut present = Vec::new();
         for (name, format) in mark::WINDOWS.into_iter().zip(self.shared.marks) {
             // SAFETY: as above.
@@ -678,6 +773,9 @@ impl Window {
         }
         if let Some(m) = mark::windows(&present) {
             let text = open.get(CF_UNICODETEXT as u32, TEXT_MAX).ok().flatten();
+            if open.busy.get() {
+                return Ok(Read::Busy);
+            }
             return Ok(Read::Secret(m, text));
         }
         let mut left = Vec::new();
@@ -696,6 +794,9 @@ impl Window {
             png: get(MIME_PNG, self.shared.png, max),
             ..Raw::default()
         };
+        if open.busy.get() {
+            return Ok(Read::Busy);
+        }
         // A PNG too large is the image the bitmaps would give again.
         if raw.png.is_none() && !left.contains(&MIME_PNG) {
             let get = |format| open.get(format, DIB_MAX);
@@ -709,6 +810,9 @@ impl Window {
                     raw.dib = dib.ok().flatten();
                 }
             }
+        }
+        if open.busy.get() {
+            return Ok(Read::Busy);
         }
         if left.contains(&MIME_FILES) {
             left.retain(|m| *m != MIME_FILES);
@@ -1037,14 +1141,84 @@ impl WinClipboard {
 
 #[cfg(test)]
 mod tests {
-    use super::{OPEN_PAUSE, OPEN_TRIES, READ_AGAIN, SETTLE_MAX, only_these};
-    use std::time::Duration;
+    use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
 
     #[test]
     fn a_change_is_read_again_no_longer_than_the_peers_copy_waits_for_it() {
         let open = OPEN_PAUSE * OPEN_TRIES * (READ_AGAIN.len() as u32 + 1);
         let all = SETTLE_MAX + READ_AGAIN.iter().sum::<Duration>() + open;
         assert!(all <= crate::gate::READ_MAX, "{all:?}");
+    }
+
+    #[test]
+    fn only_a_window_there_is_a_copy_yet_to_be_made() {
+        assert!(made_on_demand(&0x1040au64.to_le_bytes()));
+        assert!(!made_on_demand(&0u64.to_le_bytes()));
+        assert!(!made_on_demand(&[]));
+    }
+
+    /// A program that copied and does not handle its messages, as one that
+    /// waits for the clipboard to copy again, is not waited for with the
+    /// clipboard open: it could not open it for up to 22 s. Its copy is read
+    /// once it handles them. Changes the clipboard.
+    #[test]
+    fn a_program_that_is_busy_after_a_copy_can_open_the_clipboard() {
+        let mut clip = WinClipboard::new().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        clip.watch(Box::new(move |formats| {
+            let _ = lock(&tx).send(formats);
+            true
+        }));
+        let busy = Duration::from_millis(1500);
+        let copier = thread::spawn(move || {
+            // SAFETY: undone below, on this thread.
+            assert!(unsafe { OleInitialize(null()) } >= 0);
+            let units: Vec<u8> = (wide("made on demand").iter())
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            let copy = Offered::new(vec![(CF_UNICODETEXT, units)], None, "test", log);
+            // SAFETY: a live data object of this thread.
+            assert!(unsafe { OleSetClipboard(copy.as_raw()) } >= 0);
+            let start = Instant::now();
+            let (mut shut, mut longest) = (None, Duration::ZERO);
+            while start.elapsed() < busy {
+                // SAFETY: plain calls, closed right after it was opened.
+                let opened = unsafe { OpenClipboard(null_mut()) != 0 && CloseClipboard() != 0 };
+                if opened {
+                    shut = None;
+                } else {
+                    longest = longest.max(shut.get_or_insert_with(Instant::now).elapsed());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                // SAFETY: messages of this thread; a valid MSG.
+                unsafe {
+                    let mut msg: MSG = std::mem::zeroed();
+                    while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&msg);
+                    }
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            take_off(&copy);
+            // SAFETY: the OleInitialize above went through.
+            unsafe { OleUninitialize() };
+            longest
+        });
+        let got = rx.recv_timeout(busy + Duration::from_secs(3));
+        let longest = copier.join().unwrap();
+        assert!(
+            longest < Duration::from_millis(400),
+            "the clipboard was kept from it for {longest:?}"
+        );
+        assert_eq!(
+            got.expect("its copy, once it is not busy"),
+            [(MIME_TEXT.to_owned(), b"made on demand".to_vec())]
+        );
     }
 
     #[test]
