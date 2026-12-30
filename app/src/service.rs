@@ -1385,8 +1385,11 @@ mod win {
         let r = (|| -> Result<(), String> {
             stop_service()?;
             delete_service()?;
-            remove_dir(&program_dir())?;
-            remove_dir(&data_dir())
+            // The settings there hold the pairing secret: they go even when
+            // the program does not.
+            let program = remove_dir(&program_dir());
+            remove_dir(&data_dir())?;
+            program
         })();
         done(r)
     }
