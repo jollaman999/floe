@@ -86,6 +86,7 @@ use proto::{Conn, ConnReader, ConnWriter, Msg};
 
 use crate::Formats;
 
+pub mod again;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod cloud_win;
 pub mod hdrop;
@@ -586,6 +587,9 @@ struct Out {
     /// more): the writer tells the peer (`Msg::FileClipChange`) before the
     /// offers of the copies after.
     clip_changed: Option<u32>,
+    /// The copy for the clipboard that went last, unless something newer was
+    /// copied since on either side, or it was refused (see [`again`]).
+    last: Option<again::Last>,
 }
 
 /// Copy `id` went out, whole or in part.
@@ -671,6 +675,9 @@ struct In {
     /// The newest of the peer's clipboard changes heard of, by its `seq`:
     /// one older that comes after it is not taken.
     newest: Option<u32>,
+    /// The peer's copy for the clipboard that started last, and whether it
+    /// still comes or was cut off with the connection.
+    clip: Option<(u64, bool)>,
     /// As [`Out::past`].
     past: u64,
 }
@@ -870,6 +877,8 @@ struct Shared {
     link: Mutex<Option<Arc<LinkPace>>>,
     /// The clipboard's answer the read thread waits for, if any.
     asking: Mutex<Option<Answer>>,
+    /// The peer ([`Files::peer_is`]).
+    who: Mutex<Option<proto::Fingerprint>>,
     /// Run by the read thread after writing a piece, before it puts the copy
     /// back: lets a test call the copy off right then.
     #[cfg(test)]
@@ -959,8 +968,23 @@ impl Shared {
 
     /// Tells the watcher, if any, that a copy ended; true when it took it.
     fn finished(&self, f: &Finished) -> bool {
-        if let Finished::SendFailed { id, .. } = f {
-            self.unshared(*id);
+        match f {
+            Finished::SendFailed { id, why } => {
+                let cut = why == WHY_CLOSED;
+                let mut out = lock(&self.out);
+                if let Some(l) = out.last.as_mut().filter(|l| l.id == *id) {
+                    if cut {
+                        l.cut();
+                    } else {
+                        out.last = None;
+                    }
+                }
+                drop(out);
+                self.unshared(*id);
+            }
+            Finished::Received { id, .. } => self.clip_over(*id),
+            Finished::ReceiveFailed { id, why } if why != WHY_CLOSED => self.clip_over(*id),
+            _ => {}
         }
         let w = lock(&self.watcher).clone();
         let took = w.is_some_and(|w| w(f));
@@ -971,6 +995,13 @@ impl Shared {
             }
         }
         took
+    }
+
+    /// Copy `id` of the peer's ended, not with the connection.
+    fn clip_over(&self, id: u64) {
+        if let Some((_, coming)) = lock(&self.incoming).clip.as_mut().filter(|c| c.0 == id) {
+            *coming = false;
+        }
     }
 
     /// Asks the clipboard to take copy `id` off, if it holds it.
@@ -1280,6 +1311,7 @@ impl Shared {
         }
         if out.sent.contains(&id) {
             // Gone out already, and dropped there after all.
+            out.last.take_if(|l| l.id == id);
             drop(out);
             note(&format!("copy {id:016x} {WHY_REFUSED}"));
             self.unshared(id);
@@ -1375,6 +1407,7 @@ impl Files {
                 paced: AtomicBool::new(false),
                 link: Mutex::new(None),
                 asking: Mutex::new(None),
+                who: Mutex::new(None),
                 #[cfg(test)]
                 after_write: Mutex::new(None),
                 #[cfg(test)]
@@ -1572,7 +1605,7 @@ impl Files {
     /// channel's.
     pub fn send(&self, paths: Vec<PathBuf>) -> Option<u64> {
         let id = new_id();
-        self.queue(id, paths, false, None).then_some(id)
+        self.queue(id, paths, false, None, None).then_some(id)
     }
 
     /// [`Files::send`] of the copy coming in through `feed` (from another
@@ -1585,19 +1618,28 @@ impl Files {
             .into_iter()
             .map(|n| feed.dir().join(n))
             .collect();
-        self.queue(id, paths, false, Some(feed)).then_some(id)
+        self.queue(id, paths, false, Some(feed), None).then_some(id)
     }
 
     /// [`Files::send`] as copy `id`, from [`copy_id`], for a drag: it calls
     /// off no other copy, and a newer clipboard change does not call it
     /// off. False when there is no file channel.
     pub fn send_as(&self, id: u64, paths: Vec<PathBuf>) -> bool {
-        self.queue(id, paths, true, None)
+        self.queue(id, paths, true, None, None)
     }
 
     /// Queues copy `id` of `paths`, a drag's when `drag`, sent from `feed`
-    /// when there is one; false when there is no file channel.
-    fn queue(&self, id: u64, paths: Vec<PathBuf>, drag: bool, feed: Option<Arc<Feed>>) -> bool {
+    /// when there is one; false when there is no file channel. With `again`
+    /// the copy cut off that goes again and its tries, this one among them:
+    /// false when something newer was copied meanwhile.
+    fn queue(
+        &self,
+        id: u64,
+        paths: Vec<PathBuf>,
+        drag: bool,
+        feed: Option<Arc<Feed>>,
+        again: Option<(u64, u32)>,
+    ) -> bool {
         if drag {
             notice::hold_sent(id);
         }
@@ -1606,6 +1648,10 @@ impl Files {
         let there = lock(&self.shared.chan).is_some();
         let hangs = self.shared.hangs_at(&paths);
         let stop = Arc::new(Told::default());
+        // What a feed holds goes with it.
+        let last = feed
+            .is_none()
+            .then(|| again::Last::new(id, paths.clone(), again.map_or(0, |(_, tries)| tries)));
         let (from, what) = match feed {
             Some(f) => (vec![f.dir().to_path_buf()], Source::Fed(f)),
             None => {
@@ -1622,6 +1668,12 @@ impl Files {
         };
         let lists = matches!(what, Source::Listing { .. }).then(|| from.clone());
         let mut out = lock(&self.shared.out);
+        if again.is_some_and(|(old, _)| out.last.as_ref().is_none_or(|l| l.id != old)) {
+            return false;
+        }
+        if !drag {
+            out.last = None;
+        }
         let open = out.coming || there && out.open;
         if !open || hangs {
             drop(out);
@@ -1650,6 +1702,7 @@ impl Files {
         };
         if !drag {
             out.clip = Some((id, crate::gate::files_fingerprint(&paths)));
+            out.last = last;
             // The copies for the clipboard before it not offered yet go
             // here; the peer never heard of them. Those offered go on: this
             // one's offer comes after theirs, and the peer calls them off
@@ -1730,6 +1783,7 @@ impl Files {
         let mut drags = Vec::new();
         let pending = {
             let mut out = lock(&self.shared.out);
+            out.last = None;
             let mut pending = Vec::new();
             out.queue.retain(|q| {
                 if q.drag {
@@ -2044,6 +2098,9 @@ fn stop(s: &Shared) -> Vec<Chan> {
             // miss the wake-up.
             let mut out = lock(&s.out);
             out.open = false;
+            if let Some(l) = &mut out.last {
+                l.channel_gone();
+            }
             // Its threads, should they end late, find it is not theirs any
             // more.
             out.channel += 1;
@@ -2301,6 +2358,9 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
         let mut out = lock(&s.out);
         if out.channel == channel {
             out.open = false;
+            if let Some(l) = &mut out.last {
+                l.channel_gone();
+            }
         }
         stop.store(true, Ordering::Release);
     }
@@ -2350,6 +2410,7 @@ fn peer_changed(s: &Shared, seq: u32, change: &str, stop: Option<&AtomicBool>) -
 /// stop sending them. One a paste reads comes in whole, no longer what the
 /// clipboard holds.
 fn clip_changed(s: &Shared, before: Option<u32>, change: &str) {
+    lock(&s.out).last = None;
     // Noted once the locks `drop_incoming` holds are let go of.
     let mut said = Vec::new();
     let dropped = drop_incoming(s, |t, pasting| {
@@ -2455,9 +2516,16 @@ fn offered(
             drag,
             ..Taking::starting(id, serial, seq, files)
         });
+        if !drag {
+            st.clip = Some((id, true));
+        }
         // Those kept for the clipboard stay until this one is there.
         (serial, others, std::mem::take(&mut st.dropped), again, over)
     };
+    if !drag {
+        // Newer than what went to the peer.
+        lock(&s.out).last = None;
+    }
     // Offered again: what came of it before goes.
     if let Some(inc) = again.and_then(|t| t.inc) {
         note(&format!("copy {id:016x} offered again"));
@@ -3511,7 +3579,14 @@ fn sent_whole(s: &Shared, g: &Going) {
         let i = out.active.iter().position(|a| a.id == id);
         let a = i.map(|i| out.active.remove(i));
         went_out(&mut out, id);
-        a.is_some_and(|a| a.stop == Some(Stop::Refused))
+        let refused = a.is_some_and(|a| a.stop == Some(Stop::Refused));
+        if let Some(l) = out.last.as_mut().filter(|l| l.id == id) {
+            l.written(g.total);
+        }
+        if refused {
+            out.last.take_if(|l| l.id == id);
+        }
+        refused
     };
     s.finished(&Finished::Sent { id });
     if refused {
@@ -3628,6 +3703,73 @@ pub(crate) mod tests {
         a.attach(client, socket).unwrap();
         b.attach(server, server_socket).unwrap();
         (a, a_rx, b, b_rx)
+    }
+
+    /// The connection was lost under a large copy: it was not received, and
+    /// nothing sent it again.
+    #[test]
+    fn a_copy_cut_off_with_the_connection_goes_again_unless_something_is_newer() {
+        let t = TempDir::new("cut-off");
+        let big = t.path().join("big.bin");
+        fs::write(&big, vec![9u8; 8 << 20]).unwrap();
+        let (one, other) = (proto::Identity::generate(), proto::Identity::generate());
+        let (one, other) = (one.unwrap().fingerprint(), other.unwrap().fingerprint());
+        for case in ["nothing", "here", "not sent", "there", "other peer", "drag"] {
+            let (a, _a_rx, b, b_rx) = pair(&t);
+            let a = Arc::new(a);
+            a.peer_is(one);
+            a.shared.hold.store(true, Ordering::Release);
+            let id = if case == "drag" {
+                let id = copy_id();
+                a.send_as(id, vec![big.clone()]).then_some(id)
+            } else {
+                a.send(vec![big.clone()])
+            };
+            let until = Instant::now() + Duration::from_secs(20);
+            while !a.shared.holding.load(Ordering::Acquire) && Instant::now() < until {
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(id.is_some() && a.shared.holding.load(Ordering::Acquire));
+            b.detach();
+            a.detach();
+            a.shared.hold.store(false, Ordering::Release);
+            match case {
+                "here" => a.cancel_outgoing(1),
+                "not sent" => a.changed_here(),
+                "there" => assert!(a.peer_change(1)),
+                "other peer" => a.peer_is(other),
+                _ => a.peer_is(one),
+            }
+            let ((client, socket), (server, server_socket)) = ends();
+            a.attach(client, socket).unwrap();
+            b.attach(server, server_socket).unwrap();
+            if case == "nothing" {
+                a.send_again_soon();
+                let got = files_of(&b_rx.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap();
+                assert_eq!(fs::read(&got[0]).unwrap(), vec![9u8; 8 << 20]);
+            }
+            assert_eq!(a.send_again(), None, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_copy_goes_again_a_few_times_and_once_written_only_right_after() {
+        let cut = |tries| {
+            let mut l = again::Last::new(1, Vec::new(), tries);
+            assert!(!l.due(), "going");
+            l.cut();
+            l
+        };
+        assert!(cut(0).due());
+        assert!(cut(2).due());
+        assert!(!cut(3).due());
+        for (bytes, due) in [(1 << 20, true), (1 << 30, false)] {
+            let mut l = again::Last::new(1, Vec::new(), 0);
+            l.written(bytes);
+            assert!(!l.due());
+            l.channel_gone();
+            assert_eq!(l.due(), due, "{bytes}");
+        }
     }
 
     #[test]

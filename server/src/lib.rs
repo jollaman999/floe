@@ -5218,7 +5218,10 @@ where
                 return;
             }
             match &self.files {
-                Some(f) => f.attach(session, conn, socket),
+                Some(f) => {
+                    f.attach(session, conn, socket);
+                    f.back(session, &m.name);
+                }
                 None => log!("file channel of session {session} closed: file copy is off"),
             }
             #[cfg(test)]
@@ -5899,7 +5902,7 @@ where
                 .retain(|o| !o.name.eq_ignore_ascii_case(&m.name));
         }
         if let Some(f) = &self.files {
-            f.forget(m.id);
+            f.gone(m.id, &m.name);
         }
         self.early_files.retain(|e| e.session != m.id);
         if !replaced && let Some(s) = m.slot {
@@ -6377,6 +6380,13 @@ where
         let Some(m) = self.members.iter_mut().find(|m| m.id == id && !m.helper) else {
             return;
         };
+        if self.files.as_ref().is_some_and(|f| f.was_sending(&m.name)) {
+            log!(
+                "clipboard not sent to client {:?} as it connected: the files it was sending are newer",
+                m.name
+            );
+            return;
+        }
         let out = self.clip_seq.fetch_add(1, Ordering::Relaxed);
         log!(
             "clipboard {out} to client {:?} as it connected: {}",

@@ -20,6 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clip::Formats;
+use clip::files::again::{self, Last};
 use clip::files::stream::Feed;
 use clip::files::{Entry, Files, Finished, LinkPace, Paste, dir_name, remove_dir};
 use proto::sock::PrivateClone;
@@ -422,6 +423,19 @@ struct Peers {
     /// The file copy of each client with a file channel, by session.
     files: HashMap<u64, Arc<Files>>,
     watcher: Option<Watcher>,
+    /// What the clients that went left unfinished, by their name, until
+    /// something newer is copied.
+    cut: HashMap<String, Cut>,
+}
+
+/// What a client left unfinished as its connection ended.
+struct Cut {
+    at: Instant,
+    /// The copy that was on its way to it.
+    unsent: Option<Last>,
+    /// One of its own was coming in, which is newer than what the clipboard
+    /// here holds.
+    coming: bool,
 }
 
 impl Peers {
@@ -557,6 +571,8 @@ impl Passing {
         if source.is_some_and(|f| f.coming_drag(id)) {
             return;
         }
+        // Newer than what the clients that went left.
+        lock(&peers).cut.clear();
         if targets.is_empty() {
             // Nobody to pass it on to; refused without a clipboard (see
             // `Peers::takes_copies`).
@@ -930,6 +946,62 @@ impl FileShare {
         }
     }
 
+    /// The client of `session`, called `name`, has a file channel: what was
+    /// on its way to it as its connection before was lost goes again.
+    pub(crate) fn back(&self, session: u64, name: &str) {
+        let (f, unsent) = {
+            let mut p = lock(&self.peers);
+            let cut = p.cut.get_mut(&name.to_lowercase());
+            let unsent = cut.and_then(|c| c.unsent.take());
+            (p.of(session), unsent)
+        };
+        let Some(f) = f else {
+            return;
+        };
+        if let Some(last) = unsent {
+            f.take_up(last);
+        }
+        f.send_again_soon();
+    }
+
+    /// Whether the client called `name` was sending a copy for the clipboard
+    /// as its connection was lost, and nothing was copied since: it holds
+    /// something newer than the clipboard here.
+    pub(crate) fn was_sending(&self, name: &str) -> bool {
+        let p = lock(&self.peers);
+        let cut = p.cut.get(&name.to_lowercase());
+        cut.is_some_and(|c| c.coming && c.at.elapsed() < again::KEPT)
+    }
+
+    /// [`FileShare::forget`] of the client called `name`, which may come
+    /// back: see [`FileShare::back`].
+    pub(crate) fn gone(&self, session: u64, name: &str) {
+        {
+            let mut p = lock(&self.peers);
+            if let Some(f) = p.of(session) {
+                let name = name.to_lowercase();
+                let before = p.cut.remove(&name).filter(|c| c.at.elapsed() < again::KEPT);
+                let before = before.map(|c| (c.unsent, c.coming)).unwrap_or_default();
+                let cut = Cut {
+                    at: Instant::now(),
+                    unsent: f.unsent().or(before.0),
+                    coming: f.clip_coming().unwrap_or(before.1),
+                };
+                if cut.unsent.is_some() || cut.coming {
+                    p.cut.retain(|_, c| c.at.elapsed() < again::KEPT);
+                    p.cut.insert(name, cut);
+                }
+            }
+        }
+        self.forget(session);
+    }
+
+    /// Something newer was copied: what the clients that went left does not
+    /// go again.
+    fn newer(&self) {
+        lock(&self.peers).cut.clear();
+    }
+
     /// Closes the file channel of the client of `session`, calling off its
     /// copies, without waiting for it to close ([`close_aside`]).
     pub(crate) fn forget(&self, session: u64) {
@@ -1002,6 +1074,7 @@ impl FileShare {
     /// the clipboard coming in from them, which are older, but those a paste
     /// reads; a drag's goes on.
     pub(crate) fn send_to_all(&self, paths: Vec<std::path::PathBuf>) {
+        self.newer();
         let all = self.all();
         for f in &all {
             f.cancel_incoming();
@@ -1023,6 +1096,7 @@ impl FileShare {
     /// (going out, the client calls off those it offered when it hears of
     /// the change); a drag's goes on.
     pub(crate) fn cancel_all(&self, seq: u32) {
+        self.newer();
         for f in self.all() {
             f.cancel_outgoing(seq);
             f.cancel_incoming();
@@ -1046,6 +1120,7 @@ impl FileShare {
         {
             return false;
         }
+        self.newer();
         for (s, f) in &all {
             if *s != session {
                 f.cancel_incoming();
@@ -1777,6 +1852,84 @@ mod tests {
         assert_eq!(next_end(&a_end), Finished::Sent { id });
         assert!(until(|| lock(&share.relays).copies.is_empty()));
         share.close_all();
+    }
+
+    #[test]
+    fn a_copy_cut_off_with_its_client_goes_again_as_it_comes_back() {
+        let dir = std::env::temp_dir().join(format!(
+            "floe-filelink-test-back-{}-{:x}",
+            std::process::id(),
+            clip::files::copy_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 48 << 20]).unwrap();
+        let slow = Duration::from_millis(5);
+        for (i, newer) in [false, true].into_iter().enumerate() {
+            let i = i as u64 * 10;
+            let share = FileShare::new(dir.join(format!("in-{newer}")));
+            let (first, heard) = client(&share, i + 1, dir.join(format!("a-{newer}")), slow);
+            share.back(i + 1, "Desk");
+            share.send_to_all(vec![big.clone()]);
+            next_coming(&heard);
+            share.gone(i + 1, "Desk");
+            drop(first);
+            assert!(!share.was_sending("desk"), "it was receiving");
+            if newer {
+                share.cancel_all(1);
+            }
+            let (back, heard) = client(
+                &share,
+                i + 2,
+                dir.join(format!("b-{newer}")),
+                Duration::ZERO,
+            );
+            share.back(i + 2, "desk");
+            if newer {
+                let got = heard.recv_timeout(Duration::from_secs(2));
+                assert!(got.is_err(), "{got:?}");
+            } else {
+                match next_end(&heard) {
+                    Finished::Received { paths, .. } => assert!(same(&paths[0], &big)),
+                    f => panic!("{f:?}"),
+                }
+            }
+            drop(back);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_client_cut_off_while_it_sent_files_holds_something_newer() {
+        let dir = std::env::temp_dir().join(format!(
+            "floe-filelink-test-sending-{}-{:x}",
+            std::process::id(),
+            clip::files::copy_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("big.bin");
+        std::fs::write(&big, vec![7u8; 48 << 20]).unwrap();
+        let share = FileShare::new(dir.join("in"));
+        share.deliver_to(Some(Arc::new(|_| {})));
+        let (files, _heard) = client(&share, 1, dir.join("a"), Duration::from_millis(5));
+        files.send(vec![big]).unwrap();
+        assert!(until(|| share.of(1).unwrap().clip_coming() == Some(true)));
+        share.gone(1, "Desk");
+        assert!(share.was_sending("desk"));
+        assert!(!share.was_sending("other"));
+        // Gone again before it could send it once more.
+        let (_again, _heard) = client(&share, 2, dir.join("b"), Duration::ZERO);
+        share.gone(2, "desk");
+        assert!(share.was_sending("desk"));
+        // It sent it.
+        let (again, _heard) = client(&share, 3, dir.join("c"), Duration::ZERO);
+        std::fs::write(dir.join("small"), "small").unwrap();
+        again.send(vec![dir.join("small")]).unwrap();
+        assert!(until(|| share.of(3).unwrap().clip_coming() == Some(false)));
+        share.gone(3, "desk");
+        assert!(!share.was_sending("desk"));
+        drop((files, again));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

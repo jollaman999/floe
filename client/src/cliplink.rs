@@ -642,8 +642,9 @@ impl ClipLink {
             note("file channel dropped: file copy is off");
             return;
         };
-        if let Err(e) = f.attach(conn, socket) {
-            note(&format!("file channel: {e}"));
+        match f.attach(conn, socket) {
+            Ok(()) => f.send_again_soon(),
+            Err(e) => note(&format!("file channel: {e}")),
         }
     }
 
@@ -732,6 +733,7 @@ impl ClipLink {
         self.watching.call_once(|| {
             let peer = self.peer.clone();
             let incoming = self.inner.incoming.clone();
+            let files = self.files.clone();
             let mut release = self.inner.releaser();
             lock(&self.inner.clipboard).watch(Box::new(move |formats| {
                 release();
@@ -748,6 +750,10 @@ impl ClipLink {
                             "clipboard change here not sent: not connected ({})",
                             describe(&formats)
                         ));
+                        let files = lock(&files).clone();
+                        if let Some(f) = files {
+                            f.changed_here();
+                        }
                         false
                     }
                 };
