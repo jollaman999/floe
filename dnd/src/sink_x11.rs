@@ -67,12 +67,12 @@ const READY_WAIT: Duration = Duration::from_secs(2);
 const PRESS_WAIT: Duration = Duration::from_secs(5);
 /// Longest wait for an `XdndStatus` before the drop is decided anyway.
 const STATUS_WAIT: Duration = Duration::from_secs(1);
-/// Longest wait for the drop target's `XdndFinished` (it may copy first).
-const FINISH_WAIT: Duration = Duration::from_secs(120);
 /// Longest wait for the button-up after a cancel.
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
 /// Longest wait on the X connection before commands are looked at.
 const POLL: Duration = Duration::from_millis(20);
+/// The same once it dropped, when none is taken any more.
+const DROPPED_POLL: Duration = Duration::from_millis(500);
 /// Where the drag window is once it need not be under the cursor, across and
 /// down.
 const OFF_SCREEN: i16 = -64;
@@ -755,10 +755,6 @@ impl Drag {
                 }
                 Phase::Cancelled if waited >= RELEASE_WAIT => return,
                 Phase::Done => return,
-                Phase::Dropped if waited >= FINISH_WAIT => {
-                    (self.log)(format_args!("drag: the drop target did not finish in time"));
-                    return;
-                }
                 _ => {}
             }
             if let Some(t) = self.awaiting
@@ -782,7 +778,10 @@ impl Drag {
                         self.send_pending();
                     }
                     let _ = self.conn.flush();
-                    wait_readable(&self.conn, POLL);
+                    // The target may take long to say it is done: it copies
+                    // the files, waits for them or asks the user.
+                    let dropped = self.phase == Phase::Dropped && self.up.is_none();
+                    wait_readable(&self.conn, if dropped { DROPPED_POLL } else { POLL });
                     continue;
                 }
                 Err(e) => {
@@ -851,7 +850,15 @@ impl Drag {
                     }
                 }
                 XEvent::SelectionRequest(e) => self.answer(&e),
+                // Another drag began.
                 XEvent::SelectionClear(_) if self.phase == Phase::Dropped => return,
+                XEvent::DestroyNotify(e)
+                    if self.phase == Phase::Dropped
+                        && self.target.is_some_and(|t| t.window == e.window) =>
+                {
+                    (self.log)(format_args!("drag: the drop target went without finishing"));
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1067,9 +1074,21 @@ impl Drag {
                 self.phase = Phase::Waiting(time);
             }
             Some(t) if self.accepted => {
-                self.message(t, self.atoms.drop, [self.win, 0, time, 0, 0]);
-                let _ = self.conn.flush();
-                self.phase = Phase::Dropped;
+                // To hear of it when it goes; gone already, nothing took it.
+                let aux = xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(xproto::EventMask::STRUCTURE_NOTIFY);
+                let there = self.conn.change_window_attributes(t.window, &aux);
+                if there.is_ok_and(|c| c.check().is_ok()) {
+                    self.message(t, self.atoms.drop, [self.win, 0, time, 0, 0]);
+                    let _ = self.conn.flush();
+                    self.phase = Phase::Dropped;
+                } else {
+                    (self.log)(format_args!("drag: the drop target is gone; no drop"));
+                    self.took(false);
+                    self.target = None;
+                    self.leave();
+                    self.phase = Phase::Cancelled;
+                }
             }
             _ => {
                 (self.log)(format_args!(
@@ -1459,6 +1478,44 @@ mod tests {
             to.button(false);
             assert_eq!(to.heard().0, 2, "the next click, early {early}");
             sink.cancel();
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore = "waits two minutes"]
+    fn a_drop_lasts_until_its_target_finishes_or_goes() {
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        for goes in [false, true] {
+            let to = Slow::open();
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            sink.pressed(1);
+            sink.files_in();
+            to.heard();
+            to.button(false);
+            assert!(to.heard().1, "dropped");
+            let owner = || {
+                let c = to.c.get_selection_owner(to.atoms.selection).unwrap();
+                c.reply().unwrap().owner
+            };
+            let from = owner();
+            assert_ne!(from, x11rb::NONE);
+            if goes {
+                to.c.destroy_window(to.win).unwrap();
+            } else {
+                thread::sleep(Duration::from_secs(121));
+                assert_eq!(owner(), from, "the target still copies");
+                let data = [to.win, 1, to.atoms.copy, 0, 0];
+                let ev = xproto::ClientMessageEvent::new(32, from, to.atoms.finished, data);
+                to.c.send_event(false, from, xproto::EventMask::NO_EVENT, ev)
+                    .unwrap();
+            }
+            to.c.flush().unwrap();
+            thread::sleep(Duration::from_millis(300));
+            assert_eq!(owner(), x11rb::NONE, "over, goes {goes}");
         }
     }
 
