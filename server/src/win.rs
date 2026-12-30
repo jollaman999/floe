@@ -488,15 +488,12 @@ struct Ctx {
     /// Where the server's cursor was at the last hooked move while remote.
     last_pt: Option<(i32, i32)>,
     /// Since when the cursor went over to a client and is not on the anchor
-    /// yet. It is put there once the veil has blanked it (see
-    /// [`veil_proc`]): put there at once, from the hook, it was seen in the
+    /// yet. The first move after the veil has blanked it (see
+    /// [`veil_proc`]) puts it there: put there at once, it was seen in the
     /// middle of the monitor for some milliseconds, still an arrow, until
     /// the veil got `WM_SETCURSOR`. Moves meanwhile are measured from where
     /// it went over.
     hold_pending: Option<Instant>,
-    /// Where the veil took the cursor from to put it on the anchor. The next
-    /// hooked move may have been worked out from there.
-    warped_from: Option<(i32, i32)>,
     /// Drops here the files of a drag from a client, if this server can.
     sink: SinkSlot,
     /// Calls for the sink, handed on at [`WM_SINK`] in the order queued.
@@ -579,12 +576,12 @@ impl Ctx {
                     // from the message loop, the cursor was seen in the
                     // middle of the monitor for a moment on its way to the
                     // client. The blank takes only once the veil gets
-                    // `WM_SETCURSOR`, which puts the cursor on the anchor.
+                    // `WM_SETCURSOR`; the next move puts the cursor on the
+                    // anchor.
                     let veil = monitor_at(server).unwrap_or_else(virtual_screen);
                     VEIL_AT.with(|v| v.set(veil));
                     show_veil(veil);
                     unsafe { SetCursor(null_mut()) };
-                    self.warped_from = None;
                     if VEIL.with(|v| v.get()).is_null() {
                         self.hold_pending = None;
                         self.last_pt = Some(at);
@@ -625,7 +622,6 @@ impl Ctx {
                 Out::Left { reason, warp: to } => {
                     self.last_pt = None;
                     self.hold_pending = None;
-                    self.warped_from = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     let _ = self.events.send(Event::Send(Msg::Leave));
                     log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
@@ -698,12 +694,7 @@ impl Ctx {
                     // Not swallowing it keeps Windows' sub-pixel remainder,
                     // which a cursor held in place loses.
                     let pt = (info.pt.x, info.pt.y);
-                    let from = measure_from(
-                        pt,
-                        self.last_pt,
-                        self.anchor.held(),
-                        self.warped_from.take(),
-                    );
+                    let from = measure_from(pt, self.last_pt, self.anchor.held());
                     self.last_pt = Some(pt);
                     let (dx, dy) = (pt.0 - from.0, pt.1 - from.1);
                     if dx != 0 || dy != 0 {
@@ -716,7 +707,7 @@ impl Ctx {
                     }
                     if let Some(since) = self.hold_pending {
                         if since.elapsed() < BLANK_WAIT {
-                            // Not on the anchor yet: the veil puts it there.
+                            // Not blank yet: it stays off the anchor.
                             self.last_pt = Some(on_monitor(pt));
                             return false;
                         }
@@ -828,38 +819,25 @@ impl Ctx {
         }
     }
 
-    /// The veil blanked the cursor: puts it on the anchor if it is not there
-    /// yet. Returns where it was put.
-    fn on_blank(&mut self) -> Option<(i32, i32)> {
-        let since = self.hold_pending.take()?;
-        if !self.engine.is_remote() {
-            return None;
-        }
-        let at = self.anchor.held()?;
-        let mut p = POINT { x: 0, y: 0 };
-        let here = if unsafe { GetCursorPos(&mut p) } != 0 {
-            (p.x, p.y)
-        } else {
-            self.last_pt.unwrap_or(at)
+    /// The veil blanked the cursor: the next move puts it on the anchor. The
+    /// hook does that, not the veil: Windows may have worked a move out from
+    /// where the cursor was that the hook has yet to see, and nothing would
+    /// tell it from one worked out from the anchor.
+    fn on_blank(&mut self) {
+        let Some(since) = self.hold_pending.take() else {
+            return;
         };
-        self.warped_from = Some(here);
-        self.last_pt = Some(at);
-        if proto::status::verbose() {
+        if self.engine.is_remote() && proto::status::verbose() {
             let client = self
                 .engine
                 .virtual_cursor()
                 .map(|(x, y)| format!(", client cursor ({x}, {y})"))
                 .unwrap_or_default();
             self.log(format!(
-                "enter: cursor blank after {:.1} ms, put on the anchor ({}, {}) from ({}, {}){client}",
-                since.elapsed().as_secs_f64() * 1000.0,
-                at.0,
-                at.1,
-                here.0,
-                here.1
+                "enter: cursor blank after {:.1} ms{client}",
+                since.elapsed().as_secs_f64() * 1000.0
             ));
         }
-        Some(at)
     }
 
     /// Sets [`proto::status::Status::set_cross_unseen`]: the cursor is local
@@ -966,19 +944,13 @@ fn far_from(pt: (i32, i32), at: (i32, i32)) -> bool {
 }
 
 /// Where a hooked move to `pt` while remote is measured from: the last
-/// hooked position, else the anchor. Right after the veil put the cursor on
-/// the anchor from `warped_from`, a move Windows had already worked out from
-/// there lands far from the anchor: it is measured from there instead.
+/// hooked position, else the anchor.
 fn measure_from(
     pt: (i32, i32),
     last: Option<(i32, i32)>,
     anchor: Option<(i32, i32)>,
-    warped_from: Option<(i32, i32)>,
 ) -> (i32, i32) {
-    match (warped_from, anchor) {
-        (Some(w), Some(a)) if far_from(pt, a) => w,
-        _ => last.or(anchor).unwrap_or(pt),
-    }
+    last.or(anchor).unwrap_or(pt)
 }
 
 /// Display scale in percent of the monitor (x, y) is on (100 at 96 DPI).
@@ -1905,10 +1877,8 @@ unsafe extern "system" fn veil_proc(
     match msg {
         WM_SETCURSOR => {
             unsafe { SetCursor(null_mut()) };
-            // Blank now: the cursor goes on the anchor without being seen.
-            if let Some((x, y)) = with_ctx(|c| c.on_blank()).flatten() {
-                put_cursor(x, y);
-            }
+            // Blank now: the cursor can go on the anchor without being seen.
+            with_ctx(|c| c.on_blank());
             1
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -2193,7 +2163,6 @@ fn capture_thread(
             last_abs: None,
             last_pt: None,
             hold_pending: None,
-            warped_from: None,
             sink: p.sink,
             sink_out: Vec::new(),
             local_pt: cursor_pos(),
@@ -2310,37 +2279,13 @@ mod tests {
     #[test]
     fn moves_are_measured_from_the_last_position_else_the_anchor() {
         assert_eq!(
-            measure_from((2559, 480), Some((2558, 480)), Some((1280, 720)), None),
+            measure_from((2559, 480), Some((2558, 480)), Some((1280, 720))),
             (2558, 480)
         );
         assert_eq!(
-            measure_from((1290, 720), None, Some((1280, 720)), None),
+            measure_from((1290, 720), None, Some((1280, 720))),
             (1280, 720)
         );
-        assert_eq!(measure_from((5, 6), None, None, None), (5, 6));
-    }
-
-    #[test]
-    fn a_move_worked_out_before_the_veil_put_the_cursor_on_the_anchor_is_measured_from_before() {
-        // Worked out from the border, where the cursor was: 3 px, not 1279.
-        assert_eq!(
-            measure_from(
-                (2559, 482),
-                Some((1280, 720)),
-                Some((1280, 720)),
-                Some((2556, 480))
-            ),
-            (2556, 480)
-        );
-        // Worked out from the anchor: measured from there as always.
-        assert_eq!(
-            measure_from(
-                (1284, 721),
-                Some((1280, 720)),
-                Some((1280, 720)),
-                Some((2556, 480))
-            ),
-            (1280, 720)
-        );
+        assert_eq!(measure_from((5, 6), None, None), (5, 6));
     }
 }
