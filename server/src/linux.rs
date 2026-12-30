@@ -38,6 +38,7 @@
 use std::cell::{Cell, OnceCell};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
@@ -302,8 +303,72 @@ fn failure(why: String) -> ServerError {
     }
 }
 
+/// Longest the hub waits for a capture to start. The capture thread may be
+/// in calls of the portal that do not answer for longer; the clients are
+/// taken for gone when the hub does nothing for
+/// [`crate::SILENCE_TIMEOUT`].
+const START_WAIT: Duration = Duration::from_secs(2);
+
+/// Where the capture thread says what came of a start. Either it does, or the
+/// hub gives up waiting first: one of the two takes `settled`, so a capture
+/// that starts too late is known to be nobody's.
+struct Reply {
+    tx: SyncSender<Result<(), String>>,
+    settled: Arc<AtomicBool>,
+}
+
+/// The hub's end of a [`Reply`].
+struct Starting {
+    rx: Receiver<Result<(), String>>,
+    settled: Arc<AtomicBool>,
+}
+
+impl Reply {
+    fn new() -> (Reply, Starting) {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let settled = Arc::new(AtomicBool::new(false));
+        let starting = Starting {
+            rx,
+            settled: settled.clone(),
+        };
+        (Reply { tx, settled }, starting)
+    }
+
+    /// Whether it is still waited for.
+    fn wanted(&self) -> bool {
+        !self.settled.load(Ordering::Acquire)
+    }
+
+    /// Tells `r`; false when nobody waits for it any more.
+    fn give(self, r: Result<(), String>) -> bool {
+        !self.settled.swap(true, Ordering::AcqRel) && self.tx.send(r).is_ok()
+    }
+}
+
+impl Starting {
+    /// What the capture thread says within `limit`.
+    fn wait(self, limit: Duration) -> Result<(), ServerError> {
+        let r = match self.rx.recv_timeout(limit) {
+            Err(RecvTimeoutError::Timeout) if !self.settled.swap(true, Ordering::AcqRel) => {
+                return Err(ServerError::Capture(
+                    "the portal does not answer: the input capture did not start".into(),
+                ));
+            }
+            // Taken by the capture thread just now: it is about to tell.
+            Err(RecvTimeoutError::Timeout) => self.rx.recv().ok(),
+            r => r.ok(),
+        };
+        match r {
+            Some(r) => r.map_err(failure),
+            None => Err(ServerError::Capture(
+                "the input capture thread ended".into(),
+            )),
+        }
+    }
+}
+
 enum Cmd {
-    Start(CaptureParams, SyncSender<Result<(), String>>),
+    Start(CaptureParams, Reply),
     Stop(SyncSender<()>),
 }
 
@@ -437,16 +502,11 @@ impl Opened for Backend {
             crate::remote_desktop::may_ask();
         }
         let cmds = self.cmds.clone().expect("set until drop");
-        let (tx, rx) = mpsc::sync_channel(1);
-        cmds.send(Cmd::Start(p, tx))
+        let (reply, starting) = Reply::new();
+        cmds.send(Cmd::Start(p, reply))
             .map_err(|_| ServerError::Capture("the input capture thread ended".into()))?;
-        match rx.recv() {
-            Ok(Ok(())) => Ok(Box::new(LinuxCapture::new(cmds))),
-            Ok(Err(e)) => Err(failure(e)),
-            Err(_) => Err(ServerError::Capture(
-                "the input capture thread ended".into(),
-            )),
-        }
+        starting.wait(START_WAIT)?;
+        Ok(Box::new(LinuxCapture::new(cmds)))
     }
 }
 
@@ -770,10 +830,14 @@ impl Capturer {
         loop {
             loop {
                 match cmds.try_recv() {
-                    Ok(Cmd::Start(p, reply)) => {
+                    // One that nobody waits for any more is not started.
+                    Ok(Cmd::Start(p, reply)) if reply.wanted() => {
                         let r = self.start(p);
-                        let _ = reply.send(r);
+                        if !reply.give(r) {
+                            self.stop();
+                        }
                     }
+                    Ok(Cmd::Start(..)) => {}
                     Ok(Cmd::Stop(reply)) => {
                         self.stop();
                         let _ = reply.send(());
@@ -1945,6 +2009,55 @@ mod tests {
             }
         });
         c.stop();
+    }
+
+    /// While the capture thread is in a call of the portal, and gets to the
+    /// start only after the hub gave up on it.
+    #[test]
+    fn a_start_the_portal_holds_up_is_given_up_on_and_belongs_to_nobody() {
+        let (tx, rx) = mpsc::channel();
+        let wake = Arc::new(Wake::new().unwrap());
+        let b = Backend {
+            cmds: Some(Cmds { tx, wake }),
+            thread: None,
+            clipboard: None,
+            refresh: Arc::default(),
+        };
+        let (events, _ended) = mpsc::channel();
+        let (done, started) = mpsc::channel();
+        thread::scope(|s| {
+            s.spawn(move || {
+                let r = b.start_capture(params(&events)).map(|_| ());
+                done.send(r).unwrap();
+            });
+            let r = started.recv_timeout(START_WAIT * 5);
+            let Ok(Cmd::Start(_p, reply)) = rx.try_recv() else {
+                panic!("not asked to start");
+            };
+            assert!(matches!(r, Ok(Err(ServerError::Capture(_)))), "{r:?}");
+            assert!(!reply.wanted());
+            assert!(!reply.give(Ok(())));
+        });
+    }
+
+    #[test]
+    fn a_start_is_the_hubs_or_nobodys_however_close_the_limit() {
+        const LIMIT: Duration = Duration::from_millis(1);
+        let mut kept = 0;
+        for i in 0..400 {
+            let (reply, starting) = Reply::new();
+            let t = thread::spawn(move || {
+                thread::sleep(LIMIT * 2 * i / 400);
+                reply.give(Ok(()))
+            });
+            let got = starting.wait(LIMIT).is_ok();
+            assert_eq!(got, t.join().unwrap());
+            kept += u32::from(got);
+        }
+        assert!(kept > 0);
+        let (reply, starting) = Reply::new();
+        drop(reply);
+        assert!(starting.wait(START_WAIT).is_err());
     }
 
     #[test]
