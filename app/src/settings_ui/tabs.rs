@@ -1858,6 +1858,8 @@ mod tests {
                 app.form_mut().cross = CrossMode::Held;
                 app.form_mut().cross_keys = "ctrl+shift".parse().unwrap();
                 app.form_mut().next_screen = "ctrl+alt+shift+pagedown".parse().ok();
+                // Not saved in the middle, which says so over the form.
+                app.last_form = app.form.clone();
                 let gnome = CrossingSupport {
                     held: false,
                     held_key: false,
