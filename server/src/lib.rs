@@ -266,8 +266,13 @@ const QUIT_FILES: Duration = Duration::from_secs(2);
 /// gone and its session ends. It answers each ping, so a live one never is.
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The same for one still heard in datagrams: it is there, and what was lost
-/// on the way holds its TCP up, which sends again after 3 and 6 s or so.
-const HELD_UP_TIMEOUT: Duration = Duration::from_secs(8);
+/// on the way holds its TCP up. Windows sends again 0.3, 0.9, 2.1, 4.5 and
+/// 9.3 s after the first loss, so a network gone for 5 s is back in TCP only
+/// at the last of these.
+const HELD_UP_TIMEOUT: Duration = Duration::from_secs(12);
+/// A client that sent nothing for this long, a ping unanswered, is told in a
+/// datagram with each ping that the server is there.
+const HELD_UP_AFTER: Duration = Duration::from_millis(1500);
 /// Longest a write to a client may block; longer, and the client stopped
 /// reading (a live one reads all the time: clipboard parts wait for its
 /// acknowledgements, so its socket buffer never fills).
@@ -3818,6 +3823,9 @@ fn pump(
                     silent.as_secs_f64()
                 );
                 return Ok(());
+            }
+            if silent > HELD_UP_AFTER {
+                inputs.still_here();
             }
             let t_us = started.elapsed().as_micros() as u64;
             lock(pulse).ping(t_us, now, presses);
@@ -8296,6 +8304,39 @@ mod tests {
         stop.store(true, Ordering::Release);
         says.join().unwrap();
         wait_for("no clients", || watch.get().clients.is_empty());
+    }
+
+    #[test]
+    fn a_client_whose_tcp_is_held_up_hears_the_server_without_the_cursor() {
+        let (addr, _watch) = start(single(), fake_capture(Arc::default()), no_clipboard);
+        let client = connect(addr);
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let took = sock.try_clone().unwrap();
+        let (mut reader, mut writer) = client.split_with_input(sock, addr).unwrap();
+        reader.set_read_timeout(Some(Duration::from_secs(5)), Duration::ZERO);
+        let acks = reader.acks();
+        // Datagrams that came to the client within `d`, as it says every
+        // half a second that it takes them, and answers pings or not.
+        let mut within = |d: Duration, answers: bool| {
+            let (mut n, since) = (0, Instant::now());
+            while since.elapsed() < d {
+                acks.send().unwrap();
+                let until = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < until {
+                    if answers {
+                        writer.send(&Msg::Pong { t_us: 0 }).unwrap();
+                    }
+                    let mut buf = [0; 2048];
+                    n += u32::from(took.recv(&mut buf).is_ok());
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            n
+        };
+        within(Duration::from_millis(500), true);
+        assert_eq!(within(Duration::from_secs(3), true), 0, "TCP does");
+        let n = within(Duration::from_secs(5), false);
+        assert!((3..=6).contains(&n), "{n} datagrams");
     }
 
     #[test]

@@ -17,7 +17,9 @@
 //!
 //! Server to client: `index:u64 | encrypted(first:u64 | entries) | tag`, each
 //! entry `len:u16 | message`, numbered from `first` on; an empty one goes over
-//! TCP only. `index` counts the datagrams and is the nonce. Client to server:
+//! TCP only. One without entries only says that the server is there
+//! ([`InputSender::still_here`]). `index` counts the datagrams and is the
+//! nonce. Client to server:
 //! a [`crate::MOTION_PACKET_LEN`] datagram, its two words the number of the
 //! first message the client does not have.
 
@@ -205,6 +207,17 @@ impl InputSender {
         self.again = Some((now, 0, due));
     }
 
+    /// Tells the client in a datagram without messages that the server is
+    /// there. One hears nothing else of it while TCP is held up and the
+    /// cursor, with its keys, is elsewhere: on another client, or with the
+    /// input helper of this one.
+    pub fn still_here(&mut self) {
+        if let Some(to) = self.has() {
+            self.start(self.next);
+            self.post(to);
+        }
+    }
+
     /// When to call [`InputSender::resend`], if at all.
     pub fn due(&self) -> Option<Instant> {
         self.again.map(|(.., due)| due)
@@ -262,10 +275,7 @@ impl InputSender {
         let Some(first) = self.kept.get(at) else {
             return at;
         };
-        let header = self.index.to_be_bytes();
-        self.buf.clear();
-        self.buf.extend_from_slice(&header);
-        self.buf.extend_from_slice(&first.number.to_be_bytes());
+        self.start(first.number);
         let mut used = 0;
         for k in self.kept.range(at..) {
             used += len(k);
@@ -278,6 +288,20 @@ impl InputSender {
             self.buf.extend_from_slice(bytes);
             at += 1;
         }
+        self.post(to);
+        at
+    }
+
+    /// Starts a datagram whose first message is `number`.
+    fn start(&mut self, number: u64) {
+        self.buf.clear();
+        self.buf.extend_from_slice(&self.index.to_be_bytes());
+        self.buf.extend_from_slice(&number.to_be_bytes());
+    }
+
+    /// Sends the datagram in `buf`.
+    fn post(&mut self, to: SocketAddr) {
+        let header = self.index.to_be_bytes();
         let sealed = crypto::seal(
             self.key.aead(),
             self.index,
@@ -291,7 +315,6 @@ impl InputSender {
             // One that fails is as good as one that is lost.
             let _ = self.way.send_packet(&self.buf);
         }
-        at
     }
 }
 
@@ -1228,6 +1251,30 @@ mod tests {
         let e = b.reader.recv().unwrap_err();
         assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof));
         closer.join().unwrap();
+    }
+
+    #[test]
+    fn a_server_that_says_only_that_it_is_there_is_heard() {
+        let mut b = between();
+        b.inputs.still_here();
+        thread::sleep(20 * MS);
+        assert!(b.datagrams().0.is_empty(), "before the client takes them");
+        b.says();
+        b.send(&press(30, true), Instant::now());
+        let first = b.wait_for(1).remove(0);
+        b.inputs.still_here();
+        let here = b.wait_for(1).remove(0);
+        thread::sleep(50 * MS);
+        let quiet = b.reader.acks.heard.since();
+        assert!(quiet >= 50 * MS);
+        assert!(b.reader.take(&mut here.clone()).is_some());
+        assert!(b.reader.acks.heard.since() < quiet);
+        assert!(b.reader.unanswered);
+        assert!(b.reader.ahead.is_empty(), "no message is in it");
+        assert!(b.reader.take(&mut here.clone()).is_none(), "taken once");
+        // It holds nothing up: the press goes on as before.
+        assert!(b.reader.take(&mut first.clone()).is_some());
+        assert_eq!(b.reader.ahead.len(), 1);
     }
 
     #[test]

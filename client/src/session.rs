@@ -58,8 +58,9 @@ const QUIT_POLL: Duration = Duration::from_millis(100);
 /// the client connects again.
 const SERVER_SILENCE: Duration = Duration::from_secs(5);
 /// The same while the server is still heard in datagrams: it is there, and
-/// what was lost on the way holds its TCP up.
-const SERVER_HELD_UP: Duration = Duration::from_secs(8);
+/// what was lost on the way holds its TCP up. As long as the server waits for
+/// a client.
+const SERVER_HELD_UP: Duration = Duration::from_secs(12);
 /// Longest a write to the server may block: longer, and it stopped reading.
 const WRITE_TIMEOUT: Duration = SERVER_SILENCE;
 /// How often a connected client asks whether it is still its turn ([`Turn`]).
