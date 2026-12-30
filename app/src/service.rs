@@ -1295,7 +1295,13 @@ mod win {
         log_to_file(false);
         let r = (|| -> Result<(), String> {
             stop_service()?;
-            write_conf(&text)?;
+            if let Err(e) = write_conf(&text) {
+                // The settings from before are still there: it goes on.
+                return Err(match start_service() {
+                    Ok(()) => e,
+                    Err(again) => format!("{e}; starting the helper again: {again}"),
+                });
+            }
             describe_registered();
             log("the helper's settings were given again");
             start_service()
@@ -1507,9 +1513,11 @@ mod win {
         Ok(())
     }
 
+    /// Whole or not at all: a full disk leaves the settings from before.
     fn write_conf(text: &str) -> Result<(), String> {
         let path = data_dir().join(AGENT_CONF);
-        fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))
+        crate::live::write_private(&path, text.as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Copies the program at `exe` beside the helper's, where only
