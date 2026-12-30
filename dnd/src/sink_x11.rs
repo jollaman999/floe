@@ -429,6 +429,9 @@ struct Drag {
     accepted: bool,
     /// A position was sent and its status has not come yet.
     awaiting: Option<Instant>,
+    /// The positions sent whose status did not come: more than one when the
+    /// button went up before the answer to the one before.
+    unanswered: u32,
     /// The newest position not sent yet: root x, y and time.
     pending: Option<(i16, i16, u32)>,
     /// The button went up while a status was awaited: decide on it then.
@@ -489,6 +492,7 @@ impl Drag {
             target: None,
             accepted: false,
             awaiting: None,
+            unanswered: 0,
             pending: None,
             release: None,
             up: None,
@@ -690,6 +694,7 @@ impl Drag {
                 && t.elapsed() >= STATUS_WAIT
             {
                 self.awaiting = None;
+                self.unanswered = 0;
                 if let Some(time) = self.release.take() {
                     self.drop_or_leave(time, &mut since);
                 } else {
@@ -747,8 +752,13 @@ impl Drag {
                     let d = e.data.as_data32();
                     if e.type_ == self.atoms.status && Some(d[0]) == self.target.map(|t| t.window) {
                         self.accepted = d[1] & 1 != 0;
-                        self.awaiting = None;
                         self.taking.set(Some(self.accepted));
+                        self.unanswered = self.unanswered.saturating_sub(1);
+                        if self.unanswered > 0 {
+                            // Of the position before the one let go at.
+                            continue;
+                        }
+                        self.awaiting = None;
                         if let Some(time) = self.release.take() {
                             self.drop_or_leave(time, &mut since);
                         }
@@ -930,6 +940,7 @@ impl Drag {
         }
         self.accepted = false;
         self.awaiting = None;
+        self.unanswered = 0;
         let _ = self.conn.flush();
     }
 
@@ -963,6 +974,7 @@ impl Drag {
                 [self.win, 0, at, time, self.atoms.copy],
             );
             self.awaiting = Some(Instant::now());
+            self.unanswered += 1;
         }
         let _ = self.conn.flush();
     }
@@ -1303,6 +1315,69 @@ mod tests {
             to.button(false);
             assert_eq!(to.heard().0, 2, "the next click, early {early}");
             sink.cancel();
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn the_place_let_go_at_decides_and_an_old_target_that_finishes_took_it() {
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        for version in [4, XDND_VERSION] {
+            let to = Slow::open();
+            to.c.change_property32(
+                xproto::PropMode::REPLACE,
+                to.win,
+                to.atoms.aware,
+                xproto::AtomEnum::ATOM,
+                &[version],
+            )
+            .unwrap();
+            to.c.get_input_focus().unwrap().reply().unwrap();
+            let next = |kind: u32| {
+                let until = Instant::now() + Duration::from_millis(250);
+                while Instant::now() < until {
+                    match to.c.poll_for_event().unwrap() {
+                        Some(XEvent::ClientMessage(m)) if m.type_ == kind => {
+                            return Some(m.data.as_data32()[0]);
+                        }
+                        Some(_) => {}
+                        None => thread::sleep(Duration::from_millis(1)),
+                    }
+                }
+                None
+            };
+            let say = |from, kind, data| {
+                let ev = xproto::ClientMessageEvent::new(32, from, kind, data);
+                to.c.send_event(false, from, xproto::EventMask::NO_EVENT, ev)
+                    .unwrap();
+                to.c.flush().unwrap();
+            };
+            SAID.lock().unwrap().clear();
+            let mut sink = X11Sink::grabbing(|a| SAID.lock().unwrap().push(a.to_string()));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            sink.pressed(1);
+            sink.files_in();
+            let from = next(to.atoms.position).expect("no position");
+            // On to a place that takes the files and let go there, before
+            // the answer to the place before, which takes none.
+            to.c.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, to.root, 200, 200, 0)
+                .unwrap();
+            to.button(false);
+            assert_eq!(next(to.atoms.position), Some(from));
+            say(from, to.atoms.status, [to.win, 0, 0, 0, 0]);
+            thread::sleep(Duration::from_millis(50));
+            say(from, to.atoms.status, [to.win, 1, 0, 0, to.atoms.copy]);
+            assert_eq!(next(to.atoms.drop), Some(from), "version {version}");
+            say(from, to.atoms.finished, [to.win, 0, 0, 0, 0]);
+            let end = if version < 5 { "took" } else { "declined" };
+            thread::sleep(Duration::from_millis(200));
+            let said = SAID.lock().unwrap();
+            let line = said.iter().find(|l| l.contains("dropped; the target"));
+            assert!(line.is_some_and(|l| l.contains(end)), "{said:?}");
         }
     }
 
