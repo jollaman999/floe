@@ -806,7 +806,8 @@ mod tests {
 
     /// Sends `count` messages through `net`, a millisecond at a time without
     /// waiting for one, and checks that they come out as they went in.
-    /// Returns how many the datagrams brought first.
+    /// Returns how many the datagrams had brought before the control channel,
+    /// each millisecond, in all.
     fn run_over(seed: u64, count: u32, net: Net) -> usize {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
         let mut b = between();
@@ -886,9 +887,9 @@ mod tests {
                     b.hear(&d);
                 }
             }
-            let ahead = b.came();
-            first += ahead.len();
-            came.extend(ahead);
+            came.extend(b.came());
+            // Not by when they came: the control channel may be late here.
+            first += (b.reader.next - b.reader.over_tcp) as usize;
             while segments.front().is_some_and(|(at, _)| *at <= ms) {
                 let (_, bytes) = segments.pop_front().unwrap();
                 b.to_client.write_all(&bytes).unwrap();
