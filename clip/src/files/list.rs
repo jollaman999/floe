@@ -61,6 +61,10 @@ const SHOWN_MAX: usize = 64;
 /// `CONIN$` and `CONOUT$` among them.
 fn reserved_on_windows(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ');
+    // Most names: none of the devices' is longer.
+    if stem.len() > "CONOUT$".len() {
+        return false;
+    }
     let upper = stem.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
@@ -118,9 +122,13 @@ pub fn check_name(name: &str) -> Result<(), NameFault> {
     if name.len() > NAME_MAX {
         return Err(NameFault::TooLong);
     }
-    if let Some(ch) = name
-        .chars()
-        .find(|&c| matches!(c, '\\' | ':') || c.is_control() || bidi_control(c))
+    // A drag of many files is named while the cursor crosses: ASCII, most of
+    // them, goes by its bytes.
+    let plain = |b: u8| matches!(b, b' '..=b'~') && !matches!(b, b'\\' | b':');
+    if !name.bytes().all(plain)
+        && let Some(ch) = name
+            .chars()
+            .find(|&c| matches!(c, '\\' | ':') || c.is_control() || bidi_control(c))
     {
         return Err(NameFault::Char {
             name: name.to_owned(),
@@ -134,7 +142,7 @@ pub fn check_name(name: &str) -> Result<(), NameFault> {
         if part.is_empty() {
             return Err(NameFault::EmptyPart(name.to_owned()));
         }
-        if part.encode_utf16().count() > PART_MAX {
+        if part.len() > PART_MAX && part.encode_utf16().count() > PART_MAX {
             return Err(NameFault::PartTooLong(name.to_owned()));
         }
         let fault = |part: &str| (name.to_owned(), part.to_owned());
@@ -243,12 +251,29 @@ pub fn composed(text: &str) -> String {
     text.nfc().collect()
 }
 
+/// Whether `c` is ASCII, or a Hangul syllable, kana or Han character, which
+/// have no case and stay as they are in NFC next to each other: [`folded`]
+/// need not look them up, which takes most of its time.
+fn folds_as_ascii(c: char) -> bool {
+    matches!(
+        c,
+        '\0'..='\u{7f}'
+            | '\u{3041}'..='\u{3096}'
+            | '\u{30a1}'..='\u{30fc}'
+            | '\u{4e00}'..='\u{9fff}'
+            | '\u{ac00}'..='\u{d7a3}'
+    )
+}
+
 /// `part` without the dots and spaces Windows drops at its end, in NFC
 /// (as [`composed`]), and each letter folded
 /// (upper case, then lower case: `ß`, `ς` and `ſ` fold as Windows and macOS
 /// compare them, or more).
 fn folded(part: &str) -> String {
     let part = part.trim_end_matches(['.', ' ']);
+    if part.chars().all(folds_as_ascii) {
+        return part.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(part.len());
     for c in part.nfc() {
         for u in c.to_uppercase() {
@@ -262,6 +287,10 @@ fn folded(part: &str) -> String {
 /// short where it must be to fit `rules`. A stem cut short does not end in a
 /// dot or space, and an empty one is `_`.
 fn numbered(part: &str, n: usize, rules: Rules) -> String {
+    // No longer in UTF-16 units than in bytes.
+    if n <= 1 && (1..=PART_MAX).contains(&part.len()) {
+        return part.to_owned();
+    }
     let tag = if n > 1 {
         format!(" ({n})")
     } else {
@@ -343,6 +372,7 @@ impl Names {
 /// at here: as [`from_wire`] names them on this system.
 pub fn local_top_names(names: &[String]) -> Result<Vec<String>, NameFault> {
     let mut here = Names::new(Rules::HERE);
+    here.taken.reserve(names.len());
     names
         .iter()
         .map(|n| {
@@ -483,6 +513,7 @@ fn give_names(raw: &[Option<String>], names: &mut Names) -> Vec<Option<String>> 
         .iter()
         .map(|n| n.as_deref().and_then(for_wire))
         .collect();
+    names.taken.reserve(raw.len());
     let mut out = vec![None; raw.len()];
     for changed in [false, true] {
         for (i, (r, f)) in raw.iter().zip(&fit).enumerate() {
@@ -987,6 +1018,21 @@ pub fn parse_gnome_copied_files(data: &[u8]) -> Option<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn characters_folded_as_ascii_have_no_other_case_and_stay_in_nfc() {
+        use unicode_normalization::{IsNormalized, is_nfc_quick};
+        let mut n = 0;
+        for c in ('\0'..=char::MAX).filter(|&c| folds_as_ascii(c)) {
+            assert_eq!(is_nfc_quick([c].into_iter()), IsNormalized::Yes, "{c:?}");
+            let slow: String = c.to_uppercase().flat_map(char::to_lowercase).collect();
+            assert_eq!(slow, c.to_ascii_lowercase().to_string(), "{c:?}");
+            n += 1;
+        }
+        assert!(n > 32_000, "{n}");
+        // Jamo after a syllable compose with it.
+        assert_eq!(folded("\u{ac00}\u{11a8}A"), "\u{ac01}a");
+    }
 
     #[test]
     fn names_that_escape_the_folder_are_refused() {
