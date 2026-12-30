@@ -756,7 +756,7 @@ impl Window {
     /// Reads what the clipboard holds, the `first` time or again.
     fn read(&self, first: bool) -> Result<Read, ClipError> {
         let max = proto::MAX_FRAME_LEN;
-        let open = Open::new(self.hwnd)?;
+        let mut open = Open::new(self.hwnd)?;
         // SAFETY: plain calls, with the clipboard open.
         if unsafe { CountClipboardFormats() } == 0
             || only_these(&present_formats(), &self.shared.ole_left)
@@ -771,6 +771,17 @@ impl Window {
         {
             // It is about to leave the data itself there (see [`SETTLE`]).
             if seq != self.last_seq || self.changed_at.elapsed() < SETTLE / 2 {
+                return Ok(Read::Busy);
+            }
+            // Asked with the clipboard closed: its next copy, or another
+            // program's, does not wait for the answer.
+            drop(open);
+            if !answers(owner) {
+                return Ok(Read::Busy);
+            }
+            open = Open::new(self.hwnd)?;
+            // SAFETY: a plain call.
+            if unsafe { GetClipboardSequenceNumber() } != seq {
                 return Ok(Read::Busy);
             }
             open.maker.set(owner);
@@ -1154,7 +1165,10 @@ impl WinClipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+    use windows_sys::Win32::System::DataExchange::GetOpenClipboardWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowThreadProcessId, PM_REMOVE, PeekMessageW,
+    };
 
     #[test]
     fn a_change_is_read_again_no_longer_than_the_peers_copy_waits_for_it() {
@@ -1172,8 +1186,9 @@ mod tests {
 
     /// A program that copied and does not handle its messages, as one that
     /// waits for the clipboard to copy again, is not waited for with the
-    /// clipboard open: it could not open it for up to 22 s. Its copy is read
-    /// once it handles them. Changes the clipboard.
+    /// clipboard open: it could not open it for up to 22 s. Nor is its answer
+    /// ([`ANSWER`]). Its copy is read once it handles them. Changes the
+    /// clipboard.
     #[test]
     fn a_program_that_is_busy_after_a_copy_can_open_the_clipboard() {
         let mut clip = WinClipboard::new().unwrap();
@@ -1195,15 +1210,24 @@ mod tests {
             assert!(unsafe { OleSetClipboard(copy.as_raw()) } >= 0);
             let start = Instant::now();
             let (mut shut, mut longest) = (None, Duration::ZERO);
+            let (mut ours, mut longest_ours) = (None, Duration::ZERO);
             while start.elapsed() < busy {
                 // SAFETY: plain calls, closed right after it was opened.
                 let opened = unsafe { OpenClipboard(null_mut()) != 0 && CloseClipboard() != 0 };
                 if opened {
-                    shut = None;
+                    (shut, ours) = (None, None);
                 } else {
                     longest = longest.max(shut.get_or_insert_with(Instant::now).elapsed());
+                    let mut pid = 0;
+                    // SAFETY: plain calls; none has it open any more is no
+                    // window, which has no process.
+                    unsafe { GetWindowThreadProcessId(GetOpenClipboardWindow(), &mut pid) };
+                    if pid == std::process::id() {
+                        let since = ours.get_or_insert_with(Instant::now);
+                        longest_ours = longest_ours.max(since.elapsed());
+                    }
                 }
-                thread::sleep(Duration::from_millis(5));
+                thread::sleep(Duration::from_millis(2));
             }
             let end = Instant::now() + Duration::from_secs(3);
             while Instant::now() < end {
@@ -1219,10 +1243,12 @@ mod tests {
             take_off(&copy);
             // SAFETY: the OleInitialize above went through.
             unsafe { OleUninitialize() };
-            longest
+            (longest, longest_ours)
         });
         let got = rx.recv_timeout(busy + Duration::from_secs(3));
-        let longest = copier.join().unwrap();
+        let (longest, ours) = copier.join().unwrap();
+        println!("kept from it for {longest:?}, by this process {ours:?}");
+        assert!(ours < ANSWER * 4 / 5, "open here for {ours:?}");
         assert!(
             longest < Duration::from_millis(400),
             "the clipboard was kept from it for {longest:?}"
