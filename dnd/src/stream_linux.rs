@@ -725,6 +725,11 @@ impl Drop for Mount {
     }
 }
 
+/// Whether `feed`, which stopped coming before, comes in again.
+fn comes_again(feed: &Feed) -> bool {
+    matches!(feed.checked(), Ok(false))
+}
+
 /// The names of `paths`, the top-level entries of `feed` in its folder.
 fn top_names(paths: &[PathBuf], feed: &Feed) -> Result<Vec<OsString>, String> {
     let known: HashSet<&OsStr> = feed
@@ -824,12 +829,18 @@ impl Mount {
             self.feed.id(),
             dir.display()
         ));
-        let failed = self.feed.wait().is_err();
-        let ended = Instant::now();
+        let _ = self.feed.wait();
+        let mut ended = Instant::now();
         let mut retry = ended;
         let mut refused = false;
         loop {
+            if comes_again(&self.feed) {
+                let _ = self.feed.wait();
+                ended = Instant::now();
+            }
             let now = Instant::now();
+            // One that only stopped coming may come again: not failed.
+            let failed = matches!(self.feed.state(), State::Failed(_));
             let failed = failed || self.off.load(Ordering::Acquire);
             let what = next(failed, &lock(&self.stream.seen), ended, now, &t);
             match what {
@@ -1409,6 +1420,30 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(!folder.exists(), "removed once the mount went");
+    }
+
+    #[test]
+    #[ignore = "waits for clip::files::STALL"]
+    fn the_mount_of_a_copy_that_comes_again_after_a_minute_is_still_there() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("mount-again");
+        let body = data(4000, 3);
+        let feed = copy(&t, vec![file("a.bin", body.len() as u64)]);
+        let paths = [feed.dir().join("a.bin")];
+        let root = t.0.join("stream");
+        let m = Mount::at(&root, &paths, feed.clone()).unwrap();
+        let dir = root.join("000000000000002a");
+        let keeper = m.spawn(SHORT, quiet).unwrap();
+        thread::sleep(clip::files::STALL + Duration::from_secs(1));
+        assert!(mounted(&dir), "it may come again");
+        feed.progress();
+        fs::write(&paths[0], &body).unwrap();
+        feed.done();
+        assert!(fs::read(dir.join("a.bin")).unwrap() == body);
+        keeper.join().unwrap();
+        assert!(!mounted(&dir));
     }
 
     #[test]

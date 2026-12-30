@@ -18,7 +18,8 @@
 //! [`HOLD`]; when they are still not in, the answer is `NFS3ERR_JUKEBOX`
 //! and the client asks again a few seconds later. The mount is soft, so a
 //! read held past its time-out would fail instead. A copy that fails, or
-//! stops coming for `clip::files::STALL`, fails the read with `NFS3ERR_IO`.
+//! stops coming for `clip::files::STALL`, fails the read with `NFS3ERR_IO`;
+//! the reads of one that comes again go on.
 //!
 //! NFS has no open and no close: the server never learns that a program
 //! stopped reading. Calling off a paste in Finder therefore does not stop
@@ -56,7 +57,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -625,51 +626,26 @@ trait Source: Send + Sync {
 /// The files of a [`Feed`] as a [`Source`].
 struct FeedSource {
     feed: Arc<Feed>,
-    /// How the copy ended, once it did ([`Feed::wait`], on a thread of its
-    /// own): a copy that stopped coming fails here only.
-    end: Mutex<Option<Result<(), String>>>,
-    ended: Condvar,
+    /// [`Feed::checked`], another in tests.
+    checked: fn(&Feed) -> io::Result<bool>,
 }
 
 impl FeedSource {
-    fn new(feed: Arc<Feed>) -> io::Result<Arc<FeedSource>> {
-        let source = Arc::new(FeedSource {
+    fn new(feed: Arc<Feed>) -> Arc<FeedSource> {
+        Arc::new(FeedSource {
             feed,
-            end: Mutex::new(None),
-            ended: Condvar::new(),
-        });
-        let s = source.clone();
-        thread::Builder::new()
-            .name("stream-nfs-wait".into())
-            .spawn(move || {
-                let r = s.feed.wait();
-                *lock(&s.end) = Some(r);
-                s.ended.notify_all();
-            })?;
-        Ok(source)
-    }
-
-    /// Waits for the copy to end; true when it failed.
-    fn wait(&self) -> bool {
-        let mut end = lock(&self.end);
-        loop {
-            if let Some(r) = &*end {
-                return r.is_err();
-            }
-            end = self.ended.wait(end).unwrap_or_else(|e| e.into_inner());
-        }
+            checked: Feed::checked,
+        })
     }
 }
 
 impl Source for FeedSource {
     fn have(&self, index: usize) -> Have {
-        if let Some(Err(why)) = &*lock(&self.end) {
-            return Have::Failed(why.clone());
-        }
-        match self.feed.state() {
-            State::Done => Have::Done,
-            State::Failed(why) => Have::Failed(why),
-            State::Coming => {
+        // One that stopped coming fails only until it comes again.
+        match (self.checked)(&self.feed) {
+            Ok(true) => Have::Done,
+            Err(why) => Have::Failed(why.to_string()),
+            Ok(false) => {
                 let upto = self
                     .feed
                     .entries()
@@ -1759,6 +1735,11 @@ fn next(failed: bool, seen: &Seen, ended: Instant, now: Instant, t: &Times) -> N
     }
 }
 
+/// Whether `feed`, which stopped coming before, comes in again.
+fn comes_again(feed: &Feed) -> bool {
+    matches!(feed.checked(), Ok(false))
+}
+
 /// The names of `paths`, the top-level entries of `feed` in its folder.
 fn top_names(paths: &[PathBuf], feed: &Feed) -> Result<Vec<OsString>, String> {
     let known: HashSet<&OsStr> = feed
@@ -1791,7 +1772,6 @@ fn top_names(paths: &[PathBuf], feed: &Feed) -> Result<Vec<OsString>, String> {
 /// is open.
 pub struct Mount {
     server: Arc<Server>,
-    source: Arc<FeedSource>,
     feed: Arc<Feed>,
     dir: PathBuf,
     paths: Vec<PathBuf>,
@@ -1825,19 +1805,18 @@ impl Mount {
         let made = fs::metadata(&dir)
             .map_err(|e| format!("cannot read {}: {e}", dir.display()))
             .and_then(|meta| {
-                let source = FeedSource::new(feed.clone())
-                    .map_err(|e| format!("cannot watch the copy: {e}"))?;
+                let source = FeedSource::new(feed.clone());
                 let mut server = Server::new(
                     feed.id(),
                     feed.entries(),
-                    source.clone(),
+                    source,
                     (meta.uid(), meta.gid()),
                     HOLD,
                 )?;
                 server.prove_within = prove_within;
-                Ok((source, server))
+                Ok(server)
             });
-        let (source, server) = match made {
+        let server = match made {
             Ok(m) => m,
             Err(e) => {
                 let _ = fs::remove_dir(&dir);
@@ -1846,7 +1825,6 @@ impl Mount {
         };
         let mut m = Mount {
             server: Arc::new(server),
-            source,
             feed,
             paths: names.iter().map(|n| dir.join(n)).collect(),
             dir,
@@ -1899,12 +1877,18 @@ impl Mount {
             self.feed.id(),
             dir.display()
         ));
-        let failed = self.source.wait();
-        let ended = Instant::now();
+        let _ = self.feed.wait();
+        let mut ended = Instant::now();
         let mut retry = ended;
         let mut refused = false;
         loop {
+            if comes_again(&self.feed) {
+                let _ = self.feed.wait();
+                ended = Instant::now();
+            }
             let now = Instant::now();
+            // One that only stopped coming may come again: not failed.
+            let failed = matches!(self.feed.state(), State::Failed(_));
             let what = next(failed, &lock(&self.server.seen), ended, now, &t);
             match what {
                 Next::Wait => {}
@@ -2813,7 +2797,7 @@ mod tests {
             &t,
             vec![file("a.bin", body.len() as u64), file("b.bin", 10)],
         );
-        let source = FeedSource::new(feed.clone()).unwrap();
+        let source = FeedSource::new(feed.clone());
         let hold = Duration::from_secs(2);
         let s = Arc::new(Server::new(42, feed.entries(), source.clone(), (501, 20), hold).unwrap());
         let addr = s.start().unwrap();
@@ -2866,7 +2850,7 @@ mod tests {
         assert_eq!(feed.state(), State::Coming);
         fs::write(feed.dir().join("b.bin"), b"0123456789").unwrap();
         feed.done();
-        assert!(!source.wait(), "in, checked");
+        assert!(feed.wait().is_ok(), "in, checked");
         assert_eq!(lock(&s.seen).ended, vec![true, false]);
         assert_eq!(lock(&s.seen).reading, 0);
 
@@ -3001,7 +2985,7 @@ mod tests {
         let feed = copy(&t, vec![file("a.bin", body.len() as u64)]);
         fs::write(feed.dir().join("a.bin"), &body).unwrap();
         feed.done();
-        let source = FeedSource::new(feed.clone()).unwrap();
+        let source = FeedSource::new(feed.clone());
         let s = Arc::new(
             Server::new(
                 42,
@@ -3053,7 +3037,7 @@ mod tests {
         let t = TempDir::new("tcp-fail");
         let feed = copy(&t, vec![file("a.bin", 200_000)]);
         fs::write(feed.dir().join("a.bin"), data(1000, 1)).unwrap();
-        let source = FeedSource::new(feed.clone()).unwrap();
+        let source = FeedSource::new(feed.clone());
         let s = Arc::new(
             Server::new(
                 42,
@@ -3080,7 +3064,55 @@ mod tests {
         let (st, _, _) = read_reply(&c.call(1, NFSPROC3_READ, &fh_args(&s.handle_of(1), &rest)));
         failing.join().unwrap();
         assert_eq!(st, NFS3ERR_IO);
-        assert!(source.wait(), "failed");
+        assert!(feed.wait().is_err(), "failed");
+        s.stop();
+    }
+
+    #[test]
+    fn a_copy_that_comes_again_after_it_stopped_is_read_on() {
+        static STOPPED: AtomicBool = AtomicBool::new(true);
+        let t = TempDir::new("again");
+        let feed = copy(&t, vec![file("a.bin", 3000)]);
+        fs::write(feed.dir().join("a.bin"), data(1000, 1)).unwrap();
+        let source = FeedSource {
+            feed: feed.clone(),
+            checked: |feed| match STOPPED.load(Ordering::SeqCst) {
+                true => Err(io::ErrorKind::TimedOut.into()),
+                false => feed.checked(),
+            },
+        };
+        assert!(matches!(source.have(0), Have::Failed(_)));
+        STOPPED.store(false, Ordering::SeqCst);
+        assert_eq!(source.have(0), Have::Coming { upto: 1000 });
+        feed.done();
+        assert_eq!(source.have(0), Have::Done);
+    }
+
+    #[test]
+    #[ignore = "waits for clip::files::STALL"]
+    fn over_tcp_a_copy_that_comes_again_after_a_minute_is_read_on() {
+        let t = TempDir::new("tcp-again");
+        let body = data(2000, 1);
+        let feed = copy(&t, vec![file("a.bin", 2000)]);
+        fs::write(feed.dir().join("a.bin"), &body[..1000]).unwrap();
+        let source = FeedSource::new(feed.clone());
+        let hold = Duration::from_secs(1);
+        let s = Arc::new(Server::new(42, feed.entries(), source, (501, 20), hold).unwrap());
+        let addr = s.start().unwrap();
+        thread::sleep(clip::files::STALL + Duration::from_secs(1));
+        let mut c = Client(TcpStream::connect(addr).unwrap());
+        c.0.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut rest = Vec::new();
+        rest.put_u64(1000);
+        rest.put_u32(4096);
+        let args = fh_args(&s.handle_of(1), &rest);
+        let (st, _, _) = read_reply(&c.call(1, NFSPROC3_READ, &args));
+        assert_eq!(st, NFS3ERR_IO, "stopped");
+        fs::write(feed.dir().join("a.bin"), &body).unwrap();
+        feed.progress();
+        let (st, got, _) = read_reply(&c.call(2, NFSPROC3_READ, &args));
+        assert_eq!(st, NFS3_OK, "came again");
+        assert!(got == body[1000..]);
         s.stop();
     }
 
