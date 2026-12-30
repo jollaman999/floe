@@ -225,6 +225,87 @@ impl Still {
     }
 }
 
+/// Whether the window server took the moves posted so far.
+///
+/// Posting returns at once, and the window server puts the cursor there
+/// later: usually in 0.2 ms, but at times a busy Mac took 10 to 250 ms for
+/// each event, for a second. The moves posted meanwhile waited in its queue
+/// and the cursor went through all of those old places, up to 1.2 s late. So
+/// no more are read until it took those posted: the ones that come by then
+/// go in together.
+///
+/// It counts the events of each type it took, right after it moved the
+/// cursor, also while a program holds the cursor or puts it elsewhere. Where
+/// the cursor is tells nothing: it is said to be at a move's place before
+/// the move is taken, and goes back when another program takes that one out.
+///
+/// Such a move is never counted, nor are those of a session that is not on
+/// the screen, or late. [`Landing::lost`] is for these: nothing is awaited
+/// for a while then, and for longer each time it comes again.
+#[derive(Debug, Default)]
+pub struct Landing {
+    /// The type of the moves posted last, and its count once all are taken.
+    awaited: Option<(u32, u32)>,
+    /// Nothing is awaited until then.
+    off_until: Option<Instant>,
+    /// How long that was the last time.
+    off: Duration,
+    /// How often all were taken since.
+    fine: u32,
+}
+
+/// How long nothing is awaited after moves were not taken: at first, and at
+/// most.
+const OFF_FIRST: Duration = Duration::from_secs(1);
+const OFF_MOST: Duration = Duration::from_secs(600);
+/// So many times all were taken in a row: what was in the way is gone.
+const FINE: u32 = 200;
+
+impl Landing {
+    /// A move of type `ty` is about to be posted, with `count` taken.
+    pub fn posting(&mut self, ty: u32, count: u32) {
+        let behind = match self.awaited {
+            // More than awaited when another mouse moves too.
+            Some((t, all)) if t == ty && rises_to(count, all) => all,
+            _ => count,
+        };
+        self.awaited = Some((ty, behind.wrapping_add(1)));
+    }
+
+    /// The type and the count to wait for at `now`; `None` when there is
+    /// nothing to wait for.
+    pub fn awaited(&mut self, now: Instant) -> Option<(u32, u32)> {
+        if self.off_until.is_some_and(|t| now < t) {
+            self.awaited = None;
+        }
+        self.awaited
+    }
+
+    /// All were taken.
+    pub fn landed(&mut self) {
+        self.fine = self.fine.saturating_add(1);
+    }
+
+    /// The count did not rise for as long as it is waited for; returns how
+    /// long nothing is awaited now.
+    pub fn lost(&mut self, now: Instant) -> Duration {
+        self.off = if self.off.is_zero() || self.fine >= FINE {
+            OFF_FIRST
+        } else {
+            (self.off * 4).min(OFF_MOST)
+        };
+        self.fine = 0;
+        self.off_until = Some(now + self.off);
+        self.awaited = None;
+        self.off
+    }
+}
+
+/// Whether the count `now` has yet to rise to `all`; it wraps around.
+pub fn rises_to(now: u32, all: u32) -> bool {
+    (all.wrapping_sub(now) as i32) > 0
+}
+
 /// Points of a line of scrolling, as CGEventSourceGetPixelsPerLine has it
 /// unless it is set.
 const POINTS_PER_LINE: i32 = 10;
@@ -621,6 +702,72 @@ mod tests {
         assert!(!s.needs_move(true), "it moved");
         s.press(true);
         assert!(!s.needs_move(true), "it moved before the second button");
+    }
+
+    #[test]
+    fn the_moves_posted_are_awaited_until_all_are_taken() {
+        let (moved, dragged) = (5, 6);
+        let now = Instant::now();
+        let mut l = Landing::default();
+        assert_eq!(l.awaited(now), None, "nothing posted");
+        // Around the end of the count.
+        let start = u32::MAX - 1;
+        for _ in 0..3 {
+            l.posting(moved, start);
+        }
+        assert_eq!(l.awaited(now), Some((moved, 1)));
+        assert!(rises_to(start, 1) && rises_to(0, 1) && !rises_to(1, 1));
+        // One more behind those still on their way.
+        l.posting(moved, 0);
+        assert_eq!(l.awaited(now), Some((moved, 2)));
+        // Another mouse moved as well: the count is past what was awaited.
+        l.posting(moved, 9);
+        assert_eq!(l.awaited(now), Some((moved, 10)));
+        assert!(!rises_to(12, 10));
+        // A button went down: drags are counted on their own.
+        l.posting(dragged, 100);
+        assert_eq!(l.awaited(now), Some((dragged, 101)));
+    }
+
+    #[test]
+    fn moves_that_are_not_taken_are_awaited_ever_more_seldom() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut l = Landing::default();
+        let mut waits = 0;
+        // An hour of moves of which one in ten is taken out on its way.
+        while now < start + Duration::from_secs(3600) {
+            for _ in 0..9 {
+                l.posting(5, 7);
+                if l.awaited(now).is_some() {
+                    l.landed();
+                }
+            }
+            l.posting(5, 7);
+            if l.awaited(now).is_some() {
+                waits += 1;
+                let off = l.lost(now);
+                assert_eq!(l.awaited(now), None);
+                l.posting(5, 7);
+                assert_eq!(l.awaited(now + off / 2), None, "still off");
+                l.posting(5, 7);
+                assert_eq!(l.awaited(now + off), Some((5, 8)), "tried again");
+            }
+            now += Duration::from_millis(10);
+        }
+        assert!((6..=11).contains(&waits), "{waits} waits for nothing");
+    }
+
+    #[test]
+    fn after_all_are_taken_for_long_the_next_loss_is_a_first_one() {
+        let now = Instant::now();
+        let mut l = Landing::default();
+        assert_eq!(l.lost(now), OFF_FIRST);
+        assert_eq!(l.lost(now), OFF_FIRST * 4);
+        for _ in 0..FINE {
+            l.landed();
+        }
+        assert_eq!(l.lost(now), OFF_FIRST);
     }
 
     #[test]

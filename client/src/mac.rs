@@ -24,12 +24,12 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, MoveNow, Op, Pos, Rect, Screen, Shared, State,
-    cmd_channel, coalesce,
+    Cmd, CmdReceiver, CmdSender, DirectMotion, Ignored, InputCost, Keep, MoveNow, Op, Order, Pos,
+    Rect, Screen, Shared, State, cmd_channel, coalesce,
 };
 use crate::mac_logic::{
-    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, MAC_KANA, Modifiers, Source, Still,
-    WheelLines, hanja_keys, mac_button, swap_control_command,
+    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, Landing, MAC_KANA, Modifiers, Source,
+    Still, WheelLines, hanja_keys, mac_button, rises_to, swap_control_command,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -92,6 +92,7 @@ unsafe extern "C" {
     fn CGEventSetDoubleValueField(event: CGEventRef, field: u32, value: f64);
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventSourceCounterForEventType(state: i32, ty: u32) -> u32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
 }
@@ -179,6 +180,24 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 /// What posting one move costs before it is measured here: taken as dear as
 /// `SendInput` on Windows, not measured on a Mac.
 const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(350));
+
+/// What a move takes from its post until the cursor is there, before it is
+/// measured here: 0.15 to 0.2 ms at the median on a Mac.
+const LAND_COST: InputCost = InputCost::new(Duration::from_micros(200));
+/// A stroke's shape gets this many positions of those that came at once,
+/// however long a post takes: a busy Mac took up to 0.15 ms for one, and the
+/// 14 a [`SHAPE_BUDGET`] pays for then cut corners off a stroke whose moves
+/// had waited for a tenth of a second. A circle of 120 pixels takes 25 for
+/// each turn.
+///
+/// [`SHAPE_BUDGET`]: crate::inject::SHAPE_BUDGET
+const SHAPE_LEAST: usize = 256;
+/// How long the motion thread sleeps between two looks at whether the moves
+/// posted were taken (see [`Landing`]).
+const LOOK_EVERY: Duration = Duration::from_micros(50);
+/// How long they are waited for: longer than the 250 ms one event was seen
+/// to take on a busy Mac.
+const LAND_WAIT: Duration = Duration::from_millis(300);
 
 /// What the status says while the needed permission is missing.
 pub(crate) const ACCESS_WAIT: &str = "waiting for Accessibility: allow Floe (or the terminal it \
@@ -272,7 +291,7 @@ pub(crate) fn start(
     let clip = join_clipboard();
     let (tx, rx) = cmd_channel();
     let shared = Arc::new(Shared::new(Injector::new(screen, events, status), &rx));
-    let direct = shared.clone();
+    let direct = Arc::new(Direct(shared.clone()));
     let thread = thread::Builder::new()
         .name("inject".into())
         .spawn(move || {
@@ -290,6 +309,88 @@ pub(crate) fn start(
         },
         thread,
     ))
+}
+
+/// The injector as the motion thread uses it: a motion is done once the
+/// window server took it (see [`Landing`]).
+struct Direct(Arc<Shared<Injector>>);
+
+impl Direct {
+    /// Waits until the moves just posted are taken. The injector is free
+    /// meanwhile: a button does not wait.
+    fn land(&self) {
+        let started = Instant::now();
+        let awaited = self.0.lock().landing.awaited(started);
+        let Some((ty, all)) = awaited else { return };
+        let (mut was, mut since) = (taken(ty), started);
+        let moves = all.wrapping_sub(was) as i32;
+        while rises_to(was, all) {
+            thread::sleep(LOOK_EVERY);
+            let now = taken(ty);
+            if now != was {
+                (was, since) = (now, Instant::now());
+            } else if since.elapsed() >= LAND_WAIT {
+                let off = self.0.lock().landing.lost(Instant::now());
+                if proto::status::verbose() {
+                    log(format!(
+                        "moves of type {ty} not taken for {} ms, not waiting for any for {} s",
+                        LAND_WAIT.as_millis(),
+                        off.as_secs()
+                    ));
+                }
+                return;
+            }
+        }
+        let mut inj = self.0.lock();
+        inj.landing.landed();
+        if moves > 0 {
+            inj.landed.measured(started.elapsed(), moves as usize);
+        }
+    }
+}
+
+impl DirectMotion for Direct {
+    fn motions(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        path: &mut Vec<Pos>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+    ) -> bool {
+        let put = self.0.motions(order, cmds, path, decide);
+        if put && !path.is_empty() {
+            self.land();
+        }
+        put
+    }
+
+    fn commands(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        now: &mut Vec<Cmd>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Cmd>),
+    ) -> bool {
+        self.0.commands(order, cmds, now, decide)
+    }
+
+    fn working(&self) -> Option<u64> {
+        self.0.working()
+    }
+
+    fn fractions(&self) -> bool {
+        self.0.fractions()
+    }
+
+    fn helper_notes(&self) -> bool {
+        self.0.helper_notes()
+    }
+}
+
+/// How many events of type `ty` the window server took.
+fn taken(ty: u32) -> u32 {
+    // SAFETY: a plain query.
+    unsafe { CGEventSourceCounterForEventType(HID_SYSTEM_STATE, ty) }
 }
 
 /// The `inject` thread: runs until every command sender is gone; returns why.
@@ -663,6 +764,9 @@ struct Injector {
     ignored_logged: Ignored,
     /// What posting a move takes here, averaged as it goes.
     cost: InputCost,
+    /// What a move takes until the cursor is there, averaged as it goes.
+    landed: InputCost,
+    landing: Landing,
     /// Kept from stroke to stroke, so a motion allocates nothing.
     places: Vec<Pos>,
 }
@@ -709,7 +813,23 @@ impl Injector {
             stats_at: Instant::now(),
             ignored_logged: Ignored::default(),
             cost: MOVE_COST,
+            landed: LAND_COST,
+            landing: Landing::default(),
             places: Vec::new(),
+        }
+    }
+
+    /// How many positions of a stroke go in together: every one of as many
+    /// as the window server takes in [`SHAPE_BUDGET`], and of more those the
+    /// shape takes, as many as can be posted in that time and
+    /// [`SHAPE_LEAST`] in any case.
+    ///
+    /// [`SHAPE_BUDGET`]: crate::inject::SHAPE_BUDGET
+    fn keep(&self) -> Keep {
+        let all = self.landed.keep().most;
+        Keep {
+            all,
+            most: self.cost.keep().most.max(all).max(SHAPE_LEAST),
         }
     }
 
@@ -729,7 +849,7 @@ impl Injector {
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
-        self.coalesced += coalesce(batch, &self.state, self.cost.keep()) as u64;
+        self.coalesced += coalesce(batch, &self.state, self.keep()) as u64;
         let mut ops = Vec::new();
         let was = self.state.entered();
         for c in batch.iter() {
@@ -763,6 +883,7 @@ impl Injector {
                     };
                     let held = self.buttons.iter().next().and_then(|c| mac_button(*c));
                     let (ty, number) = held.map_or((MOUSE_MOVED, 0), |b| (b.dragged, b.number));
+                    self.landing.posting(ty, taken(ty));
                     let e = CGEventCreateMouseEvent(self.source, ty, to, number);
                     if !e.is_null() {
                         // Between whole points, so the deltas of moves by
@@ -904,7 +1025,7 @@ impl MoveNow for Injector {
     /// One posted move for each place [`State::path`] keeps, in order.
     fn path_now(&mut self, points: &[Pos]) -> bool {
         let mut places = std::mem::take(&mut self.places);
-        self.state.path(points, self.cost.keep(), &mut places);
+        self.state.path(points, self.keep(), &mut places);
         for p in &places {
             self.post(p.move_to());
         }
