@@ -727,9 +727,31 @@ pub fn behind_in(s: &State) -> bool {
     s.on && s.version.as_deref().is_none_or(behind)
 }
 
-/// Whether the helper is on and behind this program ([`behind_in`]).
+/// Whether the helper is on and behind this program ([`behind_in`]), or a
+/// build of the same version whose commit neither knows: then the programs
+/// themselves are compared, as the helper takes no input from another one.
 pub fn behind_this() -> bool {
-    behind_in(&state())
+    let s = state();
+    behind_in(&s) || s.on && says_same_unknown(OWN_VERSION, s.version.as_deref()) && differs()
+}
+
+/// Whether the version `other` is `own`, and does not say which commit.
+fn says_same_unknown(own: &str, other: Option<&str>) -> bool {
+    own.ends_with("(unknown)") && other.is_some_and(|v| !other_version_than(v, own))
+}
+
+/// Whether the helper's program is another one than this.
+#[cfg(windows)]
+fn differs() -> bool {
+    let helper = program_dir().join("floe.exe");
+    proto::exe::current_exe()
+        .and_then(|me| server::helper::same_program(&me, &helper))
+        .is_ok_and(|same| !same)
+}
+
+#[cfg(not(windows))]
+fn differs() -> bool {
+    false
 }
 
 /// Whether the helper, as `s` finds it, is as the settings ask (`wanted`)
@@ -2581,6 +2603,18 @@ mod tests {
         };
         assert!(!has_old_settings(true, &other), "to be updated");
         assert!(!has_old_settings(true, &State::default()), "off");
+    }
+
+    #[test]
+    fn only_builds_that_do_not_say_their_commit_are_compared_themselves() {
+        let unknown = "0.5.0 (unknown)";
+        assert!(says_same_unknown(unknown, Some("0.5.0 (unknown)\r\n")));
+        assert!(!says_same_unknown(unknown, Some("0.4.4 (unknown)")));
+        assert!(!says_same_unknown(unknown, None));
+        assert!(!says_same_unknown(
+            "0.5.0 (abc1234)",
+            Some("0.5.0 (abc1234)")
+        ));
     }
 
     #[test]
