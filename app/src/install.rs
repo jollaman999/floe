@@ -2191,6 +2191,12 @@ const ICON: &[u8] = include_bytes!("../../assets/floe.ico");
 #[cfg(windows)]
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
+/// Where Windows keeps which programs of [`RUN_KEY`] the user turned off in
+/// Task Manager or Settings, by the same names ([`run_turned_off`]).
+#[cfg(windows)]
+const APPROVED_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+
 /// The name of Floe's value in [`RUN_KEY`].
 #[cfg(windows)]
 const RUN_NAME: &str = "Floe";
@@ -2296,13 +2302,45 @@ fn elevated_script(powershell: &Path, script: &str) -> String {
     )
 }
 
-/// Whether Floe starts at login.
+/// Whether Floe starts at login: the Run key has it, and it is not turned
+/// off in Windows' own startup settings.
 #[cfg(windows)]
 pub fn autostart_enabled() -> bool {
-    hidden("reg.exe")
-        .args(["query", RUN_KEY, "/v", RUN_NAME])
+    run_value(RUN_KEY).is_some() && !turned_off_in_windows()
+}
+
+/// Whether the user turned Floe's start at login off in Task Manager or
+/// Settings.
+#[cfg(windows)]
+fn turned_off_in_windows() -> bool {
+    run_value(APPROVED_KEY).is_some_and(|v| run_turned_off(&v))
+}
+
+/// What `reg query` says of Floe's value in `key`; `None` when it has none.
+#[cfg(windows)]
+fn run_value(key: &str) -> Option<String> {
+    let out = hidden("reg.exe")
+        .args(["query", key, "/v", RUN_NAME])
         .output()
-        .is_ok_and(|o| o.status.success())
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Whether the value of `StartupApproved` in `query`, what `reg query` wrote
+/// of it, says turned off: its first byte is then odd (`03`, `01`), and
+/// even (`02`, `06`) when on. Microsoft does not document it.
+#[cfg(any(windows, test))]
+fn run_turned_off(query: &str) -> bool {
+    let mut words = query
+        .split_whitespace()
+        .skip_while(|w| *w != "REG_BINARY")
+        .skip(1);
+    words
+        .next()
+        .and_then(|hex| u8::from_str_radix(hex.get(..2)?, 16).ok())
+        .is_some_and(|first| first & 1 == 1)
 }
 
 /// The program of this user's Floe: the package's when a package manager
@@ -2329,7 +2367,7 @@ fn autostart_line(bin: &Path) -> String {
 #[cfg(windows)]
 pub fn set_autostart(on: bool) -> Result<(), Error> {
     if !on {
-        if !autostart_enabled() {
+        if run_value(RUN_KEY).is_none() {
             return Ok(());
         }
         return set_run(RUN_KEY, None);
@@ -2339,7 +2377,12 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
         None if paths::bin().exists() => paths::bin(),
         None => std::env::current_exe().map_err(|e| Error::NoProgram(e.to_string()))?,
     };
-    set_run(RUN_KEY, Some(&autostart_line(&bin)))
+    set_run(RUN_KEY, Some(&autostart_line(&bin)))?;
+    // Windows would go on not starting it.
+    if turned_off_in_windows() {
+        set_run(APPROVED_KEY, None)?;
+    }
+    Ok(())
 }
 
 /// Has the Run key `key` run `line` as Floe's, or nothing.
@@ -3948,6 +3991,29 @@ mod start_tests {
             as_it_was(before, turn, || Started::Failed(Error::NoFolder));
             assert_eq!(on.get(), before);
         }
+    }
+
+    #[test]
+    fn a_start_at_login_turned_off_in_windows_is_read_as_off() {
+        let query = |hex: &str| {
+            format!(
+                "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\
+                 \\StartupApproved\\Run\r\n    Floe    REG_BINARY    {hex}\r\n\r\n"
+            )
+        };
+        for off in ["0300000012F1A8C0D35ADB01", "010000000000000000000000", "07"] {
+            assert!(run_turned_off(&query(off)), "{off}");
+        }
+        for on in [
+            "020000000000000000000000",
+            "060000000000000000000000",
+            "",
+            "0",
+            "zz",
+        ] {
+            assert!(!run_turned_off(&query(on)), "{on}");
+        }
+        assert!(!run_turned_off(""));
     }
 
     #[test]
