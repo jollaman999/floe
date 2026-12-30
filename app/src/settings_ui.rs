@@ -3315,14 +3315,17 @@ pub fn drop_key(text: &str, key: &str) -> String {
 fn drop_client_keys(text: &str) -> String {
     let mut out = String::new();
     for line in config::without_bom(text).lines() {
-        if !line_key(line)
-            .is_some_and(|k| layout_conf::is_client_key(k) || layout_conf::is_profile_key(k))
-        {
+        if !line_key(line).is_some_and(is_layout_key) {
             out.push_str(line);
             out.push('\n');
         }
     }
     out
+}
+
+/// Whether `key` is one of a screen of a server's layout or of a profile.
+fn is_layout_key(key: &str) -> bool {
+    layout_conf::is_client_key(key) || layout_conf::is_profile_key(key)
 }
 
 /// `text` with `changes` made.
@@ -3456,7 +3459,9 @@ fn saved_profiles(old: &str, form: &Form) -> Option<String> {
 /// Writes the form into the settings file at `path`, keeping its other lines
 /// and comments; the layout keys of a server are written anew, and its
 /// profiles into the profiles file beside it. Nothing is written when a
-/// file would not read back.
+/// file would not read back, nor over a screen or profile whose lines cannot
+/// be read: the form does not have it. Another line that cannot be read stays
+/// as a comment.
 ///
 /// The profiles file goes first. Its writing fails, nothing has changed.
 /// The settings file's fails after it, the profiles file is put back as it
@@ -3464,6 +3469,12 @@ fn saved_profiles(old: &str, form: &Form) -> Option<String> {
 pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
     let changes = form.changes()?;
     let old = read_text(path)?;
+    if form.role == Role::Server
+        && let Some(e) =
+            config::first_bad_line(&old, |k| is_layout_key(k) || layout_conf::is_side_key(k))
+    {
+        return Err(config::Error::File(path.into(), Box::new(e)).into());
+    }
     let new = saved_text(&old, form, &changes);
     let parsed = config::parse(&new).map_err(|e| config::Error::File(path.into(), Box::new(e)))?;
     // The server's own check of the layout and of the key the pairing
@@ -3481,6 +3492,7 @@ pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
     let profiles = if form.role == Role::Server {
         let at = config::profiles_path(path);
         let old = read_text(&at)?;
+        config::parse_profiles(&old).map_err(|e| config::Error::File(at.clone(), Box::new(e)))?;
         match saved_profiles(&old, form) {
             Some(text) if text != old => {
                 config::parse_profiles(&text)
@@ -3511,10 +3523,12 @@ pub fn save(path: &Path, form: &Form) -> Result<(), FormError> {
 /// The settings file text `old` as saving `form`, which makes `changes`,
 /// writes it: the layout keys of a server anew.
 fn saved_text(old: &str, form: &Form, changes: &[(String, Option<String>)]) -> String {
+    let keys: Vec<&str> = changes.iter().map(|(k, _)| k.as_str()).collect();
+    let old = config::bad_lines_commented(old, &keys);
     let base = if form.role == Role::Server {
-        drop_client_keys(old)
+        drop_client_keys(&old)
     } else {
-        old.to_string()
+        old
     };
     apply(&base, changes)
 }
@@ -5499,7 +5513,10 @@ fn read_form(
     let (cfg, error) = match path {
         // A secret not made by `floe pair` shows at its row, with the
         // rest of the file in the form so a new one can be saved over it.
-        Some(p) => match config::load_keeping_secret(p) {
+        // Neither does another line that cannot be read empty the form: it
+        // would be saved over the rest of the file.
+        Some(p) => match config::load_what_reads(p) {
+            Ok((c, Some(e @ config::Error::File(..)))) => (c, Some(e.into())),
             Ok((c, refused)) => (c, refused.map(|e| key_error("secret", e))),
             Err(e) => (Config::default(), Some(e.into())),
         },
@@ -11631,6 +11648,44 @@ mod tests {
             "{ko}"
         );
         assert_eq!(text, "colour = blue\n", "nothing written");
+    }
+
+    #[test]
+    fn a_line_that_does_not_read_does_not_empty_the_form() {
+        let (path, dir) = temp_conf("bad-line");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let start = "role = server\nlisten = 0.0.0.0:25000\nclient.mac.side = left\n";
+        std::fs::write(&path, format!("{start}theme = blue\n")).unwrap();
+        let mut app = SettingsApp::new(Some(path.clone()));
+        let said = app.error().unwrap_or_default().to_string();
+        let shown = (app.form().port.clone(), app.form().screens.len());
+        app.form_mut().notify = false;
+        let saved = app.save();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // A screen's own line, and one of a profile: not in the form, so
+        // nothing is written over them.
+        let layout = format!("{start}client.pc.side = lft\n");
+        std::fs::write(&path, &layout).unwrap();
+        app.reload();
+        app.form_mut().notify = true;
+        let over_layout = app.save();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        let profiles = "profile.work.client.pc.side = lft\n";
+        std::fs::write(&path, start).unwrap();
+        std::fs::write(config::profiles_path(&path), profiles).unwrap();
+        app.reload();
+        app.form_mut().notify = false;
+        let over_profiles = app.save();
+        let kept_profiles = std::fs::read_to_string(config::profiles_path(&path)).unwrap();
+        remove(&path, &dir);
+        assert!(said.contains("line 4: "), "{said}");
+        assert_eq!(shown, ("25000".to_string(), 1));
+        assert!(saved);
+        assert!(text.contains("listen = 0.0.0.0:25000\n"), "{text}");
+        assert!(text.contains("client.mac.side = left\n"), "{text}");
+        assert!(text.contains("\n# theme = blue\n"), "{text}");
+        assert_eq!((over_layout, kept), (false, layout));
+        assert_eq!((over_profiles, kept_profiles.as_str()), (false, profiles));
     }
 
     #[test]

@@ -1093,8 +1093,22 @@ pub fn parse(text: &str) -> Result<Config, Error> {
 /// with why it is refused beside the settings, so the settings window can
 /// show the rest of the file and offer a new secret instead of showing nothing.
 fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<Error>), Error> {
-    let mut cfg = Config::default();
     let mut refused = None;
+    let cfg = parse_lines(text, strict, &mut refused, |_, e| Err(e))?;
+    Ok((cfg, refused))
+}
+
+/// The settings of the lines of `text` that can be read. `bad` is given the
+/// key and the error of each other line, which it passes over or ends the
+/// reading with. Unless `strict`, a secret not made by `floe pair` is kept,
+/// and why it is refused goes to `refused`.
+fn parse_lines(
+    text: &str,
+    strict: bool,
+    refused: &mut Option<Error>,
+    mut bad: impl FnMut(&str, Error) -> Result<(), Error>,
+) -> Result<Config, Error> {
+    let mut cfg = Config::default();
     let mut seen: Vec<(String, usize)> = Vec::new();
     for (i, line) in without_bom(text).lines().enumerate() {
         let n = i + 1;
@@ -1104,27 +1118,69 @@ fn parse_with(text: &str, strict: bool) -> Result<(Config, Option<Error>), Error
         }
         let at_line = |e: Error| Error::Line(n, Box::new(e));
         let Some((key, value)) = text.split_once('=') else {
-            return Err(at_line(Error::NoEquals(first_key(text))));
+            bad(text, at_line(Error::NoEquals(first_key(text))))?;
+            continue;
         };
         let (key, value) = (key.trim(), value.trim());
         if let Some((_, first)) = seen.iter().find(|(k, _)| k == key) {
-            return Err(at_line(Error::SetTwice {
+            let twice = Error::SetTwice {
                 key: key.to_string(),
                 first: *first,
-            }));
+            };
+            bad(key, at_line(twice))?;
+            continue;
         }
         if value.is_empty() {
-            return Err(at_line(Error::NoValue(key.to_string())));
+            bad(key, at_line(Error::NoValue(key.to_string())))?;
+            continue;
         }
         if key == "secret" && !strict {
-            refused = check_secret(value).err();
+            *refused = check_secret(value).err();
             cfg.secret = Some(value.to_string());
-        } else {
-            cfg.set(key, value).map_err(at_line)?;
+        } else if let Err(e) = cfg.set(key, value) {
+            bad(key, at_line(e))?;
         }
         seen.push((key.to_string(), n));
     }
-    Ok((cfg, refused))
+    Ok(cfg)
+}
+
+/// Why the first line of `text` whose key `of` picks cannot be read, if one
+/// cannot.
+pub fn first_bad_line(text: &str, of: impl Fn(&str) -> bool) -> Option<Error> {
+    parse_lines(text, false, &mut None, |key, e| match of(key) {
+        true => Err(e),
+        false => Ok(()),
+    })
+    .err()
+}
+
+/// `text` with the lines of `keys` that cannot be read made comments, so what
+/// was written there is still in the file beside the value saved anew.
+/// Not one of the secret, which would stay readable in the file.
+pub fn bad_lines_commented(text: &str, keys: &[&str]) -> String {
+    let mut bad = Vec::new();
+    let _ = parse_lines(text, false, &mut None, |key, e| {
+        if let Error::Line(n, _) = e
+            && key != "secret"
+            && keys.contains(&key)
+        {
+            bad.push(n);
+        }
+        Ok(())
+    });
+    if bad.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for (i, line) in without_bom(text).lines().enumerate() {
+        if bad.contains(&(i + 1)) {
+            out.push_str("# ");
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 /// Settings from the file at `path`; a missing file gives no settings.
@@ -1136,6 +1192,20 @@ pub fn load(path: &Path) -> Result<Config, Error> {
 /// is refused beside the settings (see [`parse_with`]).
 pub fn load_keeping_secret(path: &Path) -> Result<(Config, Option<Error>), Error> {
     load_with(path, false)
+}
+
+/// Like [`load_keeping_secret`] for the settings window: a line that cannot
+/// be read is left out, not the whole file, so the form shows what the other
+/// lines say. With why the first such line cannot be read, else why the
+/// secret is refused.
+pub fn load_what_reads(path: &Path) -> Result<(Config, Option<Error>), Error> {
+    let e = match load_with(path, false) {
+        Err(e @ Error::File(..)) => e,
+        read => return read,
+    };
+    let text = read_private(path).map_err(|e| Error::Read(path.into(), e.to_string()))?;
+    let cfg = parse_lines(&text, false, &mut None, |_, _| Ok(()))?;
+    Ok((cfg, Some(e)))
 }
 
 /// Reads the settings file at `path`, which holds the secret. One that other
@@ -1838,6 +1908,25 @@ mod tests {
         let (cfg, refused) = parse_with(&format!("secret = {SECRET}\n"), false).unwrap();
         assert_eq!((cfg.secret.as_deref(), refused), (Some(SECRET), None));
         assert!(parse_with("secret = x\nside = middle\n", false).is_err());
+    }
+
+    #[test]
+    fn a_line_that_does_not_read_can_be_left_out() {
+        let text = "listen = nowhere\nclient.mac.side = left\nclient.mac.align = up\n\
+                    port\nnotify = off\nnotify = on\n";
+        let mut bad = Vec::new();
+        let cfg = parse_lines(text, true, &mut None, |key, _| {
+            bad.push(key.to_string());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(bad, ["listen", "client.mac.align", "port", "notify"]);
+        assert_eq!(cfg.listen, None);
+        assert_eq!(cfg.clients[0].side, Some(Side::Left));
+        assert_eq!(cfg.notify, Some(false));
+        let e = first_bad_line(text, |k| k.starts_with("client.")).unwrap();
+        assert!(e.to_string().starts_with("line 3: "), "{e}");
+        assert_eq!(first_bad_line(text, |k| k == "client.mac.side"), None);
     }
 
     #[test]

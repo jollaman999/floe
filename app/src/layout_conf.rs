@@ -117,6 +117,11 @@ pub fn is_client_key(key: &str) -> bool {
         .is_some_and(|(_, k)| CLIENT_KEYS.contains(&k))
 }
 
+/// Whether `key` is one of those of a layout of one screen.
+pub fn is_side_key(key: &str) -> bool {
+    SINGLE_KEYS.contains(&key)
+}
+
 /// The keys to write (`Some`) or take out of the file (`None`) for `screens`;
 /// `None` for no screen, as a server needs one. Old `client.NAME.*` keys
 /// are not listed: see [`is_client_key`].
