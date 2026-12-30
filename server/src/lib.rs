@@ -2110,6 +2110,10 @@ mod motion_tests {
     /// the first is stamped: a thread may lose its turn in between.
     const STAMP_LATE: Duration = Duration::from_millis(2);
 
+    /// How often a thread that sleeps until it is woken may wake all the same:
+    /// a system may end the wait with nobody having asked for it.
+    const STRAY_WAKES: u64 = 2;
+
     /// A [`MotionOut`] whose session 1 sends to `to`, with the client end of
     /// its connection.
     fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
@@ -2491,7 +2495,7 @@ mod motion_tests {
         // Then the thread sleeps until the next move: no wakeups at rest.
         let wakes = out.shared.wakes.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(200));
-        assert_eq!(out.shared.wakes.load(Ordering::Relaxed), wakes);
+        assert!(out.shared.wakes.load(Ordering::Relaxed) <= wakes + STRAY_WAKES);
         assert_eq!(out.shared.resent.load(Ordering::Relaxed), resent);
 
         // The next stroke goes out as before.
@@ -2655,7 +2659,7 @@ mod motion_tests {
         // At rest the thread sleeps until the next move.
         let wakes = out.shared.wakes.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(200));
-        assert_eq!(out.shared.wakes.load(Ordering::Relaxed), wakes);
+        assert!(out.shared.wakes.load(Ordering::Relaxed) <= wakes + STRAY_WAKES);
 
         // The next move goes out and wakes it for its re-sends.
         let before = got.len() as u64;
