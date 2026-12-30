@@ -28,7 +28,8 @@
 //! A copy still coming in (`begin_streamed`) is dragged as file promises
 //! (`NSFilePromiseProvider`), one per file, so the drop goes at once: the
 //! program the files land in names a folder for each, and the file is
-//! written there as it comes (see `promise_mac`). A user who cancels the
+//! written there as it comes (see `promise_mac`), [`WRITERS`] at a time: the
+//! program asks for all of them at once. A user who cancels the
 //! last file of a drop still being written in Finder calls the copy off
 //! (`stop_copies_with`). A copy with a folder in it is not promised: it
 //! drops the old way, once all of it is in.
@@ -39,6 +40,8 @@
 //!
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
+
+use std::collections::BTreeMap;
 
 use clip::files::Entry;
 
@@ -200,6 +203,57 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 #[cfg(target_os = "macos")]
 pub use imp::{MacDragSink, carrying, stop_copies_with};
 
+/// Most files of a drop written at once. Each has two files open and a
+/// thread, and macOS lets a program have 256 files open unless told
+/// otherwise: with all of a few hundred written at once, those past that
+/// failed. The files come one after the other, so more would only wait.
+const WRITERS: usize = 8;
+
+/// The files of a drop asked for and not written yet, for up to [`WRITERS`]
+/// threads to write.
+struct Queue<T> {
+    waiting: BTreeMap<usize, T>,
+    writers: usize,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Queue<T> {
+        Queue {
+            waiting: BTreeMap::new(),
+            writers: 0,
+        }
+    }
+}
+
+impl<T> Queue<T> {
+    /// File `i` is to be written: true when that takes one more thread,
+    /// which then calls [`Queue::next`] until there is none.
+    fn add(&mut self, i: usize, file: T) -> bool {
+        self.waiting.insert(i, file);
+        let more = self.writers < WRITERS;
+        self.writers += usize::from(more);
+        more
+    }
+
+    /// The next file for a thread that is done with its last: the one that
+    /// comes first in the copy. `None`: the thread is to end.
+    fn next(&mut self) -> Option<(usize, T)> {
+        let next = self.waiting.pop_first();
+        self.writers -= usize::from(next.is_none());
+        next
+    }
+
+    /// The thread [`Queue::add`] asked for could not be started: the files
+    /// left with no thread to write them.
+    fn no_writer(&mut self) -> BTreeMap<usize, T> {
+        self.writers -= 1;
+        if self.writers > 0 {
+            return BTreeMap::new();
+        }
+        std::mem::take(&mut self.waiting)
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::RefCell;
@@ -215,8 +269,8 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use super::{
-        COVER_WINDOW, CocoaRect, Fill, ICON, Promise, QuartzRect, START_WINDOW, around, fill_asked,
-        fill_cancelled, fill_ended, flip_point, operations, promises, start_area,
+        COVER_WINDOW, CocoaRect, Fill, ICON, Promise, QuartzRect, Queue, START_WINDOW, around,
+        fill_asked, fill_cancelled, fill_ended, flip_point, operations, promises, start_area,
     };
     use crate::Log;
     use crate::sink::{CANCEL_WAIT, DragSink, Landing};
@@ -528,6 +582,15 @@ mod imp {
         feed: Arc<Feed>,
         files: Vec<Promise>,
         fills: Mutex<Vec<Fill>>,
+        queue: Mutex<Queue<Asked>>,
+    }
+
+    /// A promised file asked for: written as `name` in `dir`, which `done`
+    /// is told of.
+    struct Asked {
+        dir: PathBuf,
+        name: String,
+        done: Completion,
     }
 
     /// The drag of `generation` promised `promised`, asked for through
@@ -969,7 +1032,7 @@ mod imp {
     }
 
     /// `filePromiseProvider:writePromiseToURL:completionHandler:`: writes
-    /// the file on a thread of its own as it comes.
+    /// the file as it comes, on a thread of the drop's ([`Queue`]).
     unsafe extern "C" fn write_promise(
         this: Id,
         _sel: Sel,
@@ -986,16 +1049,28 @@ mod imp {
                 done.call(Err(e));
             }
             Ok((p, i, dir, name)) => {
-                let spawned = {
+                if !lock(&p.queue).add(i, Asked { dir, name, done }) {
+                    return;
+                }
+                let writer = {
                     let p = p.clone();
-                    thread::Builder::new()
-                        .name("promise".into())
-                        .spawn(move || write(&p, i, &dir, &name, done))
+                    move || {
+                        loop {
+                            let next = lock(&p.queue).next();
+                            let Some((i, a)) = next else { break };
+                            write(&p, i, &a.dir, &a.name, a.done);
+                        }
+                    }
                 };
-                // The handler went with the thread and was told.
+                let spawned = thread::Builder::new().name("promise".into()).spawn(writer);
                 if let Err(e) = spawned {
-                    log(format!("file drop: no thread to write a file: {e}"));
-                    fill_ended(&mut lock(&p.fills), i);
+                    let e = format!("no thread to write a file: {e}");
+                    let left = lock(&p.queue).no_writer();
+                    for (i, mut a) in left {
+                        log(format!("file drop: {}: {e}", a.name));
+                        fill_ended(&mut lock(&p.fills), i);
+                        a.done.call(Err(e.clone()));
+                    }
                 }
             }
         }
@@ -1523,6 +1598,7 @@ mod imp {
                             feed: feed.clone(),
                             files: files.clone(),
                             fills: Mutex::new(vec![Fill::Waiting; files.len()]),
+                            queue: Mutex::default(),
                         }),
                     });
                     promised = true;
@@ -2064,6 +2140,61 @@ mod tests {
             src: None,
             meta: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_drop_of_many_files_writes_a_few_at_a_time_in_order() {
+        use std::sync::{Arc, Mutex};
+        const FILES: usize = 300;
+        let queue = Arc::new(Mutex::new(Queue::default()));
+        // Being written, the most at once, and the order they began in.
+        let seen = Arc::new(Mutex::new((0, 0, Vec::new())));
+        let mut writers = Vec::new();
+        // Asked for from the last to the first, all at once.
+        let begin = Arc::new(std::sync::RwLock::new(()));
+        let asking = begin.write().unwrap();
+        for i in (0..FILES).rev() {
+            if !queue.lock().unwrap().add(i, format!("{i}")) {
+                continue;
+            }
+            let (queue, seen, begin) = (queue.clone(), seen.clone(), begin.clone());
+            writers.push(std::thread::spawn(move || {
+                drop(begin.read().unwrap());
+                loop {
+                    let mut s = seen.lock().unwrap();
+                    let next = queue.lock().unwrap().next();
+                    let Some((i, name)) = next else { break };
+                    assert_eq!(name, format!("{i}"));
+                    s.0 += 1;
+                    s.1 = s.1.max(s.0);
+                    s.2.push(i);
+                    drop(s);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    seen.lock().unwrap().0 -= 1;
+                }
+            }));
+        }
+        drop(asking);
+        assert_eq!(writers.len(), WRITERS);
+        for w in writers {
+            w.join().unwrap();
+        }
+        let (now, most, order) = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!((now, most <= WRITERS), (0, true), "{most} at once");
+        assert_eq!(order, (0..FILES).collect::<Vec<_>>());
+        // One asked for after they ended gets a thread again.
+        assert!(queue.lock().unwrap().add(0, String::new()));
+    }
+
+    #[test]
+    fn files_no_thread_can_be_started_for_are_given_back() {
+        let mut q = Queue::default();
+        assert!(q.add(1, "b") && q.add(0, "a"));
+        // Another thread is there for them.
+        assert!(q.no_writer().is_empty());
+        let left = q.no_writer();
+        assert_eq!(left.into_iter().collect::<Vec<_>>(), [(0, "a"), (1, "b")]);
+        assert_eq!(q.writers, 0);
     }
 
     #[test]
