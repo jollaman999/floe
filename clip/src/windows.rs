@@ -101,6 +101,11 @@ const READ_TIMER: usize = 2;
 /// the clipboard itself, as one that copies over and over does, for as long
 /// as that takes, and each of its copies fails.
 const ANSWER: Duration = Duration::from_millis(50);
+/// How long the clipboard is kept open the first time for data a program
+/// makes as it is asked for: it may be waiting for the clipboard while it
+/// answers, to leave the data itself there. It then has until the change is
+/// read again, for as long as it takes.
+const FIRST_OPEN: Duration = Duration::from_millis(100);
 /// How often one that does not answer is tried again after [`READ_AGAIN`],
 /// each time after the longest wait there: for some 30 s.
 const BUSY_AGAIN: usize = 18;
@@ -444,8 +449,10 @@ struct Open {
     /// The window of the program that makes the data once it is asked for;
     /// null when the data itself is there.
     maker: Cell<HWND>,
-    /// That program did not answer: nothing more is asked for.
+    /// That program did not answer, or not by `until`: nothing more is
+    /// asked for.
     busy: Cell<bool>,
+    until: Cell<Option<Instant>>,
 }
 
 impl Open {
@@ -456,6 +463,7 @@ impl Open {
                 return Ok(Open {
                     maker: Cell::new(null_mut()),
                     busy: Cell::new(false),
+                    until: Cell::new(None),
                 });
             }
             if i + 1 < OPEN_TRIES {
@@ -466,7 +474,8 @@ impl Open {
     }
 
     /// The bytes of `format`, if there and at most `max` long. None, and
-    /// `busy` set, when the program that is to make them does not answer.
+    /// `busy` set, when the program that is to make them does not answer or
+    /// took too long for those before.
     fn get(&self, format: u32, max: usize) -> Result<Option<Vec<u8>>, ClipError> {
         let maker = self.maker.get();
         if !maker.is_null() {
@@ -474,7 +483,8 @@ impl Open {
             if self.busy.get() || unsafe { IsClipboardFormatAvailable(format) } == 0 {
                 return Ok(None);
             }
-            if !answers(maker) {
+            let late = self.until.get().is_some_and(|t| Instant::now() >= t);
+            if late || !answers(maker) {
                 self.busy.set(true);
                 return Ok(None);
             }
@@ -701,7 +711,7 @@ impl Window {
     fn take(&mut self, generation: u64, failed: usize) {
         let shared = self.shared.clone();
         let gate = &shared.gate;
-        let (raw, left) = match self.read() {
+        let (raw, left) = match self.read(failed == 0) {
             Ok(Read::Raw(raw, left)) => (raw, left),
             Ok(Read::Empty) => {
                 gate.emptied(generation);
@@ -743,7 +753,8 @@ impl Window {
         gate.deliver_part(generation, formats, left);
     }
 
-    fn read(&self) -> Result<Read, ClipError> {
+    /// Reads what the clipboard holds, the `first` time or again.
+    fn read(&self, first: bool) -> Result<Read, ClipError> {
         let max = proto::MAX_FRAME_LEN;
         let open = Open::new(self.hwnd)?;
         // SAFETY: plain calls, with the clipboard open.
@@ -763,6 +774,7 @@ impl Window {
                 return Ok(Read::Busy);
             }
             open.maker.set(owner);
+            open.until.set(first.then(|| Instant::now() + FIRST_OPEN));
         }
         let mut present = Vec::new();
         for (name, format) in mark::WINDOWS.into_iter().zip(self.shared.marks) {
