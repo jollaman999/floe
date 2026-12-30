@@ -369,9 +369,17 @@ const HELPER_UDP_RULE: &str = "Floe input helper (UDP)";
 pub(crate) const FLOE_UDP_RULE: &str = "Floe (UDP)";
 
 /// `s` as a PowerShell string in single quotes, where only a quote is
-/// read, written twice.
+/// read, written twice. PowerShell takes the curly ones for it as well.
 pub(crate) fn ps_quoted(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut quoted = String::from("'");
+    for c in s.chars() {
+        quoted.push(c);
+        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+            quoted.push(c);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// The PowerShell that takes away the firewall rules named `names`, where
@@ -2419,6 +2427,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn no_quote_ends_a_powershell_string() {
+        let path = "C:\\Users\\Pat\u{2019}s 'own' \u{2018}\u{201a}\u{201b}\\floe.exe";
+        assert_eq!(
+            ps_quoted(path),
+            "'C:\\Users\\Pat\u{2019}\u{2019}s ''own'' \u{2018}\u{2018}\u{201a}\u{201a}\u{201b}\u{201b}\\floe.exe'"
+        );
+        // Double quotes, curly or not, are read as they are there.
+        assert_eq!(ps_quoted("a\u{201c}b\""), "'a\u{201c}b\"'");
     }
 
     #[test]
