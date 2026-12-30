@@ -10,7 +10,9 @@
 //! it. An input helper left
 //! on another version than this Floe is told once per version too, with a
 //! button that updates it, but not while a newer Floe is offered: its
-//! button puts the helper in place too.
+//! button puts the helper in place too. A Floe a package manager updated
+//! puts itself in the helper's place as it starts, asking for administrator
+//! approval once per version ([`helper_at_start`]).
 //!
 //! When it last looked and what it told are kept beside the settings file
 //! ([`FILE`]), so that starting again (after an update, or a saved setting)
@@ -36,7 +38,8 @@ use crate::update::Release;
 
 /// Beside the settings file: when it last looked, the newer version that
 /// found, the version told, the input helper's version told, the version
-/// that ran last and the update yet to be told.
+/// that asked to update the helper, the version that ran last and the update
+/// yet to be told.
 pub const FILE: &str = "update-check";
 /// How long after the start it first looks: the start is busy enough.
 const FIRST_WAIT: Duration = Duration::from_secs(120);
@@ -58,7 +61,7 @@ const TELL_AGAIN: [(Duration, u32); 2] =
 
 /// The newer release last found, for the button and the tray entry.
 static FOUND: Mutex<Option<Release>> = Mutex::new(None);
-/// An update the button or the tray entry started is going on.
+/// An update the button, the tray entry or the start began is going on.
 static BUSY: AtomicBool = AtomicBool::new(false);
 /// Held while [`FILE`] is read and written again.
 static KEEPING: Mutex<()> = Mutex::new(());
@@ -78,6 +81,9 @@ struct Seen {
     told: Option<String>,
     /// The input helper's version told last.
     helper: Option<String>,
+    /// The version (`VERSION (COMMIT)`) of the Floe that asked last, as it
+    /// started, to put itself in the helper's place.
+    asked: Option<String>,
     /// The version (`VERSION (COMMIT)`) that ran last. A Floe from before
     /// it was kept leaves it out as it writes the file.
     ran: Option<String>,
@@ -98,6 +104,7 @@ impl Seen {
                 Some(("found", v)) => s.found = Some(v.trim().to_string()),
                 Some(("told", v)) => s.told = Some(v.trim().to_string()),
                 Some(("helper", v)) => s.helper = Some(v.trim().to_string()),
+                Some(("asked", v)) => s.asked = Some(v.trim().to_string()),
                 Some(("ran", v)) => {
                     let number = v.split_whitespace().next().unwrap_or("");
                     s.ran = (!crate::update::version_key(number).is_empty())
@@ -123,6 +130,9 @@ impl Seen {
         }
         if let Some(v) = &self.helper {
             out.push_str(&format!("helper {v}\n"));
+        }
+        if let Some(v) = &self.asked {
+            out.push_str(&format!("asked {v}\n"));
         }
         if let Some(v) = &self.ran {
             out.push_str(&format!("ran {v}\n"));
@@ -574,9 +584,58 @@ fn update_now() {
     crate::update::restart_running();
 }
 
-/// Puts this program in place of the input helper.
+/// Whether the Floe of version `own`, as it starts, asks to put itself in
+/// place of the input helper as `s` finds it: the settings want the helper
+/// (`wanted`), it runs, and it is behind. Once per version of Floe: the one
+/// that asked last is `asked`.
+fn start_updates_helper(
+    s: &crate::service::State,
+    wanted: bool,
+    asked: Option<&str>,
+    own: &str,
+) -> bool {
+    crate::service::gap(wanted, s) == Some(crate::service::Gap::OtherVersion)
+        && crate::service::behind_in(s)
+        && asked != Some(own)
+}
+
+/// Puts this program in place of an input helper left behind, as a server
+/// or client starts, on a thread of its own as it waits for the UAC prompt.
+/// Only for a Floe a package manager keeps: that updates Floe alone, where
+/// Floe's own update takes the helper along. Declined, a notification says
+/// so, and the settings window goes on saying it, with a button to update it.
+pub fn helper_at_start() {
+    use crate::install::{OWN_VERSION, managed};
+    if !crate::service::available() || managed().is_none() {
+        return;
+    }
+    let started = std::thread::Builder::new().name("helper".into()).spawn(|| {
+        let state = crate::service::state();
+        let mut asks = false;
+        // Taken down before it asks: a Floe started again meanwhile, for
+        // changed settings, does not ask a second time.
+        keep(|seen, _| {
+            let asked = seen.asked.as_deref();
+            asks = start_updates_helper(&state, crate::service::wanted(), asked, OWN_VERSION);
+            if asks {
+                seen.asked = Some(OWN_VERSION.to_string());
+                // Nor does the notification of a helper behind follow.
+                seen.helper = helper_to_tell(&state, None, false);
+            }
+        });
+        if asks {
+            proto::logln!("floe: putting this program in place of the input helper");
+            take(Offer::Helper);
+        }
+    });
+    if let Err(e) = started {
+        proto::logln!("floe: cannot start a thread for the input helper: {e}");
+    }
+}
+
+/// Puts this program in place of the input helper, with the settings of now.
 fn update_helper() {
-    if let Some(n) = helper_note(crate::service::update()) {
+    if let Some(n) = helper_note(crate::service::update_and_give()) {
         crate::notify::update(n);
     }
 }
@@ -711,6 +770,7 @@ mod tests {
         seen.found = Some("0.3.1".into());
         seen.told = Some("0.3.0".into());
         seen.helper = Some("0.2.0 (abc1234)".into());
+        seen.asked = Some("0.3.0 (abc1234)".into());
         seen.ran = Some("0.2.0 (abc1234)".into());
         seen.untold = Some("0.2.0".into());
         let back = Seen::parse(&seen.text());
@@ -989,6 +1049,49 @@ mod tests {
             ..behind
         };
         assert_eq!(helper_to_tell(&off, None, false), None, "not on");
+    }
+
+    #[test]
+    fn a_start_asks_to_update_a_helper_behind_once_per_version_of_floe() {
+        use crate::service::State;
+        let own = crate::install::OWN_VERSION;
+        let behind = State {
+            on: true,
+            running: true,
+            version: Some("0.0.1 (abc1234)".into()),
+            other_version: true,
+            ..State::default()
+        };
+        assert!(start_updates_helper(&behind, true, None, own));
+        assert!(
+            start_updates_helper(&behind, true, Some("0.0.2 (abc1234)"), own),
+            "declined for the Floe before this one"
+        );
+        assert!(
+            !start_updates_helper(&behind, true, Some(own), own),
+            "declined for this one"
+        );
+        assert!(
+            !start_updates_helper(&behind, false, None, own),
+            "to be turned off"
+        );
+        let stopped = State {
+            running: false,
+            ..behind.clone()
+        };
+        assert!(!start_updates_helper(&stopped, true, None, own));
+        let newer = State {
+            version: Some("999.0.0 (abc1234)".into()),
+            ..behind.clone()
+        };
+        assert!(!start_updates_helper(&newer, true, None, own));
+        let same = State {
+            version: Some(own.to_string()),
+            other_version: false,
+            ..behind
+        };
+        assert!(!start_updates_helper(&same, true, None, own));
+        assert!(!start_updates_helper(&State::default(), true, None, own));
     }
 
     #[test]

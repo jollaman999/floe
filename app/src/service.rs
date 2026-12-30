@@ -736,6 +736,12 @@ pub fn give_changed() -> Option<Result<(), Problem>> {
     has_old_settings(wanted(), &state()).then(give_settings)
 }
 
+/// Puts this program in place of the helper's, and gives it the user's
+/// settings of now too when it has older ones: one approval for both.
+pub fn update_and_give() -> Result<(), Problem> {
+    if state().stale { turn_on() } else { update() }
+}
+
 /// Whether installing a client for the first time asks to turn the helper
 /// on too: the settings want it, and it is neither on nor declined before.
 /// Installed already, it is not asked: a user of a Floe from before the

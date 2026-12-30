@@ -676,6 +676,7 @@ fn with_tray(
     if BY_HAND.load(Ordering::Acquire) {
         install::ask_for_helper_at_start();
     }
+    update_check::helper_at_start();
     // Also the windows install run again closed, as it started this one.
     settings_ui::reopen(
         TO_REOPEN

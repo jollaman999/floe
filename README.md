@@ -403,8 +403,10 @@ notification say which side is behind.
   leaves the installed one alone.
 - However it was updated, Floe says so once in a notification when the new
   version starts.
-- On Windows, the input helper is updated with Floe in one UAC prompt. If the
-  helper alone is left behind, a notification offers to update it.
+- On Windows, the input helper is updated with Floe in one UAC prompt. After
+  `scoop update` or `winget upgrade`, UAC asks for it as the new Floe starts,
+  once per version. If the helper alone is left behind, a notification offers
+  to update it.
 - A Floe from the `.deb` or `.rpm` updates itself too: it downloads the new
   release's package and installs it with `apt-get`, `dnf` or `zypper`, after
   asking for the administrator password (pkexec). If that cannot go (no
