@@ -1052,18 +1052,38 @@ pub fn restart_running() {
     }
 }
 
+/// Puts `program` in place of the one at `me`. It is written whole beside
+/// it and on the disk first, and what was written goes when that fails (a
+/// full disk): it would keep the disk full. One an update before this left
+/// goes first, for its room.
 fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
     let new = me.with_extension("new");
-    std::fs::write(&new, program)?;
+    let _ = std::fs::remove_file(&new);
+    let put = write_program(&new, program).and_then(|()| {
+        if cfg!(windows) {
+            put_aside_and_in(&new, me, &me.with_extension("old.exe"))
+        } else {
+            std::fs::rename(&new, me)
+        }
+    });
+    if put.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    put
+}
+
+/// Writes `program` to `to`, where there is none, to be run, and waits until
+/// it is on the disk: moved in place before, a computer that goes down right
+/// after could be left with an empty program.
+fn write_program(to: &Path, program: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::File::create_new(to)?;
+    std::io::Write::write_all(&mut f, program)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
-    if cfg!(windows) {
-        return put_aside_and_in(&new, me, &me.with_extension("old.exe"));
-    }
-    std::fs::rename(&new, me)
+    f.sync_all()
 }
 
 /// Moves the program at `bin`, which may run, aside to `old`, and `new` to
@@ -1772,6 +1792,51 @@ mod tests {
         put_aside_and_in(&new, &bin, &old).unwrap();
         assert_eq!(read(&bin).as_deref(), Some("3"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_program_that_is_not_put_in_place_leaves_no_copy() {
+        let dir = folder("replace");
+        let me = dir.join("floe");
+        let new = me.with_extension("new");
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        std::fs::write(&me, "1").unwrap();
+        // Over a longer one an update before this left.
+        std::fs::write(&new, "left there").unwrap();
+        replace(&me, b"2").unwrap();
+        assert_eq!(read(&me).as_deref(), Some("2"));
+        assert!(!new.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&me).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{mode:o}");
+        }
+        // It cannot take the place of a folder with something in it.
+        #[cfg(unix)]
+        {
+            let folder = dir.join("folder");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("x"), "x").unwrap();
+            assert!(replace(&folder, b"3").is_err());
+            assert!(!folder.with_extension("new").exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On a disk of under 64 MB, a small tmpfs say, that
+    /// `FLOE_TEST_SMALL_DISK` names: run by hand.
+    #[test]
+    #[ignore]
+    fn a_program_that_does_not_fit_on_the_disk_leaves_no_part_of_it() {
+        let small = std::env::var_os("FLOE_TEST_SMALL_DISK").expect("FLOE_TEST_SMALL_DISK");
+        let me = Path::new(&small).join("floe");
+        std::fs::write(&me, "1").unwrap();
+        let e = replace(&me, &vec![2; 64 << 20]).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read_to_string(&me).unwrap(), "1");
+        assert!(!me.with_extension("new").exists());
+        std::fs::remove_file(&me).unwrap();
     }
 
     /// Gets a file of `pieces` ten-byte pieces, `every` apart, from a server

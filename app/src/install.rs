@@ -1739,7 +1739,8 @@ fn copy_self(to: &Path) -> std::io::Result<()> {
 }
 
 /// Puts a copy of the program `from` in place at `to`. It is written whole
-/// beside it first, so what is at `to` stays when that fails (a full disk).
+/// beside it and on the disk first, so what is at `to` stays when that fails
+/// (a full disk, the computer going down).
 #[cfg(not(target_os = "macos"))]
 fn put_copy(from: &Path, to: &Path) -> std::io::Result<()> {
     let new = to.with_extension("new");
@@ -1753,7 +1754,8 @@ fn put_copy(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Copies the program `from` to `to`.
 #[cfg(not(any(target_os = "macos", windows)))]
 fn copy_program(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::copy(from, to).map(drop)
+    fs::copy(from, to)?;
+    fs::File::open(to)?.sync_all()
 }
 
 /// Copies the program `from` to `to`: what is in it alone, as an update
@@ -1762,7 +1764,10 @@ fn copy_program(from: &Path, to: &Path) -> std::io::Result<()> {
 /// minute without the internet), and asks before the Start menu starts it.
 #[cfg(windows)]
 fn copy_program(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::write(to, fs::read(from)?)
+    let program = fs::read(from)?;
+    let mut f = fs::File::create(to)?;
+    std::io::Write::write_all(&mut f, &program)?;
+    f.sync_all()
 }
 
 /// Removes `p` if it is there.
