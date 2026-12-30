@@ -36,6 +36,34 @@ pub fn timed_out(e: &Error) -> bool {
     matches!(e, Error::InputOutput(e) if e.kind() == io::ErrorKind::TimedOut)
 }
 
+/// Whether a call failed because the connection to the bus ended: every
+/// call over it does from then on.
+pub fn ended(e: &Error) -> bool {
+    matches!(e, Error::InputOutput(_)) && !timed_out(e)
+}
+
+/// Whether the service that was called answered with this error: that it has
+/// no such object, say, or one of its own errors. Else nothing is known of
+/// what was asked, as when the service is not there, did not start or does
+/// not answer.
+pub fn answered(e: &Error) -> bool {
+    use zbus::fdo;
+    match e {
+        // The bus itself fails with none but the standard ones.
+        Error::MethodError(..) => true,
+        Error::FDO(e) => matches!(
+            **e,
+            fdo::Error::UnknownObject(_)
+                | fdo::Error::UnknownInterface(_)
+                | fdo::Error::UnknownProperty(_)
+                | fdo::Error::UnknownMethod(_)
+                | fdo::Error::AccessDenied(_)
+                | fdo::Error::InvalidArgs(_)
+        ),
+        _ => false,
+    }
+}
+
 /// A connection to a bus. A clone is the same connection, which goes once
 /// the last one does, or when one is closed.
 #[derive(Debug, Clone)]

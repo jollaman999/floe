@@ -290,7 +290,10 @@ fn logging_apart(follow: impl FnOnce()) {
 fn follow() {
     use proto::bus::Connection;
 
-    let followed = logind::follow(Connection::system, proto::remote::look, |hold| {
+    let open = || {
+        Connection::open(zbus::connection::Builder::system().method_timeout(logind::ANSWER_WAIT))
+    };
+    let followed = logind::follow(open, proto::remote::look, |hold| {
         set(hold);
         true
     });
@@ -379,6 +382,9 @@ mod logind {
         Ok(rx)
     }
 
+    /// Longest wait for an answer of logind: it is asked again after.
+    pub(super) const ANSWER_WAIT: Duration = Duration::from_secs(5);
+
     /// Why the session's lock could not be read.
     struct Unread {
         why: String,
@@ -391,19 +397,9 @@ mod logind {
 
     impl From<Error> for Unread {
         fn from(e: Error) -> Unread {
-            let silent = match &e {
-                // From the bus: no logind now.
-                Error::MethodError(name, ..) => matches!(
-                    name.as_str(),
-                    "org.freedesktop.DBus.Error.ServiceUnknown"
-                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                        | "org.freedesktop.DBus.Error.NoReply"
-                ),
-                _ => true,
-            };
             Unread {
-                silent,
-                gone: matches!(e, Error::InputOutput(_)) && !proto::bus::timed_out(&e),
+                silent: !proto::bus::answered(&e),
+                gone: proto::bus::ended(&e),
                 why: e.to_string(),
             }
         }
@@ -970,6 +966,8 @@ mod tests {
         address: String,
         bus: proto::bus::Connection,
         locked: std::sync::Arc<AtomicBool>,
+        /// It says that there is no such session.
+        none: std::sync::Arc<AtomicBool>,
         /// How often `LockedHint` was read.
         looks: std::sync::Arc<std::sync::atomic::AtomicU32>,
     }
@@ -1002,11 +1000,18 @@ mod tests {
             let locked = std::sync::Arc::new(AtomicBool::new(false));
             let looks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
             let calls = Messages::all(&bus);
+            let none = std::sync::Arc::new(AtomicBool::new(false));
             let (served, is_locked, looked) = (bus.clone(), locked.clone(), looks.clone());
+            let is_none = none.clone();
             std::thread::spawn(move || {
                 for m in calls.flatten() {
                     let h = m.header();
                     if h.message_type() != zbus::message::Type::MethodCall {
+                        continue;
+                    }
+                    if is_none.load(Ordering::Relaxed) {
+                        let what = "org.freedesktop.DBus.Error.UnknownObject";
+                        let _ = block_on(served.inner().reply_error(&h, what, &"no session"));
                         continue;
                     }
                     let (_, name): (String, String) = m.body().deserialize().unwrap();
@@ -1025,6 +1030,7 @@ mod tests {
                 address,
                 bus,
                 locked,
+                none,
                 looks,
             })
         }
@@ -1132,6 +1138,20 @@ mod tests {
         assert_eq!(holds.recv_timeout(wait), Ok(Hold::Free));
         second.locked.store(true, Ordering::Relaxed);
         assert_eq!(holds.recv_timeout(wait), Ok(Hold::Locked));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_session_logind_says_is_gone_holds_nothing() {
+        let Some(logind) = FakeLogind::start() else {
+            return;
+        };
+        logind.locked.store(true, Ordering::Relaxed);
+        let holds = logind.follow();
+        let wait = Duration::from_secs(10);
+        assert_eq!(holds.recv_timeout(wait), Ok(Hold::Locked));
+        logind.none.store(true, Ordering::Relaxed);
+        assert_eq!(holds.recv_timeout(wait), Ok(Hold::Free));
     }
 
     #[cfg(target_os = "linux")]

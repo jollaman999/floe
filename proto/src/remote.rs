@@ -105,43 +105,46 @@ fn cached(look: fn() -> Option<bool>) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::sync::OnceLock;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
-    use zbus::{OwnedObjectPath, OwnedVariant};
+    use zbus::connection::Builder;
+    use zbus::{Error, OwnedObjectPath, OwnedVariant, Result};
 
-    use crate::bus::Connection;
+    use crate::bus::{self, Connection};
 
     const LOGIN1: &str = "org.freedesktop.login1";
     const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
     const SESSION: &str = "org.freedesktop.login1.Session";
 
-    fn conn() -> Option<&'static Connection> {
-        static CONN: OnceLock<Option<Connection>> = OnceLock::new();
-        CONN.get_or_init(|| Connection::system().ok()).as_ref()
-    }
+    /// Longest wait for an answer of logind: a client that asks does nothing
+    /// else meanwhile.
+    const ANSWER_WAIT: Duration = Duration::from_secs(1);
+    /// How long it is not asked after it did not answer.
+    const ASK_AGAIN: Duration = Duration::from_secs(5);
 
-    fn get(conn: &Connection, path: &str, interface: &str, name: &str) -> Option<OwnedVariant> {
-        let reply = conn
-            .call_method(
-                Some(LOGIN1),
-                path,
-                Some(PROPERTIES),
-                "Get",
-                &(interface, name),
-            )
-            .ok()?;
-        reply.body().deserialize().ok()
+    fn get(conn: &Connection, path: &str, interface: &str, name: &str) -> Result<OwnedVariant> {
+        let reply = conn.call_method(
+            Some(LOGIN1),
+            path,
+            Some(PROPERTIES),
+            "Get",
+            &(interface, name),
+        )?;
+        Ok(reply.body().deserialize()?)
     }
 
     /// logind's `Remote` of this process's session when that is a
     /// graphical one, else of the user's graphical session (a process
-    /// started from an SSH login or as a user service).
-    pub(super) fn logind_remote() -> Option<bool> {
-        let conn = conn()?;
+    /// started from an SSH login or as a user service); `None` without one.
+    fn remote(conn: &Connection) -> Result<Option<bool>> {
         let auto = "/org/freedesktop/login1/session/auto";
-        let graphical = get(conn, auto, SESSION, "Type")
-            .and_then(|t| String::try_from(t).ok())
-            .is_some_and(|t| matches!(t.as_str(), "x11" | "wayland" | "mir"));
+        let graphical = match get(conn, auto, SESSION, "Type") {
+            Ok(t) => String::try_from(t)
+                .is_ok_and(|t| matches!(t.as_str(), "x11" | "wayland" | "mir")),
+            Err(e) if bus::answered(&e) => false,
+            Err(e) => return Err(e),
+        };
         let path = if graphical {
             auto.to_string()
         } else {
@@ -151,13 +154,178 @@ mod linux {
                 "org.freedesktop.login1.User",
                 "Display",
             )?;
-            let (_, path) = <(String, OwnedObjectPath)>::try_from(display).ok()?;
+            let (_, path) =
+                <(String, OwnedObjectPath)>::try_from(display).map_err(Error::from)?;
             if path.as_str() == "/" {
-                return None;
+                return Ok(None);
             }
             path.as_str().to_string()
         };
-        bool::try_from(get(conn, &path, SESSION, "Remote")?).ok()
+        let remote = get(conn, &path, SESSION, "Remote")?;
+        Ok(Some(bool::try_from(remote).map_err(Error::from)?))
+    }
+
+    /// What logind said last, and the connection it is asked over. That may
+    /// end, as when the bus is started again: another is made then. The
+    /// session is as it was for as long as logind does not answer.
+    pub(super) struct Asked {
+        conn: Option<Connection>,
+        said: Option<bool>,
+        not_before: Option<Instant>,
+    }
+
+    impl Asked {
+        pub(super) const fn new() -> Asked {
+            Asked {
+                conn: None,
+                said: None,
+                not_before: None,
+            }
+        }
+
+        pub(super) fn look(&mut self, open: impl Fn() -> Result<Connection>) -> Option<bool> {
+            if self.not_before.is_some_and(|t| Instant::now() < t) {
+                return self.said;
+            }
+            // Once more over a new connection where the one there was ended.
+            let mut said = self.ask(&open);
+            if said.as_ref().is_err_and(bus::ended) {
+                said = self.ask(&open);
+            }
+            self.not_before = None;
+            match said {
+                Ok(said) => self.said = said,
+                Err(e) if bus::answered(&e) => self.said = None,
+                Err(_) => self.not_before = Some(Instant::now() + ASK_AGAIN),
+            }
+            self.said
+        }
+
+        fn ask(&mut self, open: &impl Fn() -> Result<Connection>) -> Result<Option<bool>> {
+            let conn = match self.conn.take() {
+                Some(c) => c,
+                None => open()?,
+            };
+            let said = remote(&conn);
+            if !said.as_ref().is_err_and(bus::ended) {
+                self.conn = Some(conn);
+            }
+            said
+        }
+    }
+
+    pub(super) fn logind_remote() -> Option<bool> {
+        static ASKED: Mutex<Asked> = Mutex::new(Asked::new());
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        asked.look(|| Connection::open(Builder::system().method_timeout(ANSWER_WAIT)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+
+        use super::*;
+        use crate::bus::{Messages, block_on};
+
+        /// A bus of its own with a logind whose session is remote.
+        struct Logind {
+            daemon: Child,
+            address: String,
+            _service: Connection,
+        }
+
+        impl Logind {
+            /// `None` where there is no `dbus-daemon`.
+            fn start() -> Option<Logind> {
+                let mut daemon = Command::new("dbus-daemon")
+                    .args(["--session", "--nofork", "--print-address=1"])
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .inspect_err(|e| eprintln!("no dbus-daemon here ({e}): not looked at"))
+                    .ok()?;
+                let mut address = String::new();
+                BufReader::new(daemon.stdout.take().unwrap())
+                    .read_line(&mut address)
+                    .unwrap();
+                let address = address.trim().to_owned();
+                let service = Connection::open(Builder::address(address.as_str())).unwrap();
+                block_on(service.inner().request_name(LOGIN1)).unwrap();
+                let (calls, served) = (Messages::all(&service), service.clone());
+                std::thread::spawn(move || {
+                    for m in calls.flatten() {
+                        let h = m.header();
+                        if h.message_type() != zbus::message::Type::MethodCall {
+                            continue;
+                        }
+                        let (_, name): (String, String) = m.body().deserialize().unwrap();
+                        let value = match name.as_str() {
+                            "Type" => zbus::Variant::from("wayland"),
+                            _ => zbus::Variant::from(true),
+                        };
+                        let _ = block_on(served.inner().reply(&h, &value));
+                    }
+                });
+                Some(Logind {
+                    daemon,
+                    address,
+                    _service: service,
+                })
+            }
+
+            fn open(&self) -> Result<Connection> {
+                Connection::open(Builder::address(self.address.as_str()))
+            }
+
+            fn stop(&mut self) {
+                let _ = self.daemon.kill();
+                let _ = self.daemon.wait();
+            }
+        }
+
+        impl Drop for Logind {
+            fn drop(&mut self) {
+                self.stop();
+            }
+        }
+
+        #[test]
+        fn a_remote_session_stays_one_when_the_connection_to_logind_ends() {
+            let Some(mut first) = Logind::start() else {
+                return;
+            };
+            let mut asked = Asked::new();
+            assert_eq!(asked.look(|| first.open()), Some(true));
+            first.stop();
+            // Whether the end of the connection was seen yet or not.
+            for _ in 0..3 {
+                assert_eq!(asked.look(|| first.open()), Some(true));
+                asked.not_before = None;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Read over a new one, not only remembered.
+            let Some(second) = Logind::start() else {
+                return;
+            };
+            asked.said = None;
+            assert_eq!(asked.look(|| second.open()), Some(true));
+        }
+
+        #[test]
+        fn a_logind_that_is_not_there_is_not_asked_at_each_look() {
+            let mut asked = Asked::new();
+            let tries = std::cell::Cell::new(0);
+            for _ in 0..10 {
+                let said = asked.look(|| {
+                    tries.set(tries.get() + 1);
+                    Err(Error::InputOutput(std::sync::Arc::new(
+                        std::io::ErrorKind::NotFound.into(),
+                    )))
+                });
+                assert_eq!(said, None);
+            }
+            assert!(tries.get() <= 2, "{}", tries.get());
+        }
     }
 }
 
@@ -227,7 +395,7 @@ mod tests {
         assert!(!display_elsewhere(""));
         assert!(display_elsewhere("localhost:10.0"));
         assert!(display_elsewhere("desk:0"));
-        assert!(display_elsewhere("10.0.0.2:0"));
+        assert!(display_elsewhere("192.0.2.2:0"));
         assert!(display_elsewhere("desk::0"));
     }
 
