@@ -724,6 +724,18 @@ pub fn behind_this() -> bool {
     behind_in(&state())
 }
 
+/// Whether the helper, as `s` finds it, is as the settings ask (`wanted`)
+/// but has them from before they changed.
+pub fn has_old_settings(wanted: bool, s: &State) -> bool {
+    s.on && s.stale && gap(wanted, s).is_none()
+}
+
+/// Gives the helper the user's settings of now (UAC) when it has older
+/// ones; `None` when there is nothing to give.
+pub fn give_changed() -> Option<Result<(), Problem>> {
+    has_old_settings(wanted(), &state()).then(give_settings)
+}
+
 /// Whether installing a client for the first time asks to turn the helper
 /// on too: the settings want it, and it is neither on nor declined before.
 /// Installed already, it is not asked: a user of a Floe from before the
@@ -2505,6 +2517,34 @@ mod tests {
             ..State::default()
         };
         assert!(!ask_on_first_install(true, true, &on));
+    }
+
+    #[test]
+    fn only_a_helper_otherwise_as_asked_is_given_changed_settings() {
+        let old = State {
+            on: true,
+            running: true,
+            stale: true,
+            ..State::default()
+        };
+        assert!(has_old_settings(true, &old));
+        let given = State {
+            stale: false,
+            ..old.clone()
+        };
+        assert!(!has_old_settings(true, &given));
+        assert!(!has_old_settings(false, &old), "to be turned off");
+        let stopped = State {
+            running: false,
+            ..old.clone()
+        };
+        assert!(!has_old_settings(true, &stopped), "to be installed again");
+        let other = State {
+            other_version: true,
+            ..old
+        };
+        assert!(!has_old_settings(true, &other), "to be updated");
+        assert!(!has_old_settings(true, &State::default()), "off");
     }
 
     #[test]

@@ -361,6 +361,43 @@ pub fn helper_on_first_install(
     Some(crate::service::turn_on_after(wait, asking))
 }
 
+/// Whether starting this Floe by hand asks to turn the input helper on, as
+/// installing it does: one a package manager keeps (Scoop, winget) runs
+/// without Install ever pressed. Not once it was declined.
+pub fn start_asks_for_helper() -> bool {
+    crate::service::available()
+        && managed().is_some()
+        && crate::service::ask_on_first_install(
+            true,
+            crate::service::wanted(),
+            &crate::service::state(),
+        )
+}
+
+/// Turns the input helper on after a start by hand, when
+/// [`start_asks_for_helper`]: on a thread of its own, as it waits for the
+/// server's key and the UAC prompt.
+pub fn ask_for_helper_at_start() {
+    let asked = std::thread::Builder::new().name("helper".into()).spawn(|| {
+        if !start_asks_for_helper() {
+            return;
+        }
+        match turn_helper_on() {
+            Ok(()) => proto::logln!("floe: the input helper runs"),
+            Err(e) => proto::logln!("floe: the input helper is not on: {e}"),
+        }
+    });
+    if let Err(e) = asked {
+        proto::logln!("floe: cannot start a thread for the input helper: {e}");
+    }
+}
+
+/// Turns the input helper on, for a client just started once it took the
+/// server's key.
+pub fn turn_helper_on() -> Result<(), crate::service::Problem> {
+    crate::service::turn_on_after(SERVER_KEY_WAIT, || {})
+}
+
 /// A part of an installation: what was made, or could not be made or taken
 /// away.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

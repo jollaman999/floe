@@ -441,6 +441,7 @@ fn start() -> ExitCode {
         settings: true,
         info: false,
     });
+    BY_HAND.store(true, Ordering::Release);
     if server {
         run_server(&[])
     } else {
@@ -672,6 +673,9 @@ fn with_tray(
     let tray = tray::spawn(role, status.clone(), exit.clone())
         .map_err(|e| proto::logln!("floe: no tray icon: {e}"))
         .ok();
+    if BY_HAND.load(Ordering::Acquire) {
+        install::ask_for_helper_at_start();
+    }
     // Also the windows install run again closed, as it started this one.
     settings_ui::reopen(
         TO_REOPEN
@@ -1117,6 +1121,10 @@ const RESTARTED: &str = "FLOE_RESTARTED";
 const REOPEN: &str = "FLOE_REOPEN";
 /// What [`REOPEN`] said when this process started.
 static TO_REOPEN: std::sync::OnceLock<settings_ui::OpenWindows> = std::sync::OnceLock::new();
+
+/// Whether the server or client was started by hand, with no arguments, and
+/// not at login or by another Floe.
+static BY_HAND: AtomicBool = AtomicBool::new(false);
 
 /// The command and the options this process was started with.
 static STARTED_WITH: std::sync::OnceLock<(String, Vec<String>)> = std::sync::OnceLock::new();

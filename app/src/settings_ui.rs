@@ -167,8 +167,8 @@ enum Did {
         was_on: bool,
         said: Result<(), crate::service::Problem>,
     },
-    /// The input helper given the settings.
-    HelperGiven(Result<(), crate::service::Problem>),
+    /// The input helper given the settings; `None`: it had them.
+    HelperGiven(Option<Result<(), crate::service::Problem>>),
 }
 
 /// What the name field under the profile list is for.
@@ -211,6 +211,26 @@ fn ask_cut(ctx: &egui::Context, lang: Lang, n: usize, question: &str, yes: &str)
     }
     drop(shown);
     answer
+}
+
+/// What the input helper waits for, done as soon as nothing is typed: its
+/// UAC prompt takes the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperDue {
+    /// The settings it is given changed.
+    Give,
+    /// Floe was started from this window, which turns it on.
+    TurnOn,
+}
+
+/// Whether the input helper is given other settings for `new` than for
+/// `old` (see service.rs).
+fn helper_settings_differ(old: &Form, new: &Form) -> bool {
+    let given = |f: &Form| match f.role {
+        Role::Server => None,
+        Role::Client => Some((f.server.clone(), f.secret.clone(), f.name.clone())),
+    };
+    given(old) != given(new)
 }
 
 /// How strongly the "Saved" notice shows `elapsed` after the save, 1 down to 0.
@@ -410,7 +430,8 @@ enum T {
     SecureDesktopNote,
     ServerHelper,
     ServerHelperNote,
-    HelperGive,
+    HelperOldSettings,
+    TryAgain,
     Helper,
     HelperDeclined,
     HelperNoSettings,
@@ -812,10 +833,11 @@ impl T {
                 "Runs a Floe service as SYSTEM, after asking for administrator approval. While a window run as administrator, such as Task Manager, is in front, Windows keeps the mouse and keyboard from Floe: the service then takes the cursor over to a client and hands Floe what is typed while it is there. A program running under your account could then also read what is typed into windows run as administrator.",
                 "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 작업 관리자처럼 관리자 권한으로 실행된 창이 앞에 있으면 Windows 가 마우스와 키보드를 Floe 에 보여 주지 않는데, 그때 이 서비스가 커서를 클라이언트로 넘기고 커서가 거기 있는 동안 치는 입력을 Floe 에 전달합니다. 대신 이 계정으로 실행되는 프로그램도 관리자 권한 창에 치는 입력을 읽을 수 있게 됩니다.",
             ),
-            HelperGive => (
-                "Give the input helper these settings",
-                "입력 도우미에 이 설정 적용",
+            HelperOldSettings => (
+                "The helper still has the settings from before.",
+                "도우미가 아직 이전 설정을 쓰고 있습니다.",
             ),
+            TryAgain => ("Try again", "다시 시도"),
             Helper => ("Floe input helper", "Floe 입력 도우미"),
             HelperDeclined => (
                 "The administrator approval was declined",
@@ -2113,13 +2135,21 @@ impl T {
                 "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Tant qu'une fenêtre lancée en administrateur, comme le Gestionnaire des tâches, est au premier plan, Windows empêche Floe de lire la souris et le clavier : le service amène alors le curseur sur le client et transmet à Floe ce qui est tapé pendant qu'il y est. En contrepartie, un programme lancé sous votre compte pourrait aussi lire ce qui est tapé dans les fenêtres lancées en administrateur.",
                 "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Mientras una ventana que se ejecuta como administrador, como el Administrador de tareas, está al frente, Windows no deja que Floe lea el ratón y el teclado: el servicio lleva entonces el cursor al cliente y pasa a Floe lo que se escribe mientras está allí. A cambio, un programa que se ejecute con su cuenta también podría leer lo que se escribe en las ventanas que se ejecutan como administrador.",
             ],
-            HelperGive => [
-                "入力ヘルパーにこの設定を渡す",
-                "将这些设置交给输入助手",
-                "將這些設定交給輸入助手",
-                "Diese Einstellungen an den Eingabehelfer geben",
-                "Donner ces réglages à l'assistant de saisie",
-                "Dar estos ajustes al asistente de entrada",
+            HelperOldSettings => [
+                "ヘルパーはまだ変更前の設定で動いています。",
+                "助手仍在使用更改前的设置。",
+                "助手仍在使用變更前的設定。",
+                "Der Helfer hat noch die Einstellungen von vorher.",
+                "L'assistant a encore les réglages d'avant.",
+                "El asistente aún tiene los ajustes de antes.",
+            ],
+            TryAgain => [
+                "もう一度試す",
+                "重试",
+                "重試",
+                "Erneut versuchen",
+                "Réessayer",
+                "Reintentar",
             ],
             Helper => [
                 "Floe 入力ヘルパー",
@@ -5392,6 +5422,7 @@ pub struct SettingsApp {
     job: Option<std::sync::mpsc::Receiver<Did>>,
     /// The window was closed during `job`, and closes once that is done.
     close_after_job: bool,
+    helper_due: Option<HelperDue>,
     /// What waits for the user's word, as it would cut off this many file
     /// copies in progress.
     asking: Option<(Ask, usize)>,
@@ -5576,6 +5607,7 @@ impl SettingsApp {
             toast: None,
             job: None,
             close_after_job: false,
+            helper_due: None,
             asking: None,
             cut_ok: false,
             show_secret: false,
@@ -5786,6 +5818,11 @@ impl SettingsApp {
         };
         match saved {
             Ok(()) => {
+                if self.around.helper.on && helper_settings_differ(&self.loaded, &self.form) {
+                    self.helper_due.get_or_insert(HelperDue::Give);
+                    // Looked at again now.
+                    self.looks += 1;
+                }
                 self.seen = read_files(path).ok();
                 self.loaded = self.form.clone();
                 self.unedited = self.form.clone();
@@ -6035,17 +6072,67 @@ impl SettingsApp {
             }
             return;
         }
-        if !ctx.input(|i| i.viewport().close_requested()) || self.changed_at.take().is_none() {
+        if !ctx.input(|i| i.viewport().close_requested()) {
             return;
         }
-        if self.outside || !self.can_save() {
-            return;
-        }
-        if self.save() {
+        if self.changed_at.take().is_some() && !self.outside && self.can_save() {
+            if !self.save() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                return;
+            }
             self.start_when_ready();
-        } else {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        if let Some(due) = self.helper_due.take() {
+            self.start_helper_job(ctx, due);
+            if self.job.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_after_job = true;
+            }
+        }
+    }
+
+    /// Does what the input helper waits for ([`Self::helper_due`]) once
+    /// nothing is typed or asked: the settings are given when it is seen to
+    /// have older ones.
+    fn mend_helper(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.helper_due else {
+            return;
+        };
+        if self.job.is_some()
+            || self.esc_taken
+            || self.changed_at.is_some()
+            || self.asking.is_some()
+            || (due == HelperDue::Give && !self.helper_is_old())
+        {
+            return;
+        }
+        self.helper_due = None;
+        self.start_helper_job(ctx, due);
+    }
+
+    fn start_helper_job(&mut self, ctx: &egui::Context, due: HelperDue) {
+        match due {
+            // No UAC prompt from the tests.
+            _ if cfg!(test) => self.start_job(ctx, || Did::HelperGiven(None)),
+            HelperDue::Give => {
+                self.start_job(ctx, || Did::HelperGiven(crate::service::give_changed()))
+            }
+            HelperDue::TurnOn => self.start_job(ctx, || Did::HelperOn {
+                was_on: false,
+                said: crate::install::turn_helper_on(),
+            }),
+        }
+    }
+
+    /// Whether the input helper was last seen with older settings.
+    fn helper_is_old(&self) -> bool {
+        crate::service::has_old_settings(self.form.secure_desktop, &self.around.helper)
+    }
+
+    /// The same with nothing under way to give it the new ones: declined,
+    /// failed, or changed outside this window. Said until it has them.
+    fn helper_left_old(&self) -> bool {
+        self.helper_due.is_none() && self.job.is_none() && self.helper_is_old()
     }
 
     /// Opened by running the program with no arguments: once the settings
@@ -6065,6 +6152,9 @@ impl SettingsApp {
         self.start_when_ready = false;
         let started = crate::install::start_here(role);
         let failed = matches!(started, crate::install::Started::Failed(_));
+        if !failed && crate::install::start_asks_for_helper() {
+            self.helper_due = Some(HelperDue::TurnOn);
+        }
         self.report(started_note(self.lang, started), failed);
     }
 
@@ -7026,9 +7116,12 @@ impl SettingsApp {
                 Ok(()) => self.helper_is_off(was_on),
                 Err(p) => self.report(helper_problem(&p, lang), true),
             },
-            Some(Did::HelperGiven(Ok(()))) => self.report(T::Saved.text(lang).to_string(), false),
-            Some(Did::HelperGiven(Err(p))) => self.report(helper_problem(&p, lang), true),
-            None => {}
+            Some(Did::HelperGiven(Some(Ok(())))) => {
+                self.around.helper.stale = false;
+                self.report(T::Saved.text(lang).to_string(), false)
+            }
+            Some(Did::HelperGiven(Some(Err(p)))) => self.report(helper_problem(&p, lang), true),
+            Some(Did::HelperGiven(None)) | None => {}
         }
         self.autostart = crate::install::autostart_enabled();
         self.looks += 1;
@@ -7072,6 +7165,7 @@ impl SettingsApp {
             self.changed_at = None;
             self.save();
         }
+        self.helper_due = None;
         self.start_job(ctx, move || Did::HelperOn {
             was_on,
             said: crate::service::turn_on(),
@@ -7339,6 +7433,7 @@ pub fn layout(app: &mut SettingsApp, ui: &mut egui::Ui) {
     app.draw_notice(&ctx);
     app.draw_asking(&ctx);
     app.esc_taken |= egui::Popup::is_any_open(&ctx);
+    app.mend_helper(&ctx);
     app.save_before_close(&ctx);
 }
 
@@ -10644,6 +10739,86 @@ mod tests {
         remove(&path, &dir);
         assert_eq!(declined, (true, Some(true)));
         assert_eq!(off, (false, Some(false)));
+    }
+
+    /// The input helper is given what it has of a change once nothing is
+    /// typed, and once: declined, that it has the old settings is said until
+    /// it has the new ones.
+    #[test]
+    fn a_change_the_input_helper_has_too_is_given_to_it_once_typing_ends() {
+        let (path, dir) = temp_conf("helper-due");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, file).unwrap();
+        let (ctx, mut app) = client_app_ko(&path);
+        app.around.helper = crate::service::State {
+            on: true,
+            running: true,
+            ..Default::default()
+        };
+        // Not in what the helper has.
+        app.form_mut().notify = !app.form().notify;
+        assert!(app.save(), "{:?}", app.error());
+        let other = app.helper_due;
+
+        app.form_mut().server = "other.invalid".into();
+        assert!(app.save(), "{:?}", app.error());
+        let due = app.helper_due;
+        app.changed_at = None;
+        app.around.helper.stale = true;
+        let hidden = app.helper_left_old();
+        app.esc_taken = true;
+        app.mend_helper(&ctx);
+        let typing = (app.helper_due, app.job.is_some());
+        app.esc_taken = false;
+        app.mend_helper(&ctx);
+        let rested = (app.helper_due, app.job.is_some());
+        until_done(&ctx, &mut app);
+
+        app.start_job(&ctx, || {
+            Did::HelperGiven(Some(Err(crate::service::Problem::Declined)))
+        });
+        until_done(&ctx, &mut app);
+        app.mend_helper(&ctx);
+        let declined = (app.job.is_some(), app.helper_left_old());
+        let dot = app.needs_a_look(Tab::Program);
+        app.start_job(&ctx, || Did::HelperGiven(Some(Ok(()))));
+        until_done(&ctx, &mut app);
+        let given = app.helper_left_old();
+        remove(&path, &dir);
+        assert_eq!(other, None);
+        assert_eq!(due, Some(HelperDue::Give));
+        assert!(!hidden, "it is about to be given them");
+        assert_eq!(typing, (Some(HelperDue::Give), false));
+        assert_eq!(rested, (None, true));
+        assert_eq!(declined, (false, true), "not asked again, but said");
+        assert!(dot);
+        assert!(!given);
+    }
+
+    #[test]
+    fn a_window_closed_right_after_a_change_gives_it_to_the_input_helper_first() {
+        type C = egui::ViewportCommand;
+        let (path, dir) = temp_conf("helper-close");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let file = format!("role = client\nserver = example.invalid\nsecret = {SECRET}\n");
+        std::fs::write(&path, file).unwrap();
+        let (ctx, mut app) = client_app_ko(&path);
+        app.around.helper = crate::service::State {
+            on: true,
+            running: true,
+            ..Default::default()
+        };
+        app.form_mut().name = "laptop".into();
+        let asked = window_commands(&ctx, &mut app, true);
+        let saved = config::load(&path).unwrap().name;
+        let done = until_done(&ctx, &mut app);
+        let after = window_commands(&ctx, &mut app, true);
+        remove(&path, &dir);
+        assert_eq!(saved.as_deref(), Some("laptop"));
+        assert!(asked.contains(&C::CancelClose), "{asked:?}");
+        assert!(done.contains(&C::Close), "{done:?}");
+        assert!(!after.contains(&C::CancelClose), "{after:?}");
     }
 
     #[test]

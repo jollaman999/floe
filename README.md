@@ -259,6 +259,11 @@ is lowest at both the median and the 99th percentile.
    - macOS server with the firewall on: macOS asks once for an administrator
      password to let Floe in.
 
+   A Floe from Scoop or winget has no **Install** button. Opened from the Start
+   menu or with `floe`, it asks for the input helper in the same way, unless
+   that was declined before. To have it start at every login, turn on **Start at
+   login** on the **Program** tab.
+
    From a terminal, `floe install server` or `floe install client` does the
    same (use the downloaded file's name for `floe`).
 
@@ -294,6 +299,11 @@ is lowest at both the median and the 99th percentile.
      so nothing pauses when a window run as administrator opens or closes.
      Files you drag, and the clipboard, stay with Floe in your account. If the
      helper stops or hangs, Floe takes the input over.
+   - It keeps its own copy of the server's address, the pairing string and this
+     client's name. When you change one in the settings window, or switch
+     between client and server, UAC asks once to give it the new ones.
+     Declined, the **Program** tab says that the helper still has the old
+     settings, with a button to try again.
    - Declined, the **Program** tab of the settings window says why under
      **Also on the lock screen and UAC prompts**, with a button to install it
      later.
@@ -413,8 +423,8 @@ notification say which side is behind.
 is also in the tray menu. Saved changes apply at once.
 
 The settings are on tabs. A red dot on a tab says that something there needs a
-look: a new version, or on Windows an input helper that is off or of another
-version.
+look: a new version, or on Windows an input helper that is off, of another
+version or still on the settings from before a change.
 
 - **Connection**: server or client, the pairing secret and the address. The
   server and client both use TCP and UDP on the port: allow incoming traffic

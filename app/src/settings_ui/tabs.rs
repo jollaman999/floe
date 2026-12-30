@@ -343,11 +343,13 @@ impl SettingsApp {
     /// Whether `tab` has something to look at.
     pub(super) fn needs_a_look(&self, tab: Tab) -> bool {
         match tab {
-            Tab::Program => helper_needs_a_look(
-                crate::service::available(),
-                self.form.secure_desktop,
-                &self.around.helper,
-            ),
+            Tab::Program => {
+                helper_needs_a_look(
+                    crate::service::available(),
+                    self.form.secure_desktop,
+                    &self.around.helper,
+                ) || self.helper_left_old()
+            }
             Tab::Updates => {
                 self.form.update_check && matches!(self.update_state(), UpdateState::Available(_))
             }
@@ -1346,8 +1348,8 @@ impl SettingsApp {
     }
 
     /// The input helper's switch (service.rs), as the settings want it;
-    /// under it why the helper is not so, with a button that mends it; and a
-    /// button to give it the settings when they changed since. While the
+    /// under it why the helper is not so, or that it has the settings from
+    /// before a change, with a button that mends it. While the
     /// window offers to update Floe (`floe_update`), a helper on another
     /// version has no Update of its own: Floe's puts it in place too.
     pub(super) fn draw_helper(&mut self, ui: &mut egui::Ui, floe_update: bool) {
@@ -1370,17 +1372,18 @@ impl SettingsApp {
                 let (why, button) = gap_text(g, state.version.as_deref(), lang);
                 (Some(why), Tone::Warn, (!with_floe).then_some(button))
             }
-            None if wanted && state.on => (
-                Some(t(T::HelperOn).to_string()),
-                Tone::Ok,
-                state.stale.then(|| t(T::HelperGive)),
+            None if self.helper_left_old() => (
+                Some(t(T::HelperOldSettings).to_string()),
+                Tone::Warn,
+                Some(t(T::TryAgain)),
             ),
+            None if wanted && state.on => (Some(t(T::HelperOn).to_string()), Tone::Ok, None),
             None => (None, Tone::Off, None),
         };
         let busy = self.job.is_some();
         let says = Says {
             title: t(label),
-            dot: helper_needs_a_look(true, wanted, &state),
+            dot: helper_needs_a_look(true, wanted, &state) || self.helper_left_old(),
             ..Default::default()
         };
         let turned = unless(ui, busy, |ui| switch_item(ui, "helper", &mut on, says));
@@ -1414,7 +1417,7 @@ impl SettingsApp {
                 Some(crate::service::Gap::StillOn) => self.helper_off(ui.ctx(), true),
                 Some(_) => self.helper_on(ui.ctx(), state.on),
                 None => self.start_job(ui.ctx(), || {
-                    Did::HelperGiven(crate::service::give_settings())
+                    Did::HelperGiven(Some(crate::service::give_settings()))
                 }),
             }
         }
