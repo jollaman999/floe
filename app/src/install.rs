@@ -3412,12 +3412,35 @@ pub fn set_autostart(on: bool) -> Result<(), Error> {
 
 /// Starts the installed program through launchd, as at login, as the role
 /// the settings file says ([`keep_role`] wrote it): no terminal holds it,
-/// and macOS asks for the permissions for Floe itself.
+/// and macOS asks for the permissions for Floe itself. The start at login
+/// stays as it is ([`as_it_was`]).
 #[cfg(target_os = "macos")]
 fn start_program(_role: &str) -> Started {
-    if let Err(e) = set_autostart(true) {
-        return Started::Failed(e);
+    as_it_was(autostart_enabled(), set_autostart, start_agent)
+}
+
+/// Runs `start`, which needs the start at login turned on (launchd starts
+/// Floe from its launch agent), and turns it off again with `turn` when it
+/// was not `on` before: an update does not turn on what the user turned off.
+#[cfg(any(target_os = "macos", test))]
+fn as_it_was(
+    on: bool,
+    turn: impl Fn(bool) -> Result<(), Error>,
+    start: impl FnOnce() -> Started,
+) -> Started {
+    let started = match turn(true) {
+        Ok(()) => start(),
+        Err(e) => Started::Failed(e),
+    };
+    if !on && let Err(e) = turn(false) {
+        eprintln!("floe: the start at login stays on: {e}");
     }
+    started
+}
+
+/// Has launchd start the launch agent, which is in its place.
+#[cfg(target_os = "macos")]
+fn start_agent() -> Started {
     let domain = agent_domain();
     let job = format!("{domain}/{AGENT_LABEL}");
     // Loaded by an install before: loaded again to start it.
@@ -3905,6 +3928,27 @@ fn do_uninstall(_purge: bool) -> Vec<(Part, Result<(), Error>)> {
 #[cfg(test)]
 mod start_tests {
     use super::*;
+
+    #[test]
+    fn starting_floe_leaves_the_start_at_login_as_it_was() {
+        for before in [false, true] {
+            let on = std::cell::Cell::new(before);
+            let turn = |to| {
+                on.set(to);
+                Ok(())
+            };
+            // launchd starts it from the agent: there while it starts.
+            let started = as_it_was(before, turn, || {
+                assert!(on.get());
+                Started::Now
+            });
+            assert!(matches!(started, Started::Now));
+            assert_eq!(on.get(), before);
+            // One that cannot start does not turn it on either.
+            as_it_was(before, turn, || Started::Failed(Error::NoFolder));
+            assert_eq!(on.get(), before);
+        }
+    }
 
     #[test]
     fn a_program_is_started_with_its_arguments_quoted() {
