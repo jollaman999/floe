@@ -199,6 +199,9 @@ struct State {
     reported: Option<Instant>,
     /// What the clipboard holds, as far as this side knows.
     held: Held,
+    /// What a program here copied last, sent or not, while the clipboard
+    /// holds it.
+    mine: Option<u64>,
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
@@ -327,6 +330,29 @@ impl Sharing {
         }
     }
 
+    /// The fingerprint of what a program here copied last, sent or not,
+    /// while the clipboard holds it.
+    pub fn mine(&self) -> Option<u64> {
+        lock(&self.0).mine
+    }
+
+    /// `formats`, of fingerprint `fp`, are about to go to the peer though
+    /// not just copied: taken for what both sides hold, if they are what
+    /// [`Sharing::mine`] says; returns whether they are.
+    pub fn sending(&self, fp: u64, formats: &[(String, Vec<u8>)]) -> bool {
+        let along = Along::of(formats);
+        let mut s = lock(&self.0);
+        if s.mine != Some(fp) {
+            return false;
+        }
+        s.shared = Some(fp);
+        s.shared_by_peer = false;
+        s.along = along;
+        s.reported = Some(Instant::now());
+        s.held = Held::Sent(fp);
+        true
+    }
+
     /// Whether a peer is `there` from now on: the user is told of a copy
     /// too large to send only then.
     pub fn peer(&self, there: bool) {
@@ -446,6 +472,7 @@ impl Gate {
             s.shared_by_peer = true;
         }
         s.held = fp.map_or(Held::Other, Held::Peer);
+        s.mine = None;
     }
 
     /// Whether the clipboard still holds what the peer put last, of
@@ -501,6 +528,7 @@ impl Gate {
             return false;
         }
         s.held = Held::Other;
+        s.mine = None;
         true
     }
 
@@ -611,6 +639,7 @@ impl Gate {
             s.along = along;
             s.reported = Some(now);
             s.held = Held::Sent(fp);
+            s.mine = Some(fp);
             before
         };
         if cb(formats) {
@@ -654,6 +683,7 @@ impl Gate {
             if s.generation != generation {
                 return Delivery::Stale;
             }
+            s.mine = None;
             let Held::Sent(fp) = std::mem::take(&mut s.held) else {
                 return Delivery::Empty;
             };
@@ -718,6 +748,33 @@ mod tests {
             true
         }));
         got
+    }
+
+    #[test]
+    fn what_was_copied_here_is_told_until_the_clipboard_holds_something_else() {
+        for goes in [true, false] {
+            let gate = Gate::new();
+            let sharing = gate.sharing();
+            gate.watch(Box::new(move |_| goes));
+            let text = |t: &str| vec![(MIME_TEXT.to_owned(), t.as_bytes().to_vec())];
+            let copy = |t: &str| gate.deliver(gate.begin_read(), text(t));
+            let fp = fingerprint(&text("a")).unwrap();
+            assert_eq!(sharing.mine(), None);
+            copy("a");
+            assert_eq!(sharing.mine(), Some(fp), "{goes}");
+            sharing.rejoined(None);
+            assert!(!sharing.sending(fp + 1, &text("b")));
+            assert!(sharing.sending(fp, &text("a")));
+            assert_eq!(copy("a"), Delivery::Echo);
+            gate.peer_set(&text("theirs"));
+            assert_eq!(sharing.mine(), None);
+            copy("a");
+            gate.emptied(gate.begin_read());
+            assert_eq!(sharing.mine(), None);
+            copy("a");
+            gate.secret(gate.begin_read(), "x", b"s".to_vec());
+            assert!(!sharing.sending(fp, &text("a")));
+        }
     }
 
     #[test]

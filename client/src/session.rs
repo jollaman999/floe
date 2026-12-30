@@ -1168,8 +1168,8 @@ impl Connection {
         let mut files_again = None;
         if let Some(link) = &inj.clip {
             // Before anything is copied for this connection, here or there.
+            link.peer_is(server_key);
             if let Some(files) = link.files() {
-                files.peer_is(server_key);
                 files.expect();
             }
             let out = out_tx.clone();

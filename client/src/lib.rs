@@ -59,6 +59,8 @@ mod inject;
 mod mac;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod mac_logic;
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+mod mine;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod pass;
 #[cfg(target_os = "linux")]

@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use clip::files::{self, Files, Paste};
 use clip::{Clipboard, Formats, OnChange};
-use proto::{ClipWhole, Conn, Msg};
+use proto::{ClipWhole, Conn, Fingerprint, Msg};
+
+use crate::mine::{self, Mine};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use clip::files::Answer;
@@ -202,6 +204,10 @@ struct Inner {
     /// not be the last to hold the clipboard.
     incoming: Arc<Mutex<Incoming>>,
     wake: Condvar,
+    /// Locked last, after `peer` of the link.
+    mine: Arc<Mutex<Mine>>,
+    /// [`ClipLink::sharing`].
+    sharing: Option<clip::Sharing>,
     /// The mount whose paths the clipboard holds, if any.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     held: Arc<Mutex<Holding<Mount>>>,
@@ -550,6 +556,8 @@ impl ClipLink {
             clipboard: Mutex::new(clipboard),
             incoming: Arc::default(),
             wake: Condvar::new(),
+            mine: Arc::default(),
+            sharing: sharing.clone(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             held: Arc::default(),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -667,6 +675,8 @@ impl ClipLink {
     /// Nothing is taken for what the new peer holds: copying what went to
     /// the one before sends it again. What the clipboard holds now is not
     /// sent: the server sends its own.
+    /// What was copied here while the connection before was lost goes to the
+    /// peer a moment later (see [`Mine`]).
     pub fn connect(&self, mut send: impl FnMut(Msg) -> bool + Send + 'static) {
         if let Some(s) = &self.sharing {
             s.rejoined(None);
@@ -726,6 +736,49 @@ impl ClipLink {
         }));
         drop(before);
         self.watch();
+        let now = Instant::now();
+        if lock(&self.inner.mine).back(now) {
+            self.send_mine_soon(now);
+        }
+    }
+
+    /// The server connected to is `who`: before [`ClipLink::connect`].
+    pub fn peer_is(&self, who: Fingerprint) {
+        lock(&self.inner.mine).server_is(who);
+        if let Some(files) = self.files() {
+            files.peer_is(who);
+        }
+    }
+
+    /// Sends what was copied here while there was no connection, once
+    /// [`mine::SETTLES`] passed since the one of `now` came, unless
+    /// something newer is there by then.
+    fn send_mine_soon(&self, now: Instant) {
+        let (inner, peer) = (Arc::downgrade(&self.inner), self.peer.clone());
+        let sharing = self.sharing.clone();
+        let spawned = thread::Builder::new()
+            .name("clip-resend".into())
+            .spawn(move || {
+                thread::sleep(mine::SETTLES);
+                let Some(inner) = inner.upgrade() else {
+                    return;
+                };
+                // Held across: what is copied now goes after it.
+                let mut peer = lock(&peer);
+                let Some(send) = peer.as_mut() else {
+                    return;
+                };
+                let Some((fp, formats)) = lock(&inner.mine).due(now) else {
+                    return;
+                };
+                if sharing.is_none_or(|s| s.sending(fp, &formats)) {
+                    note("what was copied here while the connection was lost goes to the peer now");
+                    send(formats.to_vec());
+                }
+            });
+        if let Err(e) = spawned {
+            note(&format!("what was copied here meanwhile does not go: {e}"));
+        }
     }
 
     /// Has the clipboard report its changes to `peer`, the first time.
@@ -735,6 +788,8 @@ impl ClipLink {
             let incoming = self.inner.incoming.clone();
             let files = self.files.clone();
             let mut release = self.inner.releaser();
+            let mine = self.inner.mine.clone();
+            let sharing = self.sharing.clone();
             lock(&self.inner.clipboard).watch(Box::new(move |formats| {
                 release();
                 // One of no bytes is no copy (see `connect`).
@@ -742,7 +797,10 @@ impl ClipLink {
                 if copied {
                     lock(&incoming).changed_here();
                 }
-                let sent = match lock(&peer).as_mut() {
+                let fp = sharing.as_ref().and_then(|s| s.mine());
+                let kept = copied.then(|| formats.clone());
+                let mut peer = lock(&peer);
+                let sent = match peer.as_mut() {
                     Some(send) => send(formats),
                     None if formats.is_empty() => false,
                     None => {
@@ -757,6 +815,11 @@ impl ClipLink {
                         false
                     }
                 };
+                match kept {
+                    Some(k) => lock(&mine).copied(fp, k, sent, Instant::now()),
+                    None => lock(&mine).emptied(),
+                }
+                drop(peer);
                 // A copy coming in may have asked to go there until it was
                 // called off.
                 if copied {
@@ -771,6 +834,7 @@ impl ClipLink {
     pub fn disconnect(&self) {
         let gone = lock(&self.peer).take();
         drop(gone);
+        lock(&self.inner.mine).lost(Instant::now());
         if let Some(s) = &self.sharing {
             s.peer(false);
         }
@@ -850,10 +914,24 @@ fn set_loop(inner: &Inner) {
             }
         };
         match job {
-            Job::Set(Set::Files(formats, fp)) => inner.set(formats, fp, here),
+            Job::Set(Set::Files(formats, fp)) => {
+                lock(&inner.mine).theirs(None);
+                inner.set(formats, fp, here);
+            }
             Job::Set(Set::Offer(seq, offered)) => {
                 let formats = files::without_files(offered.into_formats());
                 let fp = clip::fingerprint(&formats);
+                // Files of the peer's can have gone there without this thread.
+                let holds_mine = |s: &clip::Sharing| s.mine().is_some();
+                if !inner.sharing.as_ref().is_none_or(holds_mine) {
+                    lock(&inner.mine).theirs(None);
+                }
+                if lock(&inner.mine).older(fp, Instant::now()) {
+                    note(&format!(
+                        "clipboard {seq} from the peer not put: what was copied here is newer"
+                    ));
+                    continue;
+                }
                 last = fp.map(|fp| (seq, fp));
                 inner.set(formats, fp, here);
             }
@@ -998,6 +1076,73 @@ pub(crate) mod tests {
             lock(&g).push(m);
             true
         })
+    }
+
+    #[test]
+    fn what_was_copied_while_the_connection_was_lost_goes_once_it_is_back() {
+        let server = || proto::Identity::generate().unwrap().fingerprint();
+        let who = server();
+        let old = |seq| Msg::ClipOffer {
+            seq,
+            formats: text("old"),
+        };
+        for (case, goes) in [
+            ("sent", true),
+            ("not sent", true),
+            ("newer there", false),
+            ("emptied", false),
+            ("another server", false),
+        ] {
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            link.peer_is(who);
+            let (_, send) = collector();
+            link.connect(send);
+            link.offer(0, text("old"));
+            fake.wait_sets(1);
+            if case == "sent" {
+                fake.change(text("new"));
+            }
+            link.disconnect();
+            if case != "sent" {
+                fake.change(text("new"));
+            }
+            if case == "emptied" {
+                fake.change(Vec::new());
+            }
+
+            link.peer_is(if case == "another server" {
+                server()
+            } else {
+                who
+            });
+            let (got, send) = collector();
+            link.connect(send);
+            let Msg::ClipOffer { seq, formats } = old(1) else {
+                unreachable!()
+            };
+            let there = if case == "newer there" {
+                text("theirs")
+            } else {
+                formats
+            };
+            link.offer(seq, there.clone());
+            thread::sleep(mine::SETTLES + Duration::from_millis(500));
+            let got: Vec<Formats> = lock(&got)
+                .iter()
+                .map(|m| match m {
+                    Msg::ClipOffer { formats, .. } => formats.clone(),
+                    m => panic!("{m:?}"),
+                })
+                .collect();
+            let (went, holds) = if goes {
+                (vec![text("new")], text("new"))
+            } else {
+                (Vec::new(), there)
+            };
+            assert_eq!(got, went, "{case}");
+            assert_eq!(*lock(&fake.now), holds, "{case}");
+        }
     }
 
     #[test]
