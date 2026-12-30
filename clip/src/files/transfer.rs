@@ -13,7 +13,7 @@ use ring::digest::{Context, SHA256};
 use super::list::{self, Entry};
 use super::notice::Fault;
 use super::stream::{Feed, Reader};
-use super::{MAX_ENTRIES, Reason};
+use super::{COMING_MAX, MAX_ENTRIES, Reason};
 
 /// Bytes of names and sizes in one frame of an offer: a longer one goes in
 /// parts, `FileOfferMore`s then the `FileOffer` with the last entries.
@@ -478,6 +478,9 @@ pub struct Joiner {
     /// so that copies whose offer never ends do not pile up.
     files: usize,
     len: usize,
+    /// Parts of a copy were let go as there were [`COMING_MAX`] already:
+    /// what ends an offer not held may be the end of that one.
+    lost: bool,
 }
 
 /// What came of the offer of one copy.
@@ -505,6 +508,13 @@ impl Joiner {
     /// A `FileOfferMore` of copy `id`. The one that takes what is held for
     /// all the copies past the limits of one offer is refused.
     pub fn more(&mut self, id: u64, files: Vec<(String, u64)>) {
+        if files.is_empty() {
+            return;
+        }
+        if self.copies.len() >= COMING_MAX && !self.copies.contains_key(&id) {
+            self.lost = true;
+            return;
+        }
         let p = self.copies.entry(id).or_default();
         if p.over.is_some() {
             return;
@@ -533,7 +543,8 @@ impl Joiner {
         last: Vec<(String, u64)>,
     ) -> (Vec<(String, u64)>, Option<Reason>) {
         let Some(p) = self.copies.remove(&id) else {
-            return (last, None);
+            let lost = self.lost && !last.is_empty();
+            return (last, lost.then_some(Reason::CopiesAtOnce));
         };
         self.files -= p.files.len();
         self.len -= p.len;
@@ -1716,6 +1727,28 @@ mod tests {
             receive(t.path(), &msgs).unwrap_err(),
             Reason::ListTooLarge.to_string()
         );
+    }
+
+    #[test]
+    fn offers_that_never_end_do_not_pile_up() {
+        let f = |n: &str| (n.to_owned(), 1u64);
+        let mut j = Joiner::default();
+        for id in 0..10_000 {
+            j.more(id, Vec::new());
+        }
+        assert_eq!(j.copies.len(), 0);
+        assert_eq!(j.join(1, vec![f("a")]), (vec![f("a")], None));
+        for id in 0..10_000 {
+            j.more(id, vec![f("a")]);
+        }
+        assert_eq!(j.copies.len(), COMING_MAX);
+        // One held is whole; of one let go only the end would come.
+        assert_eq!(j.join(0, vec![f("b")]), (vec![f("a"), f("b")], None));
+        assert_eq!(
+            j.join(9_999, vec![f("b")]),
+            (vec![f("b")], Some(Reason::CopiesAtOnce))
+        );
+        assert_eq!(j.join(9_999, Vec::new()), (Vec::new(), None));
     }
 
     #[cfg(unix)]
