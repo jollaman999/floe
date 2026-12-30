@@ -1320,11 +1320,17 @@ const TRAIL_MOST: usize = 256;
 /// changes its channel or access point). Positions are absolute: one that
 /// arrives twice changes nothing. The first is later than the next move of a
 /// 500 Hz mouse, 2 ms on, which would else find the thread sending it.
-const RESEND_AFTER: [Duration; 5] = [
+const RESEND_AFTER: [Duration; 11] = [
     Duration::from_millis(3),
+    Duration::from_millis(10),
     Duration::from_millis(20),
+    Duration::from_millis(35),
     Duration::from_millis(60),
+    Duration::from_millis(100),
+    Duration::from_millis(150),
     Duration::from_millis(200),
+    Duration::from_millis(300),
+    Duration::from_millis(500),
     Duration::from_secs(1),
 ];
 
