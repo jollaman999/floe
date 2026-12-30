@@ -631,15 +631,18 @@ impl Clipboard for MacClipboard {
         if !self.shared.gate.peer_put(fp, wanted) {
             return Ok(false);
         }
-        let count = match &paths {
-            Some(p) => write_files(p)?,
-            None => write(&items)?,
+        let put = || {
+            let count = match &paths {
+                Some(p) => write_files(p)?,
+                None => write(&items)?,
+            };
+            self.shared.own.store(count, Ordering::Release);
+            match &paths {
+                Some(p) => files_kept(p.len()).map(|()| true),
+                None => Ok(true),
+            }
         };
-        self.shared.own.store(count, Ordering::Release);
-        match &paths {
-            Some(p) => files_kept(p.len()).map(|()| true),
-            None => Ok(true),
-        }
+        put().inspect_err(|_| self.shared.gate.put_failed(fp))
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
@@ -652,7 +655,9 @@ impl Clipboard for MacClipboard {
             return Ok(false);
         }
         // Changed since by another program, whose change is yet to be read.
-        let Some(count) = clear_if(self.shared.own.load(Ordering::Acquire))? else {
+        let Some(count) = clear_if(self.shared.own.load(Ordering::Acquire))
+            .inspect_err(|_| self.shared.gate.clear_failed(fp))?
+        else {
             return Ok(false);
         };
         self.shared.own.store(count, Ordering::Release);

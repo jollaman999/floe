@@ -881,7 +881,8 @@ impl Clipboard for WinClipboard {
         if !self.shared.gate.peer_clear(fp) {
             return Ok(false);
         }
-        let _open = Open::new(self.hwnd())?;
+        let gate = &self.shared.gate;
+        let _open = Open::new(self.hwnd()).inspect_err(|_| gate.clear_failed(fp))?;
         // SAFETY: plain calls, with the clipboard open. Owned by another
         // window, another program put something there since, whose change
         // is yet to come.
@@ -890,7 +891,9 @@ impl Clipboard for WinClipboard {
                 return Ok(false);
             }
             if EmptyClipboard() == 0 {
-                return Err(os_err("EmptyClipboard"));
+                let e = os_err("EmptyClipboard");
+                gate.clear_failed(fp);
+                return Err(e);
             }
         }
         Ok(true)
@@ -909,7 +912,9 @@ impl WinClipboard {
         if !self.shared.gate.peer_put(fp, wanted) {
             return Ok(false);
         }
-        self.put_all(out).map(|()| true)
+        self.put_all(out)
+            .map(|()| true)
+            .inspect_err(|_| self.shared.gate.put_failed(fp))
     }
 
     /// Empties the clipboard and puts each (format, bytes) pair.

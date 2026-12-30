@@ -121,6 +121,20 @@ const HELD_BY_READ: &str = "a clipboard change here is still being read";
 /// channel, which waits for a copy coming in to be put.
 const HELD_UP: Duration = Duration::from_millis(500);
 
+/// How long after each time the clipboard could not be set or emptied it is
+/// tried again: another program may hold it for a while.
+const AGAIN: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_millis(1000),
+    Duration::from_millis(2000),
+];
+
+/// Whether what failed with `e` may work a little later.
+fn may_work_later(e: &clip::ClipError) -> bool {
+    matches!(e, clip::ClipError::Os(_) | clip::ClipError::Portal(_))
+}
+
 /// Jobs waiting for the clipboard, and the order of its changes: whatever
 /// comes, from a client or from a program here, takes its turn here as it
 /// comes, so the last to come is what the clipboard ends up with.
@@ -237,19 +251,52 @@ impl Inner {
         lock(&self.clipboard).put(formats, fp, &wanted)
     }
 
-    /// [`Inner::put`], in place of a copy the clipboard held.
-    fn set(&self, formats: Formats, fp: Option<u64>, here: u64) {
-        match self.put(formats, fp, here, false) {
-            Ok(true) => (self.releaser())(),
-            Ok(false) => note("not put on the clipboard: something newer came"),
-            Err(e) => note(&format!("setting the clipboard: {e}")),
+    /// [`Inner::put`], in place of a copy the clipboard held; tried again
+    /// for a while when the clipboard cannot be set ([`AGAIN`]).
+    fn set(&self, mut formats: Formats, fp: Option<u64>, here: u64) {
+        let newer = || note("not put on the clipboard: something newer came");
+        for wait in AGAIN.map(Some).into_iter().chain([None]) {
+            let again = wait.map(|w| (w, formats.clone()));
+            match (self.put(formats, fp, here, false), again) {
+                (Ok(true), _) => {
+                    (self.releaser())();
+                    return;
+                }
+                (Ok(false), _) => return newer(),
+                (Err(e), Some((wait, kept))) if may_work_later(&e) => {
+                    note(&format!("setting the clipboard: {e}; trying again"));
+                    formats = kept;
+                    if !self.wait(wait, |q| q.here == here && !q.puts_wait()) {
+                        return newer();
+                    }
+                }
+                (Err(e), _) => return note(&format!("setting the clipboard: {e}")),
+            }
         }
+    }
+
+    /// Waits for `time`, as long as this link is there and `wanted` says so
+    /// of what waits; false when not.
+    fn wait(&self, time: Duration, wanted: impl Fn(&Incoming) -> bool) -> bool {
+        let q = lock(&self.incoming);
+        let (q, r) = self
+            .wake
+            .wait_timeout_while(q, time, |q| !q.closed && wanted(q))
+            .unwrap_or_else(|e| e.into_inner());
+        r.timed_out() && !q.closed
     }
 
     /// Empties the clipboard if it still holds the offer of fingerprint
     /// `fp`.
     fn clear(&self, fp: u64) {
-        let r = lock(&self.clipboard).clear(fp);
+        let mut r = lock(&self.clipboard).clear(fp);
+        for wait in AGAIN {
+            // What waits to be put goes in place of it.
+            if !r.as_ref().is_err_and(may_work_later) || !self.wait(wait, |q| !q.puts_wait()) {
+                break;
+            }
+            r = lock(&self.clipboard).clear(fp);
+        }
         match r {
             Ok(true) => {
                 note("clipboard emptied: the client emptied its own");
@@ -938,6 +985,9 @@ pub(crate) mod tests {
         /// When set, each `set` empties it and fails as macOS's drops file
         /// URLs.
         pub refuse: Arc<Mutex<bool>>,
+        /// How many times more a set or emptying fails, as with another
+        /// program holding the clipboard.
+        pub fails: Arc<Mutex<usize>>,
     }
 
     impl FakeClipboard {
@@ -968,6 +1018,17 @@ pub(crate) mod tests {
         }
     }
 
+    impl FakeClipboard {
+        fn fail(&self) -> Result<(), ClipError> {
+            let mut fails = lock(&self.fails);
+            if *fails == 0 {
+                return Ok(());
+            }
+            *fails -= 1;
+            Err(ClipError::Os("OpenClipboard: access is denied".into()))
+        }
+    }
+
     pub(crate) struct Boxed(pub FakeClipboard);
 
     impl Clipboard for Boxed {
@@ -988,6 +1049,7 @@ pub(crate) mod tests {
             if !wanted() {
                 return Ok(false);
             }
+            self.0.fail()?;
             if *lock(&self.0.refuse) {
                 lock(&self.0.now).clear();
                 return Err(ClipError::Refused("dropped".into()));
@@ -999,6 +1061,7 @@ pub(crate) mod tests {
 
         /// Empties it when it holds `fp`, recording an empty set.
         fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
+            self.0.fail()?;
             let mut now = lock(&self.0.now);
             if clip::fingerprint(&now) != Some(fp) {
                 return Ok(false);
@@ -1087,6 +1150,49 @@ pub(crate) mod tests {
                 formats: text("c")
             }]
         );
+    }
+
+    #[test]
+    fn what_could_not_be_put_or_emptied_is_tried_again_until_something_newer() {
+        let fake = FakeClipboard::default();
+        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+        // Another program holds the clipboard for a while.
+        *lock(&fake.fails) = 2;
+        offer(&link, 1, text("A"));
+        assert_eq!(fake.wait_sets(1), vec![text("A")]);
+        assert_eq!(*lock(&fake.fails), 0);
+        *lock(&fake.fails) = 1;
+        link.clear(1);
+        assert_eq!(fake.wait_sets(2)[1], Formats::new());
+
+        // What came meanwhile goes in place of it, and soon.
+        *lock(&fake.fails) = 1;
+        offer(&link, 2, text("B"));
+        wait_failed(&fake);
+        let since = Instant::now();
+        offer(&link, 3, text("C"));
+        assert_eq!(fake.wait_sets(3)[2], text("C"));
+        assert!(since.elapsed() < AGAIN[0], "{:?}", since.elapsed());
+
+        // What was copied here meanwhile stays.
+        link.connect(|_| true);
+        *lock(&fake.fails) = 1;
+        offer(&link, 4, text("D"));
+        wait_failed(&fake);
+        fake.change(text("here"));
+        thread::sleep(AGAIN[0] * 2);
+        assert_eq!(*lock(&fake.now), text("here"));
+        assert_eq!(lock(&fake.sets).len(), 3);
+    }
+
+    fn wait_failed(fake: &FakeClipboard) {
+        for _ in 0..500 {
+            if *lock(&fake.fails) == 0 {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("not put at all");
     }
 
     #[test]

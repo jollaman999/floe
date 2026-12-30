@@ -426,6 +426,7 @@ impl Clipboard for PortalClipboard {
         if let Err(e) = set_selection(s, types) {
             lock(&s.owning).failed();
             lock(&s.offered).clear();
+            s.gate.put_failed(fp);
             return Err(e);
         }
         Ok(true)
@@ -440,7 +441,7 @@ impl Clipboard for PortalClipboard {
         if !lock(&s.owning).owner || !s.gate.peer_clear(fp) {
             return Ok(false);
         }
-        set_selection(s, Vec::new())?;
+        set_selection(s, Vec::new()).inspect_err(|_| s.gate.clear_failed(fp))?;
         lock(&s.owning).emptied();
         lock(&s.offered).clear();
         Ok(true)

@@ -123,6 +123,9 @@ struct State {
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
+    /// `generation` as the peer's copy was taken for emptied last
+    /// ([`Gate::peer_clear`]).
+    cleared: u64,
     /// The latest read begun, until what became of it is known.
     reading: Option<u64>,
     /// The [`secret_digest`] of the text of the last copy marked secret,
@@ -305,6 +308,21 @@ impl Gate {
         }
     }
 
+    /// What [`Gate::peer_put`] recorded, of fingerprint `fp`, did not get on
+    /// the clipboard after all: it is not taken for what the clipboard
+    /// holds, nor for what both sides hold, so copied here it is sent.
+    pub fn put_failed(&self, fp: Option<u64>) {
+        let mut s = lock(&self.state);
+        let Some(fp) = fp.filter(|&fp| s.held == Held::Peer(fp)) else {
+            return;
+        };
+        s.held = Held::Other;
+        if s.shared == Some(fp) {
+            s.shared = None;
+            s.shared_by_peer = false;
+        }
+    }
+
     fn put(s: &mut State, fp: Option<u64>) {
         s.generation += 1;
         if fp.is_some() {
@@ -326,8 +344,19 @@ impl Gate {
             return false;
         }
         s.generation += 1;
+        s.cleared = s.generation;
         s.held = Held::Other;
         true
+    }
+
+    /// Emptying the clipboard after [`Gate::peer_clear`] of `fp` failed: it
+    /// holds the peer's copy still, unless something came since, and may be
+    /// asked to be emptied again.
+    pub fn clear_failed(&self, fp: u64) {
+        let mut s = lock(&self.state);
+        if s.generation == s.cleared && s.held == Held::Other {
+            s.held = Held::Peer(fp);
+        }
     }
 
     /// Called before reading the clipboard after a change; pass the result to
@@ -934,6 +963,49 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, fits), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_did_not_get_on_the_clipboard_is_not_taken_for_there() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let copy = |t: &str| {
+            let g = gate.begin_read();
+            gate.deliver(g, text(t))
+        };
+        let fp = fingerprint(&text("p"));
+        assert!(gate.peer_put(fp, &|| true));
+        gate.put_failed(fp);
+        assert!(!gate.peer_clear(fp.unwrap()), "not there");
+        assert_eq!(copy("p"), Delivery::Sent, "copied here instead");
+        // Not what came since.
+        gate.peer_set(&text("q"));
+        gate.put_failed(fp);
+        assert_eq!(copy("q"), Delivery::Echo);
+        assert!(gate.peer_put(fp, &|| true));
+        assert_eq!(copy("local"), Delivery::Sent);
+        gate.put_failed(fp);
+        assert_eq!(copy("local"), Delivery::Echo);
+        gate.put_failed(None);
+        assert_eq!(copy("local"), Delivery::Echo);
+        assert_eq!(*got.lock().unwrap(), vec![text("p"), text("local")]);
+    }
+
+    #[test]
+    fn a_clipboard_that_could_not_be_emptied_can_be_emptied_again() {
+        let gate = Gate::new();
+        let _got = counting(&gate);
+        let p = text("p");
+        let fp = fingerprint(&p).unwrap();
+        gate.peer_set(&p);
+        assert!(gate.peer_clear(fp));
+        gate.clear_failed(fp);
+        assert!(gate.peer_clear(fp), "still there");
+        // Not what was copied since.
+        let g = gate.begin_read();
+        assert_eq!(gate.deliver(g, text("local")), Delivery::Sent);
+        gate.clear_failed(fp);
+        assert!(!gate.peer_clear(fp));
     }
 
     #[test]
