@@ -357,6 +357,39 @@ pub fn uncoalesced(input: Input) -> Input {
     }
 }
 
+/// How many moves a second go in as [`uncoalesced`] over a while, and how
+/// many may at once. The program under the cursor takes each of those on
+/// its own, however far behind it is: one that needs longer for each than
+/// they are apart (a window dragged or a drawing repainted on a slow
+/// computer) falls further behind the cursor for as long as the button is
+/// held. The moves past these are merged into the newest, as those of a
+/// mouse of this computer are.
+const APART_A_SECOND: f64 = 100.0;
+const APART_AT_ONCE: f64 = 8.0;
+
+/// Counts the moves that go in as [`uncoalesced`].
+#[derive(Debug, Default)]
+pub struct Apart {
+    /// How many went in lately, less those [`APART_A_SECOND`] makes up for.
+    lately: f64,
+    counted: Option<Instant>,
+}
+
+impl Apart {
+    /// Whether one more may go in at `now`; counted when it may.
+    pub fn take(&mut self, now: Instant) -> bool {
+        if let Some(before) = self.counted.replace(now) {
+            let passed = now.saturating_duration_since(before).as_secs_f64();
+            self.lately = (self.lately - passed * APART_A_SECOND).max(0.0);
+        }
+        let room = self.lately + 1.0 <= APART_AT_ONCE;
+        if room {
+            self.lately += 1.0;
+        }
+        room
+    }
+}
+
 /// [`State`] plus key repeat: Windows does not repeat an injected key that is
 /// held (the keyboard does that), so the server's autorepeat presses of a key
 /// already down are passed on instead of dropped.
@@ -703,6 +736,21 @@ mod tests {
                 assert_eq!(uncoalesced(input), input, "{op:?}");
             }
         }
+    }
+
+    #[test]
+    fn moves_kept_apart_are_few_over_a_while() {
+        let start = Instant::now();
+        let mut apart = Apart::default();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let burst = (0..20).filter(|_| apart.take(at(0))).count();
+        assert_eq!(burst, 8);
+        // Asked for one every millisecond for two seconds.
+        let went = (1..=2000).filter(|&ms| apart.take(at(ms))).count();
+        assert!((198..=201).contains(&went), "{went}");
+        // After a pause, as many at once as at first.
+        let burst = (0..20).filter(|_| apart.take(at(3000))).count();
+        assert_eq!(burst, 8);
     }
 
     #[test]

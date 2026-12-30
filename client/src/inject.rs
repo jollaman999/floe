@@ -1097,7 +1097,7 @@ pub const STROKE_BUDGET: Duration = Duration::from_micros(500);
 /// (`SendInput` with other programs' mouse hooks in the way), the newest
 /// alone left the moves held up in one call to go in as one straight line.
 /// Only as many go in as the shape takes, so this is the most, not the usual.
-pub const SHAPE_BUDGET: Duration = Duration::from_millis(4);
+pub const SHAPE_BUDGET: Duration = Duration::from_millis(2);
 
 /// How far, in pixels, the line through the positions picked to go in may
 /// pass from those left out.
@@ -1157,6 +1157,12 @@ impl InputCost {
     /// averaged in at a quarter: what was measured of it that long ago may
     /// have changed (another program's mouse hook gone), and is seldom
     /// measured again while it stays too dear to put more in.
+    ///
+    /// A lone injection costs no less than each input of a larger one: once
+    /// each takes longer than the mouse takes to its next move, more than
+    /// one position comes every time, no lone one is measured any more, and
+    /// what it cost before the button went down would hold for the whole
+    /// stroke.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn measured_call(&mut self, took: Duration, inputs: usize) {
         let took = took.as_nanos() as f64 / 1000.0;
@@ -1167,6 +1173,7 @@ impl InputCost {
                 self.lone = self.lone.saturating_add(1);
             }
             n => {
+                self.alone += (took / n as f64 - self.alone).max(0.0) / 32.0;
                 let each = ((took - self.alone) / (n - 1) as f64).max(0.0);
                 let weight = if self.lone >= PROBE_EVERY { 4.0 } else { 32.0 };
                 self.us += (each - self.us) / weight;
@@ -1197,6 +1204,19 @@ impl InputCost {
         Keep {
             all,
             most: fit(SHAPE_BUDGET).max(all),
+        }
+    }
+
+    /// [`InputCost::keep`], but only as many before the newest as the shape
+    /// takes, however many would fit: where the program under the cursor
+    /// has to take each of them on its own, those a straight line passes by
+    /// anyway hold it up for nothing. Two still go in to measure again.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn keep_shape(&self) -> Keep {
+        let all = if self.lone >= PROBE_EVERY { 2 } else { 1 };
+        Keep {
+            all,
+            most: self.keep().most.max(all),
         }
     }
 }
@@ -2861,16 +2881,19 @@ mod tests {
     #[test]
     fn the_budget_takes_as_many_positions_as_their_cost_allows() {
         let us = Duration::from_micros;
-        // SendInput, a third of a millisecond each: one more, or eleven
-        // more picked.
-        assert_eq!(InputCost::new(us(350)).keep(), keep(2, 12));
-        assert_eq!(InputCost::new(us(50)).keep(), keep(11, 81));
-        // Dearer than the budget for each: the newest alone, or six more
+        // SendInput, a third of a millisecond each: one more, or five more
+        // picked.
+        assert_eq!(InputCost::new(us(350)).keep(), keep(2, 6));
+        assert_eq!(InputCost::new(us(50)).keep(), keep(11, 41));
+        // Dearer than the budget for each: the newest alone, or three more
         // picked of those SendInput takes 600 µs more for each.
-        assert_eq!(InputCost::new(us(600)).keep(), keep(1, 7));
-        assert_eq!(InputCost::new(us(900)).keep(), keep(1, 5));
+        assert_eq!(InputCost::new(us(600)).keep(), keep(1, 4));
+        assert_eq!(InputCost::new(us(900)).keep(), keep(1, 3));
         assert_eq!(InputCost::new(us(5000)).keep(), keep(1, 1));
-        assert_eq!(InputCost::new(Duration::ZERO).keep(), keep(501, 4001));
+        assert_eq!(InputCost::new(Duration::ZERO).keep(), keep(501, 2001));
+        // Only what the shape takes: none for a straight line.
+        assert_eq!(InputCost::new(us(50)).keep_shape(), keep(1, 41));
+        assert_eq!(InputCost::new(us(5000)).keep_shape(), keep(1, 1));
         // Measured cost moves the average a 32nd of the way.
         let mut c = InputCost::new(us(350));
         c.measured(us(3 * 30), 3);
@@ -2964,6 +2987,26 @@ mod tests {
         let (alone, more) = c.micros();
         assert!(more <= alone && alone < 450.0, "{alone} {more}");
         assert_eq!(c.keep().all, 2);
+    }
+
+    #[test]
+    fn a_stroke_that_got_dear_does_not_go_by_what_an_input_cost_before() {
+        let us = Duration::from_micros;
+        // Cheap until the button goes down over a slow program: then 2 ms
+        // each, more than the mouse takes to its next move, so that from
+        // there on more than one position comes every time.
+        let mut c = InputCost::new(us(350));
+        for _ in 0..200 {
+            c.measured_call(us(100), 1);
+        }
+        let mut late = 0.0;
+        for _ in 0..200 {
+            let inputs = c.keep_shape().most.min(3);
+            c.measured_call(us(2000 * inputs as u64), inputs);
+            late = c.micros().0;
+        }
+        assert!(late > 1500.0, "still taken to cost {late} µs");
+        assert!(c.keep_shape().most <= 2, "{:?}", c.keep_shape());
     }
 
     /// A circle of radius 100 drawn four times a second, its positions
