@@ -2014,6 +2014,15 @@ pub(crate) mod tests {
                 assert!(answer.is_err(), "it goes there once in");
                 assert!(took < Duration::from_secs(3), "{before}: {took:?}");
             }
+            // `t` goes only once the thread that mounts in it ended, and
+            // nothing is mounted there.
+            let inner = Arc::downgrade(&link.inner);
+            drop((paste, link, gated));
+            assert!(until(|| inner.strong_count() == 0));
+            for id in [51, 52] {
+                let dir = t.0.join(format!("stream/{id:016x}"));
+                assert!(until(|| !dir.exists()), "{id}");
+            }
         }
 
         #[test]
