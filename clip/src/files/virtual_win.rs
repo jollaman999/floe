@@ -860,12 +860,13 @@ mod imp {
                 } else {
                     return E_NOTIMPL;
                 }
-                if release != 0 {
-                    ReleaseStgMedium(medium as *mut STGMEDIUM);
-                }
+                // Failing, it stays the caller's to release.
                 let Some(bytes) = bytes else {
                     return E_OUTOFMEMORY;
                 };
+                if release != 0 {
+                    ReleaseStgMedium(medium as *mut STGMEDIUM);
+                }
                 let me = Self::this(this);
                 if me.offered.iter().any(|(cf, _)| *cf == f.cfFormat) {
                     // The files and their effect stay as they are.
