@@ -39,11 +39,14 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
+use rustix::io::Errno;
 
 use crate::Log;
 use crate::stream::{Feed, Reader, State};
@@ -282,9 +285,29 @@ impl std::fmt::Display for NotUnmounted {
 
 /// Longest the mount helper may take to unmount.
 const RUN_LIMIT: Duration = Duration::from_secs(20);
+/// How long the mount helper is waited for once the mount is off: it ends
+/// within milliseconds of that, unless the kernel holds it.
+const OFF_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether something is mounted on `dir`: it is on another device than the
+/// folder it is in. What is mounted there is not asked, as it may not
+/// answer. Yes when that cannot be told.
+fn is_mounted(dir: &Path) -> bool {
+    let device = |p: &Path| {
+        let flags = AtFlags::STATX_DONT_SYNC | AtFlags::SYMLINK_NOFOLLOW;
+        statx(CWD, p, flags, StatxFlags::empty()).map(|s| (s.stx_dev_major, s.stx_dev_minor))
+    };
+    match (device(dir), dir.parent().map(device)) {
+        (Ok(d), Some(Ok(parent))) => d != parent,
+        (Err(e), _) => e != Errno::NOENT,
+        _ => true,
+    }
+}
 
 /// Unmounts `dir` through the mount helper: lazily when `lazy`, else only
-/// when nothing in it is open.
+/// when nothing in it is open. What counts is that the mount is off, not
+/// how the helper ended: under load the kernel can hold it for long after
+/// it took the mount off, and it refuses to take off one already gone.
 fn unmount(dir: &Path, lazy: bool) -> Result<(), NotUnmounted> {
     let bin = helper().ok_or_else(|| NotUnmounted::NoHelper("no fusermount3".into()))?;
     let mut cmd = Command::new(&bin);
@@ -293,29 +316,45 @@ fn unmount(dir: &Path, lazy: bool) -> Result<(), NotUnmounted> {
         cmd.arg("-z");
     }
     cmd.arg("--").arg(dir);
-    run_helper(cmd, RUN_LIMIT)
+    match run_helper(cmd, RUN_LIMIT, || !is_mounted(dir)) {
+        Err(NotUnmounted::Refused(_)) if !is_mounted(dir) => Ok(()),
+        r => r,
+    }
 }
 
-/// Runs the mount helper `cmd`, for up to `limit`.
-fn run_helper(mut cmd: Command, limit: Duration) -> Result<(), NotUnmounted> {
+/// Runs the mount helper `cmd`, for up to `limit`, or [`OFF_WAIT`] once
+/// `off` says that the mount is off.
+fn run_helper(
+    mut cmd: Command,
+    limit: Duration,
+    off: impl Fn() -> bool,
+) -> Result<(), NotUnmounted> {
     let name = cmd.get_program().to_string_lossy().into_owned();
     let failed = |e| NotUnmounted::NoHelper(format!("cannot run {name}: {e}"));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = proto::child::spawn(&mut cmd).map_err(failed)?;
+    // One stuck in the kernel does not end at once, killed or not: waited
+    // for on a thread of its own.
+    let leave = |mut child: Child| {
+        let _ = thread::Builder::new()
+            .name("stream-helper".into())
+            .spawn(move || child.wait());
+    };
     let deadline = Instant::now() + limit;
+    let mut off_since = None;
     let status = loop {
         match child.try_wait().map_err(failed)? {
             Some(s) => break s,
+            None if off() && off_since.get_or_insert_with(Instant::now).elapsed() >= OFF_WAIT => {
+                leave(child);
+                return Ok(());
+            }
             None if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
             None => {
                 let _ = child.kill();
-                // One stuck in the kernel does not end at once: waited for
-                // on a thread of its own.
-                let _ = thread::Builder::new()
-                    .name("stream-helper".into())
-                    .spawn(move || child.wait());
+                leave(child);
                 return Err(NotUnmounted::Refused(format!(
                     "{name} did not end in {} s",
                     limit.as_secs()
@@ -1540,12 +1579,98 @@ mod tests {
         drop(m);
     }
 
+    /// Run by `a_mount_off_goes_with_its_folder_whatever_its_helper_does`
+    /// in a process of its own, `FUSERMOUNT_PATH` naming a helper that does
+    /// not end after it took a mount off: says for a mount which that helper
+    /// takes off, and for one taken off by another before, whether its
+    /// folder went.
+    #[test]
+    #[ignore]
+    fn unmount_with_a_helper_that_stays() {
+        let Some(real) = std::env::var_os("FLOE_STREAM_TEST_HELPER") else {
+            return;
+        };
+        for taken_off in [false, true] {
+            let t = TempDir::new("helper-stays");
+            let feed = copy(&t, vec![file("a.bin", 0)]);
+            fs::write(feed.dir().join("a.bin"), b"").unwrap();
+            feed.done();
+            let path = feed.dir().join("a.bin");
+            let m = Mount::at(&t.0.join("stream"), &[path], feed).unwrap();
+            let dir = m.mounted.path().to_owned();
+            assert!(mounted(&dir));
+            if taken_off {
+                let mut cmd = Command::new(&real);
+                assert!(cmd.arg("-u").arg(&dir).status().unwrap().success());
+            }
+            let _keeper = m.spawn(SHORT, quiet).unwrap();
+            let off = until(|| !mounted(&dir));
+            let begun = Instant::now();
+            let gone = until(|| !dir.exists());
+            println!(
+                "taken off {taken_off}: off {off}, folder gone {gone} after {:?}",
+                begun.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_mount_off_goes_with_its_folder_whatever_its_helper_does() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("helper");
+        let stays = t.0.join("fusermount3");
+        let script = "#!/bin/sh\n\
+             \"$FLOE_STREAM_TEST_HELPER\" \"$@\" || exit\n\
+             [ \"$1\" != -u ] || exec sleep 45\n";
+        fs::write(&stays, script).unwrap();
+        fs::set_permissions(&stays, fs::Permissions::from_mode(0o755)).unwrap();
+        let run = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stream_linux::tests::unmount_with_a_helper_that_stays",
+            ])
+            .args(["--ignored", "--nocapture", "--test-threads=1"])
+            .env("FLOE_STREAM_TEST_HELPER", helper().unwrap())
+            .env("FUSERMOUNT_PATH", &stays)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        for taken_off in [false, true] {
+            let went = format!("taken off {taken_off}: off true, folder gone true");
+            assert!(said.contains(&went), "{went}: {said}");
+        }
+    }
+
+    #[test]
+    fn a_mount_is_told_from_a_folder() {
+        let t = TempDir::new("is-mounted");
+        assert!(!is_mounted(&t.0), "a folder");
+        assert!(!is_mounted(&t.0.join("none")), "nothing there");
+        assert!(is_mounted(Path::new("/proc")), "a mount");
+        if !can_mount() {
+            return;
+        }
+        let feed = copy(&t, vec![file("a.bin", 5)]);
+        let path = feed.dir().join("a.bin");
+        // Through a link, by which the list of mounts does not name it.
+        let link = t.0.join("link");
+        std::os::unix::fs::symlink(&t.0, &link).unwrap();
+        let m = Mount::at(&link.join("stream"), &[path], feed).unwrap();
+        let dir = m.mounted.path().to_owned();
+        assert!(is_mounted(&dir));
+        assert!(!mounted(&dir));
+        drop(m);
+        assert!(!is_mounted(&dir));
+    }
+
     #[test]
     fn a_mount_helper_that_hangs_is_given_up_on() {
         let run = |program: &str, args: &[&str], limit| {
             let mut cmd = Command::new(program);
             cmd.args(args);
-            run_helper(cmd, limit)
+            run_helper(cmd, limit, || false)
         };
         let begun = Instant::now();
         let r = run("sleep", &["20"], Duration::from_millis(200));
