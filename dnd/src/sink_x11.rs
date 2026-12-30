@@ -753,7 +753,8 @@ impl Drag {
                             self.drop_or_leave(time, &mut since);
                         }
                     } else if e.type_ == self.atoms.finished && self.phase == Phase::Dropped {
-                        let accepted = d[1] & 1 != 0;
+                        // Whether it took the drop is told from version 5 on.
+                        let accepted = d[1] & 1 != 0 || self.target.is_some_and(|t| t.version < 5);
                         (self.log)(format_args!(
                             "drag: dropped; the target {} it",
                             if accepted { "took" } else { "declined" }
