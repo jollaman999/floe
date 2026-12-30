@@ -125,6 +125,15 @@ const STATS_TIMER: usize = 1;
 /// border (see [`Link`]).
 const POLL_TIMER: usize = 2;
 const POLL_EVERY_MS: u32 = 16;
+/// While such a window is in front, no input helper runs and the cursor is
+/// on a client: how often the server's cursor is looked at, to give it back
+/// as soon as the mouse moves it (see [`Ctx::let_go_unheld`]). The veil is
+/// then gone before a click, which it took.
+const UNHELD_TIMER: usize = 3;
+/// How many looks after another window came in front [`UNHELD_TIMER`] goes on
+/// before it is asked whether that window is above this process's level: as
+/// the change is told, Windows may still let the cursor be put anywhere.
+const UNHELD_LOOKS: u32 = 16;
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
@@ -490,6 +499,10 @@ struct Ctx {
     last_abs: Option<(i32, i32)>,
     /// Where the server's cursor was at the last hooked move while remote.
     last_pt: Option<(i32, i32)>,
+    /// The looks of [`UNHELD_TIMER`] so far, and the moves the hook had seen
+    /// at the last one.
+    unheld_looks: u32,
+    unheld_moves: u64,
     /// Since when the cursor went over to a client and is not on the anchor
     /// yet. The first move after the veil has blanked it (see
     /// [`veil_proc`]) puts it there: put there at once, it was seen in the
@@ -1660,6 +1673,10 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|c| c.follow_helper(true));
             return 0;
         }
+        WM_TIMER if wparam == UNHELD_TIMER => {
+            look_at_unheld();
+            return 0;
+        }
         WM_TIMER if wparam == POLL_TIMER => {
             warp(with_ctx(|c| c.poll_border()).flatten());
             return 0;
@@ -1799,6 +1816,55 @@ unsafe extern "system" fn foreground_changed(
 ) {
     if with_ctx(|c| c.engine.is_remote()) == Some(true) {
         rehook_keyboard();
+        look_for_unheld();
+    }
+}
+
+/// Starts [`UNHELD_TIMER`].
+fn look_for_unheld() {
+    let window = WINDOW.with(|w| w.get());
+    if window.is_null() || LINK.with(|l| l.borrow().linked()) {
+        return;
+    }
+    with_ctx(|c| (c.unheld_looks, c.unheld_moves) = (0, c.stats.hook_moves));
+    unsafe { SetTimer(window, UNHELD_TIMER, POLL_EVERY_MS, None) };
+}
+
+/// Gives the cursor back once the mouse moved it unseen by the hook, on
+/// [`UNHELD_TIMER`], which ends then, or when the cursor is back or can be
+/// held.
+fn look_at_unheld() {
+    let goes_on = with_ctx(|c| {
+        if !MOVES_FROM_HOOK || !c.engine.is_remote() {
+            return false;
+        }
+        // The moves are counted anew each second.
+        let hooked = std::mem::replace(&mut c.unheld_moves, c.stats.hook_moves);
+        let hooked = c.stats.hook_moves > hooked;
+        c.unheld_looks = c.unheld_looks.saturating_add(1);
+        let Some(at) = cursor_pos() else {
+            return true;
+        };
+        if !hooked && c.let_go_unheld(at) {
+            c.flush();
+            return false;
+        }
+        if c.unheld_looks != UNHELD_LOOKS {
+            return true;
+        }
+        let unheld = !can_hold(at);
+        if unheld {
+            c.log(
+                "a window above this process's integrity level is in front and no input helper \
+                 runs: the cursor is given back once the mouse moves"
+                    .into(),
+            );
+        }
+        unheld
+    });
+    let window = WINDOW.with(|w| w.get());
+    if goes_on != Some(true) && !window.is_null() {
+        unsafe { KillTimer(window, UNHELD_TIMER) };
     }
 }
 
@@ -2235,6 +2301,7 @@ impl Drop for Resources {
             }
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, STATS_TIMER);
+                KillTimer(self.hwnd, UNHELD_TIMER);
                 DestroyWindow(self.hwnd);
             }
             WINDOW.with(|w| w.set(null_mut()));
@@ -2278,6 +2345,8 @@ fn capture_thread(
             loss_told: false,
             last_abs: None,
             last_pt: None,
+            unheld_looks: 0,
+            unheld_moves: 0,
             hold_pending: None,
             sink: p.sink,
             sink_out: Vec::new(),
