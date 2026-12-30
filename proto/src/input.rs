@@ -368,6 +368,16 @@ impl InputAcks {
     }
 }
 
+/// How much longer to wait for a control channel that brought nothing for
+/// `quiet`: `timeout` in all, or `most` while the last datagram came no
+/// longer than `timeout` ago (`aside`).
+fn left(timeout: Duration, most: Duration, quiet: Duration, aside: Duration) -> Duration {
+    let held_up = most
+        .saturating_sub(quiet)
+        .min(timeout.saturating_sub(aside));
+    timeout.saturating_sub(quiet).max(held_up)
+}
+
 /// The client's receiving half of the control channel, with the datagrams
 /// beside it.
 pub struct InputReader {
@@ -439,12 +449,8 @@ impl InputReader {
 
     /// How much longer to wait for the control channel, waited for `since`.
     fn left(&self, since: Instant) -> Option<Duration> {
-        let quiet = since.elapsed();
-        let aside = self.acks.heard.since();
-        self.timeout.map(|t| {
-            let held_up = self.most.saturating_sub(quiet).min(t.saturating_sub(aside));
-            t.saturating_sub(quiet).max(held_up)
-        })
+        let (quiet, aside) = (since.elapsed(), self.acks.heard.since());
+        self.timeout.map(|t| left(t, self.most, quiet, aside))
     }
 
     /// See [`ConnReader::raw_socket`].
@@ -739,23 +745,33 @@ mod tests {
 
     #[test]
     fn a_server_heard_in_datagrams_is_waited_for_longer() {
-        for (heard, least, most) in [(0, 200, 600), (10, 550, 1100), (100, 1500, 2500)] {
-            let mut b = between();
-            b.reader.set_read_timeout(Some(200 * MS), 1500 * MS);
-            let acks = b.reader.acks();
-            let t = Instant::now();
-            let hears = thread::spawn(move || {
-                for _ in 0..heard {
-                    acks.heard();
-                    thread::sleep(40 * MS);
-                }
-            });
-            let e = b.reader.recv().unwrap_err();
-            let took = t.elapsed();
-            assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
-            assert!((least * MS..most * MS).contains(&took), "{heard}: {took:?}");
-            hears.join().unwrap();
+        for (quiet, aside, want) in [
+            (0, 0, 5),
+            (3, 9, 2),
+            (5, 9, 0),
+            // Heard a second ago.
+            (3, 1, 4),
+            (5, 1, 3),
+            (7, 1, 1),
+            (8, 0, 0),
+            (5, 4, 1),
+        ] {
+            let s = Duration::from_secs;
+            assert_eq!(
+                left(s(5), s(8), s(quiet), s(aside)),
+                s(want),
+                "{quiet} {aside}"
+            );
         }
+        // Heard all the time, with the control channel quiet.
+        let mut b = between();
+        b.reader.set_read_timeout(Some(5000 * MS), 5200 * MS);
+        let t = Instant::now();
+        b.reader.since = t.checked_sub(5000 * MS);
+        b.reader.acks().heard();
+        let e = b.reader.recv().unwrap_err();
+        assert!(matches!(e, ProtoError::Io(e) if e.kind() == io::ErrorKind::TimedOut));
+        assert!(t.elapsed() >= 150 * MS, "{:?}", t.elapsed());
     }
 
     fn press(code: u32, down: bool) -> Msg {
