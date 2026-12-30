@@ -11,6 +11,7 @@ use proto::bidi_control;
 use unicode_normalization::UnicodeNormalization;
 
 use super::MAX_ENTRIES;
+use super::meta::{self, FileMeta};
 use super::notice::{Fault, NameFault};
 
 /// Longest name in an offer, in bytes.
@@ -36,6 +37,8 @@ pub struct Entry {
     pub dir: bool,
     /// Where the bytes come from (sending side only).
     pub src: Option<PathBuf>,
+    /// When it was changed last, and whether it may be run: at its source.
+    pub meta: FileMeta,
 }
 
 impl Entry {
@@ -416,6 +419,7 @@ pub fn from_wire(files: &[(String, u64)], rules: Rules) -> Result<(Vec<Entry>, u
             size: *size,
             dir,
             src: None,
+            meta: FileMeta::default(),
         });
     }
     Ok((out, renamed))
@@ -552,10 +556,10 @@ pub fn list_until(paths: &[PathBuf], stop: &AtomicBool) -> io::Result<Listed> {
         let meta = fs::metadata(p).map_err(|e| at(p, e))?;
         if meta.is_dir() {
             l.named(p, &name);
-            l.dir(p, name, 0)?;
+            l.dir(p, name, 0, meta::of(&meta))?;
         } else if meta.is_file() {
             l.named(p, &name);
-            l.file(p, name, meta.len())?;
+            l.file(p, name, meta.len(), meta::of(&meta))?;
         } else {
             l.skipped(p, "is not a file or folder");
         }
@@ -696,16 +700,17 @@ impl Lister<'_> {
         Ok(())
     }
 
-    fn file(&mut self, p: &Path, name: String, size: u64) -> io::Result<()> {
+    fn file(&mut self, p: &Path, name: String, size: u64, meta: FileMeta) -> io::Result<()> {
         self.push(Entry {
             name,
             size,
             dir: false,
             src: Some(p.to_path_buf()),
+            meta,
         })
     }
 
-    fn dir(&mut self, p: &Path, name: String, depth: usize) -> io::Result<()> {
+    fn dir(&mut self, p: &Path, name: String, depth: usize, meta: FileMeta) -> io::Result<()> {
         if depth >= DEPTH_MAX {
             return Err(invalid(Fault::TooDeep(p.to_path_buf())));
         }
@@ -721,6 +726,7 @@ impl Lister<'_> {
             size: 0,
             dir: true,
             src: Some(p.to_path_buf()),
+            meta,
         })?;
         let mut children: Vec<(String, PathBuf)> = Vec::new();
         for e in inside {
@@ -760,17 +766,17 @@ impl Lister<'_> {
                 match fs::metadata(&child) {
                     Ok(m) if m.is_file() => {
                         self.named(&child, &part);
-                        self.file(&child, full, m.len())?
+                        self.file(&child, full, m.len(), meta::of(&m))?
                     }
                     Ok(_) => self.skipped(&child, "is a link to a folder"),
                     Err(_) => self.skipped(&child, "is a broken link"),
                 }
             } else if meta.is_dir() {
                 self.named(&child, &part);
-                self.dir(&child, full, depth + 1)?;
+                self.dir(&child, full, depth + 1, meta::of(&meta))?;
             } else if meta.is_file() {
                 self.named(&child, &part);
-                self.file(&child, full, meta.len())?;
+                self.file(&child, full, meta.len(), meta::of(&meta))?;
             } else {
                 self.skipped(&child, "is not a file or folder");
             }
@@ -1124,6 +1130,7 @@ mod tests {
             size: 0,
             dir: true,
             src: None,
+            meta: Default::default(),
         };
         assert_eq!(d.wire(), ("d/".to_owned(), 0));
         let f = Entry {
@@ -1131,6 +1138,7 @@ mod tests {
             size: 7,
             dir: false,
             src: None,
+            meta: Default::default(),
         };
         assert_eq!(
             from_wire(&[d.wire(), f.wire()], Rules::HERE).unwrap(),
@@ -1300,7 +1308,9 @@ mod tests {
             stop: Some(&stop),
             ..Lister::default()
         };
-        let e = l.dir(&root.join("d"), "d".into(), 0).unwrap_err();
+        let e = l
+            .dir(&root.join("d"), "d".into(), 0, FileMeta::default())
+            .unwrap_err();
         assert!(is_stopped(&e), "{e}");
         assert_eq!(l.out.len(), 1, "only the folder itself");
     }
@@ -1366,15 +1376,20 @@ mod tests {
                     size: 0,
                     dir: false,
                     src: None,
+                    meta: Default::default(),
                 };
                 MAX_ENTRIES
             ],
             ..Lister::default()
         };
-        let e = l.file(Path::new("/y"), "y".into(), 1).unwrap_err();
+        let e = l
+            .file(Path::new("/y"), "y".into(), 1, FileMeta::default())
+            .unwrap_err();
         assert!(is_too_many(&e), "{e}");
         assert_eq!(e.to_string(), format!("more than {MAX_ENTRIES} entries"));
-        let other = l.file(Path::new("/z"), "../z".into(), 1).unwrap_err();
+        let other = l
+            .file(Path::new("/z"), "../z".into(), 1, FileMeta::default())
+            .unwrap_err();
         assert!(!is_too_many(&other));
     }
 
@@ -1587,6 +1602,7 @@ mod tests {
             size: 0,
             dir: false,
             src: None,
+            meta: Default::default(),
         };
         let entries: Vec<Entry> = ["a", "d", "d/x", "b", "d/y", "a2"].map(e).into();
         assert_eq!(top_level(&entries), ["a", "d", "b", "a2"]);
@@ -1666,8 +1682,11 @@ mod tests {
             offer: OFFER_MAX - wire_len("y"),
             ..Lister::default()
         };
-        l.file(Path::new("/y"), "y".into(), 1).unwrap();
-        let e = l.file(Path::new("/z"), "z".into(), 1).unwrap_err();
+        l.file(Path::new("/y"), "y".into(), 1, FileMeta::default())
+            .unwrap();
+        let e = l
+            .file(Path::new("/z"), "z".into(), 1, FileMeta::default())
+            .unwrap_err();
         assert!(is_too_large(&e) && !is_too_many(&e), "{e}");
     }
 }

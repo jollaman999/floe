@@ -469,6 +469,7 @@ impl FeedStream {
                 name: e.name.clone(),
                 size: e.size,
                 dir: e.dir,
+                meta: e.meta,
             })
             .collect();
         let ended = entries.iter().map(|e| e.dir || e.size == 0).collect();
@@ -537,6 +538,10 @@ impl Stream for FeedStream {
             }
             Err(e) => Err(StreamError(e.to_string())),
         }
+    }
+
+    fn checked(&self) -> bool {
+        self.feed.state() == State::Done
     }
 
     fn opened(&self, index: usize) {
@@ -860,6 +865,7 @@ mod tests {
             size,
             dir: false,
             src: None,
+            meta: Default::default(),
         }
     }
 
@@ -869,6 +875,7 @@ mod tests {
             size: 0,
             dir: true,
             src: None,
+            meta: Default::default(),
         }
     }
 
@@ -922,6 +929,50 @@ mod tests {
     };
 
     #[test]
+    fn a_mounted_file_has_its_time_and_runs_once_the_copy_is_checked() {
+        if !can_mount() {
+            return;
+        }
+        let t = TempDir::new("mount-meta");
+        let dated = |mut e: clip::files::Entry, secs, exec| {
+            e.meta.modified = Some((secs, 123_456_789));
+            e.meta.exec = exec;
+            e
+        };
+        let feed = copy(
+            &t,
+            vec![
+                dated(folder("d"), 1_000_000_000, None),
+                dated(file("d/run.sh", 3), -1_000_000_000, Some(true)),
+                dated(file("d/far", 0), 4_102_444_800, Some(false)),
+            ],
+        );
+        fs::create_dir_all(feed.dir().join("d")).unwrap();
+        fs::write(feed.dir().join("d/run.sh"), b"abc").unwrap();
+        let root = t.0.join("stream");
+        let m = Mount::at(&root, &[feed.dir().join("d")], feed.clone()).unwrap();
+        let d = m.paths()[0].clone();
+        let mode = |p: &str| fs::metadata(d.join(p)).unwrap().permissions().mode() & 0o7777;
+        for (p, e) in ["", "run.sh", "far"].iter().zip(feed.entries()) {
+            let at = fs::metadata(d.join(p)).unwrap().modified().unwrap();
+            assert_eq!(Some(at), clip::files::meta::modified(&e.meta), "{p}");
+        }
+        assert_eq!((mode("run.sh"), mode("far")), (0o644, 0o644));
+        feed.done();
+        let runs = clip::files::meta::runnable(0o644);
+        assert_eq!((mode("run.sh"), mode("far")), (runs, 0o644));
+        let out = t.0.join("out");
+        let cp = Command::new("cp").arg("-a").args([&d, &out]).status();
+        assert!(cp.unwrap().success());
+        for (p, e) in ["", "run.sh", "far"].iter().zip(feed.entries()) {
+            let at = fs::metadata(out.join(p)).unwrap().modified().unwrap();
+            assert_eq!(Some(at), clip::files::meta::modified(&e.meta), "copied {p}");
+        }
+        let got = fs::metadata(out.join("run.sh")).unwrap().permissions();
+        assert_eq!(got.mode() & 0o7777, runs);
+    }
+
+    #[test]
     fn reads_give_what_came_and_end_with_an_error_when_the_copy_fails() {
         let t = TempDir::new("feed-stream");
         let feed = copy(
@@ -938,17 +989,20 @@ mod tests {
                 Entry {
                     name: "d".into(),
                     size: 0,
-                    dir: true
+                    dir: true,
+                    meta: Default::default(),
                 },
                 Entry {
                     name: "d/a.bin".into(),
                     size: 200_000,
-                    dir: false
+                    dir: false,
+                    meta: Default::default(),
                 },
                 Entry {
                     name: "e".into(),
                     size: 0,
-                    dir: false
+                    dir: false,
+                    meta: Default::default(),
                 },
             ]
         );

@@ -22,17 +22,19 @@
 //! ends its background copy with a failure (the user cancelled it there)
 //! gives the copy up ([`super::stream::Feed::give_up`]).
 
-use super::Entry;
+use super::{Entry, meta};
 
 /// Size of a packed `FILEDESCRIPTORW`, and where its fields are.
 const DESCRIPTOR: usize = 592;
 const AT_ATTRIBUTES: usize = 36;
+const AT_WRITTEN: usize = 56;
 const AT_SIZE_HIGH: usize = 64;
 const AT_SIZE_LOW: usize = 68;
 const AT_NAME: usize = 72;
 /// UTF-16 units in `cFileName`, the closing NUL included.
 const NAME_MAX: usize = 260;
 const FD_ATTRIBUTES: u32 = 0x4;
+const FD_WRITESTIME: u32 = 0x20;
 const FD_FILESIZE: u32 = 0x40;
 const FD_PROGRESSUI: u32 = 0x4000;
 const FD_UNICODE: u32 = 0x8000_0000;
@@ -40,8 +42,9 @@ const ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const ATTRIBUTE_NORMAL: u32 = 0x80;
 
 /// The `FileGroupDescriptorW` of `entries`: each with its path under the
-/// drop folder (`\` between parts), its 64-bit size, and folders marked
-/// as such. An error when a path does not fit `cFileName`.
+/// drop folder (`\` between parts), its 64-bit size, when it was changed
+/// last if known, and folders marked as such. An error when a path does not
+/// fit `cFileName`.
 pub fn descriptor(entries: &[Entry]) -> Result<Vec<u8>, String> {
     let count = u32::try_from(entries.len()).map_err(|_| "too many entries".to_string())?;
     let mut out = Vec::with_capacity(4 + entries.len() * DESCRIPTOR);
@@ -56,6 +59,10 @@ pub fn descriptor(entries: &[Entry]) -> Result<Vec<u8>, String> {
                 ATTRIBUTE_NORMAL,
             )
         };
+        let written = meta::filetime(&e.meta);
+        let flags = flags | written.map_or(0, |_| FD_WRITESTIME);
+        // The low half first, as in a FILETIME.
+        d[AT_WRITTEN..AT_WRITTEN + 8].copy_from_slice(&written.unwrap_or(0).to_le_bytes());
         d[..4].copy_from_slice(&flags.to_le_bytes());
         d[AT_ATTRIBUTES..AT_ATTRIBUTES + 4].copy_from_slice(&attributes.to_le_bytes());
         d[AT_SIZE_HIGH..AT_SIZE_HIGH + 4].copy_from_slice(&((e.size >> 32) as u32).to_le_bytes());
@@ -153,8 +160,8 @@ mod imp {
     };
     use windows_sys::Win32::System::Ole::ReleaseStgMedium;
     use windows_sys::Win32::UI::Shell::{
-        CFSTR_FILECONTENTS, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FILEDESCRIPTORW,
-        SHCreateMemStream, SHCreateStdEnumFmtEtc,
+        CFSTR_FILECONTENTS, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME,
+        FILEDESCRIPTORW, SHCreateMemStream, SHCreateStdEnumFmtEtc,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -183,6 +190,8 @@ mod imp {
     const _: () = {
         assert!(size_of::<FILEDESCRIPTORW>() == super::DESCRIPTOR);
         assert!(offset_of!(FILEDESCRIPTORW, dwFileAttributes) == super::AT_ATTRIBUTES);
+        assert!(offset_of!(FILEDESCRIPTORW, ftLastWriteTime) == super::AT_WRITTEN);
+        assert!(FD_WRITESTIME as u32 == super::FD_WRITESTIME);
         assert!(offset_of!(FILEDESCRIPTORW, nFileSizeHigh) == super::AT_SIZE_HIGH);
         assert!(offset_of!(FILEDESCRIPTORW, nFileSizeLow) == super::AT_SIZE_LOW);
         assert!(offset_of!(FILEDESCRIPTORW, cFileName) == super::AT_NAME);
@@ -1445,6 +1454,18 @@ mod tests {
 
         assert_eq!(name_at(d[2]), "a");
         assert_eq!(u32_at(d[2], AT_SIZE_LOW), 0);
+    }
+
+    #[test]
+    fn the_descriptor_says_when_a_file_was_changed_if_known() {
+        let mut dated = file("a", 1);
+        dated.meta.modified = Some((4_102_444_800, 700));
+        let b = descriptor(&[dated, file("b", 1)]).unwrap();
+        let d: Vec<&[u8]> = b[4..].chunks(DESCRIPTOR).collect();
+        assert_eq!(u32_at(d[0], 0) & FD_WRITESTIME, FD_WRITESTIME);
+        let at = |d: &[u8]| u64::from_le_bytes(d[AT_WRITTEN..AT_WRITTEN + 8].try_into().unwrap());
+        assert_eq!(at(d[0]), 157_469_184_000_000_007);
+        assert_eq!((u32_at(d[1], 0) & FD_WRITESTIME, at(d[1])), (0, 0));
     }
 
     #[test]

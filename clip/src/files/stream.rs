@@ -472,6 +472,7 @@ pub(crate) mod tests {
             size,
             dir: false,
             src: None,
+            meta: Default::default(),
         }
     }
 
@@ -481,6 +482,7 @@ pub(crate) mod tests {
             size: 0,
             dir: true,
             src: None,
+            meta: Default::default(),
         }
     }
 

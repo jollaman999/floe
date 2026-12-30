@@ -3246,12 +3246,14 @@ pub(crate) mod tests {
             size,
             dir: false,
             src: None,
+            meta: Default::default(),
         };
         let folder = |name: &str| Entry {
             name: name.into(),
             size: 0,
             dir: true,
             src: None,
+            meta: Default::default(),
         };
         Arc::from(vec![
             file("a.txt", size),

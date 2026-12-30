@@ -65,6 +65,12 @@
 //! copy is refused as it is offered, an older `ClipOffer` dropped
 //! ([`Files::peer_change`]), and a newer change calls off only the copies
 //! numbered before it.
+//!
+//! What is received was changed last when it was at its source, and may be
+//! run if it may there (see [`meta`]). Each side says as the channel opens
+//! that it takes that (`proto::FILES_TAKE_METAS`), and gets it with each
+//! offer (`Msg::FileMetas`) only then: a Floe up to 0.4.4 closes the
+//! channel at a message it does not know.
 
 use std::collections::VecDeque;
 use std::fs;
@@ -84,6 +90,7 @@ use crate::Formats;
 pub mod cloud_win;
 pub mod hdrop;
 pub mod list;
+pub mod meta;
 pub mod notice;
 mod pace;
 pub mod paste;
@@ -144,6 +151,10 @@ pub const COPIES_MAX: usize = 32;
 pub const SMALL: u64 = 1 << 20;
 /// Most small copies sent at once.
 pub const SMALL_AT_ONCE: usize = 64;
+/// How long after a channel opened a copy to be offered waits for the peer
+/// to say that it takes `Msg::FileMetas`: it says so at once or, up to
+/// 0.4.4, never.
+const METAS_WAIT: Duration = Duration::from_millis(200);
 /// How often the number of copies sent at once is looked at again.
 const PACE_EVERY: Duration = Duration::from_secs(3);
 /// One more copy at once is kept when all of them then go this much faster.
@@ -313,6 +324,10 @@ fn clean(root: &Path, age: Duration, here: Option<&str>) {
 /// after `since`. Links are not followed.
 fn changed_since(mark: &Path, folder: &Path, since: SystemTime) -> bool {
     let after = |m: fs::Metadata| m.modified().is_ok_and(|t| t > since);
+    // What is in it may have the time of its source, any time: one still to
+    // come says nothing.
+    let now = SystemTime::now();
+    let changed = |m: fs::Metadata| m.modified().is_ok_and(|t| t > since && t <= now);
     if [mark, folder]
         .iter()
         .any(|p| fs::symlink_metadata(p).is_ok_and(after))
@@ -329,7 +344,7 @@ fn changed_since(mark: &Path, folder: &Path, since: SystemTime) -> bool {
                 continue;
             };
             let dir = m.is_dir();
-            if after(m) {
+            if changed(m) {
                 return true;
             }
             if dir {
@@ -528,6 +543,9 @@ struct Out {
     /// threads of the one before may still be ending as copies are queued
     /// for it, and leave `open` and those copies alone.
     channel: u64,
+    /// The number of the channel whose peer said last that it takes
+    /// `Msg::FileMetas`.
+    metas: u64,
     /// The channels up to this number are over or left behind ([`leave`]):
     /// nothing here is theirs any more.
     past: u64,
@@ -1387,7 +1405,7 @@ impl Files {
     /// anything, up to [`CLOSE_WAIT`]. Copies queued from now on go over
     /// `conn`. When it fails, there is no channel, and the next one waits
     /// for what still runs.
-    pub fn attach(&self, conn: Conn, socket: TcpStream) -> io::Result<()> {
+    pub fn attach(&self, mut conn: Conn, socket: TcpStream) -> io::Result<()> {
         let _swap = lock(&self.shared.swap);
         let before = stop(&self.shared);
         let closer = match socket.try_clone_private() {
@@ -1405,6 +1423,12 @@ impl Files {
             out.channel += 1;
             out.channel
         };
+        // At once, not from the write thread, which waits for the channel
+        // before: the peer may have a copy waiting. Nothing went yet, so
+        // there is room for it; the threads find a channel that failed.
+        let _ = conn.send(&Msg::ClipAck {
+            len: proto::FILES_TAKE_METAS,
+        });
         let (mut reader, writer) = conn.split();
         #[cfg(windows)]
         let reading = reader.raw_socket();
@@ -2189,6 +2213,19 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
                 joiner.more(transfer_id, files);
                 continue;
             }
+            Msg::FileMetas { transfer_id, metas } => {
+                joiner.metas(transfer_id, metas);
+                continue;
+            }
+            Msg::ClipAck { len } => {
+                if len & proto::FILES_TAKE_METAS != 0 {
+                    let mut out = lock(&s.out);
+                    out.metas = out.metas.max(channel);
+                    drop(out);
+                    s.wake.notify_all();
+                }
+                continue;
+            }
             Msg::FileOffer {
                 transfer_id,
                 drag,
@@ -2212,6 +2249,7 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
             Msg::FileOffer {
                 transfer_id, files, ..
             } if files.is_empty() => {
+                joiner.take_metas(transfer_id);
                 if !s.refused_by_peer(transfer_id) {
                     called_off_by_peer(s, transfer_id);
                 }
@@ -2221,7 +2259,10 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
                 drag,
                 seq,
                 files,
-            } => offered(s, transfer_id, drag, seq, &files, over, stop),
+            } => {
+                let metas = joiner.take_metas(transfer_id);
+                offered(s, transfer_id, drag, seq, (&files, &metas), over, stop)
+            }
             Msg::FileChunk {
                 transfer_id,
                 index,
@@ -2360,13 +2401,14 @@ fn listed(files: &[(String, u64)]) -> (usize, usize) {
 /// already, if there is room for it and they are not too many (see
 /// [`In::crowded`]); refused for `over` when its parts went past the limits
 /// of one offer (see [`transfer::Joiner`]), and one for the clipboard when
-/// a newer change of the peer came before it.
+/// a newer change of the peer came before it. What the peer said of the
+/// entries comes with `files`.
 fn offered(
     s: &Shared,
     id: u64,
     drag: bool,
     seq: u32,
-    files: &[(String, u64)],
+    (files, metas): (&[(String, u64)], &[meta::FileMeta]),
     over: Option<Reason>,
     stop: &AtomicBool,
 ) {
@@ -2420,7 +2462,8 @@ fn offered(
         Some(why) => Err(why),
         None => s
             .admit(files, others)
-            .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::from)),
+            .and_then(|_| Incoming::start(&s.root, id, files).map_err(Reason::from))
+            .map(|inc| inc.with_metas(metas)),
     };
     let mut st = lock(&s.incoming);
     let Some(i) = st.position(id, serial) else {
@@ -3050,6 +3093,7 @@ fn send_all(
 ) -> Result<(), String> {
     // The channel was left behind while a file held this up.
     let left = || stop.load(Ordering::Acquire) && s.left_behind(channel);
+    let opened = Instant::now();
     let mut buf = vec![0u8; proto::FILE_CHUNK_MAX];
     let mut turn = 0;
     let mut slots = Slots::new(Instant::now());
@@ -3098,7 +3142,12 @@ fn send_all(
                 }
             }
         }
-        going.extend(w.start.into_iter().filter_map(start));
+        for mut g in w.start.into_iter().filter_map(start) {
+            if takes_metas(s, stop, channel, opened) {
+                g.out.tell_metas();
+            }
+            going.push(g);
+        }
         if left() {
             return Ok(());
         }
@@ -3280,6 +3329,26 @@ fn send_all(
                 return Err(e);
             }
         }
+    }
+}
+
+/// Whether the peer of channel number `channel`, opened at `opened`, takes
+/// `Msg::FileMetas`; just opened, waits for it to say so ([`METAS_WAIT`]).
+fn takes_metas(s: &Shared, stop: &AtomicBool, channel: u64, opened: Instant) -> bool {
+    let mut out = lock(&s.out);
+    loop {
+        if out.metas == channel {
+            return true;
+        }
+        let left = METAS_WAIT.saturating_sub(opened.elapsed());
+        if left.is_zero() || stop.load(Ordering::Acquire) {
+            return false;
+        }
+        out = s
+            .wake
+            .wait_timeout(out, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
     }
 }
 
@@ -3478,6 +3547,11 @@ pub(crate) mod tests {
             .to_vec()
     }
 
+    /// What each side says first on a file channel.
+    const TAKES_METAS: Msg = Msg::ClipAck {
+        len: proto::FILES_TAKE_METAS,
+    };
+
     /// The two ends of a file channel over loopback, as `Files::attach`
     /// takes them.
     fn ends() -> ((Conn, TcpStream), (Conn, TcpStream)) {
@@ -3567,6 +3641,168 @@ pub(crate) mod tests {
         assert!(!t.passed(u64::MAX, u64::MAX));
         // An empty copy is done at once.
         assert!(Tenths::default().passed(0, 0));
+    }
+
+    /// `secs` seconds after 1970 began, or before, and 123456700 ns.
+    fn at(secs: i64) -> SystemTime {
+        let whole = Duration::from_secs(secs.unsigned_abs());
+        let t = if secs < 0 {
+            UNIX_EPOCH - whole
+        } else {
+            UNIX_EPOCH + whole
+        };
+        t + Duration::from_nanos(123_456_700)
+    }
+
+    /// Under `src`: folders, empty files and others, each with a time of its
+    /// own (one before 1970, one in 2100). Each path with its time.
+    fn dated(src: &Path) -> Vec<(&'static str, SystemTime)> {
+        fs::create_dir_all(src.join("d/hollow")).unwrap();
+        let files = ["old", "far", "empty", "d/run.sh", "d/plain", "d/fixed"];
+        for (i, f) in files.iter().enumerate() {
+            fs::write(src.join(f), vec![b'x'; i % 3 * 70_000]).unwrap();
+        }
+        let all = [
+            ("old", at(-1_000_000_000)),
+            ("far", at(4_102_444_800)),
+            ("empty", at(1)),
+            ("d/run.sh", at(1_000_000_000)),
+            ("d/plain", at(1_000_000_001)),
+            ("d/fixed", at(1_000_000_002)),
+            ("d/hollow", at(1_000_000_003)),
+            ("d", at(1_000_000_004)),
+        ];
+        for (p, t) in &all {
+            open_to_touch(&src.join(p))
+                .unwrap()
+                .set_modified(*t)
+                .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (p, mode) in [("d/run.sh", 0o4755), ("d/fixed", 0o444), ("old", 0o1666)] {
+                fs::set_permissions(src.join(p), fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+        all.to_vec()
+    }
+
+    #[test]
+    fn what_is_received_has_the_time_and_runs_as_at_its_source() {
+        let t = TempDir::new("metas");
+        let src = t.path().join("src");
+        let all = dated(&src);
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        // At once, before the peer can have said that it takes them.
+        let id = a
+            .send(["old", "far", "empty", "d"].map(|p| src.join(p)).to_vec())
+            .unwrap();
+        b_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let dir = b.dir_of(id);
+        for (p, time) in &all {
+            let got = fs::metadata(dir.join(p)).unwrap().modified().unwrap();
+            assert_eq!(got, *time, "{p}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| fs::metadata(dir.join(p)).unwrap().permissions().mode();
+            let new = t.path().join("new");
+            fs::write(&new, b"").unwrap();
+            let made = fs::metadata(&new).unwrap().permissions().mode() & 0o7777;
+            for p in ["old", "far", "empty", "d/plain", "d/fixed"] {
+                assert_eq!(mode(p) & 0o7777, made, "{p}: as any new file");
+            }
+            assert_eq!(mode("d/run.sh") & 0o7777, meta::runnable(made));
+            assert_eq!(mode("d/run.sh") & 0o7100, 0o100);
+        }
+    }
+
+    /// The messages of a copy of the files at `src` until its end, from a
+    /// `Files` whose peer said `says` first.
+    fn told_to(t: &TempDir, says: Option<Msg>, src: &Path) -> Vec<Msg> {
+        let (f, _says, mut far) = hostile(t);
+        if let Some(m) = says {
+            far.send(&m).unwrap();
+        }
+        f.send(vec![src.join("d"), src.join("old")]).unwrap();
+        far.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut got = Vec::new();
+        loop {
+            got.push(far.recv().unwrap());
+            if matches!(got.last(), Some(Msg::FileDone { .. })) {
+                return got;
+            }
+        }
+    }
+
+    #[test]
+    fn a_peer_that_does_not_say_it_takes_metas_gets_none() {
+        let t = TempDir::new("metas-old");
+        let src = t.path().join("src");
+        dated(&src);
+        let metas = |got: &[Msg]| {
+            let known = |m: &&Msg| matches!(m, Msg::FileMetas { .. });
+            got.iter().filter(known).count()
+        };
+        // Up to 0.4.4: nothing said.
+        let got = told_to(&t, None, &src);
+        assert_eq!(metas(&got), 0, "{:?}", &got[..2]);
+        // One that says something else.
+        assert_eq!(metas(&told_to(&t, Some(Msg::ClipAck { len: 2 }), &src)), 0);
+        let got = told_to(&t, Some(TAKES_METAS), &src);
+        assert_eq!(metas(&got), 1);
+        let (
+            Msg::FileMetas { transfer_id, metas },
+            Msg::FileOffer {
+                transfer_id: id,
+                files,
+                ..
+            },
+        ) = (&got[0], &got[1])
+        else {
+            panic!("{:?}", &got[..2]);
+        };
+        assert_eq!((transfer_id, metas.len()), (id, files.len()));
+    }
+
+    #[test]
+    fn metas_that_do_not_fit_the_offer_leave_the_copy_as_it_is() {
+        let t = TempDir::new("metas-odd");
+        let (f, _says, mut far) = hostile(&t);
+        let got = watched(&f, true);
+        let meta = meta::FileMeta {
+            modified: Some((5, 0)),
+            exec: Some(true),
+        };
+        for (id, n) in [(1, 1), (2, 3), (3, 0), (4, MAX_ENTRIES + 1), (5, 2)] {
+            let metas = vec![meta; n];
+            far.send(&Msg::FileMetas {
+                transfer_id: id,
+                metas,
+            })
+            .unwrap();
+            far.send(&Msg::FileOffer {
+                transfer_id: id,
+                drag: true,
+                seq: 0,
+                files: vec![("a".into(), 0), ("b".into(), 0)],
+            })
+            .unwrap();
+            far.send(&Msg::FileDone {
+                transfer_id: id,
+                sha256: sha(b"").try_into().unwrap(),
+            })
+            .unwrap();
+            let end = got.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(matches!(end, Finished::Received { .. }), "{id}: {end:?}");
+            for name in ["a", "b"] {
+                let m = fs::metadata(f.dir_of(id).join(name)).unwrap();
+                let dated = m.modified().unwrap() == UNIX_EPOCH + Duration::from_secs(5);
+                assert_eq!(dated, n == 2, "{id} {name}");
+            }
+        }
     }
 
     #[test]
@@ -3690,6 +3926,38 @@ pub(crate) mod tests {
         placed(&got);
         goes(one.parent().unwrap());
         assert!(got[0].exists());
+    }
+
+    #[test]
+    fn received_files_as_old_as_at_their_source_are_not_cleaned_as_old() {
+        let t = TempDir::new("metas-stale");
+        let src = t.path().join("src");
+        let all = dated(&src);
+        let (a, _a_rx, b, b_rx) = pair(&t);
+        let send = |names: &[&str]| {
+            let id = a.send(names.iter().map(|p| src.join(p)).collect()).unwrap();
+            (b.dir_of(id), on_clipboard(&b_rx))
+        };
+        // Its files from 2100, as if newer than what comes after it.
+        let (first, _) = send(&["far"]);
+        let (dir, _) = send(&["old", "empty", "d"]);
+        goes(&first);
+        let root = dir.parent().unwrap();
+        // As the program starts again, on this computer.
+        clean(root, STALE_AFTER, this_computer());
+        for (p, time) in all.iter().filter(|(p, _)| *p != "far") {
+            let m = fs::metadata(dir.join(p)).unwrap();
+            assert_eq!(m.modified().unwrap(), *time, "{p}");
+        }
+        // Received long ago itself, whatever the times in it.
+        let old = STALE_AFTER + Duration::from_secs(600);
+        open_to_touch(&dir.join("d"))
+            .unwrap()
+            .set_modified(at(4_102_444_800))
+            .unwrap();
+        changed_ago(old, std::slice::from_ref(&dir));
+        clean(root, STALE_AFTER, None);
+        assert!(!dir.exists());
     }
 
     #[test]
@@ -3962,7 +4230,9 @@ pub(crate) mod tests {
         });
         let s = TcpStream::connect(addr).unwrap();
         let far = s.try_clone().unwrap();
-        let _client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
+        let mut client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
+        // As `Files::attach` does: a copy sent does not wait for it.
+        client.send(&TAKES_METAS).unwrap();
         (server.join().unwrap(), far)
     }
 
@@ -4926,9 +5196,9 @@ pub(crate) mod tests {
         // clipboard change leaves the drag's.
         let stop = AtomicBool::new(false);
         let files = [("a.bin".to_owned(), 100)];
-        offered(s, 5, true, 0, &files, None, &stop);
-        offered(s, 6, false, 1, &files, None, &stop);
-        offered(s, 7, false, 2, &files, None, &stop);
+        offered(s, 5, true, 0, (&files, &[]), None, &stop);
+        offered(s, 6, false, 1, (&files, &[]), None, &stop);
+        offered(s, 7, false, 2, (&files, &[]), None, &stop);
         assert!(noted() >= 4);
         f.cancel_incoming();
         assert!(noted() >= 2);
@@ -5624,7 +5894,7 @@ pub(crate) mod tests {
                 socket,
             )
         });
-        let sender = Conn::client_for(
+        let mut sender = Conn::client_for(
             TcpStream::connect(addr).unwrap(),
             "pw",
             None,
@@ -5638,6 +5908,8 @@ pub(crate) mod tests {
         // Its copies are drags': one does not replace those before it.
         f.watch(Box::new(|e| matches!(e, Finished::Receiving { .. })));
         f.attach(conn, socket).unwrap();
+        // One up to 0.4.4 knows this kind of message, and leaves it alone.
+        assert_eq!(sender.recv().unwrap(), TAKES_METAS);
         (f, says, sender)
     }
 
@@ -5953,6 +6225,14 @@ pub(crate) mod tests {
         let [dir, sub, file, mark] = unfinished(root, 7);
         changed_ago(old, &[dir, sub, file]);
         changed_ago(recent, &[mark]);
+        // Files from 2100 and 1980 in one left alone say nothing.
+        let [dir, sub, file, mark] = unfinished(root, 9);
+        let other = sub.join("other");
+        fs::write(&other, b"").unwrap();
+        for (p, t) in [(&file, at(4_102_444_800)), (&other, at(315_532_800))] {
+            open_to_touch(p).unwrap().set_modified(t).unwrap();
+        }
+        changed_ago(old, &[sub, dir, mark]);
         // A missing mark tells no copy is coming in, whatever the age.
         let done = root.join(dir_name(8));
         fs::create_dir_all(&done).unwrap();

@@ -6559,6 +6559,7 @@ fn msg_name(m: &Msg) -> &'static str {
         Msg::ClipRequest { .. } => "ClipRequest",
         Msg::FileOffer { .. } => "FileOffer",
         Msg::FileOfferMore { .. } => "FileOfferMore",
+        Msg::FileMetas { .. } => "FileMetas",
         Msg::FileChunk { .. } => "FileChunk",
         Msg::FileDone { .. } => "FileDone",
         Msg::Ping { .. } => "Ping",

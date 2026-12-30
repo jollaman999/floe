@@ -47,6 +47,36 @@ impl DragExit {
     pub const DESKTOP: u16 = u16::MAX;
 }
 
+/// Bit of the `len` of the `Msg::ClipAck` each side starts a file channel
+/// with: it takes `Msg::FileMetas`. No clipboard goes over that channel, so
+/// a `ClipAck` means nothing else there, and one that does not know the bit
+/// (up to 0.4.4) leaves the message alone; it says nothing of its own.
+pub const FILES_TAKE_METAS: u32 = 1;
+
+/// What an entry of an offer is besides its name and size, in
+/// `Msg::FileMetas`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileMeta {
+    /// When it was changed last, as [`FileMeta::time`] gives it; `None` when
+    /// not known.
+    pub modified: Option<(i64, u32)>,
+    /// Whether a file may be run (an execute bit is set); `None` for a
+    /// folder, and from a system without such bits (Windows).
+    pub exec: Option<bool>,
+}
+
+impl FileMeta {
+    /// The time `secs` seconds after 1970 began (negative: before) and
+    /// `nanos` nanoseconds later. `None` for one that is no time, or whose
+    /// nanoseconds since 1970 do not fit an `i64` (the years 1677 to 2262
+    /// do): some file systems keep times so, and what they make of others
+    /// is not known.
+    pub fn time(secs: i64, nanos: u32) -> Option<(i64, u32)> {
+        const MOST: i64 = i64::MAX / 1_000_000_000;
+        (nanos < 1_000_000_000 && (-MOST..MOST).contains(&secs)).then_some((secs, nanos))
+    }
+}
+
 /// What `Msg::Helper` says. A Windows client's input helper takes all of its
 /// input, whatever window is in front, once the client's two connections
 /// both say in their keepalives that they take this message
@@ -198,6 +228,14 @@ pub enum Msg {
         transfer_id: u64,
         drag: bool,
         files: Vec<(String, u64)>,
+    },
+    /// File channel, to a peer that said it takes this
+    /// ([`FILES_TAKE_METAS`]): one [`FileMeta`] for each entry of the
+    /// `FileOfferMore` or `FileOffer` of copy `transfer_id` that comes next,
+    /// in its order.
+    FileMetas {
+        transfer_id: u64,
+        metas: Vec<FileMeta>,
     },
     /// File channel: bytes `offset..` of entry `index` of the offer. `data` is
     /// at most `FILE_CHUNK_MAX` bytes; chunks come in order, file by file.
@@ -361,6 +399,13 @@ const TAG_DRAG_LANDED: u8 = 26;
 const TAG_TURN: u8 = 27;
 const TAG_BUTTON_AT: u8 = 28;
 const TAG_HELPER: u8 = 29;
+const TAG_FILE_METAS: u8 = 30;
+
+/// What the first byte of an entry of `Msg::FileMetas` says: its time is
+/// known, whether it may be run is known, and it may.
+const META_TIME: u8 = 1;
+const META_EXEC_KNOWN: u8 = 2;
+const META_EXEC: u8 = 4;
 
 /// Sides in `DragOver` and `DragExits` are 0..=3.
 const SIDES: u8 = 4;
@@ -447,6 +492,7 @@ impl Msg {
             Self::ClipRequest { .. } => "ClipRequest",
             Self::FileOffer { .. } => "FileOffer",
             Self::FileOfferMore { .. } => "FileOfferMore",
+            Self::FileMetas { .. } => "FileMetas",
             Self::FileChunk { .. } => "FileChunk",
             Self::FileDone { .. } => "FileDone",
             Self::Ping { .. } => "Ping",
@@ -578,6 +624,24 @@ impl Msg {
                 e.u64(*transfer_id);
                 e.bool(*drag);
                 file_list(&mut e, files)?;
+                e
+            }
+            Msg::FileMetas { transfer_id, metas } => {
+                let mut e = Enc::new(TAG_FILE_METAS);
+                e.u64(*transfer_id);
+                e.count(metas.len())?;
+                for m in metas {
+                    let time = m.modified.map_or(0, |_| META_TIME);
+                    let exec = match m.exec {
+                        None => 0,
+                        Some(false) => META_EXEC_KNOWN,
+                        Some(true) => META_EXEC_KNOWN | META_EXEC,
+                    };
+                    let (secs, nanos) = m.modified.unwrap_or_default();
+                    e.u8(time | exec);
+                    e.u64(secs as u64);
+                    e.u32(nanos);
+                }
                 e
             }
             Msg::FileChunk {
@@ -861,6 +925,20 @@ impl Msg {
                     files,
                 }
             }
+            TAG_FILE_METAS => {
+                let transfer_id = d.u64()?;
+                let n = d.count()?;
+                let mut metas = Vec::new();
+                for _ in 0..n {
+                    let (has, secs, nanos) = (d.u8()?, d.u64()? as i64, d.u32()?);
+                    let time = (has & META_TIME != 0).then(|| FileMeta::time(secs, nanos));
+                    metas.push(FileMeta {
+                        modified: time.flatten(),
+                        exec: (has & META_EXEC_KNOWN != 0).then_some(has & META_EXEC != 0),
+                    });
+                }
+                Msg::FileMetas { transfer_id, metas }
+            }
             TAG_FILE_CHUNK => {
                 let transfer_id = d.u64()?;
                 let index = d.u32()?;
@@ -1088,6 +1166,20 @@ mod tests {
                 drag: true,
                 files: vec![("d/".into(), 0), ("d/\u{d55c}".into(), 5)],
             },
+            Msg::FileMetas {
+                transfer_id: 9,
+                metas: vec![
+                    FileMeta::default(),
+                    FileMeta {
+                        modified: Some((-1, 999_999_999)),
+                        exec: Some(true),
+                    },
+                    FileMeta {
+                        modified: Some((4_102_444_800, 1)),
+                        exec: Some(false),
+                    },
+                ],
+            },
             Msg::FileChunk {
                 transfer_id: 9,
                 index: 2,
@@ -1224,7 +1316,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 29, "a sample of every variant");
+        assert_eq!(tags.len(), 30, "a sample of every variant");
     }
 
     #[test]
@@ -1417,6 +1509,43 @@ mod tests {
             Err(ProtoError::TrailingBytes)
         ));
         assert!(Msg::decode(&[TAG_FILE_CLIP_CHANGE]).is_err());
+    }
+
+    #[test]
+    fn a_time_no_file_has_is_left_out_of_the_metas_and_no_error() {
+        let meta = |secs: i64, nanos: u32| {
+            let mut b = vec![TAG_FILE_METAS, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1];
+            // A bit not known yet is let be.
+            b.push(0x80 | META_TIME | META_EXEC_KNOWN | META_EXEC);
+            b.extend_from_slice(&secs.to_be_bytes());
+            b.extend_from_slice(&nanos.to_be_bytes());
+            match Msg::decode(&b).unwrap() {
+                Msg::FileMetas { metas, .. } => metas[0],
+                m => panic!("{m:?}"),
+            }
+        };
+        for (secs, nanos) in [
+            (i64::MIN, 0),
+            (i64::MAX, 999_999_999),
+            (-9_223_372_037, 0),
+            (9_223_372_036, 0),
+            (0, 1_000_000_000),
+            (0, u32::MAX),
+        ] {
+            let m = meta(secs, nanos);
+            assert_eq!((m.modified, m.exec), (None, Some(true)), "{secs} {nanos}");
+        }
+        for (secs, nanos) in [
+            (0, 0),
+            (-9_223_372_035, 0),
+            (9_223_372_035, 999_999_999),
+            (-1, 5),
+        ] {
+            assert_eq!(meta(secs, nanos).modified, Some((secs, nanos)));
+        }
+        // More entries said than there are.
+        let b = [TAG_FILE_METAS, 0, 0, 0, 0, 0, 0, 0, 1, 255, 255, 255, 255];
+        assert!(matches!(Msg::decode(&b), Err(ProtoError::Truncated)));
     }
 
     #[test]

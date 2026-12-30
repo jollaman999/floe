@@ -6,18 +6,25 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use proto::{FILE_CHUNK_MAX, Msg};
 use ring::digest::{Context, SHA256};
 
 use super::list::{self, Entry};
+use super::meta::{self, FileMeta};
 use super::notice::Fault;
 use super::stream::{Feed, Reader};
-use super::{COMING_MAX, MAX_ENTRIES, Reason};
+use super::{COMING_MAX, MAX_ENTRIES, Reason, UNFINISHED_AFTER};
 
 /// Bytes of names and sizes in one frame of an offer: a longer one goes in
 /// parts, `FileOfferMore`s then the `FileOffer` with the last entries.
 const OFFER_PART: usize = 1 << 20;
+
+/// How long the mark of a copy coming in ([`part_mark`]) goes without being
+/// changed, at most, once a file of the copy got the time it has at its
+/// source: such times do not show that the copy is still coming.
+const MARK_EVERY: Duration = Duration::from_secs(UNFINISHED_AFTER.as_secs() / 4);
 
 /// Name of the folder a copy is received into.
 pub fn dir_name(id: u64) -> String {
@@ -48,8 +55,9 @@ fn private_dir() -> fs::DirBuilder {
 
 /// Makes the folder `root` copies are received into, if it is not there,
 /// for this user alone ([`private_dir`]), and [`narrow_root`]s one that is.
-/// What is received keeps the permissions of any new file: pasted or moved
-/// out of there, it is as if made where it lands.
+/// What is received has the permissions of any new file, and may be run if
+/// it may at its source (see [`meta`]): pasted or moved out of there, it is
+/// as if made where it lands.
 pub(crate) fn make_root(root: &Path) -> io::Result<()> {
     private_dir().recursive(true).create(root)?;
     narrow_root(root);
@@ -184,6 +192,8 @@ pub struct Outgoing {
     offered: bool,
     /// The entries before this one went out in parts of the offer.
     offer_at: usize,
+    /// Each part of the offer goes with the [`FileMeta`]s of its entries.
+    metas: bool,
     /// The entry being sent, its file once open, and how much of it went.
     cur: usize,
     file: Option<File>,
@@ -205,6 +215,7 @@ impl Outgoing {
             entries,
             offered: false,
             offer_at: 0,
+            metas: false,
             cur: 0,
             file: None,
             offset: 0,
@@ -225,6 +236,13 @@ impl Outgoing {
         let mut me = Outgoing::new(id, false, seq, feed.entries().to_vec());
         me.feed = Some(feed);
         me
+    }
+
+    /// Has the offer say when its files were changed last and which may be
+    /// run (`Msg::FileMetas`): only for a peer that takes it, before the
+    /// first step.
+    pub fn tell_metas(&mut self) {
+        self.metas = self.entries.iter().any(|e| e.meta != FileMeta::default());
     }
 
     pub fn id(&self) -> u64 {
@@ -285,6 +303,7 @@ impl Outgoing {
         out: &mut dyn FnMut(&Msg) -> Result<(), String>,
     ) -> Result<(), String> {
         let mut files = Vec::new();
+        let mut metas = Vec::new();
         let mut len = 0;
         while let Some(e) = self.entries.get(self.offer_at) {
             let w = e.wire();
@@ -294,9 +313,13 @@ impl Outgoing {
             }
             len += n;
             files.push(w);
+            metas.push(e.meta);
             self.offer_at += 1;
         }
         let (transfer_id, drag) = (self.id, self.drag);
+        if self.metas {
+            out(&Msg::FileMetas { transfer_id, metas })?;
+        }
         if self.offer_at < self.entries.len() {
             return out(&Msg::FileOfferMore {
                 transfer_id,
@@ -481,6 +504,8 @@ pub struct Joiner {
     /// Parts of a copy were let go as there were [`COMING_MAX`] already:
     /// what ends an offer not held may be the end of that one.
     lost: bool,
+    /// The [`FileMeta`]s of the entries that came or come next, by copy.
+    metas: HashMap<u64, Vec<FileMeta>>,
 }
 
 /// What came of the offer of one copy.
@@ -532,6 +557,23 @@ impl Joiner {
                 ..Parts::default()
             };
         }
+    }
+
+    /// A `FileMetas` of copy `id`. Past what one offer holds for all the
+    /// copies those of this one are let go: it comes without.
+    pub fn metas(&mut self, id: u64, metas: Vec<FileMeta>) {
+        let held: usize = self.metas.values().map(Vec::len).sum();
+        let full = self.metas.len() >= COMING_MAX && !self.metas.contains_key(&id);
+        if full || held + metas.len() > MAX_ENTRIES {
+            self.metas.remove(&id);
+            return;
+        }
+        self.metas.entry(id).or_default().extend(metas);
+    }
+
+    /// The [`FileMeta`]s of copy `id`, whose offer ends.
+    pub fn take_metas(&mut self, id: u64) -> Vec<FileMeta> {
+        self.metas.remove(&id).unwrap_or_default()
     }
 
     /// The `FileOffer` of copy `id` with entries `last`: the whole offer,
@@ -586,6 +628,8 @@ pub struct Incoming {
     made: bool,
     /// Entries named otherwise here than in the offer.
     renamed: usize,
+    /// When its mark was changed last ([`MARK_EVERY`]).
+    marked: Option<Instant>,
 }
 
 impl Incoming {
@@ -621,6 +665,7 @@ impl Incoming {
             busy: false,
             made: false,
             renamed,
+            marked: Some(Instant::now()),
         };
         if let Err(e) = made {
             let why = Fault::Making(me.dir.clone(), e.to_string());
@@ -628,6 +673,17 @@ impl Incoming {
             return Err(why);
         }
         Ok(me)
+    }
+
+    /// Has each entry take what `metas` says of it, in the order of the
+    /// offer; nothing when they are not as many as the entries.
+    pub fn with_metas(mut self, metas: &[FileMeta]) -> Incoming {
+        if metas.len() == self.entries.len() {
+            for (e, m) in self.entries.iter_mut().zip(metas) {
+                e.meta = *m;
+            }
+        }
+        self
     }
 
     pub fn id(&self) -> u64 {
@@ -681,7 +737,16 @@ impl Incoming {
             if self.written < e.size {
                 return Ok(());
             }
-            self.file = None;
+            if let Some(f) = self.file.take()
+                && e.meta.modified.is_some()
+            {
+                if self.marked.is_none_or(|t| t.elapsed() >= MARK_EVERY) {
+                    let mark = OpenOptions::new().append(true).open(part_mark(&self.dir));
+                    let _ = mark.and_then(|m| m.set_modified(SystemTime::now()));
+                    self.marked = Some(Instant::now());
+                }
+                let _ = meta::give_time(&f, &e.meta);
+            }
             self.made = false;
             self.cur += 1;
         }
@@ -742,8 +807,9 @@ impl Incoming {
     }
 
     /// Ends the copy at `FileDone`: every byte must be in and the SHA-256
-    /// must match. Returns the top-level items received; on an error the
-    /// folder is removed.
+    /// must match. Then what may be run at its source may be here, and the
+    /// folders, nothing more being made in them, get their times. Returns
+    /// the top-level items received; on an error the folder is removed.
     pub fn finish(mut self, sha256: [u8; 32]) -> Result<Vec<PathBuf>, Fault> {
         let checked = self.advance().and_then(|()| {
             if self.cur < self.entries.len() {
@@ -762,6 +828,20 @@ impl Incoming {
         if let Err(e) = checked {
             self.abort();
             return Err(e);
+        }
+        // What is in a folder before the folder.
+        for e in self.entries.iter().rev() {
+            let exec = e.meta.exec == Some(true) && !e.dir;
+            if !exec && (!e.dir || e.meta.modified.is_none()) {
+                continue;
+            }
+            let _ = meta::open(&target(&self.dir, &e.name)).and_then(|f| {
+                if e.dir {
+                    meta::give_time(&f, &e.meta)
+                } else {
+                    meta::give_exec(&f, &e.meta)
+                }
+            });
         }
         remove_mark(&self.dir);
         Ok(list::top_level(&self.entries)
@@ -1004,6 +1084,58 @@ mod tests {
             }
         }
         Err("no FileDone".into())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_runs_only_once_the_copy_is_checked_and_its_mark_stays_new() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = TempDir::new("transfer-metas");
+        let root = t.path().join("in");
+        let meta = FileMeta {
+            modified: Some((5, 0)),
+            exec: Some(true),
+        };
+        let files = [("a".to_owned(), 3), ("b".to_owned(), 3)];
+        let start = |id| {
+            Incoming::start(&root, id, &files)
+                .unwrap()
+                .with_metas(&[meta; 2])
+        };
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let mut inc = start(1);
+        let dir = root.join(dir_name(1));
+        // As if it came in for long.
+        inc.marked = None;
+        let mark = File::open(part_mark(&dir)).unwrap();
+        mark.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        inc.push(0, 0, b"abc").unwrap();
+        inc.push(1, 0, b"abc").unwrap();
+        assert_eq!(mode(&dir.join("a")) & 0o111, 0, "not checked yet");
+        let changed = |p: &Path| fs::metadata(p).unwrap().modified().unwrap();
+        assert_eq!(changed(&dir.join("a")), meta::modified(&meta).unwrap());
+        let age = changed(&part_mark(&dir)).elapsed().unwrap_or_default();
+        assert!(age < Duration::from_secs(600), "{age:?}");
+        let paths = inc.finish(sha(b"abcabc")).unwrap();
+        assert!(paths.iter().all(|p| mode(p) & 0o7100 == 0o100));
+
+        let mut inc = start(2);
+        inc.push(0, 0, b"abc").unwrap();
+        inc.push(1, 0, b"abd").unwrap();
+        assert!(matches!(inc.finish(sha(b"abcabc")), Err(Fault::Checksum)));
+
+        // A link put in place of a file is not followed.
+        let other = t.path().join("other");
+        fs::write(&other, b"x").unwrap();
+        let was = (mode(&other), changed(&other));
+        let mut inc = start(3);
+        inc.push(0, 0, b"abc").unwrap();
+        inc.push(1, 0, b"abc").unwrap();
+        let a = root.join(dir_name(3)).join("a");
+        fs::remove_file(&a).unwrap();
+        std::os::unix::fs::symlink(&other, &a).unwrap();
+        inc.finish(sha(b"abcabc")).unwrap();
+        assert_eq!((mode(&other), changed(&other)), was);
     }
 
     #[test]

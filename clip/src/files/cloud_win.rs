@@ -604,7 +604,7 @@ mod imp {
     use windows_sys::core::GUID;
 
     use super::super::stream::Feed;
-    use super::super::{lock, note};
+    use super::super::{lock, meta, note};
     use super::{
         Actives, CONFIRM, GRACE, OPEN_WAIT, Placements, Stop, Sweep, Waited, copy_dir, identity,
         long_path, of_identity, open_read, runs, serve, span, tops, wait_in,
@@ -1026,7 +1026,7 @@ mod imp {
                         BasicInfo: FILE_BASIC_INFO {
                             CreationTime: time,
                             LastAccessTime: time,
-                            LastWriteTime: time,
+                            LastWriteTime: meta::filetime(&e.meta).unwrap_or(time),
                             ChangeTime: time,
                             FileAttributes: if e.dir {
                                 FILE_ATTRIBUTE_DIRECTORY
@@ -1069,6 +1069,12 @@ mod imp {
                     failed.unwrap_or(hr)
                 ));
             }
+        }
+        // Making what is in a folder changed it.
+        for e in entries.iter().rev().filter(|e| e.dir) {
+            let mut path = dir.clone();
+            path.extend(e.name.split('/'));
+            let _ = meta::open(&path).and_then(|f| meta::give_time(&f, &e.meta));
         }
         Ok(())
     }

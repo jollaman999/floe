@@ -1394,6 +1394,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::ClipRequest { .. } => "ClipRequest",
         Msg::FileOffer { .. } => "FileOffer",
         Msg::FileOfferMore { .. } => "FileOfferMore",
+        Msg::FileMetas { .. } => "FileMetas",
         Msg::FileChunk { .. } => "FileChunk",
         Msg::FileDone { .. } => "FileDone",
         Msg::Ping { .. } => "Ping",
@@ -5701,7 +5702,8 @@ mod tests {
                     assert_eq!(files, [("copied.txt".to_owned(), 6)]);
                     break;
                 }
-                m => assert!(matches!(m, Msg::FileOfferMore { .. }), "{m:?}"),
+                Msg::FileOfferMore { .. } | Msg::ClipAck { .. } => {}
+                m => panic!("{m:?}"),
             }
         }
     }

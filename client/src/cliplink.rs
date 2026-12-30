@@ -1668,6 +1668,7 @@ pub(crate) mod tests {
                 size,
                 dir: false,
                 src: None,
+                meta: Default::default(),
             };
             Feed::new(id, dir, Arc::from(vec![entry]))
         }
@@ -1980,6 +1981,7 @@ pub(crate) mod tests {
                     size: body.len() as u64,
                     dir: false,
                     src: None,
+                    meta: Default::default(),
                 })
                 .collect();
             let feed = Feed::new(46, dir, Arc::from(entries));
@@ -2065,6 +2067,7 @@ pub(crate) mod tests {
                 size: body.len() as u64,
                 dir: false,
                 src: None,
+                meta: Default::default(),
             };
             let feed = Feed::new(42, copy, Arc::from(vec![entry]));
             let fake = FakeClipboard::default();

@@ -61,6 +61,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clip::files::Entry;
+use clip::files::meta::{self, FileMeta};
 
 use crate::Log;
 use crate::stream::{Feed, State};
@@ -469,6 +470,7 @@ struct Node {
     name: String,
     parent: u32,
     kind: Kind,
+    meta: FileMeta,
     children: Vec<u32>,
     /// The children by name.
     by_name: HashMap<String, u32>,
@@ -490,6 +492,7 @@ impl Tree {
                 name: String::new(),
                 parent: 0,
                 kind: Kind::Dir,
+                meta: FileMeta::default(),
                 children: Vec::new(),
                 by_name: HashMap::new(),
             }],
@@ -510,8 +513,8 @@ impl Tree {
             for part in dirs {
                 parent = tree.dir_in(parent, part, &e.name)?;
             }
-            if e.dir {
-                tree.dir_in(parent, last, &e.name)?;
+            let n = if e.dir {
+                tree.dir_in(parent, last, &e.name)?
             } else {
                 if tree.child(parent, last).is_some() {
                     return Err(format!("{:?} listed twice", e.name));
@@ -523,8 +526,9 @@ impl Tree {
                         index,
                         size: e.size,
                     },
-                );
-            }
+                )
+            };
+            tree.nodes[n as usize].meta = e.meta;
         }
         Ok(tree)
     }
@@ -543,6 +547,7 @@ impl Tree {
             name: name.into(),
             parent,
             kind,
+            meta: FileMeta::default(),
             children: Vec::new(),
             by_name: HashMap::new(),
         });
@@ -942,10 +947,18 @@ impl Server {
         Ok(Answer::Body(b))
     }
 
+    /// The attributes of `node`. A file that may be run at its source may be
+    /// here once the copy is checked. NFS has no time before 1970 or after
+    /// 2106: what was changed last then says the time of the mount.
     fn attr(&self, out: &mut Vec<u8>, node: u32) {
+        let meta = self.tree.nodes[node as usize].meta;
         let (ty, mode, nlink, size) = match self.tree.kind(node) {
             Kind::Dir => (NF3DIR, 0o755, 2, 4096),
-            Kind::File { size, .. } => (NF3REG, 0o644, 1, size),
+            Kind::File { index, size } => {
+                let exec = meta.exec == Some(true) && self.source.have(index) == Have::Done;
+                let mode = if exec { meta::runnable(0o644) } else { 0o644 };
+                (NF3REG, mode, 1, size)
+            }
         };
         for v in [ty, mode, nlink, self.uid, self.gid] {
             out.put_u32(v);
@@ -956,9 +969,12 @@ impl Server {
         out.put_u32(0);
         out.put_u64(self.id);
         out.put_u64(u64::from(node) + 1);
-        for _ in 0..3 {
-            out.put_u32(self.time.0);
-            out.put_u32(self.time.1);
+        let modified = meta
+            .modified
+            .and_then(|(secs, nanos)| Some((u32::try_from(secs).ok()?, nanos)));
+        for (secs, nanos) in [self.time, modified.unwrap_or(self.time), self.time] {
+            out.put_u32(secs);
+            out.put_u32(nanos);
         }
     }
 
@@ -1944,6 +1960,7 @@ mod tests {
             size,
             dir: false,
             src: None,
+            meta: Default::default(),
         }
     }
 
@@ -1953,6 +1970,7 @@ mod tests {
             size: 0,
             dir: true,
             src: None,
+            meta: Default::default(),
         }
     }
 
@@ -2503,6 +2521,43 @@ mod tests {
             plan_read(0, 100, 0, &Have::Done),
             Plan::Give { len: 0, eof: true }
         );
+    }
+
+    #[test]
+    fn attributes_say_when_a_file_was_changed_and_that_it_runs_once_checked() {
+        let with = |name: &str, modified, exec| Entry {
+            meta: FileMeta { modified, exec },
+            ..file(name, 1)
+        };
+        let entries = [
+            with("run", Some((1_000_000_000, 5)), Some(true)),
+            with("old", Some((-1, 5)), Some(false)),
+            with("far", Some((1 << 32, 5)), None),
+        ];
+        let src = FakeSource::new(vec![vec![0]; 3]);
+        let s = server(&entries, src.clone());
+        // The mode, the time of the last read and of the last change.
+        let attr = |name: &str| {
+            let fh = lookup(&s, &s.handle_of(0), name).unwrap();
+            let b = nfs(&s, NFSPROC3_GETATTR, &fh_args(&fh, &[]));
+            let words: Vec<u32> = b
+                .chunks(4)
+                .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+                .collect();
+            let n = words.len();
+            (
+                words[2],
+                (words[n - 6], words[n - 5]),
+                (words[n - 4], words[n - 3]),
+            )
+        };
+        src.set(0, Have::Coming { upto: 1 });
+        assert_eq!(attr("run"), (0o644, s.time, (1_000_000_000, 5)));
+        src.set(0, Have::Done);
+        assert_eq!(attr("run").0, meta::runnable(0o644));
+        src.set(1, Have::Done);
+        assert_eq!(attr("old"), (0o644, s.time, s.time));
+        assert_eq!(attr("far"), (0o644, s.time, s.time));
     }
 
     #[test]

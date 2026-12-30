@@ -91,8 +91,9 @@ pub use motion::{
     MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS,
 };
 pub use msg::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, HelperNote,
-    MAX_DRAG_EXITS, MAX_MONITORS, Monitor, Msg, WHEEL_DELTA,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit,
+    FILES_TAKE_METAS, FileMeta, HelperNote, MAX_DRAG_EXITS, MAX_MONITORS, Monitor, Msg,
+    WHEEL_DELTA,
 };
 pub use tail::{TAIL_AFTER, TAIL_EVERY, TAIL_PING, Tail};
 pub use trail::{BUTTON_COUNTS, Spot};

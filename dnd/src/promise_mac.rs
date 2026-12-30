@@ -6,7 +6,8 @@
 //! downloaded: Finder shows a progress bar on its icon and a cancel button.
 //! Once every byte came and the sender's SHA-256 matched, the progress goes
 //! and the file is renamed to `<name>` (`<name> 2` and so on when that is
-//! taken, as Finder does). A failed or cancelled file is removed.
+//! taken, as Finder does), changed last when it was at its source and to
+//! be run if it may there. A failed or cancelled file is removed.
 //!
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
@@ -14,6 +15,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+
+use clip::files::meta::{self, FileMeta};
 
 /// The suffix of a file still being written.
 const PART_SUFFIX: &str = ".floe-part";
@@ -133,7 +136,7 @@ fn create_part(dir: &Path, name: &str) -> Result<(PathBuf, File), String> {
 /// Writes what `source` gives to `file` (at `path`) until it ends, which
 /// must be after exactly `size` bytes, and tells `progress` as it goes.
 fn copy(
-    mut file: File,
+    file: &mut File,
     path: &Path,
     size: u64,
     source: &mut impl Read,
@@ -172,19 +175,20 @@ fn copy(
 /// Writes the `size` bytes `source` gives as a part file in `dir`, its
 /// progress shown by what `show` makes of the part file's path. Once all
 /// came and `verdict` says the file is whole, the progress goes and the part
-/// file takes a free name, which is returned. On failure the part file goes.
+/// file gets what `meta` says and takes a free name, which is returned. On
+/// failure the part file goes.
 fn fill_with<P: Progress>(
     dir: &Path,
     name: &str,
-    size: u64,
+    (size, meta): (u64, &FileMeta),
     mut source: impl Read,
     verdict: impl FnOnce() -> Result<(), String>,
     show: impl FnOnce(&Path) -> Result<P, String>,
 ) -> Result<PathBuf, String> {
     checked_name(name)?;
-    let (part, file) = create_part(dir, name)?;
+    let (part, mut file) = create_part(dir, name)?;
     let r = show(&part).and_then(|progress| {
-        let r = copy(file, &part, size, &mut source, &progress)
+        let r = copy(&mut file, &part, size, &mut source, &progress)
             .map_err(|e| {
                 if progress.cancelled() {
                     CANCELLED.into()
@@ -204,6 +208,10 @@ fn fill_with<P: Progress>(
         r
     });
     let r = r.and_then(|()| {
+        // A volume that does not take them has the file all the same.
+        let _ = meta::give_exec(&file, meta);
+        let _ = meta::give_time(&file, meta);
+        drop(file);
         let to = free_name(dir, name, taken)
             .ok_or_else(|| format!("no free name for {name} in {}", dir.display()))?;
         fs::rename(&part, &to)
@@ -217,7 +225,8 @@ fn fill_with<P: Progress>(
 }
 
 /// Writes the file `name` of `size` bytes in `dir` from `source`, with its
-/// progress on it in Finder, and returns where it is once whole.
+/// progress on it in Finder, and returns where it is once whole. It is given
+/// what `meta` says of it.
 ///
 /// `source` gives the bytes as they come and ends (`Ok(0)`) after the last
 /// one. `verdict` is called then, and only then: `Ok` when the sender's
@@ -231,12 +240,12 @@ fn fill_with<P: Progress>(
 pub(crate) fn fill(
     dir: &Path,
     name: &str,
-    size: u64,
+    (size, meta): (u64, &FileMeta),
     source: impl Read,
     verdict: impl FnOnce() -> Result<(), String>,
     on_cancel: impl Fn() + Send + Sync + 'static,
 ) -> Result<PathBuf, String> {
-    fill_with(dir, name, size, source, verdict, |part| {
+    fill_with(dir, name, (size, meta), source, verdict, |part| {
         imp::FileProgress::publish(part, size, Box::new(on_cancel))
     })
 }
@@ -546,7 +555,14 @@ mod imp {
             let dir = std::env::temp_dir().join(format!("floe-promise-mac-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let data = vec![7u8; 300_000];
-            let r = super::super::fill(&dir, "a.bin", 300_000, &data[..], || Ok(()), || {});
+            let r = super::super::fill(
+                &dir,
+                "a.bin",
+                (300_000, &Default::default()),
+                &data[..],
+                || Ok(()),
+                || {},
+            );
             let to = r.unwrap();
             assert_eq!(to, dir.join("a.bin"));
             assert_eq!(std::fs::read(&to).unwrap(), data);
@@ -612,6 +628,12 @@ mod tests {
         (0..n).map(|i| (i % 251) as u8).collect()
     }
 
+    /// Nothing known of the file but its name and size.
+    const PLAIN: FileMeta = FileMeta {
+        modified: None,
+        exec: None,
+    };
+
     #[test]
     fn names_as_long_as_they_can_be_leave_room_for_what_is_added() {
         let units = |s: &str| s.encode_utf16().count();
@@ -649,7 +671,14 @@ mod tests {
         let name = format!("{}.txt", "a".repeat(251));
         for n in [1, 2] {
             let seen = Seen::default();
-            let r = fill_with(&dir.0, &name, 3, &b"abc"[..], || Ok(()), |_| Ok(&seen));
+            let r = fill_with(
+                &dir.0,
+                &name,
+                (3, &PLAIN),
+                &b"abc"[..],
+                || Ok(()),
+                |_| Ok(&seen),
+            );
             assert_eq!(r, Ok(dir.0.join(numbered(&name, n))));
         }
         assert_eq!(dir.names().len(), 2);
@@ -714,7 +743,7 @@ mod tests {
         let r = fill_with(
             &dir.0,
             "a.bin",
-            size,
+            (size, &PLAIN),
             &src[..],
             || Ok(()),
             |p| {
@@ -737,7 +766,7 @@ mod tests {
     fn an_empty_file_is_made_too() {
         let dir = Dir::new("empty");
         let seen = Seen::default();
-        let r = fill_with(&dir.0, "e", 0, &[][..], || Ok(()), |_| Ok(&seen));
+        let r = fill_with(&dir.0, "e", (0, &PLAIN), &[][..], || Ok(()), |_| Ok(&seen));
         assert_eq!(r, Ok(dir.0.join("e")));
         assert_eq!(fs::read(dir.0.join("e")).unwrap(), b"");
     }
@@ -752,7 +781,7 @@ mod tests {
         let r = fill_with(
             &dir.0,
             "a.txt",
-            3,
+            (3, &PLAIN),
             &b"new"[..],
             || Ok(()),
             |p| {
@@ -775,7 +804,7 @@ mod tests {
         let r = fill_with(
             &dir.0,
             "a.txt",
-            3,
+            (3, &PLAIN),
             &b"abc"[..],
             || Err("SHA-256 differs".into()),
             |_| Ok(&seen),
@@ -796,7 +825,7 @@ mod tests {
             let r = fill_with(
                 &dir.0,
                 "a.txt",
-                3,
+                (3, &PLAIN),
                 sent,
                 || {
                     asked.set(true);
@@ -820,7 +849,14 @@ mod tests {
         }
         let dir = Dir::new("broken");
         let seen = Seen::default();
-        let r = fill_with(&dir.0, "a.txt", 3, Broken, || Ok(()), |_| Ok(&seen));
+        let r = fill_with(
+            &dir.0,
+            "a.txt",
+            (3, &PLAIN),
+            Broken,
+            || Ok(()),
+            |_| Ok(&seen),
+        );
         assert!(
             r.as_ref().is_err_and(|e| e.contains("connection reset")),
             "{r:?}"
@@ -840,7 +876,7 @@ mod tests {
         let r = fill_with(
             &dir.0,
             "a.bin",
-            src.len() as u64,
+            (src.len() as u64, &PLAIN),
             &src[..],
             || {
                 asked.set(true);
@@ -861,7 +897,7 @@ mod tests {
         let r = fill_with(
             &dir.0,
             "a.txt",
-            3,
+            (3, &PLAIN),
             &b"abc"[..],
             || {
                 seen.cancel.set(true);
@@ -880,7 +916,7 @@ mod tests {
         let r = fill_with::<&Seen>(
             &dir.0,
             "a.txt",
-            3,
+            (3, &PLAIN),
             &b"abc"[..],
             || Ok(()),
             |_| Err("no progress".into()),
@@ -889,11 +925,47 @@ mod tests {
         assert!(dir.names().is_empty());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_whole_file_has_the_time_and_runs_as_at_its_source_not_before() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = Dir::new("meta");
+        let meta = FileMeta {
+            modified: Some((-86_400, 123_456_000)),
+            exec: Some(true),
+        };
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let part = dir.0.join("run.sh.floe-part");
+        let seen = Seen::default();
+        let r = fill_with(
+            &dir.0,
+            "run.sh",
+            (3, &meta),
+            &b"abc"[..],
+            || {
+                assert_eq!(mode(&part) & 0o111, 0, "not checked yet");
+                Ok(())
+            },
+            |_| Ok(&seen),
+        );
+        let to = r.unwrap();
+        assert_eq!(mode(&to) & 0o7100, 0o100);
+        let at = fs::metadata(&to).unwrap().modified().unwrap();
+        assert_eq!(Some(at), meta::modified(&meta));
+    }
+
     #[test]
     fn a_bad_name_makes_nothing() {
         let dir = Dir::new("name");
         let seen = Seen::default();
-        let r = fill_with(&dir.0, "../a", 3, &b"abc"[..], || Ok(()), |_| Ok(&seen));
+        let r = fill_with(
+            &dir.0,
+            "../a",
+            (3, &PLAIN),
+            &b"abc"[..],
+            || Ok(()),
+            |_| Ok(&seen),
+        );
         assert!(r.is_err());
         assert!(dir.names().is_empty());
     }

@@ -143,7 +143,8 @@ is lowest at both the median and the 99th percentile.
   other side's is emptied too.
 - Files and folders: copy and paste them between file managers, or drag them
   across the edge, between any two computers. Any size the receiver has room
-  for, checked with SHA-256.
+  for, checked with SHA-256. They keep the time they were last modified and,
+  between Linux and macOS, the permission to run them.
 - While the server is locked, the cursor stays on it.
 - While a computer is used through a remote session (Remote Desktop, xrdp, SSH
   X forwarding, macOS Screen Sharing), Floe pauses and says so once.

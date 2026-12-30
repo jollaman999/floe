@@ -1019,7 +1019,9 @@ mod imp {
             .reader(f.index)
             .map_err(|e| e.to_string())
             .and_then(|source| {
-                crate::promise_mac::fill(dir, name, f.size, source, || feed.wait(), on_cancel)
+                let meta = feed.entries().get(f.index).map(|e| e.meta);
+                let what = (f.size, &meta.unwrap_or_default());
+                crate::promise_mac::fill(dir, name, what, source, || feed.wait(), on_cancel)
             });
         fill_ended(&mut lock(&p.fills), i);
         match &r {
@@ -1859,6 +1861,7 @@ mod imp {
                 size: 10,
                 dir,
                 src: None,
+                meta: Default::default(),
             }
         }
 
@@ -2059,6 +2062,7 @@ mod tests {
             size,
             dir,
             src: None,
+            meta: Default::default(),
         }
     }
 

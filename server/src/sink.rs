@@ -1237,12 +1237,14 @@ mod tests {
                 size: 5,
                 dir: false,
                 src: None,
+                meta: Default::default(),
             },
             clip::files::Entry {
                 name: "folder".into(),
                 size: 0,
                 dir: true,
                 src: None,
+                meta: Default::default(),
             },
         ];
         Finished::Receiving {

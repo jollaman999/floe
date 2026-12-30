@@ -28,13 +28,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use clip::files::meta::{self, FileMeta};
 use fuser::{
     BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
     Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
     ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, Request,
 };
 
-/// How long the kernel keeps names and attributes: they never change.
+/// How long the kernel keeps names and attributes: they do not change, but
+/// for whether a file may be run (see [`Fs::ttl`]).
 const TTL: Duration = Duration::from_secs(3600);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -49,6 +51,8 @@ pub struct Entry {
     /// Full size of the file, whatever has come of it so far.
     pub size: u64,
     pub dir: bool,
+    /// When it was changed last, and whether it may be run.
+    pub meta: FileMeta,
 }
 
 /// Why the bytes of an entry will not come.
@@ -86,6 +90,12 @@ pub trait Stream: Send + Sync {
         self.read_at(index, offset, buf)
     }
 
+    /// Whether the copy is in whole and checked: until then no file of it
+    /// may be run.
+    fn checked(&self) -> bool {
+        false
+    }
+
     /// The file `entries()[index]` was opened.
     fn opened(&self, index: usize) {
         let _ = index;
@@ -111,6 +121,7 @@ struct Node {
     name: OsString,
     parent: u64,
     kind: Kind,
+    meta: FileMeta,
     children: Vec<u64>,
     /// The children by name.
     by_name: HashMap<OsString, u64>,
@@ -132,6 +143,7 @@ impl Tree {
                 name: OsString::new(),
                 parent: INodeNo::ROOT.0,
                 kind: Kind::Dir,
+                meta: FileMeta::default(),
                 children: Vec::new(),
                 by_name: HashMap::new(),
             }],
@@ -149,8 +161,8 @@ impl Tree {
             for part in dirs {
                 parent = tree.dir_in(parent, part, &e.name)?;
             }
-            if e.dir {
-                tree.dir_in(parent, last, &e.name)?;
+            let ino = if e.dir {
+                tree.dir_in(parent, last, &e.name)?
             } else {
                 if tree.child(parent, OsStr::new(last)).is_some() {
                     return Err(format!("{:?} listed twice", e.name));
@@ -162,8 +174,9 @@ impl Tree {
                         index,
                         size: e.size,
                     },
-                );
-            }
+                )
+            };
+            tree.nodes[ino as usize - 1].meta = e.meta;
         }
         Ok(tree)
     }
@@ -182,6 +195,7 @@ impl Tree {
             name: name.into(),
             parent,
             kind,
+            meta: FileMeta::default(),
             children: Vec::new(),
             by_name: HashMap::new(),
         });
@@ -299,18 +313,33 @@ struct Fs {
 }
 
 impl Fs {
+    /// How long the kernel keeps what [`Fs::attr`] says of `ino`: not at all
+    /// while a file that may be run at its source may not be yet.
+    fn ttl(&self, ino: u64) -> Duration {
+        let exec = |n: &Node| n.meta.exec == Some(true);
+        if self.tree.node(ino).is_some_and(exec) && !self.stream.checked() {
+            Duration::ZERO
+        } else {
+            TTL
+        }
+    }
+
     fn attr(&self, ino: u64) -> Option<FileAttr> {
         let node = self.tree.node(ino)?;
         let (kind, size, perm, nlink) = match node.kind {
             Kind::Dir => (FileType::Directory, 0, 0o755, 2),
-            Kind::File { size, .. } => (FileType::RegularFile, size, 0o644, 1),
+            Kind::File { size, .. } => {
+                let exec = node.meta.exec == Some(true) && self.stream.checked();
+                let mode = if exec { meta::runnable(0o644) } else { 0o644 };
+                (FileType::RegularFile, size, mode as u16, 1)
+            }
         };
         Some(FileAttr {
             ino: INodeNo(ino),
             size,
             blocks: size.div_ceil(512),
             atime: self.time,
-            mtime: self.time,
+            mtime: meta::modified(&node.meta).unwrap_or(self.time),
             ctime: self.time,
             crtime: self.time,
             kind,
@@ -354,19 +383,19 @@ impl Filesystem for Fs {
             Some(Kind::File { .. }) => return reply.error(Errno::ENOTDIR),
             Some(Kind::Dir) => {}
         }
-        match self
-            .tree
-            .child(parent.0, name)
-            .and_then(|ino| self.attr(ino))
-        {
-            Some(attr) => reply.entry(&TTL, &attr, Generation(0)),
+        // Asked before what `attr` says, which may change in between.
+        let child = self.tree.child(parent.0, name);
+        let ttl = child.map_or(TTL, |ino| self.ttl(ino));
+        match child.and_then(|ino| self.attr(ino)) {
+            Some(attr) => reply.entry(&ttl, &attr, Generation(0)),
             None => reply.error(Errno::ENOENT),
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let ttl = self.ttl(ino.0);
         match self.attr(ino.0) {
-            Some(attr) => reply.attr(&TTL, &attr),
+            Some(attr) => reply.attr(&ttl, &attr),
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -503,7 +532,9 @@ impl Drop for Mounted {
 /// Mounts `stream` on `<root>/<id as 16 hex digits>/`, made if missing: its
 /// entries as read-only files and folders of their full sizes, for the user
 /// running this alone. Their modes say writable (0644, 0755), so that a copy
-/// that keeps them is; the mount itself takes no writes.
+/// that keeps them is, and that a file may be run once the copy is checked
+/// if it may at its source; the mount itself takes no writes and runs
+/// nothing.
 pub fn mount(root: &Path, id: u64, stream: Arc<dyn Stream>) -> Result<Mounted, String> {
     let tree = Tree::build(&stream.entries())?;
     let dir = root.join(format!("{id:016x}"));
@@ -554,6 +585,7 @@ mod tests {
             name: name.into(),
             size,
             dir,
+            meta: FileMeta::default(),
         }
     }
 

@@ -53,6 +53,7 @@ fn main() {
             size,
             dir,
             src: None,
+            meta: Default::default(),
         }
     }
 
