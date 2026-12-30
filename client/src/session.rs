@@ -2472,9 +2472,13 @@ fn drain_waiting(
                 Some(n) => waiting.came(n),
                 None => break false,
             }
+            // After each: one alone took 10 ms on a computer that busy.
+            if Instant::now() >= until {
+                break false;
+            }
         };
         superseded += rx.accept_waiting(waiting, read);
-        if !more || Instant::now() >= until {
+        if !more {
             return superseded;
         }
     }
@@ -2690,10 +2694,9 @@ mod tests {
         let mut drain = |read: &mut Vec<Motion>| {
             drain_waiting(&mut rx, &mut Waiting::default(), read, Instant::now())
         };
-        let first = drain(&mut read);
-        assert!((1..SENT as u64).contains(&first), "{first} at once");
+        assert_eq!(drain(&mut read), 1);
         // The rest is there for the next ones, in order.
-        for _ in 0..10 {
+        for _ in 1..SENT {
             drain(&mut read);
         }
         let xs: Vec<i32> = read.iter().map(|m| m.x).collect();
