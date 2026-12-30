@@ -991,10 +991,15 @@ impl<T> Shared<T> {
             {
                 return Some(inner);
             }
-            if since.get_or_insert_with(Instant::now).elapsed() >= LOCK_WAIT {
+            let waited = since.get_or_insert_with(Instant::now).elapsed();
+            if waited >= LOCK_WAIT {
                 return None;
             }
-            std::thread::yield_now();
+            if cfg!(target_os = "linux") && waited >= YIELD_FOR {
+                std::thread::sleep(NAP);
+            } else {
+                std::thread::yield_now();
+            }
         }
     }
 }
@@ -1003,6 +1008,13 @@ impl<T> Shared<T> {
 /// than an injection usually takes. What finds it kept longer goes
 /// through the queue, and what comes after it too until that is empty.
 const LOCK_WAIT: Duration = Duration::from_millis(1);
+
+/// How long [`Shared::lock_soon`] only yields: about what an injection
+/// takes, so that it goes on right as that ends. A realtime thread yields to
+/// none of a lower priority: where the one that has the lock is of those and
+/// on the same processor, it gets to run only in the naps after that.
+const YIELD_FOR: Duration = Duration::from_micros(100);
+const NAP: Duration = Duration::from_micros(10);
 
 fn try_lock<T>(m: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
     match m.try_lock() {
