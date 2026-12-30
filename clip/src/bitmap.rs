@@ -27,7 +27,8 @@ fn check_pixels(width: u32, height: u32) -> Result<(), ClipError> {
     Ok(())
 }
 
-/// DIB (any header the BMP decoder reads: BITMAPINFOHEADER, V4, V5) to PNG.
+/// DIB (any header the BMP decoder reads: BITMAPINFOHEADER, V4, V5) to PNG;
+/// opaque when the alpha of every pixel is 0.
 pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, ClipError> {
     let header = dib
         .get(..4)
@@ -39,7 +40,14 @@ pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, ClipError> {
     let decoder = BmpDecoder::new_without_file_header(Cursor::new(dib)).map_err(image_err)?;
     let (width, height) = decoder.dimensions();
     check_pixels(width, height)?;
-    let img = DynamicImage::from_decoder(decoder).map_err(image_err)?;
+    let mut img = DynamicImage::from_decoder(decoder).map_err(image_err)?;
+    // A program that does not use the alpha leaves it 0 in every pixel, also
+    // where the header says there is one: an image nobody could see.
+    if let DynamicImage::ImageRgba8(px) = &mut img
+        && px.pixels().all(|p| p[3] == 0)
+    {
+        px.pixels_mut().for_each(|p| p[3] = 255);
+    }
     let mut png = Vec::new();
     let encoder =
         PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive);
@@ -147,6 +155,40 @@ pub(crate) mod tests {
         assert_eq!(u16::from_le_bytes([dib[14], dib[15]]), 32);
         assert_eq!(dib.len(), 40 + 8 * 2);
         assert_eq!(dib[40 + 3], 128);
+    }
+
+    /// A 2x2 `CF_DIBV5` whose header names an alpha channel, with `alpha`
+    /// in the pixels.
+    fn dibv5(alpha: [u8; 4]) -> Vec<u8> {
+        let mut d = vec![0u8; 124];
+        let mut at = |i: usize, v: u32| d[i..i + 4].copy_from_slice(&v.to_le_bytes());
+        at(0, 124);
+        at(4, 2);
+        at(8, 2);
+        at(12, 1 | 32 << 16);
+        at(16, 3); // BI_BITFIELDS
+        at(40, 0x00ff_0000);
+        at(44, 0x0000_ff00);
+        at(48, 0x0000_00ff);
+        at(52, 0xff00_0000);
+        d.extend_from_slice(&[0; 12]); // the masks again, as Windows has them
+        for a in alpha {
+            d.extend_from_slice(&[10, 20, 30, a]);
+        }
+        d
+    }
+
+    #[test]
+    fn a_dib_whose_alpha_is_all_0_is_opaque() {
+        let alphas = |d: &[u8]| -> Vec<u8> {
+            let (w, h, px) = png_pixels(&dib_to_png(d).unwrap()).unwrap();
+            assert_eq!((w, h), (2, 2));
+            assert_eq!(px[..3], [30, 20, 10]);
+            px.chunks(4).map(|p| p[3]).collect()
+        };
+        assert_eq!(alphas(&dibv5([0; 4])), [255; 4]);
+        // One that uses it keeps it, bottom row first in the DIB.
+        assert_eq!(alphas(&dibv5([0, 0, 9, 255])), [9, 255, 0, 0]);
     }
 
     #[test]
