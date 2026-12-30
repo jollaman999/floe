@@ -843,13 +843,30 @@ ignore!(
     wl_compositor::WlCompositor,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
-    wl_buffer::WlBuffer,
     wl_surface::WlSurface,
     wl_seat::WlSeat,
     wl_data_device_manager::WlDataDeviceManager,
     wl_data_offer::WlDataOffer,
     zwlr_layer_shell_v1::ZwlrLayerShellV1
 );
+
+// Each buffer is drawn once: let go of by the compositor, it is of no more
+// use, and undestroyed it would stay there, with its memory, until the
+// connection closes. The surface keeps what it shows.
+impl Dispatch<wl_buffer::WlBuffer, ()> for St {
+    fn event(
+        _: &mut Self,
+        buffer: &wl_buffer::WlBuffer,
+        ev: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = ev {
+            buffer.destroy();
+        }
+    }
+}
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
     fn event(
