@@ -1621,6 +1621,9 @@ impl Engine {
             }
             if down {
                 self.local_buttons |= b;
+                if let Some(d) = &self.drag {
+                    d.button_down();
+                }
             } else {
                 self.local_buttons &= !b;
                 if self.local_buttons == 0
@@ -2893,6 +2896,23 @@ pub(crate) mod tests {
         out.clear();
         // Nothing is held after it.
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
+    }
+
+    #[test]
+    fn the_source_hears_of_each_press_on_the_server() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = DragState::new();
+        let presses = Arc::new(AtomicUsize::new(0));
+        let told = presses.clone();
+        assert!(d.on_files().on_stir(Arc::new(move || {
+            told.fetch_add(1, Ordering::Relaxed);
+        })));
+        let mut e = single(RIGHT, CLIENT).with_drag(d);
+        let mut out = Vec::new();
+        for (down, n) in [(true, 1), (false, 1), (true, 2)] {
+            assert!(!e.on_button(BUTTON_LEFT, down, &mut out));
+            assert_eq!(presses.load(Ordering::Relaxed), n);
+        }
     }
 
     #[test]

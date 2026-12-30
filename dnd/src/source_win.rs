@@ -12,13 +12,13 @@
 //! it, and the strips refuse it until then.
 //!
 //! The strips show only while a button is down (looked at every
-//! [`POLL_MS`]): shown all the time, they would take clicks at the screen
-//! border, such as on a scroll bar or the taskbar. On a client a button the
-//! server holds near the border counts too ([`OnFiles::near`]), and while
-//! up a strip is put back on top at a poll that finds another window at
-//! its middle ([`raise_again`]), not at every poll: the order of the
-//! windows stays as it is while a button is held for anything else, such
-//! as drawing in a paint program.
+//! [`POLL_MS`] while one may be, see [`poll_every`]): shown all the time,
+//! they would take clicks at the screen border, such as on a scroll bar or
+//! the taskbar. On a client a button the server holds near the border
+//! counts too ([`OnFiles::near`]), and while up a strip is put back on top
+//! at a poll that finds another window at its middle ([`raise_again`]), not
+//! at every poll: the order of the windows stays as it is while a button is
+//! held for anything else, such as drawing in a paint program.
 //!
 //! [`OnFiles::near`]: crate::source::OnFiles::near
 //!
@@ -41,6 +41,14 @@ use crate::{Rect, Side};
 const STRIP: i32 = 2;
 /// How often the mouse buttons are looked at, in milliseconds.
 const POLL_MS: u32 = 40;
+/// How often they are looked at while none is down and [`OnFiles::on_stir`]
+/// tells of the next: only for a press it missed.
+///
+/// [`OnFiles::on_stir`]: crate::source::OnFiles::on_stir
+const REST_MS: u32 = 500;
+/// How long after it told of one they are looked at every [`POLL_MS`]: a
+/// press is told of before Windows says that the button is down.
+const STIRRED: Duration = Duration::from_secs(1);
 /// How near a strip's border the cursor has to be, in pixels, for a held
 /// button to bring the strips up: a click or a stroke farther in leaves the
 /// windows above it as they are, so the program under the cursor keeps the
@@ -124,6 +132,18 @@ fn want_strips(down: bool, armed: &mut bool) -> bool {
         return false;
     }
     *armed
+}
+
+/// How long until the buttons are looked at again, in milliseconds. `busy`:
+/// one is down, the strips are up or a drag that crossed is not over, or on
+/// a client, the cursor is there. `stirred`: how long ago a press was last
+/// told of; `None` when none is told of.
+fn poll_every(busy: bool, stirred: Option<Duration>) -> u32 {
+    if busy || stirred.is_none_or(|t| t < STIRRED) {
+        POLL_MS
+    } else {
+        REST_MS
+    }
 }
 
 /// Where a held button is known from.
@@ -233,6 +253,7 @@ mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::thread::{self, JoinHandle};
+    use std::time::Instant;
 
     use windows_sys::Win32::Foundation::{
         E_NOINTERFACE, E_POINTER, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, S_OK, WPARAM,
@@ -267,14 +288,16 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{
-        NEAR_STRIP, POLL_MS, Press, STOP_WAIT, effect, hold_strips, join_within, near_strip, press,
-        raise_again, report, strips, want_strips,
+        NEAR_STRIP, POLL_MS, Press, STOP_WAIT, effect, hold_strips, join_within, near_strip,
+        poll_every, press, raise_again, report, strips, want_strips,
     };
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
 
     /// Posted to the strip thread: the drag crossed, take the strips down.
     const WM_CROSSED: u32 = WM_APP + 1;
+    /// Posted to the strip thread: a button may be down soon.
+    const WM_STIR: u32 = WM_APP + 2;
     /// Largest `CF_HDROP` read.
     const HDROP_MAX: usize = 16 << 20;
 
@@ -589,7 +612,9 @@ mod imp {
             near_strip((p.x, p.y), &rects, NEAR_STRIP)
         }
 
-        fn poll(&mut self, shared: &Shared, on_files: &OnFiles) {
+        /// Looks at the buttons and shows or hides the strips; whether
+        /// that is to be done again soon (see [`poll_every`]).
+        fn poll(&mut self, shared: &Shared, on_files: &OnFiles) -> bool {
             // SAFETY: plain calls. The high bit is "down now"; left and right
             // cover swapped buttons, since this reads the physical ones.
             let read = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
@@ -632,6 +657,13 @@ mod imp {
             } else if self.shown {
                 self.keep_on_top();
             }
+            down || self.shown
+                || shared.crossed.load(Ordering::SeqCst)
+                || if self.hold {
+                    !on_files.away()
+                } else {
+                    !self.armed
+                }
         }
     }
 
@@ -735,9 +767,10 @@ mod imp {
                 break;
             }
         }
+        let mut every = POLL_MS;
         // SAFETY: a thread timer: WM_TIMER with no window comes to this loop.
         let timer = if failure.is_none() {
-            unsafe { SetTimer(null_mut(), 0, POLL_MS, None) }
+            unsafe { SetTimer(null_mut(), 0, every, None) }
         } else {
             0
         };
@@ -754,18 +787,47 @@ mod imp {
                 // SAFETY: this thread holds its reference on the target until
                 // the end of it.
                 let on_files = unsafe { &(*target).on_files };
+                let mut stirred = Instant::now();
+                let told = {
+                    let shared = shared.clone();
+                    // SAFETY: plain call.
+                    let thread = unsafe { GetCurrentThreadId() };
+                    on_files.on_stir(Arc::new(move || {
+                        // An ended thread's number may be another's.
+                        if !shared.stopped.load(Ordering::SeqCst) {
+                            // SAFETY: plain call.
+                            unsafe { PostThreadMessageW(thread, WM_STIR, 0, 0) };
+                        }
+                    }))
+                };
                 // SAFETY: an ordinary message loop; dispatching also lets COM
                 // deliver the calls of other programs' drags to the target.
                 let mut msg: MSG = unsafe { zeroed() };
                 while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
-                    if msg.hwnd.is_null() && msg.message == WM_TIMER && msg.wParam == timer {
-                        strips.poll(&shared, on_files);
+                    let stir = msg.hwnd.is_null() && msg.message == WM_STIR;
+                    if stir {
+                        stirred = Instant::now();
+                        // The next look is soon: one more now would cut
+                        // [`HOLD_POLLS`] short.
+                        if every == POLL_MS {
+                            continue;
+                        }
+                    }
+                    if stir || msg.hwnd.is_null() && msg.message == WM_TIMER && msg.wParam == timer
+                    {
+                        let busy = strips.poll(&shared, on_files);
+                        let next = poll_every(busy, told.then(|| stirred.elapsed()));
+                        // SAFETY: gives this thread's timer another time.
+                        if next != every && unsafe { SetTimer(null_mut(), timer, next, None) } != 0
+                        {
+                            every = next;
+                        }
                         continue;
                     }
                     if msg.hwnd.is_null() && msg.message == WM_CROSSED {
                         if strips.hold {
                             // Up (and refusing) while the button is down.
-                            strips.poll(&shared, on_files);
+                            let _ = strips.poll(&shared, on_files);
                         } else {
                             strips.armed = false;
                             strips.hide();
@@ -1310,6 +1372,77 @@ mod tests {
         let (running, ended) = std::sync::mpsc::channel();
         let quick = std::thread::spawn(move || drop(running));
         assert!(join_within(quick, &ended, Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn the_buttons_are_looked_at_seldom_only_where_a_press_is_told_of() {
+        // Not told of any: a drag may begin unheard.
+        assert_eq!(poll_every(false, None), POLL_MS);
+        assert_eq!(poll_every(true, None), POLL_MS);
+        // Told of one: the button is not down yet as it comes.
+        assert_eq!(poll_every(false, Some(Duration::ZERO)), POLL_MS);
+        assert_eq!(poll_every(true, Some(STIRRED * 60)), POLL_MS, "a long drag");
+        assert_eq!(poll_every(false, Some(STIRRED)), REST_MS);
+    }
+
+    /// Counts the looks of a source on a client, which asks each time
+    /// whether the cursor is near.
+    #[cfg(windows)]
+    #[derive(Default)]
+    struct Looks {
+        here: AtomicBool,
+        looks: std::sync::atomic::AtomicU32,
+        stir: std::sync::Mutex<Option<crate::source::Stir>>,
+    }
+
+    #[cfg(windows)]
+    impl crate::source::CursorState for Looks {
+        fn away(&self) -> bool {
+            !self.here.load(Ordering::SeqCst)
+        }
+        fn crossings(&self) -> u64 {
+            0
+        }
+        fn near(&self) -> bool {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+        fn on_stir(&self, stir: crate::source::Stir) -> bool {
+            *self.stir.lock().unwrap() = Some(stir);
+            true
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_source_rests_while_the_cursor_is_away_and_looks_once_it_comes() {
+        use crate::source::{DragSource, Edge, OnFiles};
+        use std::sync::Arc;
+        use std::time::Instant;
+        let state = Arc::new(Looks::default());
+        let mut source = WinSource::holding(|a| println!("{a}"));
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let on = OnFiles::new(Box::new(|_| {}), state.clone());
+        source.start(vec![edge], on).unwrap();
+        let looks = || state.looks.load(Ordering::SeqCst);
+        std::thread::sleep(STIRRED + Duration::from_millis(300));
+        let (from, since) = (looks(), Instant::now());
+        std::thread::sleep(Duration::from_secs(2));
+        let most = since.elapsed().as_millis() as u32 / REST_MS + 2;
+        let rested = looks() - from;
+        assert!(rested <= most, "looked {rested} times, not {most}");
+        // The cursor comes: more looks than the ones that rest make.
+        state.here.store(true, Ordering::SeqCst);
+        state.stir.lock().unwrap().as_ref().expect("told")();
+        let (from, since) = (looks(), Instant::now());
+        while looks() - from < 20 {
+            assert!(since.elapsed() < Duration::from_secs(5), "it rests");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        source.stop();
     }
 
     #[test]

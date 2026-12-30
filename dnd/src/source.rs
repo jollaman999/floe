@@ -13,6 +13,10 @@ use crate::Side;
 /// declined ([`DragSource::crossing`]).
 pub const DECLINE_WAIT: Duration = Duration::from_millis(200);
 
+/// Told that a drag may begin: see [`CursorState::on_stir`]. It returns at
+/// once, on any thread.
+pub type Stir = Arc<dyn Fn() + Send + Sync>;
+
 /// Where the cursor is, for an [`OnFiles`] to tell its source.
 pub trait CursorState: Send + Sync {
     /// Whether the cursor is on a client now.
@@ -37,6 +41,15 @@ pub trait CursorState: Send + Sync {
     /// button is held with the cursor near it. Always, by default.
     fn near(&self) -> bool {
         true
+    }
+
+    /// Has `stir` called from now on, in place of the one before, whenever
+    /// a drag may begin: a button went down here, or on a client, the cursor
+    /// came here, where its buttons are then to be looked at until it is
+    /// away. False when it is not told of that, as by default.
+    fn on_stir(&self, stir: Stir) -> bool {
+        let _ = stir;
+        false
     }
 }
 
@@ -92,6 +105,12 @@ impl OnFiles {
     /// (see [`CursorState::near`]).
     pub fn near(&self) -> bool {
         self.state.near()
+    }
+
+    /// Has `stir` called whenever a drag may begin (see
+    /// [`CursorState::on_stir`]).
+    pub fn on_stir(&self, stir: Stir) -> bool {
+        self.state.on_stir(stir)
     }
 }
 

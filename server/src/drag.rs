@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use dnd::source::{CursorState, DragSource, Edge, OnFiles, names_of};
+use dnd::source::{CursorState, DragSource, Edge, OnFiles, Stir, names_of};
 use proto::{DragExit, Msg};
 
 use crate::Side;
@@ -109,6 +109,8 @@ pub(crate) struct DragState {
     inner: Mutex<Inner>,
     starter: Mutex<Option<Starter>>,
     ender: Mutex<Option<Ender>>,
+    /// The source's, to hear of a press.
+    stir: Mutex<Option<Stir>>,
 }
 
 impl DragState {
@@ -242,6 +244,13 @@ impl DragState {
         false
     }
 
+    /// A button goes down on the server: a drag may begin with it.
+    pub fn button_down(&self) {
+        if let Some(stir) = lock(&self.stir).as_ref() {
+            stir();
+        }
+    }
+
     /// The local buttons all went up: a drag still over an edge is over.
     pub fn buttons_up(&self) {
         if self.file_drag() {
@@ -257,6 +266,11 @@ impl CursorState for DragState {
 
     fn crossings(&self) -> u64 {
         self.crossings.load(Ordering::Acquire)
+    }
+
+    fn on_stir(&self, stir: Stir) -> bool {
+        *lock(&self.stir) = Some(stir);
+        true
     }
 }
 

@@ -40,7 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dnd::sink::{Holder, Lease};
-use dnd::source::{CursorState, DECLINE_WAIT, DragSource, Edge, OnFiles, names_of};
+use dnd::source::{CursorState, DECLINE_WAIT, DragSource, Edge, OnFiles, Stir, names_of};
 use dnd::{Rect, Side};
 use proto::{DragExit, HelperNote, Msg};
 
@@ -466,9 +466,20 @@ struct Seen {
     /// By side number, the monitors whose border there leads on (see
     /// [`borders`]).
     borders: [Vec<proto::Monitor>; 4],
+    /// The sources', to hear of the cursor coming here.
+    stirs: Vec<Stir>,
 }
 
 impl Seen {
+    /// The cursor came to this screen, moved by the input helper or not.
+    fn here(&mut self, by_helper: bool) {
+        self.away = false;
+        self.by_helper = by_helper;
+        for stir in &self.stirs {
+            stir();
+        }
+    }
+
     /// Forgets the copies that no lease, source or catch-up holds.
     fn sweep(&mut self) {
         let caught = self.caught;
@@ -555,6 +566,14 @@ impl CursorState for Watch {
             false => (at, seen.buttons != 0),
         };
         held && !sinking && near(self.side, at, seen.size, borders)
+    }
+
+    fn on_stir(&self, stir: Stir) -> bool {
+        let mut seen = lock(&self.shared.seen);
+        if seen.watching == self.of {
+            seen.stirs.push(stir);
+        }
+        true
     }
 }
 
@@ -887,17 +906,13 @@ impl DragOut {
             }
             Msg::Enter { x, y } => {
                 self.shared.at.store(pack(*x, *y), Ordering::Relaxed);
-                let mut seen = lock(&self.shared.seen);
-                seen.away = false;
-                seen.by_helper = false;
-                drop(seen);
+                lock(&self.shared.seen).here(false);
                 self.end_crossed();
                 false
             }
             Msg::Helper(HelperNote::Here) => {
                 let mut seen = lock(&self.shared.seen);
-                seen.away = false;
-                seen.by_helper = true;
+                seen.here(true);
                 seen.left = None;
                 drop(seen);
                 self.end_crossed();
@@ -1150,6 +1165,7 @@ impl DragOut {
         // Stopped sources see nothing more, and are not heard any more.
         seen.watching += 1;
         seen.caught = [None; 4];
+        seen.stirs.clear();
         for o in &mut seen.own {
             o.over = None;
         }
@@ -1740,6 +1756,34 @@ mod tests {
         lock(&r.to_server).clear();
         r.report(0, &["/home/u/a"]);
         assert!(lock(&r.to_server).is_empty());
+    }
+
+    #[test]
+    fn a_source_hears_of_the_cursor_coming_until_it_is_stopped() {
+        use std::sync::atomic::AtomicUsize;
+        let mut r = rig();
+        r.msg(exits(0b0010));
+        let stirs = Arc::new(AtomicUsize::new(0));
+        let on = |r: &Rig| {
+            let stirs = stirs.clone();
+            let on = lock(&r.made).on_files[0].clone().unwrap();
+            assert!(on.on_stir(Arc::new(move || {
+                stirs.fetch_add(1, Ordering::Relaxed);
+            })));
+        };
+        on(&r);
+        let heard = |r: &mut Rig, m| {
+            r.msg(m);
+            stirs.swap(0, Ordering::Relaxed)
+        };
+        assert_eq!(heard(&mut r, Msg::Enter { x: 1, y: 1 }), 1);
+        assert_eq!(heard(&mut r, Msg::Leave), 0);
+        assert_eq!(heard(&mut r, Msg::Helper(HelperNote::Here)), 1);
+        assert_eq!(heard(&mut r, Msg::Helper(HelperNote::Away)), 0);
+        // Stopped, though it goes on, and asks too late.
+        r.msg(exits(0));
+        on(&r);
+        assert_eq!(heard(&mut r, Msg::Enter { x: 1, y: 1 }), 0);
     }
 
     #[test]
