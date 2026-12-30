@@ -1,6 +1,6 @@
 pkgbase = floe-kvm-bin
 	pkgdesc = Low-latency, pixel-precise KVM built for high polling rate mice.
-	pkgver = 0.4.2
+	pkgver = 0.4.3
 	pkgrel = 1
 	url = https://github.com/jollaman999/floe
 	arch = x86_64
@@ -15,16 +15,16 @@ pkgbase = floe-kvm-bin
 	depends = libxkbcommon-x11
 	depends = wayland
 	depends = libglvnd
-	provides = floe-kvm=0.4.2
+	provides = floe-kvm=0.4.3
 	conflicts = floe
 	options = !debug
-	source_x86_64 = floe-kvm-bin-0.4.2-linux-x86_64::https://github.com/jollaman999/floe/releases/download/v0.4.2/floe-linux-x86_64
-	source_x86_64 = LICENSE-0.4.2::https://raw.githubusercontent.com/jollaman999/floe/v0.4.2/LICENSE
-	sha256sums_x86_64 = 64449fc77ae0a1387131834f45034002169481c3a0c7ecdf9c32bd6b0b62d4f0
+	source_x86_64 = floe-kvm-bin-0.4.3-linux-x86_64::https://github.com/jollaman999/floe/releases/download/v0.4.3/floe-linux-x86_64
+	source_x86_64 = LICENSE-0.4.3::https://raw.githubusercontent.com/jollaman999/floe/v0.4.3/LICENSE
+	sha256sums_x86_64 = 75a8a3e26254f8d5fc7199b27c364c726822dfa30653f383704c27858ccedfb3
 	sha256sums_x86_64 = cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
-	source_aarch64 = floe-kvm-bin-0.4.2-linux-aarch64::https://github.com/jollaman999/floe/releases/download/v0.4.2/floe-linux-aarch64
-	source_aarch64 = LICENSE-0.4.2::https://raw.githubusercontent.com/jollaman999/floe/v0.4.2/LICENSE
-	sha256sums_aarch64 = 15a006626aa3321a9c8f247a50445f7f27438dbb4547beacee0ed177e8a699b7
+	source_aarch64 = floe-kvm-bin-0.4.3-linux-aarch64::https://github.com/jollaman999/floe/releases/download/v0.4.3/floe-linux-aarch64
+	source_aarch64 = LICENSE-0.4.3::https://raw.githubusercontent.com/jollaman999/floe/v0.4.3/LICENSE
+	sha256sums_aarch64 = 799c8757d9f0402d9333b0c9c4178b0df15da2da82aaf6b2bdbacf1d4ec0fe8a
 	sha256sums_aarch64 = cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30
 
 pkgname = floe-kvm-bin
