@@ -290,14 +290,12 @@ fn logging_apart(follow: impl FnOnce()) {
 fn follow() {
     use proto::bus::Connection;
 
-    match Connection::system() {
-        Ok(conn) => logind::follow(&conn, proto::remote::look, |hold| {
-            set(hold);
-            true
-        }),
-        Err(e) => {
-            log!("cannot reach logind ({e}): a locked session does not keep the cursor here")
-        }
+    let followed = logind::follow(Connection::system, proto::remote::look, |hold| {
+        set(hold);
+        true
+    });
+    if let Err(e) = followed {
+        log!("cannot reach logind ({e}): a locked session does not keep the cursor here")
     }
 }
 
@@ -308,7 +306,7 @@ mod logind {
 
     use proto::bus::{Connection, Messages};
     use zbus::message::Type;
-    use zbus::{MatchRule, OwnedObjectPath, OwnedVariant};
+    use zbus::{Error, MatchRule, OwnedObjectPath, OwnedVariant};
 
     use super::{Hold, LOOK_EVERY, hold};
 
@@ -381,14 +379,73 @@ mod logind {
         Ok(rx)
     }
 
+    /// Why the session's lock could not be read.
+    struct Unread {
+        why: String,
+        /// Nothing answered for logind: the session is as it was, for all
+        /// that is known.
+        silent: bool,
+        /// The connection to the bus is gone.
+        gone: bool,
+    }
+
+    impl From<Error> for Unread {
+        fn from(e: Error) -> Unread {
+            let silent = match &e {
+                // From the bus: no logind now.
+                Error::MethodError(name, ..) => matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.ServiceUnknown"
+                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                        | "org.freedesktop.DBus.Error.NoReply"
+                ),
+                _ => true,
+            };
+            Unread {
+                silent,
+                gone: matches!(e, Error::InputOutput(_)) && !proto::bus::timed_out(&e),
+                why: e.to_string(),
+            }
+        }
+    }
+
     /// Tells `tell` what holds the cursor after each look at the session,
-    /// until it returns false. `remote` says whether the session is remote.
+    /// until it returns false, over the connection `open` makes. Any user of
+    /// this computer may send this process messages, and one may end the
+    /// connection: another is made then, and the session taken as it was
+    /// till then. An error only when there never was one. `remote` says
+    /// whether the session is remote.
     pub(super) fn follow(
-        conn: &Connection,
+        mut open: impl FnMut() -> zbus::Result<Connection>,
         remote: impl Fn() -> Option<bool>,
         mut tell: impl FnMut(Hold) -> bool,
-    ) {
-        let get = |path: &str, interface: &str, name: &str| -> Result<OwnedVariant, String> {
+    ) -> zbus::Result<()> {
+        let mut held = false;
+        let mut conn = open()?;
+        while follow_on(&conn, &remote, &mut tell, &mut held) {
+            log!("the connection to logind ended: making another");
+            conn = loop {
+                std::thread::sleep(LOOK_EVERY);
+                if !tell(hold(held, remote())) {
+                    return Ok(());
+                }
+                if let Ok(c) = open() {
+                    break c;
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// [`follow`] over `conn`: whether that ended. `held` is whether the
+    /// session is locked or not active, as last read.
+    fn follow_on(
+        conn: &Connection,
+        remote: &impl Fn() -> Option<bool>,
+        tell: &mut impl FnMut(Hold) -> bool,
+        held: &mut bool,
+    ) -> bool {
+        let get = |path: &str, interface: &str, name: &str| -> Result<OwnedVariant, Unread> {
             let reply = conn
                 .call_method(
                     Some(LOGIN1),
@@ -396,13 +453,12 @@ mod logind {
                     Some(PROPERTIES),
                     "Get",
                     &(interface, name),
-                )
-                .map_err(|e| e.to_string())?;
-            reply.body().deserialize().map_err(|e| e.to_string())
+                )?;
+            Ok(reply.body().deserialize().map_err(Error::from)?)
         };
         // This process's session, else the user's graphical one (a server
         // started outside the session, as a user service).
-        let session = || -> Result<String, String> {
+        let session = || -> Result<String, Unread> {
             let auto = "/org/freedesktop/login1/session/auto";
             if get(auto, SESSION, "Active").is_ok() {
                 return Ok(auto.into());
@@ -413,19 +469,23 @@ mod logind {
                 "Display",
             )?;
             let (_, path) =
-                <(String, OwnedObjectPath)>::try_from(display).map_err(|e| e.to_string())?;
+                <(String, OwnedObjectPath)>::try_from(display).map_err(Error::from)?;
             if path.as_str() == "/" {
-                return Err("the user has no graphical session".into());
+                return Err(Unread {
+                    why: "the user has no graphical session".into(),
+                    silent: false,
+                    gone: false,
+                });
             }
             Ok(path.as_str().to_string())
         };
-        let flag = |path: &str, name: &str| -> Result<bool, String> {
-            bool::try_from(get(path, SESSION, name)?).map_err(|e| e.to_string())
+        let flag = |path: &str, name: &str| -> Result<bool, Unread> {
+            Ok(bool::try_from(get(path, SESSION, name)?).map_err(Error::from)?)
         };
 
         // Before the first look, for no change to fall between the two.
         let mut told = Told::Yes;
-        let mut signals = signals(conn)
+        let signals = signals(conn)
             .inspect_err(|e| {
                 log!("logind's signals are not to be had ({e}): the session is looked at often");
                 told = Told::No;
@@ -444,24 +504,29 @@ mod logind {
                 let held = flag(&p, "LockedHint")? || !flag(&p, "Active")?;
                 Ok((p, held))
             });
-            let held = match state {
-                Ok((p, held)) => {
+            let mut gone = false;
+            match state {
+                Ok((p, now)) => {
                     path = Some(p);
                     failing = false;
-                    held
+                    *held = now;
                 }
                 Err(e) => {
                     if !failing {
-                        log!("cannot read the session's lock from logind: {e}");
+                        log!("cannot read the session's lock from logind: {}", e.why);
                     }
                     failing = true;
                     path = None;
-                    false
+                    gone = e.gone;
+                    *held &= e.silent;
                 }
-            };
-            let now = hold(held, remote());
+            }
+            let now = hold(*held, remote());
             if !tell(now) {
-                return;
+                return false;
+            }
+            if gone {
+                return true;
             }
             let before = told;
             told = told.looked(last.is_some_and(|l| l != now), signal);
@@ -478,11 +543,8 @@ mod logind {
                         true
                     }
                     Err(RecvTimeoutError::Timeout) => false,
-                    Err(RecvTimeoutError::Disconnected) => {
-                        signals = None;
-                        told = Told::No;
-                        false
-                    }
+                    // Its messages end with the connection.
+                    Err(RecvTimeoutError::Disconnected) => return true,
                 },
                 None => {
                     std::thread::sleep(wait);
@@ -969,16 +1031,24 @@ mod tests {
 
         /// Follows it; what is held is told as it changes.
         fn follow(&self) -> mpsc::Receiver<Hold> {
-            let bus = zbus::connection::Builder::address(self.address.as_str());
-            let conn = proto::bus::Connection::open(bus).unwrap();
+            Self::follow_at(std::sync::Arc::new(Mutex::new(self.address.clone())))
+        }
+
+        /// Follows the one at `address`, looked up for each connection.
+        fn follow_at(address: std::sync::Arc<Mutex<String>>) -> mpsc::Receiver<Hold> {
             let (tx, rx) = mpsc::channel();
             std::thread::spawn(move || {
                 let mut last = None;
                 logind::follow(
-                    &conn,
+                    || {
+                        let address = crate::lock(&address).clone();
+                        let bus = zbus::connection::Builder::address(address.as_str());
+                        proto::bus::Connection::open(bus)
+                    },
                     || Some(false),
                     |hold| last.replace(hold) == Some(hold) || tx.send(hold).is_ok(),
-                );
+                )
+                .unwrap();
             });
             rx
         }
@@ -1032,6 +1102,36 @@ mod tests {
         let before = logind.looks.load(Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(2000));
         assert!(logind.looks.load(Ordering::Relaxed) - before <= 1);
+    }
+
+    /// The end of the connection is no unlock, and the next lock and unlock
+    /// are seen over a new one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_locked_session_stays_held_while_logind_does_not_answer() {
+        let Some(mut first) = FakeLogind::start() else {
+            return;
+        };
+        first.locked.store(true, Ordering::Relaxed);
+        let address = std::sync::Arc::new(Mutex::new(first.address.clone()));
+        let holds = FakeLogind::follow_at(address.clone());
+        let wait = Duration::from_secs(10);
+        assert_eq!(holds.recv_timeout(wait), Ok(Hold::Locked));
+        // Nor is a logind that is gone from the bus, as one started again.
+        let bus = first.bus.inner();
+        proto::bus::block_on(bus.release_name("org.freedesktop.login1")).unwrap();
+        let gone = holds.recv_timeout(Duration::from_secs(5));
+        assert_eq!(gone, Err(mpsc::RecvTimeoutError::Timeout), "let go");
+        first.daemon.kill().unwrap();
+        let ended = holds.recv_timeout(LOOK_EVERY * 4);
+        assert_eq!(ended, Err(mpsc::RecvTimeoutError::Timeout), "let go");
+        let Some(second) = FakeLogind::start() else {
+            return;
+        };
+        *crate::lock(&address) = second.address.clone();
+        assert_eq!(holds.recv_timeout(wait), Ok(Hold::Free));
+        second.locked.store(true, Ordering::Relaxed);
+        assert_eq!(holds.recv_timeout(wait), Ok(Hold::Locked));
     }
 
     #[cfg(target_os = "linux")]
