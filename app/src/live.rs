@@ -1,7 +1,9 @@
 //! What a running server or client is doing, for the settings window: its
 //! link state, the priority its input threads got, the other side's Floe
-//! version and the file copies going, written to a small file every second. The file holds no words
-//! of a language: the window reading it says the state in its own.
+//! version and the file copies going, looked at every second and kept in a
+//! small file: written when any of it changed, else only marked as still
+//! right by the time it was changed. The file holds no words of a language:
+//! the window reading it says the state in its own.
 
 use std::fs::{self, File};
 use std::io;
@@ -81,10 +83,51 @@ fn open_private(path: &Path, truncate: bool) -> io::Result<File> {
     o.open(path)
 }
 
-/// Writes `bytes` into `path`, a file only this user may read
-/// ([`open_private`]).
+/// Writes `bytes` as the file at `path`, which only this user may read
+/// ([`open_private`]): into one beside it first, which then takes its place,
+/// so that one reading it sees what was there or `bytes`, never an empty
+/// file. Not waited for the disk: what is written here is of a running Floe.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    io::Write::write_all(&mut open_private(path, true)?, bytes)
+    let new = path.with_extension("new");
+    let written = open_private(&new, true)
+        .and_then(|mut f| io::Write::write_all(&mut f, bytes))
+        .and_then(|()| put_in(&new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
+/// Moves `new` to `path`, over the file there. Windows refuses that while a
+/// program has the one there open without letting it be moved (a virus
+/// scanner looking at it): tried again for a moment.
+fn put_in(new: &Path, path: &Path) -> io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(new, path) {
+            Err(e)
+                if cfg!(windows) && !matches!(e.kind(), io::ErrorKind::NotFound) && tries < 5 =>
+            {
+                tries += 1;
+                thread::sleep(Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Has the file at `path` hold `text` and its time say now, by which it is
+/// told from one left behind ([`STALE`]). Written only when it holds
+/// something else: its folder may be on a disk.
+fn keep(path: &Path, text: &str) -> io::Result<()> {
+    let marked = || {
+        let f = fs::OpenOptions::new().write(true).open(path)?;
+        f.set_modified(SystemTime::now())
+    };
+    if fs::read(path).is_ok_and(|had| had == text.as_bytes()) && marked().is_ok() {
+        return Ok(());
+    }
+    write_private(path, text.as_bytes())
 }
 
 /// Opens the log file at `path` to add to it, made with its folder when they
@@ -196,7 +239,7 @@ pub fn log_path() -> PathBuf {
     dir.join("floe.log")
 }
 
-/// How often the status file is written.
+/// How often the status file is looked after ([`keep`]).
 const EVERY: Duration = Duration::from_secs(1);
 /// Longest wait in [`Publisher::stop`] for the writing thread.
 const STOP_WAIT: Duration = Duration::from_secs(1);
@@ -220,7 +263,7 @@ impl Publisher {
     }
 }
 
-/// Writes the status of `role` every second until [`Publisher::stop`]: a
+/// Keeps the status of `role` in its file until [`Publisher::stop`]: a
 /// quit that only runs the server or client again with new settings must
 /// not take the status away. [`clear`] removes it as the process ends.
 pub fn publish(role: tray::Role, status: Arc<Status>) -> Publisher {
@@ -250,7 +293,7 @@ fn publish_to(path: PathBuf, role: tray::Role, status: Arc<Status>) -> Publisher
             let prio = proto::prio::encode(&proto::prio::threads());
             let copies = clip::files::copies_going();
             let text = status_text(role, &snap, &prio, copies) + &screens_line(&status.screens());
-            let _ = write_private(&path, text.as_bytes());
+            let _ = keep(&path, &text);
             if stopped.recv_timeout(EVERY) != Err(mpsc::RecvTimeoutError::Timeout) {
                 break;
             }
@@ -646,19 +689,30 @@ fn versions_of(text: &str) -> Versions {
 }
 
 fn read_raw() -> Option<String> {
-    let path = path()?;
-    let fresh = fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| SystemTime::now().duration_since(t).ok())
-        .is_some_and(|age| age < STALE);
-    if !fresh {
-        return None;
+    read_fresh(&path()?)
+}
+
+/// What the status file at `path` holds, trimmed; `None` when a server or
+/// client that is gone left it, or there is none. One of a Floe that empties
+/// the file before it writes it, as those before this one do, is read again
+/// a moment later when it was empty: taken for none running, it would have
+/// an update cut off the copies going.
+fn read_fresh(path: &Path) -> Option<String> {
+    for _ in 0..5 {
+        let fresh = fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_some_and(|age| age < STALE);
+        if !fresh {
+            return None;
+        }
+        match fs::read_to_string(path) {
+            Ok(s) if !s.trim().is_empty() => return Some(s.trim().to_string()),
+            _ => thread::sleep(Duration::from_millis(2)),
+        }
     }
-    fs::read_to_string(path)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    None
 }
 
 #[cfg(test)]
@@ -694,6 +748,118 @@ mod tests {
         let back = path.exists();
         fs::remove_dir(&dir).unwrap();
         assert!(!back, "the status file was written again after stop");
+    }
+
+    /// A folder of its own for one test, empty.
+    fn folder(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("floe-live-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_reader_never_sees_the_file_half_written() {
+        let dir = folder("whole");
+        let path = dir.join("floe-status");
+        let texts: Vec<String> = (3..5)
+            .map(|n| status_text(tray::Role::Server, &Status::new().snapshot(), "", n))
+            .collect();
+        keep(&path, &texts[0]).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done, at, of) = (stop.clone(), path.clone(), texts.clone());
+        let writer = thread::spawn(move || {
+            for text in of.iter().cycle() {
+                if done.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let _ = keep(&at, text);
+            }
+        });
+        let until = Instant::now() + Duration::from_millis(500);
+        let (mut reads, mut wrong) = (0, 0);
+        while Instant::now() < until {
+            // On Windows a file being replaced can refuse to open.
+            if let Ok(text) = fs::read_to_string(&path) {
+                reads += 1;
+                wrong += usize::from(!texts.contains(&text));
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+        let left: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(reads > 0);
+        assert_eq!(wrong, 0, "of {reads} reads");
+    }
+
+    #[test]
+    fn an_unchanged_state_is_marked_and_not_written_again() {
+        let dir = folder("same");
+        let path = dir.join("floe-status");
+        let old = SystemTime::now() - Duration::from_secs(60);
+        let age = || {
+            let at = fs::metadata(&path).unwrap().modified().unwrap();
+            SystemTime::now().duration_since(at).unwrap()
+        };
+        let set_old = || {
+            let f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_modified(old).unwrap();
+        };
+        keep(&path, "one\n").unwrap();
+        // Another name of the very file: what is written goes to a new one.
+        let same = dir.join("same");
+        fs::hard_link(&path, &same).unwrap();
+        set_old();
+        assert_eq!(read_fresh(&path), None, "left behind");
+        keep(&path, "one\n").unwrap();
+        assert!(age() < STALE, "{:?}", age());
+        assert_eq!(read_fresh(&path).as_deref(), Some("one"));
+        let marked = fs::metadata(&same).unwrap().modified().unwrap();
+        assert!(marked > old, "written again");
+        // Changed: written, and what another program put there as well.
+        for text in ["two\n", "three\n"] {
+            keep(&path, text).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert!(age() < STALE);
+            fs::write(&path, "theirs").unwrap();
+            keep(&path, text).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+        assert_eq!(fs::read_to_string(&same).unwrap(), "one\n");
+        fs::remove_file(&path).unwrap();
+        keep(&path, "back\n").unwrap();
+        assert_eq!(read_fresh(&path).as_deref(), Some("back"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_an_older_floe_is_writing_is_read_again() {
+        let dir = folder("older");
+        let path = dir.join("floe-status");
+        // Emptied, and written a moment after the read began. More than one
+        // go: under load the writer can come late.
+        let read = (0..50).any(|_| {
+            fs::write(&path, "").unwrap();
+            let (begins, begun) = mpsc::channel();
+            let at = path.clone();
+            let writer = thread::spawn(move || {
+                begun.recv().unwrap();
+                thread::sleep(Duration::from_millis(1));
+                fs::write(at, "server\n").unwrap();
+            });
+            begins.send(()).unwrap();
+            let read = read_fresh(&path);
+            writer.join().unwrap();
+            read.as_deref() == Some("server")
+        });
+        // One that stays empty is none.
+        fs::write(&path, "").unwrap();
+        let empty = read_fresh(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(read);
+        assert_eq!(empty, None);
     }
 
     #[test]
