@@ -15,6 +15,11 @@
 //! and is not told of a drag that is at rest by then. With each press they
 //! are put where the edges are then: the monitors may have changed.
 //!
+//! macOS tells no window of a drag in the first half second of it or so, and
+//! after that may do so only as the mouse moves: a drag that came to rest on a
+//! strip by then can be there unseen. The strips have macOS look again
+//! ([`Rest`]) with a move to where the cursor is already.
+//!
 //! A drag that crossed to a client stays alive here: its button-up went to
 //! the client. When it is over there ([`DragSource::end_drag`]) a small
 //! window of the same refusing view is put under the local cursor and a
@@ -63,6 +68,12 @@ const STIRRED: Duration = Duration::from_secs(1);
 /// that is theirs to decline ([`Watch::declines`]).
 const DROP_WAIT: Duration = Duration::from_millis(500);
 
+/// How long a file drag is at rest on a strip that was not told of it before
+/// macOS is to look again, how long until it is once more, and how often at
+/// most: macOS may take a second from the start of the drag to be ready.
+const ASK_EVERY: Duration = Duration::from_millis(100);
+const ASKS: u32 = 12;
+
 /// A rectangle in Cocoa screen coordinates: points, origin at the bottom
 /// left of the main display, y growing upward.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -77,6 +88,11 @@ impl CocoaRect {
     /// Whether the point is in it, and not at its border.
     fn holds(&self, (x, y): (f64, f64)) -> bool {
         x > self.x && x < self.x + self.w && y > self.y && y < self.y + self.h
+    }
+
+    /// Whether the point is in it or at its border.
+    fn touches(&self, (x, y): (f64, f64)) -> bool {
+        x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
     }
 }
 
@@ -238,6 +254,40 @@ impl Look {
     /// In how long the next look is, with a button `down` or not.
     fn next_in(&self, down: bool) -> Duration {
         if down || self.taking { POLL_DOWN } else { POLL }
+    }
+}
+
+/// The cursor at rest on a strip, a button down and no drag told of there.
+#[derive(Debug, Default)]
+struct Rest {
+    /// Where, and when it came there or macOS was last to look again; `None`
+    /// when it is not on one.
+    at: Option<((f64, f64), Instant)>,
+    /// How often macOS was to look again there.
+    asked: u32,
+}
+
+impl Rest {
+    /// Whether macOS is to look again now. `at`: where on a strip the cursor
+    /// is, if it is there with a button down and the strip was told of no drag.
+    fn asks(&mut self, at: Option<(f64, f64)>, now: Instant) -> bool {
+        match (at, &mut self.at) {
+            (Some(at), Some((was, last))) if at == *was => {
+                let due = self.asked < ASKS && now - *last >= ASK_EVERY;
+                if due {
+                    *last = now;
+                    self.asked += 1;
+                }
+                due
+            }
+            _ => {
+                *self = Rest {
+                    at: at.map(|at| (at, now)),
+                    asked: 0,
+                };
+                false
+            }
+        }
     }
 }
 
@@ -481,7 +531,8 @@ const COVER_TICKS: u32 = 100;
 const COVER_MOVES: u32 = 10;
 
 /// kCGEventSourceUserData of the button-up posted for a drag that crossed,
-/// and of the move before it: the capture's tap lets these by.
+/// of the move before it and of the move for macOS to look again: the
+/// capture's tap lets these by.
 pub const RELEASE_MARK: i64 = 0x466c_6f67;
 
 /// What to do next with a [`Cover`].
@@ -629,15 +680,15 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, Weak};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::{
-        CocoaRect, Cover, CoverStep, GOES_ON, Look, POLL, Passed, RELEASE_MARK, Sight, Step, Watch,
-        Windows, around, button_event, strips_on,
+        CocoaRect, Cover, CoverStep, GOES_ON, Look, POLL, Passed, RELEASE_MARK, Rest, Sight, Step,
+        Watch, Windows, around, button_event, strips_on,
     };
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
@@ -718,6 +769,7 @@ mod imp {
     unsafe extern "C" {
         static NSPasteboardTypeFileURL: Id;
         static NSPasteboardURLReadingFileURLsOnlyKey: Id;
+        static NSPasteboardNameDrag: Id;
         static NSApp: Id;
     }
 
@@ -1264,6 +1316,35 @@ mod imp {
         paths
     }
 
+    /// What `f` finds on the dragging pasteboard; `None` when there is none.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn drag_board<R>(f: impl FnOnce(Id) -> R) -> Option<R> {
+        let _pool = Pool::new();
+        // SAFETY: a plain query.
+        let pb = unsafe {
+            msg!(Id; class(c"NSPasteboard"), c"pasteboardWithName:", NSPasteboardNameDrag => Id)
+        };
+        (!pb.is_null()).then(|| f(pb))
+    }
+
+    /// Whether the pasteboard holds files, of the types the strips take.
+    ///
+    /// # Safety
+    /// Main thread only; a pasteboard.
+    unsafe fn has_files(pb: Id) -> bool {
+        [c"public.file-url", FILENAMES_TYPE].iter().any(|ty| {
+            // SAFETY: a plain query.
+            unsafe {
+                let ty = msg!(Id; class(c"NSString"), c"stringWithUTF8String:",
+                    ty.as_ptr() => *const c_char);
+                let types = msg!(Id; class(c"NSArray"), c"arrayWithObject:", ty => Id);
+                !msg!(Id; pb, c"availableTypeFromArray:", types => Id).is_null()
+            }
+        })
+    }
+
     /// A drag left a strip or ended on it: reported gone a moment later
     /// unless it crossed by then.
     fn left(shared: &Arc<Shared>) {
@@ -1530,6 +1611,30 @@ mod imp {
         }
     }
 
+    /// Posts a move to where the cursor is, should it still be `at` and a
+    /// button still be down. One without a button, though one is down: the
+    /// drag goes by it all the same, no window takes it for a button that is
+    /// down should that have gone up meanwhile, and on a client it is not
+    /// counted for one of the server's moves.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn post_still(at: (f64, f64)) {
+        let (x, y) = pointer();
+        // SAFETY: plain queries; the event is made and let go of here.
+        unsafe {
+            if cursor() != at || msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") == 0 {
+                return;
+            }
+            let e = CGEventCreateMouseEvent(null_mut(), MOUSE_MOVED, NSPoint { x, y }, 0);
+            if !e.is_null() {
+                CGEventSetIntegerValueField(e, USER_DATA, RELEASE_MARK);
+                CGEventPost(HID_EVENT_TAP, e);
+                CFRelease(e as *const c_void);
+            }
+        }
+    }
+
     /// Posts a left drag move where the cursor is, and a button-up: the drag
     /// still held here sees the window under the cursor (the cover), and ends
     /// there. In front of the capture's tap, so that the button is up also in
@@ -1611,6 +1716,10 @@ mod imp {
         /// Where each is, and its window.
         windows: Windows<(CocoaRect, Window)>,
         look: Mutex<Look>,
+        rest: Mutex<Rest>,
+        /// The change count of the dragging pasteboard before the button went
+        /// down: another one since then is that of a drag going on.
+        dragged: AtomicIsize,
         /// On a client (see [`MacDragSource::holding`]).
         hold: bool,
     }
@@ -1684,9 +1793,50 @@ mod imp {
                     left(&self.shared);
                 }
             }
+            if pressed && !(down || held) {
+                self.no_drag();
+            }
+            self.look_again(taking && down);
             if let Some(next) = next {
                 let strips = self.clone();
                 on_main_after(next, move || strips.look_now());
+            }
+        }
+
+        /// No button is down: what the dragging pasteboard holds is of a drag
+        /// before; on the main thread.
+        fn no_drag(&self) {
+            // SAFETY: on the main thread.
+            let n = unsafe { drag_board(|pb| msg!(isize; pb, c"changeCount")) };
+            self.dragged.store(n.unwrap_or(0), Ordering::Relaxed);
+        }
+
+        /// Has macOS look again what is below a file drag that is at rest on a
+        /// strip which was not told of it ([`Rest`]). `dragging`: a button is
+        /// down that may drag. On the main thread, as the strips are told.
+        fn look_again(&self, dragging: bool) {
+            // SAFETY: on the main thread.
+            let at = unsafe { cursor() };
+            let unseen = dragging
+                && !self.shared.watch().over
+                && self.windows.with(|w| w.iter().any(|(r, _)| r.touches(at)));
+            let asks = {
+                let mut rest = self.rest.lock().unwrap_or_else(|e| e.into_inner());
+                rest.asks(unseen.then_some(at), Instant::now())
+            };
+            if !asks {
+                return;
+            }
+            // SAFETY: on the main thread.
+            let files = unsafe {
+                drag_board(|pb| {
+                    msg!(isize; pb, c"changeCount") != self.dragged.load(Ordering::Relaxed)
+                        && has_files(pb)
+                })
+            };
+            if files == Some(true) {
+                // SAFETY: on the main thread.
+                unsafe { post_still(at) };
             }
         }
 
@@ -1797,6 +1947,8 @@ mod imp {
                 }),
                 windows: Windows::default(),
                 look: Mutex::default(),
+                rest: Mutex::default(),
+                dragged: AtomicIsize::new(0),
                 hold: self.hold,
             });
             let _ = strips.shared.strips.set(Arc::downgrade(&strips));
@@ -1812,6 +1964,7 @@ mod imp {
             let (made_tx, made) = mpsc::channel();
             on_main(move || {
                 if !strips.windows.stopped() {
+                    strips.no_drag();
                     strips.place();
                     if told {
                         // One may be going on already.
@@ -2169,6 +2322,44 @@ mod tests {
         assert!(!l.look(up(1919.0), at));
         assert!(!l.look(down(1919.0), ms(50)));
         assert!(l.look(down(1900.0), ms(60)));
+    }
+
+    #[test]
+    fn macos_is_to_look_again_for_a_while_at_a_drag_at_rest_on_a_strip() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let at = |y| Some((1919.0, y));
+        let mut r = Rest::default();
+        // Not while it moves along the strip, nor elsewhere.
+        for t in 0..100 {
+            assert!(!r.asks(at(t as f64), ms(10 * t)));
+            assert!(!Rest::default().asks(None, ms(10 * t)));
+        }
+        // At rest, looked at every 10 ms: so many times, and no more.
+        let asked = |r: &mut Rest, from: u64| -> Vec<u64> {
+            (0..500)
+                .map(|t| 10 * t)
+                .filter(|t| r.asks(at(99.0), ms(from + t)))
+                .collect()
+        };
+        let all: Vec<u64> = (1..=12).map(|n| 100 * n).collect();
+        let mut r = Rest::default();
+        assert_eq!(asked(&mut r, 1000), all);
+        // Told of the drag, or the button up; then once more at rest there.
+        assert!(!r.asks(None, ms(6000)));
+        assert_eq!(asked(&mut r, 7000), all);
+        // A look that comes late asks once, and the next is no sooner for it.
+        let mut r = Rest::default();
+        assert!(!r.asks(at(1.0), ms(0)) && r.asks(at(1.0), ms(450)));
+        assert!(!r.asks(at(1.0), ms(540)) && r.asks(at(1.0), ms(550)));
+    }
+
+    #[test]
+    fn a_strip_is_touched_at_its_border_too() {
+        let right = cocoa(1919.0, 0.0, 1.0, 1080.0);
+        // The last pixel, as macOS tells of it, and the first row.
+        assert!(right.touches((1919.0, 1080.0)) && !right.holds((1919.0, 500.0)));
+        assert!(right.touches((1919.99, 0.5)) && !right.touches((1918.9, 500.0)));
     }
 
     #[test]

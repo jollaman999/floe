@@ -421,14 +421,15 @@ unsafe fn before_back(ty: u32, event: CGEventRef) -> bool {
     })
 }
 
-/// Whether the event is one the drag source put in to end a drag that
-/// crossed to a client. The engine is not told of it: it had the mouse's own
+/// Whether the event is one the drag source put in: to end a drag that
+/// crossed to a client, or a move to where the cursor is, for macOS to look
+/// again what is there. The engine is not told of it: it had the mouse's own
 /// button-up, and a press after that one may be held on the client by now.
 ///
 /// # Safety
 /// `event` is an event.
 unsafe fn put_in_for_drag(ty: u32, event: CGEventRef) -> bool {
-    matches!(ty, LEFT_MOUSE_DRAGGED | LEFT_MOUSE_UP)
+    matches!(ty, MOUSE_MOVED | LEFT_MOUSE_DRAGGED | LEFT_MOUSE_UP)
         && unsafe { CGEventGetIntegerValueField(event, SOURCE_USER_DATA) } == RELEASE_MARK
 }
 
@@ -1393,13 +1394,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_marked_end_of_a_drag_goes_by_the_engine() {
+    fn only_what_is_marked_as_put_in_for_a_drag_goes_by_the_engine() {
         let cases = [
             (LEFT_MOUSE_UP, RELEASE_MARK, true),
             (LEFT_MOUSE_DRAGGED, RELEASE_MARK, true),
+            // The move that has macOS look again.
+            (MOUSE_MOVED, RELEASE_MARK, true),
             // The mouse's own, and a click that goes on from a strip.
             (LEFT_MOUSE_UP, 0, false),
             (LEFT_MOUSE_DRAGGED, 0, false),
+            (MOUSE_MOVED, 0, false),
             (LEFT_MOUSE_UP, RELEASE_MARK - 1, false),
             (LEFT_MOUSE_UP, RELEASE_MARK - 2, false),
             // No press is put in.
