@@ -6966,6 +6966,8 @@ mod tests {
         Local(i32, i32),
         Raw(i32, i32),
         Key(u32, u32, bool),
+        /// The hotkey to the next screen.
+        Hotkey,
         /// The drag source reports these files dragged over an edge.
         Drag(Vec<std::path::PathBuf>),
         Button(u8, bool),
@@ -6986,6 +6988,9 @@ mod tests {
             Input::Raw(dx, dy) => e.on_raw_motion(dx, dy, out),
             Input::Key(vk, scan, down) => {
                 e.on_key(vk, scan, false, down, out);
+            }
+            Input::Hotkey => {
+                e.next_screen(out);
             }
             Input::Away => {
                 e.let_go_unseen(out);
@@ -8555,6 +8560,60 @@ mod tests {
         stop.store(true, Ordering::Release);
         says.join().unwrap();
         wait_for("no clients", || watch.get().clients.is_empty());
+    }
+
+    /// The client's program half hangs: it takes and sends nothing on TCP, and
+    /// its datagrams come all the same.
+    #[test]
+    fn the_user_takes_the_cursor_back_from_a_client_heard_in_datagrams_only() {
+        let (script, inputs) = mpsc::channel();
+        let cap = scripted(Arc::default(), inputs);
+        let (addr, watch) = start(single(), cap, no_clipboard);
+        let client = hello(addr, "a", 100, 100);
+        let since = Instant::now();
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sender = client.motion_sender(sock, addr);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let says = thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                sender.send(0, 0).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+        });
+        wait_for("the client", || !watch.get().clients.is_empty());
+        thread::sleep(SILENCE_TIMEOUT + Duration::from_secs(1));
+        let say = |i| script.send(i).unwrap();
+        for way in ["the edge", "Scroll Lock", "the hotkey", "a button up"] {
+            say(Input::Local(1919, 76));
+            wait_for("the cursor on it", || {
+                watch.get().cursor == Cursor::Client("a".into())
+            });
+            // Held there as the user gives up on it.
+            say(Input::Key(0x41, 0x1E, true));
+            let asked = Instant::now();
+            match way {
+                "the edge" => say(Input::Raw(-50, 0)),
+                "Scroll Lock" => say(Input::Key(keymap::VK_SCROLL, 0x46, true)),
+                "the hotkey" => say(Input::Hotkey),
+                _ => {
+                    say(Input::Button(BUTTON_LEFT, true));
+                    say(Input::Raw(-50, 0));
+                    say(Input::Button(BUTTON_LEFT, false));
+                    say(Input::Raw(-50, 0));
+                }
+            }
+            wait_for(way, || watch.get().cursor == Cursor::Server);
+            let took = asked.elapsed();
+            assert!(took < Duration::from_secs(1), "{way}: {took:?}");
+            println!("{way}: {took:?}");
+        }
+        // The connection stayed all the while.
+        assert!(since.elapsed() < HELD_UP_TIMEOUT);
+        assert_eq!(watch.get().clients.len(), 1);
+        stop.store(true, Ordering::Release);
+        says.join().unwrap();
+        drop(client);
     }
 
     #[test]
