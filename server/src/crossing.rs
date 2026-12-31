@@ -83,7 +83,7 @@ pub fn crossing_support() -> CrossingSupport {
 #[cfg(target_os = "linux")]
 fn through_portal(desktop: &str, hotkey: bool) -> CrossingSupport {
     CrossingSupport {
-        held: desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")),
+        held: crate::remote_desktop::kde(desktop),
         held_key: false,
         hotkey,
     }

@@ -193,6 +193,25 @@ pub(crate) fn let_go(button: u8) {
     }
 }
 
+/// Clicks mouse `button` without waiting to hear how it went, unless the
+/// press has not gone in by `until`.
+pub(crate) fn click(button: u8, until: Instant) {
+    if let Some(w) = WORKER.get() {
+        w.click(button, until);
+    }
+}
+
+/// Whether the desktop is KDE Plasma.
+pub(crate) fn on_kwin() -> bool {
+    static KWIN: OnceLock<bool> = OnceLock::new();
+    *KWIN.get_or_init(|| kde(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default()))
+}
+
+/// [`on_kwin`], by its `XDG_CURRENT_DESKTOP`.
+pub(crate) fn kde(desktop: &str) -> bool {
+    desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE"))
+}
+
 /// Moves the pointer by each of `steps` in turn, unless more than [`STALE`]
 /// passed by the time they go.
 pub(crate) fn push(steps: Vec<(i32, i32)>) {
@@ -298,6 +317,18 @@ impl Handle {
             }
             Err("the remote desktop portal does not answer".into())
         })
+    }
+
+    fn click(&self, button: u8, until: Instant) {
+        if let Some(code) = evdev_button(button) {
+            let (tx, _) = mpsc::sync_channel(1);
+            self.send(Req::Button {
+                code,
+                down: true,
+                told: Some(Told { until, tx }),
+            });
+            self.let_go(button);
+        }
     }
 
     fn let_go(&self, button: u8) {
@@ -1336,6 +1367,36 @@ mod tests {
         // One given up on before its turn does not go in.
         assert!(h.button(BUTTON_LEFT, false).is_ok());
         assert_eq!(*crate::lock(&PUT), [true, false, false]);
+    }
+
+    #[test]
+    fn a_click_goes_in_unless_it_is_too_late() {
+        static OURS: Shared = Shared::new();
+        static PUT: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+        struct Puts;
+        impl Inputs for Puts {
+            fn escape(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn motion(&self, _: i32, _: i32) -> Result<(), String> {
+                Ok(())
+            }
+            fn button(&self, code: u32, down: bool) -> Result<(), String> {
+                crate::lock(&PUT).push((code, down));
+                Ok(())
+            }
+        }
+        let h = Handle::start(&OURS, |_, _, _| Ok((Box::new(Puts), DEVICE_POINTER)));
+        becomes(&h, Grant::Yes);
+        let now = Instant::now();
+        for (until, want) in [(now + BUTTON_WAIT, &[true, false][..]), (now, &[false])] {
+            h.click(BUTTON_LEFT, until);
+            // Waits its turn behind them.
+            h.button(BUTTON_RIGHT, false).unwrap();
+            let put: Vec<_> = crate::lock(&PUT).drain(..).collect();
+            let left: Vec<bool> = (put.iter().filter(|p| p.0 == 0x110)).map(|p| p.1).collect();
+            assert_eq!(left, want);
+        }
     }
 
     #[test]

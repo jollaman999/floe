@@ -36,6 +36,7 @@
 //! does not wake up while nothing happens.
 
 use std::cell::{Cell, OnceCell};
+use std::collections::VecDeque;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -72,6 +73,9 @@ use crate::{
 
 /// How long input that arrives before the portal's `Activated` waits for it.
 const ACTIVATION_WAIT: Duration = Duration::from_millis(50);
+/// How long the capture goes on for the click that has KWin count the buttons
+/// as up (see [`Clicked`]).
+const CLICK_WAIT: Duration = Duration::from_millis(500);
 /// How long the modifiers held may come after a capture started: KWin sends
 /// them with it.
 const MODIFIERS_WAIT: Duration = Duration::from_millis(50);
@@ -655,6 +659,7 @@ struct Active {
     sink: SinkSlot,
     /// The buttons that hold a drag of the sink.
     sunk: Sunk,
+    clicked: Clicked,
 }
 
 /// A capture that started at `pt` on the edge of the monitor `zone`.
@@ -754,6 +759,60 @@ impl Sunk {
             0
         }
     }
+}
+
+/// The click of each button held as a file drag comes back from a client.
+///
+/// KWin counts those buttons down, whose presses came while captured, and
+/// keeps the pointer where it was until they go up: the drag surface would
+/// not get it. It drops a release from a device that did not press that
+/// button (`org_kde_kwin_fake_input` in 6.6), so they are clicked. That goes
+/// in while the input is still captured: KWin counts it and gives it to the
+/// capture, not to the window the pointer is on. What is to be done as the
+/// cursor comes back waits until the capture saw it, [`CLICK_WAIT`] at most.
+#[derive(Default)]
+struct Clicked {
+    /// Button and whether down, in the order they come.
+    left: VecDeque<(u8, bool)>,
+    /// Until when what is to be done waits, if it does.
+    until: Option<Instant>,
+}
+
+impl Clicked {
+    fn wait(&mut self, buttons: u32, until: Instant) {
+        self.left = held(buttons)
+            .flat_map(|b| [(b, true), (b, false)])
+            .collect();
+        self.until = Some(until);
+    }
+
+    /// Whether the capture got `button` from there and not from the user.
+    fn takes(&mut self, button: u8, down: bool) -> bool {
+        let ours = self.left.front() == Some(&(button, down));
+        if ours {
+            self.left.pop_front();
+        }
+        ours
+    }
+
+    /// No click comes now: what is to be done waits no more, and `flush`
+    /// goes on without one.
+    fn give_up(&mut self) {
+        self.left.clear();
+        self.until.get_or_insert_with(Instant::now);
+    }
+
+    fn waits(&self, now: Instant) -> bool {
+        !self.left.is_empty() && self.until.is_some_and(|t| now < t)
+    }
+}
+
+/// The buttons of the drag that starts here once `out` is carried out.
+fn comes_back(out: &[Out]) -> Option<u32> {
+    out.iter().find_map(|o| match o {
+        Out::SinkStart { buttons, .. } => Some(*buttons),
+        _ => None,
+    })
 }
 
 #[derive(Default)]
@@ -915,6 +974,7 @@ impl Capturer {
             end: p.end,
             sink: p.sink,
             sunk: Sunk::default(),
+            clicked: Clicked::default(),
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
@@ -1051,6 +1111,11 @@ impl Capturer {
             self.refuse();
             return;
         }
+        if a.clicked.until.is_some_and(|t| now >= t) {
+            log!("file drag from a client: its button could not be counted up");
+            self.flush();
+            return;
+        }
         if !a.enabled {
             return;
         }
@@ -1081,7 +1146,10 @@ impl Capturer {
         let a = self.active.as_ref()?;
         let reached = a.reached.as_ref().map(|r| r.until);
         let push = a.push.as_ref().map(|p| p.until);
-        let due = [reached, push].into_iter().flatten().min()?;
+        let due = [reached, push, a.clicked.until]
+            .into_iter()
+            .flatten()
+            .min()?;
         Some(due.saturating_duration_since(Instant::now()))
     }
 
@@ -1212,6 +1280,7 @@ impl Capturer {
         };
         let was_remote = a.engine.is_remote();
         a.engine.release(&mut self.out);
+        a.clicked.give_up();
         self.flush();
         if let Some(a) = &self.active
             && let Some(sink) = crate::lock(&a.sink).clone()
@@ -1239,6 +1308,15 @@ impl Capturer {
     }
 
     fn signal(&mut self, s: Signal) -> Result<(), String> {
+        if matches!(s, Signal::Activated { .. } | Signal::Deactivated { .. })
+            && let Some(a) = &mut self.active
+        {
+            // The capture that was to see a click is over.
+            a.clicked.left.clear();
+            if a.clicked.until.is_some() {
+                self.flush();
+            }
+        }
         let Some(a) = &mut self.active else {
             if let Signal::Activated { id, .. } = s {
                 // No client: give the pointer back at once.
@@ -1363,12 +1441,32 @@ impl Capturer {
         }
     }
 
-    /// Carries out queued outputs.
+    /// Carries out queued outputs, unless a click goes first (see
+    /// [`Clicked`]).
     fn flush(&mut self) {
         let Some(a) = &mut self.active else {
             self.out.clear();
             return;
         };
+        let now = Instant::now();
+        if a.clicked.waits(now) {
+            return;
+        }
+        let clicked = a.clicked.until.take().is_some();
+        if !clicked
+            && remote_desktop::on_kwin()
+            && remote_desktop::pointer() == Grant::Yes
+            && a.activation.is_some()
+            && let Some(buttons) = comes_back(&self.out)
+            && crate::lock(&a.sink).is_some()
+        {
+            a.clicked.wait(buttons, now + CLICK_WAIT);
+            for button in held(buttons) {
+                // One that late might come after the capture.
+                remote_desktop::click(button, now + CLICK_WAIT / 2);
+            }
+            return;
+        }
         let mut unsunk = None;
         for out in self.out.drain(..) {
             if !matches!(out, Out::Motion(..)) {
@@ -1430,14 +1528,6 @@ impl Capturer {
                     }
                 }
                 Out::SinkStart { id, names, buttons } => {
-                    // The compositor counts these down (their presses came
-                    // while captured): KWin keeps the pointer where it was
-                    // until they go up, and the sink's press lands on its
-                    // drag surface only after. GNOME ignores a release of
-                    // a button this session never pressed.
-                    for button in held(buttons) {
-                        crate::remote_desktop::let_go(button);
-                    }
                     a.sunk.start(id, buttons);
                     match crate::lock(&a.sink).clone() {
                         Some(sink) => sink.start(id, names, buttons),
@@ -1515,7 +1605,17 @@ impl Capturer {
                 | EiEvent::ScrollDiscrete(_)
                 | EiEvent::KeyboardKey(_)
         );
-        if input {
+        if let EiEvent::Button(b) = &ev
+            && let Some(a) = &mut self.active
+            && let Some(button) = proto_button(b.button)
+            && (a.clicked).takes(button, b.state == ei::button::ButtonState::Press)
+        {
+            if a.clicked.left.is_empty() && a.clicked.until.is_some() {
+                self.flush();
+            }
+            return Ok(());
+        }
+        if input && (self.active.as_ref()).is_none_or(|a| a.clicked.until.is_none()) {
             self.await_activation()?;
         }
         match ev {
@@ -1653,6 +1753,26 @@ impl Capturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_comes_back_waits_for_its_click_and_for_no_other() {
+        let mut c = Clicked::default();
+        let now = Instant::now();
+        assert!(!c.takes(1, true) && !c.waits(now));
+        c.wait(1 << 1 | 1 << 2, now + CLICK_WAIT);
+        assert!(!c.takes(1, false), "the user lets go before it");
+        assert!(c.takes(1, true) && c.takes(1, false) && c.takes(2, true));
+        assert!(!c.takes(1, true), "the user's");
+        assert!(c.waits(now) && !c.waits(now + CLICK_WAIT));
+        assert!(c.takes(2, false) && !c.waits(now));
+        let start = Out::SinkStart {
+            id: 7,
+            names: Vec::new(),
+            buttons: 2,
+        };
+        assert_eq!(comes_back(&[Out::SinkUp(1), start]), Some(2));
+        assert_eq!(comes_back(&[Out::SinkUp(1)]), None);
+    }
 
     #[test]
     fn the_barriers_are_up_only_where_the_cursor_may_cross_them() {
