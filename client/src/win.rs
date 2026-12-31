@@ -621,6 +621,33 @@ impl Injector {
         }
     }
 
+    /// See [`winmap::leftovers`].
+    fn leftovers(&self, taken: &[(u32, bool)]) -> Vec<Input> {
+        let held = self.state.state.pressed().collect();
+        // SAFETY: plain calls; the high bit is "down now".
+        winmap::leftovers(
+            taken,
+            &held,
+            |scan| unsafe { km::MapVirtualKeyW(scan.into(), km::MAPVK_VSC_TO_VK_EX) as u16 },
+            |vk| unsafe { km::GetAsyncKeyState(vk.into()) < 0 },
+        )
+    }
+
+    /// The release of what `c` presses that the other side did not get in:
+    /// pressed again before that is looked at, it would be one press.
+    fn release_before(&mut self, c: Cmd) -> Option<Op> {
+        let (code, op) = match c {
+            Cmd::Key { code, down: true } => (code, Op::Key { code, down: false }),
+            Cmd::Button { button, down: true } => {
+                let code = evdev_button(button)?;
+                (code, Op::Button { code, down: false })
+            }
+            _ => return None,
+        };
+        let left = self.taken.pressed(code) && !self.leftovers(&[(code, false)]).is_empty();
+        left.then_some(op)
+    }
+
     /// Puts right the keys and buttons the other side had, once that is due
     /// and this side injects.
     fn let_go_of_leftovers(&mut self) {
@@ -633,14 +660,7 @@ impl Injector {
             return;
         }
         let taken = self.taken.all();
-        let held = self.state.state.pressed().collect();
-        // SAFETY: plain calls; the high bit is "down now".
-        let inputs = winmap::leftovers(
-            &taken,
-            &held,
-            |scan| unsafe { km::MapVirtualKeyW(scan.into(), km::MAPVK_VSC_TO_VK_EX) as u16 },
-            |vk| unsafe { km::GetAsyncKeyState(vk.into()) < 0 },
-        );
+        let inputs = self.leftovers(&taken);
         if inputs.is_empty() {
             return;
         }
@@ -695,6 +715,7 @@ impl Injector {
             if self.paused {
                 self.state.handle_paused(*c, &mut ops);
             } else {
+                ops.extend(self.release_before(*c));
                 self.state.handle(*c, &mut ops);
             }
             if self.whole_until_left && !self.state.state.entered() {

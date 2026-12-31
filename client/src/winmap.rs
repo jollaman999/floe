@@ -259,6 +259,20 @@ impl Taken {
         self.at = (!self.presses.is_empty()).then_some(now);
     }
 
+    /// This side presses `code`: whether the other side had let go of it,
+    /// so that a release that did not go in has to go in first. Not looked
+    /// at later any more.
+    pub fn pressed(&mut self, code: u32) -> bool {
+        let Some(i) = self.presses.iter().position(|&p| p == (code, false)) else {
+            return false;
+        };
+        self.presses.remove(i);
+        if self.presses.is_empty() {
+            self.at = None;
+        }
+        true
+    }
+
     /// All of them, which are looked at now.
     pub fn all(&mut self) -> Vec<(u32, bool)> {
         self.at = None;
@@ -711,6 +725,24 @@ mod tests {
         taken.leaves(ms(5));
         assert_eq!(taken.look_at(), Some(ms(5)));
         assert_eq!(taken.all(), [(30, false)]);
+    }
+
+    #[test]
+    fn what_the_other_side_let_go_of_goes_up_before_it_is_pressed_again() {
+        let t = Instant::now();
+        let mut taken = Taken::default();
+        taken.take(29, true, t);
+        taken.take(BTN_LEFT, false, t);
+        assert!(!taken.pressed(30), "the other side did not have it");
+        assert!(!taken.pressed(29), "it is held");
+        assert!(taken.pressed(BTN_LEFT));
+        assert!(!taken.pressed(BTN_LEFT), "once");
+        // The rest is looked at as before.
+        assert!(taken.look_at().is_some());
+        assert_eq!(taken.all(), [(29, true)]);
+        taken.take(BTN_LEFT, false, t);
+        assert!(taken.pressed(BTN_LEFT));
+        assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
     }
 
     #[test]
