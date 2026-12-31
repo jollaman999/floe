@@ -9978,11 +9978,12 @@ mod tests {
         let cancel = Msg::DragCancel { transfer_id: id };
         let since = Instant::now();
         let mut read = 0;
+        let mut slow = SlowReader::default();
         while since.elapsed() < Duration::from_secs(11) {
             if let Msg::FileChunk { data, .. } = files.recv().unwrap() {
                 read += data.len();
+                slow.took(data.len(), Duration::from_millis(5));
             }
-            thread::sleep(Duration::from_millis(5));
         }
         assert!(read < 1 << 30, "all of it came: {read}");
         assert!(!input_of(&two.a, 0).contains(&cancel));
