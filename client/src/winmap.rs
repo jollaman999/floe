@@ -5,6 +5,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::inject::{
@@ -281,6 +282,25 @@ impl Taken {
     }
 }
 
+/// The virtual keys of the evdev key `code`, with its scan code and whether
+/// extended. `vk_of` is as [`leftovers`] takes it.
+fn keys_of(code: u32, vk_of: impl Fn(u16) -> u16) -> Vec<(u16, u16, bool)> {
+    match win_key(code) {
+        Some(WinKey::Vk(vk)) => vec![(vk, 0, false)],
+        Some(WinKey::Scan { code, extended }) => {
+            let full = if extended { 0xE000 | code } else { code };
+            let pad = NUMPAD.iter().find(|(s, _)| !extended && *s == code);
+            [Some(vk_of(full)), pad.map(|(_, vk)| *vk)]
+                .into_iter()
+                .flatten()
+                .filter(|vk| *vk != 0)
+                .map(|vk| (vk, code, extended))
+                .collect()
+        }
+        None => Vec::new(),
+    }
+}
+
 /// What puts right the keys and buttons the client's other connection had
 /// (`taken`, evdev codes, each with whether it was still held), once its own
 /// releases, if any, went in: one let go of there last that is down (`down`,
@@ -304,23 +324,7 @@ pub fn leftovers(
         h: 0,
     };
     let mut out = Vec::new();
-    // The virtual keys of a key, with its scan code and whether extended.
-    let keys_of = |code: u32| -> Vec<(u16, u16, bool)> {
-        match win_key(code) {
-            Some(WinKey::Vk(vk)) => vec![(vk, 0, false)],
-            Some(WinKey::Scan { code, extended }) => {
-                let full = if extended { 0xE000 | code } else { code };
-                let pad = NUMPAD.iter().find(|(s, _)| !extended && *s == code);
-                [Some(vk_of(full)), pad.map(|(_, vk)| *vk)]
-                    .into_iter()
-                    .flatten()
-                    .filter(|vk| *vk != 0)
-                    .map(|vk| (vk, code, extended))
-                    .collect()
-            }
-            None => Vec::new(),
-        }
-    };
+    let keys_of = |code| keys_of(code, &vk_of);
     let mine: BTreeSet<u16> = held
         .iter()
         .flat_map(|&code| keys_of(code))
@@ -641,13 +645,163 @@ pub const HELD_WORDS: usize = 1 + HELD_CODES as usize / 32;
 /// Above every evdev code (`KEY_MAX` is 0x2FF).
 const HELD_CODES: u32 = 0x300;
 
+/// Whether `page` says that anything is held down.
+pub fn holds_any(page: &HeldPage) -> bool {
+    page[1..].iter().any(|w| w.load(Ordering::Acquire) != 0)
+}
+
+/// Locks what threads share here; one that panicked left it whole.
+pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the input helper before this one left down, until somebody else has
+/// it or it is let go of. Other input since then ([`Left::input`]) says what
+/// others press: that is theirs.
+#[derive(Default)]
+pub struct Left {
+    page: Option<&'static HeldPage>,
+    codes: Vec<u32>,
+    /// There was input that nobody looked at: any of it may be held at this
+    /// computer.
+    missed: bool,
+}
+
+impl Left {
+    fn new(page: Option<&'static HeldPage>) -> Left {
+        let noted = |code: &u32| {
+            page.is_some_and(|p| {
+                p[1 + *code as usize / 32].load(Ordering::Acquire) & 1 << (code % 32) != 0
+            })
+        };
+        Left {
+            page,
+            codes: (0..HELD_CODES).filter(noted).collect(),
+            missed: false,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        !self.codes.is_empty()
+    }
+
+    /// Every input from now on is looked at, with the last before that at
+    /// `last` (as `GetLastInputInfo` has it); whether none was missed.
+    pub fn watched(&mut self, last: Option<u32>) -> bool {
+        self.missed |= !self.seen(last);
+        !self.missed
+    }
+
+    /// Whether every input until `last` was looked at, or put in by that
+    /// helper.
+    fn seen(&self, last: Option<u32>) -> bool {
+        self.page
+            .is_some_and(|p| not_after(last, p[0].load(Ordering::Acquire)))
+    }
+
+    /// An input that could not be looked at.
+    pub fn missed(&mut self) {
+        self.missed = true;
+    }
+
+    /// An input that came at `at`, and what it presses: that is not this
+    /// side's to let go of any more, nor the next helper's. `vk_of` is the
+    /// virtual key of a scan code, with the E0 prefix for an extended key.
+    pub fn input(&mut self, at: u32, pressed: &Pressed, vk_of: impl Fn(u16) -> u16) {
+        let Some(page) = self.page else {
+            return;
+        };
+        self.codes.retain(|&code| {
+            let theirs = pressed.has(code, &vk_of);
+            if theirs {
+                page[1 + code as usize / 32].fetch_and(!(1 << (code % 32)), Ordering::AcqRel);
+            }
+            !theirs
+        });
+        // The next helper goes by this time, too: not past an input missed.
+        if !self.missed && !not_after(Some(at), page[0].load(Ordering::Acquire)) {
+            page[0].store(at, Ordering::Release);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.codes.clear();
+    }
+}
+
+/// What one raw input presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressed {
+    Nothing,
+    /// The buttons that went down (`RI_MOUSE_*_DOWN`).
+    Buttons(u16),
+    /// A virtual key, and its scan code with the E0 prefix.
+    Key {
+        vk: u16,
+        scan: u16,
+    },
+}
+
+/// `RI_MOUSE_*_DOWN` of the buttons.
+const RAW_BUTTONS: &[(u32, u16)] = &[
+    (BTN_LEFT, 0x0001),
+    (BTN_RIGHT, 0x0004),
+    (BTN_MIDDLE, 0x0010),
+    (BTN_SIDE, 0x0040),
+    (BTN_EXTRA, 0x0100),
+];
+
+impl Pressed {
+    /// Of a mouse's `usButtonFlags`.
+    pub fn buttons(flags: u16) -> Pressed {
+        match RAW_BUTTONS.iter().fold(0, |all, (_, f)| all | f) & flags {
+            0 => Pressed::Nothing,
+            down => Pressed::Buttons(down),
+        }
+    }
+
+    /// Of a keyboard's `VKey`, `MakeCode` and `Flags`.
+    pub fn key(vk: u16, scan: u16, flags: u16) -> Pressed {
+        const RI_KEY_BREAK: u16 = 1;
+        const RI_KEY_E0: u16 = 2;
+        if flags & RI_KEY_BREAK != 0 {
+            return Pressed::Nothing;
+        }
+        let scan = if flags & RI_KEY_E0 != 0 {
+            0xE000 | scan
+        } else {
+            scan
+        };
+        Pressed::Key { vk, scan }
+    }
+
+    /// Whether it presses the evdev key or button `code`: the same button or
+    /// key, or another key that Windows takes for the same one.
+    fn has(self, code: u32, vk_of: impl Fn(u16) -> u16) -> bool {
+        match self {
+            Pressed::Nothing => false,
+            Pressed::Buttons(down) => RAW_BUTTONS
+                .iter()
+                .any(|&(c, flag)| c == code && down & flag != 0),
+            Pressed::Key { vk, scan } => {
+                keys_of(code, vk_of).into_iter().any(|(k, s, extended)| {
+                    let s = if extended { 0xE000 | s } else { s };
+                    k == vk || (s != 0 && s == scan)
+                })
+            }
+        }
+    }
+}
+
 /// What this input helper holds down, for the next one: ended before it lets
 /// go (killed, or it crashed), nobody else knows. And what the one before
 /// left so, until the server says whether the user's Floe holds that now.
 #[derive(Default)]
 pub struct HeldNote {
     page: Option<&'static HeldPage>,
-    left: Vec<u32>,
+    left: Arc<Mutex<Left>>,
+    /// There was something left, and it is not known yet to be gone.
+    some_left: bool,
     /// The server said that the user's Floe holds nothing.
     nobody: bool,
     /// Nothing but this helper put anything in since it holds something.
@@ -661,14 +815,11 @@ fn not_after(last: Option<u32>, at: u32) -> bool {
 
 impl HeldNote {
     pub fn new(page: Option<&'static HeldPage>) -> HeldNote {
-        let noted = |code: &u32| {
-            page.is_some_and(|p| {
-                p[1 + *code as usize / 32].load(Ordering::Acquire) & 1 << (code % 32) != 0
-            })
-        };
+        let left = Left::new(page);
         HeldNote {
             page,
-            left: (0..HELD_CODES).filter(noted).collect(),
+            some_left: left.any(),
+            left: Arc::new(Mutex::new(left)),
             nobody: false,
             alone: false,
         }
@@ -708,8 +859,10 @@ impl HeldNote {
         let Some(page) = self.page else {
             return;
         };
+        let left = self.some_left.then(|| lock(&self.left));
+        let still = left.iter().flat_map(|l| l.codes.iter().copied());
         let mut bits = [0; HELD_WORDS];
-        for code in held.chain(self.left.iter().copied()) {
+        for code in held.chain(still) {
             if code < HELD_CODES {
                 bits[1 + code as usize / 32] |= 1 << (code % 32);
             }
@@ -725,7 +878,7 @@ impl HeldNote {
     fn stamp(&self, now: u32) {
         if let Some(page) = self.page
             && self.alone
-            && self.left.is_empty()
+            && !self.some_left
         {
             page[0].store(now, Ordering::Release);
         }
@@ -734,11 +887,12 @@ impl HeldNote {
     /// What `c` says of what the helper before left down.
     pub fn hears(&mut self, c: &Cmd) {
         match c {
-            _ if self.left.is_empty() => {}
+            _ if !self.some_left => {}
             Cmd::Leave => self.nobody = true,
             Cmd::Kept | Cmd::Enter { .. } => {
-                self.left.clear();
+                lock(&self.left).clear();
                 self.holds([].into_iter());
+                self.some_left = false;
             }
             _ => {}
         }
@@ -747,19 +901,27 @@ impl HeldNote {
     /// Whether there is something the helper before left down that nobody
     /// has.
     pub fn due(&self) -> bool {
-        self.nobody && !self.left.is_empty()
+        self.nobody && self.some_left
     }
 
-    /// That, to be let go of now; nothing when there was input since that
-    /// helper last put something in (`last_input`, as `GetLastInputInfo` has
+    /// What the helper before left down, while there may be any, for what
+    /// looks at the other input.
+    pub fn left(&self) -> Option<Arc<Mutex<Left>>> {
+        self.some_left.then(|| self.left.clone())
+    }
+
+    /// That, to be let go of now, but for what others pressed since; nothing
+    /// when there was input since that helper last put something in that
+    /// nobody looked at (the last at `last_input`, as `GetLastInputInfo` has
     /// it): what is down may be held at this computer's own devices.
     pub fn let_go(&mut self, last_input: Option<u32>) -> Vec<(u32, bool)> {
         self.nobody = false;
-        let left = std::mem::take(&mut self.left);
-        let at = self.page.map(|p| p[0].load(Ordering::Acquire));
-        let still = at.is_some_and(|at| not_after(last_input, at));
-        left.into_iter()
-            .filter(|_| still)
+        self.some_left = false;
+        let mut left = lock(&self.left);
+        let known = !left.missed && left.seen(last_input);
+        std::mem::take(&mut left.codes)
+            .into_iter()
+            .filter(|_| known)
             .map(|code| (code, false))
             .collect()
     }
@@ -790,9 +952,11 @@ mod tests {
         let page = page();
         let mut note = HeldNote::new(Some(page));
         assert_eq!(left_of(page, Some(0)), []);
+        assert!(!holds_any(page));
         // About to be pressed, pressed, and with a key more.
         note.puts([BTN_LEFT].into_iter(), 100, || Some(50));
         assert_eq!(left_of(page, Some(100)), [BTN_LEFT]);
+        assert!(holds_any(page));
         note.went_in([BTN_LEFT].into_iter(), 101);
         note.puts([119, BTN_LEFT].into_iter(), 200, || Some(101));
         note.went_in([119, BTN_LEFT].into_iter(), 201);
@@ -805,7 +969,7 @@ mod tests {
         // Let go of, or another side has it.
         note.holds([].into_iter());
         assert_eq!(left_of(page, Some(301)), []);
-        assert!(page[1..].iter().all(|w| w.load(Ordering::Relaxed) == 0));
+        assert!(!holds_any(page));
     }
 
     #[test]
@@ -840,6 +1004,115 @@ mod tests {
         note.puts(held(), 40, || Some(35));
         note.went_in(held(), 41);
         assert_eq!(left_of(page, Some(41)), [BTN_LEFT]);
+    }
+
+    /// The virtual keys of a US keyboard, as far as the tests need them.
+    fn vk_of(scan: u16) -> u16 {
+        match scan {
+            0x1C | 0xE01C => 0x0D,
+            0x1D => 0xA2,
+            0xE01D => 0xA3,
+            0x1E => 0x41,
+            0x47 | 0xE047 => 0x24,
+            _ => 0,
+        }
+    }
+
+    /// A button and Pause held as the helper ended, and what came here until
+    /// the server said that nobody has them.
+    #[test]
+    fn other_input_leaves_down_only_what_it_pressed() {
+        let click = Pressed::buttons(1);
+        let (mv, pause, a) = (
+            Pressed::buttons(0),
+            Pressed::key(VK_PAUSE, 0x1D, 4),
+            Pressed::key(0x41, 0x1E, 0),
+        );
+        let both = [119, BTN_LEFT];
+        for (what, inputs, last, let_go) in [
+            ("nothing", &[][..], 100, &both[..]),
+            ("the mouse moved", &[(150, mv)], 150, &both),
+            ("another key", &[(150, a), (160, mv)], 160, &both),
+            ("the button", &[(150, mv), (160, click)], 160, &[119]),
+            ("the key", &[(150, pause)], 150, &[BTN_LEFT]),
+            ("both", &[(150, pause), (150, click)], 150, &[]),
+            (
+                "the mouse moved, and what was not seen",
+                &[(150, mv)],
+                151,
+                &[],
+            ),
+        ] {
+            let page = page();
+            let mut ended = HeldNote::new(Some(page));
+            ended.puts(both.into_iter(), 100, || Some(50));
+            ended.went_in(both.into_iter(), 100);
+            let mut next = HeldNote::new(Some(page));
+            {
+                let left = next.left().unwrap();
+                let mut left = lock(&left);
+                assert!(left.watched(Some(100)));
+                for (at, pressed) in inputs {
+                    left.input(*at, pressed, vk_of);
+                }
+            }
+            // The one after, had this one ended as well.
+            assert_eq!(left_of(page, Some(last)), let_go, "{what}, the one after");
+            next.hears(&Cmd::Leave);
+            let got = next.let_go(Some(last));
+            let got: Vec<u32> = got.into_iter().map(|(code, _)| code).collect();
+            assert_eq!(got, let_go, "{what}");
+        }
+    }
+
+    #[test]
+    fn input_before_it_was_looked_at_leaves_all_down() {
+        let page = page();
+        HeldNote::new(Some(page)).puts([BTN_LEFT].into_iter(), 100, || None);
+        for (watched, last) in [(Some(101), 101), (None, 100), (Some(101), 300)] {
+            let mut next = HeldNote::new(Some(page));
+            {
+                let left = next.left().unwrap();
+                let mut left = lock(&left);
+                assert!(!left.watched(watched));
+                left.input(300, &Pressed::Nothing, vk_of);
+            }
+            next.hears(&Cmd::Leave);
+            assert_eq!(next.let_go(Some(last)), []);
+        }
+        // One that could not be read.
+        let next = HeldNote::new(Some(page));
+        let left = next.left().unwrap();
+        assert!(lock(&left).watched(Some(100)));
+        lock(&left).missed();
+        lock(&left).input(300, &Pressed::Nothing, vk_of);
+        assert_eq!(page[0].load(Ordering::Relaxed), 100);
+    }
+
+    #[test]
+    fn a_raw_press_is_told_as_the_key_or_button_it_is() {
+        let has = |p: Pressed, code| p.has(code, vk_of);
+        // Down and up, moves and the wheel.
+        for (flags, code) in RAW_BUTTONS.iter().map(|&(code, flag)| (flag, code)) {
+            for &(other, _) in RAW_BUTTONS {
+                assert_eq!(has(Pressed::buttons(flags), other), other == code);
+            }
+            assert_eq!(Pressed::buttons(flags << 1), Pressed::Nothing);
+        }
+        assert_eq!(Pressed::buttons(0x0400), Pressed::Nothing);
+        assert!(has(Pressed::buttons(0x0005), BTN_LEFT));
+        // A key by its scan code, or as the same virtual key.
+        let (enter, pad_enter) = (28, 96);
+        assert!(has(Pressed::key(0x0D, 0x1C, 0), enter));
+        assert!(has(Pressed::key(0x0D, 0x1C, 2), enter));
+        assert!(has(Pressed::key(0x0D, 0x1C, 0), pad_enter));
+        assert!(!has(Pressed::key(0x0D, 0x1C, 1), enter));
+        // The left Ctrl is not the right one, whose virtual key is the same
+        // in raw input.
+        let (left, right) = (Pressed::key(0x11, 0x1D, 0), Pressed::key(0x11, 0x1D, 2));
+        assert!(has(left, 29) && !has(left, 97));
+        assert!(has(right, 97) && !has(right, 29));
+        assert!(!has(Pressed::buttons(1), enter) && !has(Pressed::key(0x0D, 0x1C, 0), BTN_LEFT));
     }
 
     #[test]

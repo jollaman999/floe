@@ -627,8 +627,11 @@ in the process list, where other users of the computer may see it.
   that it can go over there. It hands all this only to a window of the same
   program and version, in the console session. A program running under your
   account can still start Floe, put its own code in it, and so read what is
-  typed into such windows. A released Floe installs or updates the helper only
-  from a file that carries Floe's release signature.
+  typed into such windows. On a client the helper looks at what is pressed on
+  that computer only when the helper before it was killed while it held a key
+  or button down, and only for whether it is one of those, until they are let
+  go of; it keeps and sends none of it. A released Floe installs or updates the
+  helper only from a file that carries Floe's release signature.
 - **Locked server.** On Windows the cursor comes back as the server locks; on
   Linux (GNOME and KDE Plasma, which tell logind) and macOS at the next move
   or key there.

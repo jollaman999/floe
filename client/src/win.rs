@@ -65,6 +65,7 @@ use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, Picked, Pos, Rect, Screen, Shared,
     State, Steps, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
+use crate::others::Others;
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
 use crate::turn::{self, Sent};
@@ -134,6 +135,9 @@ pub(crate) fn start(
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    // First of all: what is pressed here before that is not seen.
+    let note = HeldNote::new(held);
+    let others = note.left().and_then(Others::watch);
     let layout = Layout::read().ok_or_else(|| ClientError::Injector("no monitor found".into()))?;
     log(format!("virtual desktop {}", layout.desk));
     let clip = if agent { None } else { join_clipboard() };
@@ -169,7 +173,8 @@ pub(crate) fn start(
             whole_until_left: false,
             taking: false,
             taken: Taken::default(),
-            note: HeldNote::new(held),
+            note,
+            others,
             first_in: None,
             cost: INPUT_COST,
             steps: rx.steps(),
@@ -367,6 +372,9 @@ struct Injector {
     taken: Taken,
     /// What the input helper holds down, for the next one.
     note: HeldNote,
+    /// Looks at what others press while the helper before left something
+    /// down.
+    others: Option<Others>,
     /// Since when, and after what, the first input that goes in is waited
     /// for, for the debug log.
     first_in: Option<(Instant, &'static str)>,
@@ -584,6 +592,9 @@ impl Injector {
     /// where it was put.
     fn on_another_desktop(&mut self) {
         self.state.state.forget_position();
+        if self.others.take().is_some() {
+            self.others = self.note.left().and_then(Others::watch);
+        }
         self.first_in = Some((
             crate::windesk::switched_at().unwrap_or_else(Instant::now),
             "the input desktop switched",
@@ -682,10 +693,18 @@ impl Injector {
     /// Lets go of what the helper before this one was ended with, once the
     /// server said that nobody has it and this side injects.
     fn let_go_of_the_last_helpers(&mut self) {
+        if self.others.is_some() && !self.note.left().is_some_and(|l| winmap::lock(&l).any()) {
+            self.others = None;
+        }
         if !self.note.due() || self.paused || !self.on_input_desktop() {
             return;
         }
-        let left = self.note.let_go(last_input());
+        let last = last_input();
+        if let Some(others) = &self.others {
+            others.catch_up();
+        }
+        let left = self.note.let_go(last);
+        self.others = None;
         let inputs = self.leftovers(&left);
         log(format!(
             "the helper before this one was ended as it held something: letting go of {}",
@@ -918,7 +937,7 @@ fn tick() -> u32 {
 }
 
 /// When the last input of this session came, whoever put it in.
-fn last_input() -> Option<u32> {
+pub(crate) fn last_input() -> Option<u32> {
     let mut last = km::LASTINPUTINFO {
         cbSize: size_of::<km::LASTINPUTINFO>() as u32,
         dwTime: 0,

@@ -642,6 +642,61 @@ fn agent_started_in(log: &[u8], from: u64) -> bool {
         .any(|l| l.trim_end() == said)
 }
 
+/// When the service starts the next helper after one that ended.
+#[cfg(any(windows, test))]
+struct Starts {
+    delay: std::time::Duration,
+    /// When it started one without a wait, within the last [`RAN_LONG`].
+    at_once: Vec<std::time::Instant>,
+}
+
+/// The longest wait between starts of a helper that keeps ending.
+#[cfg(any(windows, test))]
+const START_DELAY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+/// A helper that ran this long before it ended is started again soon.
+#[cfg(any(windows, test))]
+const RAN_LONG: std::time::Duration = std::time::Duration::from_secs(30);
+/// How many are started without a wait within [`RAN_LONG`].
+#[cfg(any(windows, test))]
+const AT_ONCE_MAX: usize = 5;
+
+#[cfg(any(windows, test))]
+impl Starts {
+    fn new() -> Starts {
+        Starts {
+            delay: std::time::Duration::from_secs(1),
+            at_once: Vec::new(),
+        }
+    }
+
+    /// How long to wait after the helper that ran for `ran` ended at `now`,
+    /// or could not be started. One that `held` something down left it so,
+    /// and only the next one lets go of it: that one is not waited for,
+    /// unless too many ended that way.
+    fn after(
+        &mut self,
+        ran: std::time::Duration,
+        held: bool,
+        now: std::time::Instant,
+    ) -> std::time::Duration {
+        self.delay = if ran >= RAN_LONG {
+            std::time::Duration::from_secs(1)
+        } else {
+            (self.delay * 2).min(START_DELAY_MAX)
+        };
+        if !held {
+            return self.delay;
+        }
+        self.at_once
+            .retain(|at| now.saturating_duration_since(*at) < RAN_LONG);
+        if self.at_once.len() < AT_ONCE_MAX {
+            self.at_once.push(now);
+            return std::time::Duration::ZERO;
+        }
+        self.delay.min(RAN_LONG)
+    }
+}
+
 /// Whether the version file's `text` names a program this one is to take
 /// the place of: another build of this version or an older version, as a
 /// window gives way to a newer program (`settings_ui`).
@@ -861,8 +916,8 @@ mod win {
     };
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW,
-        PAGE_READWRITE,
+        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS,
+        MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
     };
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows_sys::Win32::System::Services::{
@@ -894,10 +949,6 @@ mod win {
     /// How often the service looks at the console session and the helper,
     /// besides when told of a session change.
     const LOOK_EVERY: Duration = Duration::from_secs(1);
-    /// The longest wait between starts of a helper that keeps ending.
-    const START_DELAY_MAX: Duration = Duration::from_secs(60);
-    /// A helper that ran this long before it ended is started again at once.
-    const RAN_LONG: Duration = Duration::from_secs(30);
     /// How long the service is given to stop.
     const STOP_WAIT: Duration = Duration::from_secs(15);
     /// How long the helper is given to end once asked, before its process is
@@ -1973,10 +2024,12 @@ mod win {
 
     /// The memory in which a helper of a client notes what it holds down (see
     /// `client::HeldPage`). The service keeps it from helper to helper of
-    /// one session and does not look at it. Made as [`StopEvent`] is, and for the same
-    /// reasons: only SYSTEM opens it.
+    /// one session, and looks only at whether anything is held. Made as
+    /// [`StopEvent`] is, and for the same reasons: only SYSTEM opens it.
     struct HeldMemory {
         map: HANDLE,
+        /// Null when it could not be mapped.
+        view: MEMORY_MAPPED_VIEW_ADDRESS,
         name: String,
     }
 
@@ -1996,14 +2049,30 @@ mod win {
                     wide_name.as_ptr(),
                 )
             })?;
-            Ok(HeldMemory { map, name })
+            // SAFETY: the memory is that long.
+            let view = unsafe { MapViewOfFile(map, FILE_MAP_READ, 0, 0, len as usize) };
+            Ok(HeldMemory { map, view, name })
+        }
+
+        /// Whether the helper that ended held anything down.
+        fn holds(&self) -> bool {
+            // SAFETY: mapped as long as the page until dropped; read as
+            // atomics.
+            unsafe { self.view.Value.cast::<client::HeldPage>().as_ref() }
+                .is_some_and(client::holds_any)
         }
     }
 
     impl Drop for HeldMemory {
         fn drop(&mut self) {
-            // SAFETY: made by CreateFileMappingW, closed once.
-            unsafe { CloseHandle(self.map) };
+            // SAFETY: made by CreateFileMappingW and mapped here, closed
+            // once.
+            unsafe {
+                if !self.view.Value.is_null() {
+                    UnmapViewOfFile(self.view);
+                }
+                CloseHandle(self.map);
+            }
         }
     }
 
@@ -2111,17 +2180,31 @@ mod win {
         // What a helper held is down in its session alone.
         let mut held: Option<(u32, HeldMemory)> = None;
         let mut agent: Option<Agent> = None;
-        let mut delay = Duration::from_secs(1);
+        let mut starts = Starts::new();
         let mut next_start = Instant::now();
         loop {
-            // SAFETY: both events are open.
+            // The helper's end wakes it too.
+            let mut handles = events.to_vec();
+            handles.extend(agent.as_ref().map(|a| a.process));
+            let wait = next_start.saturating_duration_since(Instant::now());
+            let wait = if agent.is_none() && !wait.is_zero() {
+                wait.min(LOOK_EVERY)
+            } else {
+                LOOK_EVERY
+            };
+            // SAFETY: the events and the process are open.
             let woke = unsafe {
-                WaitForMultipleObjects(2, events.as_ptr(), 0, LOOK_EVERY.as_millis() as u32)
+                WaitForMultipleObjects(
+                    handles.len() as u32,
+                    handles.as_ptr(),
+                    0,
+                    wait.as_millis() as u32,
+                )
             };
             if woke == WAIT_OBJECT_0 {
                 break;
             }
-            debug_assert!(woke == WAIT_OBJECT_0 + 1 || woke == WAIT_TIMEOUT);
+            debug_assert!(woke <= WAIT_OBJECT_0 + 2 || woke == WAIT_TIMEOUT);
             // SAFETY: a plain call.
             let console = unsafe { WTSGetActiveConsoleSessionId() };
             if let Some(a) = agent.take() {
@@ -2131,12 +2214,14 @@ mod win {
                         "the helper ended (exit code {code}) after {:.1} s",
                         ran.as_secs_f32()
                     ));
-                    delay = if ran >= RAN_LONG {
-                        Duration::from_secs(1)
-                    } else {
-                        (delay * 2).min(START_DELAY_MAX)
-                    };
-                    next_start = Instant::now() + delay;
+                    let holds = held
+                        .as_ref()
+                        .is_some_and(|(session, h)| *session == a.session && h.holds());
+                    if holds {
+                        log("it held something down: the next one lets go of it");
+                    }
+                    let now = Instant::now();
+                    next_start = now + starts.after(ran, holds, now);
                     a.stop();
                 } else if a.session != console {
                     log(format!(
@@ -2181,8 +2266,8 @@ mod win {
                     }
                     Err(e) => {
                         log(format!("cannot start the helper in session {console}: {e}"));
-                        delay = (delay * 2).min(START_DELAY_MAX);
-                        next_start = Instant::now() + delay;
+                        let now = Instant::now();
+                        next_start = now + starts.after(Duration::ZERO, false, now);
                     }
                 }
             }
@@ -2550,6 +2635,7 @@ mod win {
                 Err(e) => panic!("{e}"),
             };
             assert!(held.name.starts_with(r"Global\floe-agent-held-"));
+            assert!(!held.view.Value.is_null() && !held.holds());
             assert!(held_memory(&format!("{}0", held.name)).is_err());
             match held_memory(&held.name) {
                 Err(e) if !as_system() => {
@@ -2561,6 +2647,7 @@ mod win {
                     assert!(one.iter().all(|w| w.load(Ordering::Relaxed) == 0));
                     one[3].store(5, Ordering::Relaxed);
                     assert_eq!(next[3].load(Ordering::Relaxed), 5);
+                    assert!(held.holds());
                 }
             }
         }
@@ -2570,6 +2657,30 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A helper that ends again and again as it holds something: what it
+    /// left down does not wait for longer and longer starts.
+    #[test]
+    fn what_an_ended_helper_held_does_not_wait_for_the_next_one() {
+        use std::time::{Duration, Instant};
+        let (s, short) = (Duration::from_secs, Duration::from_secs(3));
+        let now = Instant::now();
+        let at = |sec| now + s(sec);
+        // Holding nothing, one that keeps ending is started ever later.
+        let mut starts = Starts::new();
+        let waits = (0..8).map(|i| starts.after(short, false, at(i)).as_secs());
+        assert_eq!(waits.collect::<Vec<_>>(), [2, 4, 8, 16, 32, 60, 60, 60]);
+        // The next holds something: no wait, whatever was before.
+        assert_eq!(starts.after(short, true, at(100)), s(0));
+        // Not without an end: some at once, then not more often than those.
+        let mut starts = Starts::new();
+        let waits = (0..7).map(|i| starts.after(short, true, at(i)).as_secs());
+        assert_eq!(waits.collect::<Vec<_>>(), [0, 0, 0, 0, 0, 30, 30]);
+        assert_eq!(starts.after(short, true, at(31)), s(0));
+        // One that ran long.
+        assert_eq!(starts.after(s(30), false, at(90)), s(1));
+        assert_eq!(starts.after(s(30), true, at(91)), s(0));
+    }
 
     const SECRET: &str = "abcde-fghjk-mnpqr-stuvw-xyz23-45678";
 

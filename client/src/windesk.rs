@@ -851,6 +851,16 @@ fn keep_open(name: &str, desk: HDESK) -> HDESK {
     desk
 }
 
+/// Moves the calling thread, which has no windows yet, to the desktop that
+/// gets the input now, and leaves it there.
+pub(crate) fn to_input_desktop() -> bool {
+    open_input(GENERIC_ALL).is_some_and(|desk| {
+        let desk = keep_open(&name_of(desk).unwrap_or_default(), desk);
+        // SAFETY: as in `Follow::to_input`.
+        unsafe { SetThreadDesktop(desk) != 0 }
+    })
+}
+
 impl Follow {
     fn new() -> Follow {
         Follow {
