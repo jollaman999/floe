@@ -44,13 +44,12 @@ pub(crate) fn open_sink(cmds: &CmdSender) -> Box<dyn DragSink> {
         if crate::x11::x11_session() {
             Box::new(dnd::sink_x11::X11Sink::new(|args| log(args.to_string())))
         } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            let cmds = cmds.clone();
+            let (cmds, at_rest) = (cmds.clone(), cmds.clone());
             Box::new(dnd::sink_wayland::WaylandSink::repressing(
                 |args| log(args.to_string()),
-                Arc::new(move |button| {
-                    for down in [false, true] {
-                        Host::button(&cmds, button, down);
-                    }
+                Arc::new(move |button, down| Host::button(&cmds, button, down)),
+                Arc::new(move || {
+                    let _ = at_rest.send(Cmd::Stir);
                 }),
             ))
         } else {
@@ -94,6 +93,7 @@ impl Command for Cmd {
             | Cmd::Turn
             | Cmd::Helped(_)
             | Cmd::LookAgain
+            | Cmd::Stir
             | Cmd::Beside { .. }
             | Cmd::HoldsKey { .. }
             | Cmd::HoldsButton { .. } => Input::Other,

@@ -275,10 +275,32 @@ fn open_portal_sink(
             }
         }
     });
+    let (down, not_pressed, newest) = (pressed.clone(), ended.clone(), drag.clone());
+    let press = Arc::new(move |id, button, is_down: bool| {
+        if newest.load(Ordering::Acquire) != id {
+            return;
+        }
+        if !is_down {
+            let held = down.compare_exchange(button, NONE, Ordering::AcqRel, Ordering::Acquire);
+            if held.is_ok() {
+                crate::remote_desktop::let_go(button);
+            }
+            return;
+        }
+        down.store(button, Ordering::Release);
+        if let Err(e) = crate::remote_desktop::button(button, true) {
+            down.store(NONE, Ordering::Release);
+            log(format_args!(
+                "file drag from a client: press: {e}; drag called off"
+            ));
+            not_pressed(id, false);
+        }
+    });
     let held = dnd::sink_wayland::Held {
         drag: drag.clone(),
         ended: ended.clone(),
         click,
+        press,
     };
     let sink = Box::new(Pressed {
         inner: Box::new(dnd::sink_wayland::WaylandSink::held(log, held)),
@@ -984,6 +1006,10 @@ impl DragSink for Pressed {
 
     fn press_after_begin(&self) -> bool {
         self.inner.press_after_begin()
+    }
+
+    fn pressed(&mut self, button: u8) {
+        self.inner.pressed(button);
     }
 
     fn left_only(&self) -> bool {

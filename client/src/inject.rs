@@ -564,6 +564,10 @@ pub enum Cmd {
     /// The system is to look again at what is under the cursor, a button held:
     /// a move to where it is already (see `dnd::source::CursorState`).
     LookAgain,
+    /// The same with no button held too: for a surface that came up under a
+    /// cursor at rest to be told of it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Stir,
     /// The connection to the server ended.
     Disconnected,
     /// The input helper's connection was lost in the network, with no word
@@ -1778,6 +1782,7 @@ impl Tally {
             | Cmd::Turn
             | Cmd::Helped(_)
             | Cmd::LookAgain
+            | Cmd::Stir
             | Cmd::Beside { .. }
             | Cmd::Kept
             | Cmd::HoldsKey { .. }
@@ -2093,6 +2098,7 @@ impl State {
                 let at = self.at.filter(|_| !self.buttons.is_empty());
                 out.extend(at.map(Pos::move_to));
             }
+            Cmd::Stir => out.extend(self.at.map(Pos::move_to)),
             Cmd::Key { code, down } => {
                 if Self::press(&mut self.keys, &mut self.ignored, code, down) {
                     out.push(Op::Key { code, down });
@@ -3203,6 +3209,21 @@ mod tests {
         st.handle(press(true), &mut out);
         st.handle(Cmd::Leave, &mut out);
         assert_eq!(again(&mut st), [], "gone over");
+    }
+
+    #[test]
+    fn stirring_moves_to_where_the_cursor_is_with_no_button_held_too() {
+        let mut st = State::new(one());
+        let stir = |st: &mut State| {
+            let mut out = Vec::new();
+            st.handle(Cmd::Stir, &mut out);
+            out
+        };
+        assert_eq!(stir(&mut st), [], "not here");
+        st.handle(Cmd::Enter { x: 9, y: 9 }, &mut Vec::new());
+        assert_eq!(stir(&mut st), [Pos::new(9, 9).move_to()]);
+        st.handle(Cmd::Leave, &mut Vec::new());
+        assert_eq!(stir(&mut st), [], "gone over");
     }
 
     #[test]
