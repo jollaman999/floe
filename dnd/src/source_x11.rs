@@ -4,7 +4,11 @@
 //! Each border gets a thin `InputOnly` override-redirect window marked
 //! `XdndAware`. They are mapped only while a drag goes on (some program took
 //! the `XdndSelection`, seen through XFixes) and a button is held (XInput 2
-//! raw buttons), so the screen edge stays clickable otherwise. When a drag
+//! raw buttons), so the screen edge stays clickable otherwise. A program may
+//! look at what is under the cursor but once as its drag starts, right after
+//! it took the selection, and not again with the cursor at rest: so they are
+//! mapped too, before any drag, while the cursor that the left button was
+//! pressed with elsewhere is near them ([`Xdnd::nears`]). When a drag
 //! that offers `text/uri-list` reaches a strip, the list is read from the
 //! `XdndSelection` and its local paths go to the hub; `XdndStatus` accepts
 //! the drag so the drag source keeps sending positions. A drop on a strip is
@@ -101,6 +105,10 @@ const CATCH_UP: Duration = Duration::from_secs(1);
 const LINGER: Duration = Duration::from_millis(500);
 /// How often mapped strips are raised again, above windows raised since.
 const RAISE_EVERY: Duration = Duration::from_millis(250);
+/// How near a strip, and how far from where the left button went down, the
+/// cursor has to be for the strips to come up with no drag going on yet.
+const NEAR: i32 = 64;
+const MOVED: i32 = 8;
 /// How long after `end_drag` the buttons are looked at: the raw events
 /// that ended the drag reach this thread later than the hub's call.
 const END_SETTLE: Duration = Duration::from_millis(150);
@@ -740,6 +748,24 @@ impl Xdnd {
         let _ = self.conn.flush();
     }
 
+    fn pointer(&self) -> Option<(i32, i32)> {
+        let p = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
+        Some((p.root_x.into(), p.root_y.into()))
+    }
+
+    /// Whether the cursor, `at` now, may bring a drag to a strip that starts
+    /// only there. Not where the button went down on it (`from`): the window
+    /// there is told that the cursor left it as the strip comes up, and GTK
+    /// takes that for a click let go of elsewhere.
+    fn nears(&self, from: (i32, i32), at: (i32, i32)) -> bool {
+        let far = |r: &Rect, (x, y): (i32, i32)| {
+            let dx = (r.left - x).max(x - (r.right - 1)).max(0);
+            dx.max(r.top - y).max(y - (r.bottom - 1))
+        };
+        (at.0 - from.0).abs().max((at.1 - from.1).abs()) >= MOVED
+            && (self.strips.iter()).any(|(_, r)| far(r, from) > 0 && far(r, at) <= NEAR)
+    }
+
     /// Presses and lets go of Escape (XTEST), which ends a drag in GTK and
     /// Qt file managers without a drop.
     fn press_escape(&self) {
@@ -1030,7 +1056,7 @@ impl Xdnd {
 
     /// How long the drag thread sleeps with nothing to read, `None` as long
     /// as nothing wakes it. `over`: a drag is over the strips; `ending`: one
-    /// is to be ended soon.
+    /// is to be ended soon, or may start (see [`Xdnd::nears`]).
     fn rest(&self, over: bool, ending: bool, wl: &Wl) -> Option<Duration> {
         let busy = self.mapped
             || over
@@ -1060,6 +1086,10 @@ impl Xdnd {
         let mut held: u32 = 0;
         let mut released_at: Option<Instant> = None;
         let mut raised = Instant::now();
+        // Where the left button went down, until a drag starts or it is up,
+        // and whether the strips are up for that alone.
+        let mut from: Option<(i32, i32)> = None;
+        let mut early = false;
         let mut end_at: Option<Instant> = None;
         // The button of the drag to end went up: one held at `end_at` is of
         // a click after it.
@@ -1172,6 +1202,13 @@ impl Xdnd {
                 } else if self.mapped && raised.elapsed() >= RAISE_EVERY {
                     self.map(true);
                     raised = Instant::now();
+                } else if !self.mapped
+                    && let Some(from) = from
+                    && self.pointer().is_some_and(|at| self.nears(from, at))
+                {
+                    self.map(true);
+                    raised = Instant::now();
+                    early = true;
                 }
             }
             let ev = match self.conn.poll_for_event() {
@@ -1191,7 +1228,8 @@ impl Xdnd {
                     {
                         on_files.caught_up(n);
                     }
-                    let rest = self.rest(over.is_some(), end_at.is_some(), &wl);
+                    let ending = end_at.is_some() || from.is_some();
+                    let rest = self.rest(over.is_some(), ending, &wl);
                     if let Err(e) = wake.wait(self.conn.stream().as_fd(), rest) {
                         (self.log)(format_args!("file drag: waiting for the X server: {e}"));
                         break;
@@ -1231,14 +1269,25 @@ impl Xdnd {
                     } else if held > 0 {
                         self.map(true);
                         raised = Instant::now();
+                        from = None;
+                        early = false;
                     }
                 }
                 XEvent::XinputRawButtonPress(e) if e.detail <= 3 => {
                     held += 1;
                     released_at = None;
+                    if e.detail == 1 {
+                        from = self.pointer();
+                    }
                 }
                 XEvent::XinputRawButtonRelease(e) if e.detail <= 3 => {
                     held = held.saturating_sub(1);
+                    from = from.filter(|_| held > 0 && e.detail != 1);
+                    if early && from.is_none() {
+                        // No drag started: what is below takes clicks again.
+                        self.map(false);
+                        early = false;
+                    }
                     if held == 0 {
                         let_go = true;
                         released_at = Some(Instant::now());
@@ -2134,6 +2183,54 @@ mod tests {
         let started = Instant::now();
         source.stop();
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose buttons it presses.
+    #[test]
+    #[ignore]
+    fn a_program_that_looks_once_as_its_drag_starts_finds_the_strip() {
+        let (mut source, _reports) = watching();
+        let d = Dragger::open();
+        let (edge, y) = d.at;
+        let to = |x: i16| {
+            d.c.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, d.root, x, y, 0)
+                .unwrap();
+            d.c.flush().unwrap();
+            thread::sleep(Duration::from_millis(100));
+        };
+        // Pressed at, moved to, and whether a drag that starts there finds
+        // the strip, looked for but once.
+        for (from, at, there) in [
+            (edge - 300, edge, true),
+            (edge - 300, edge - 200, false),
+            (edge - 4, edge, false),
+            (edge, edge, false),
+        ] {
+            to(from);
+            d.button(true);
+            thread::sleep(Duration::from_millis(50));
+            to(at);
+            let before = d.strip(Duration::ZERO).is_some();
+            d.c.set_selection_owner(d.win, d.atoms.selection, x11rb::CURRENT_TIME)
+                .unwrap();
+            let found = d.strip(Duration::ZERO).is_some();
+            assert_eq!(before, there, "{from} to {at}, before the drag");
+            assert!(found || !there, "{from} to {at}");
+            assert!(d.strip(Duration::from_secs(2)).is_some(), "{from} to {at}");
+            d.button(false);
+            thread::sleep(LINGER + Duration::from_millis(100));
+            assert!(d.strip(Duration::ZERO).is_none(), "up after LINGER");
+        }
+        // With no drag they are gone as soon as the button is up.
+        to(edge - 300);
+        d.button(true);
+        thread::sleep(Duration::from_millis(50));
+        to(edge);
+        assert!(d.strip(Duration::ZERO).is_some());
+        d.button(false);
+        thread::sleep(Duration::from_millis(50));
+        assert!(d.strip(Duration::ZERO).is_none(), "up after the button");
+        source.stop();
     }
 
     /// Needs an X server of its own (`DISPLAY`), whose buttons it presses.
