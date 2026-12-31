@@ -103,13 +103,29 @@ const APART: Duration = Duration::from_millis(250);
 const APART_MAX: Duration = Duration::from_secs(4);
 const AGAIN: Duration = Duration::from_secs(1);
 /// Of the moves of a stroke that wait, those that go in: the newest and those
-/// where the stroke turns (see [`inject::pick`]), in all one for each time
+/// where the stroke turns (see [`line_through`]), in all one for each time
 /// this long that they waited and up to so many. A slow compositor is not to
 /// be held up by them, and one that stopped for a while takes them at once.
-/// Moves that go apart leave time for two such places each. One that answered
-/// that it has none left (see [`crate::answers`]) takes as many at once too.
+/// Moves that go apart leave time for two such places each, and for as many
+/// as a compositor handles in [`STROKE_TURN`]: a sharp turn takes more than
+/// that now and then, and the straight parts around it fewer. One that
+/// answered that it has none left (see [`crate::answers`]) takes as many at
+/// once as one that stopped.
 const STROKE_EVERY: Duration = Duration::from_millis(8);
 const STROKE_MOST: u32 = 16;
+const STROKE_TURN: Duration = Duration::from_millis(10);
+/// How far, in pixels, the line through the moves of a stroke that go in may
+/// pass from those left out. Places are whole pixels mostly, so that line is
+/// off by 0.45 where it goes 1 across for 2 along. With 0.35 a compositor
+/// that is behind gets a third more moves, which it then lacks the time to
+/// draw for.
+const STROKE_OFF: f64 = 0.45;
+/// Of a longer run no more moves than this are looked at, those where it
+/// turns the most: the time that takes grows with the cube of how many there
+/// are, and a button waits for it. With 256 that turn all the time it takes
+/// 0.1 ms, up to 0.2; with 48 and the line held against all 256, 0.6 to 0.9
+/// (measured, release build at 2.8 GHz).
+const STROKE_LOOKED_AT: usize = 32;
 /// Most moves of a stroke kept before they are picked from.
 const STROKE_RAW: usize = 256;
 
@@ -141,7 +157,7 @@ pub(crate) struct Pace {
     /// The buttons held, one bit each.
     held: u32,
     /// Where the last move that went out put the cursor.
-    at: Option<(i32, i32)>,
+    at: Option<(f64, f64)>,
     /// Moves of a stroke queued since they were last picked from.
     raw: usize,
     /// Since when moves of a stroke wait.
@@ -381,7 +397,10 @@ impl Pace {
         let waited = self.waits.map_or(Duration::ZERO, |at| now - at);
         let most = waited.as_micros() / STROKE_EVERY.as_micros();
         let least = match self.apart {
-            Some(_) => 3,
+            Some(_) => {
+                let turn = STROKE_TURN.as_micros() / self.each.as_micros().max(1);
+                turn.clamp(3, STROKE_MOST.into()) as usize
+            }
             None if self.unanswered => STROKE_MOST as usize,
             None => 1,
         };
@@ -394,7 +413,7 @@ impl Pace {
             goes.resize(first + run.len(), run.len() == 1);
             if only_moves(run.iter().copied()) {
                 let run: Vec<_> = run.iter().map(|op| place(op)).collect();
-                inject::pick(from, &run, Keep { all: 1, most }, &mut picked);
+                line_through(from, &run, most, &mut picked);
                 picked.iter().for_each(|&i| goes[first + i] = true);
                 from = run.last().copied();
             } else {
@@ -417,14 +436,124 @@ pub(crate) fn only_moves<'a>(ops: impl IntoIterator<Item = &'a Op>) -> bool {
     ops.into_iter().all(|op| matches!(op, Op::MoveTo { .. }))
 }
 
-/// Where a move goes, in half pixels: within [`inject::SHAPE_TOLERANCE`] of
-/// the stroke is then half a pixel, what is lost anyway where positions are
-/// whole pixels.
-fn place(op: &Op) -> (i32, i32) {
+/// Where a move goes.
+fn place(op: &Op) -> (f64, f64) {
     match *op {
-        Op::MoveTo { x, y } => ((x * 2.0).round() as i32, (y * 2.0).round() as i32),
-        _ => (0, 0),
+        Op::MoveTo { x, y } => (x.into(), y.into()),
+        _ => (0.0, 0.0),
     }
+}
+
+/// Which of `run`, moves of a stroke that goes on from `from`, go in: into
+/// `picked`, as indices, oldest first and the newest last. The fewest whose
+/// line passes within [`STROKE_OFF`] of all the others, or, where that takes
+/// more than `most`, as many as come the nearest to it. [`inject::pick`]
+/// adds one after the other where the line is off the most then, which takes
+/// more of them, or leaves it further off, but costs less for a long run.
+fn line_through(
+    from: Option<(f64, f64)>,
+    run: &[(f64, f64)],
+    most: usize,
+    picked: &mut Vec<usize>,
+) {
+    picked.clear();
+    let Some(newest) = run.len().checked_sub(1) else {
+        return;
+    };
+    let mut looked: Vec<usize> = (0..run.len()).collect();
+    if run.len() > STROKE_LOOKED_AT {
+        // In eighths of a pixel, as those are whole.
+        let eighths = |&(x, y): &(f64, f64)| ((x * 8.0).round() as i32, (y * 8.0).round() as i32);
+        let fine: Vec<_> = run.iter().map(eighths).collect();
+        let keep = Keep {
+            all: 1,
+            most: STROKE_LOOKED_AT,
+        };
+        inject::pick(from.as_ref().map(eighths), &fine, keep, &mut looked);
+    }
+    // Where the line starts: with nowhere for the cursor yet, the first move
+    // goes in whatever comes.
+    let start = match from {
+        Some(at) => at,
+        None if most > 1 && newest > 0 => {
+            picked.push(0);
+            looked.retain(|&i| i > 0);
+            run[0]
+        }
+        None => run[newest],
+    };
+    let most = most.saturating_sub(picked.len()).max(1);
+    // How far off a line from the `a`th looked at (0 is the start) to the
+    // `b`th is from those between them.
+    let places: Vec<_> = looked.iter().map(|&i| run[i]).collect();
+    let off = |a: usize, b: usize| {
+        let at = a.checked_sub(1).map_or(start, |a| places[a]);
+        off_line(&places[a..b - 1], at, places[b - 1])
+    };
+    let n = looked.len();
+    // The best line to each with one more move every time: how far off it
+    // is, and the move before.
+    let mut lines = vec![
+        (0..=n)
+            .map(|b| (if b == 0 { 0.0 } else { off(0, b) }, 0))
+            .collect(),
+    ];
+    let mut offs = Vec::new();
+    loop {
+        let last: &Vec<(f64, usize)> = &lines[lines.len() - 1];
+        if last[n].0 <= STROKE_OFF || lines.len() >= most.min(n) {
+            break;
+        }
+        if offs.is_empty() {
+            offs = (0..=n)
+                .map(|b| (0..b).map(|a| off(a, b)).collect::<Vec<_>>())
+                .collect();
+        }
+        let next = (0..=n)
+            .map(|b| {
+                let mut best = last[b];
+                for a in 1..b {
+                    let far = last[a].0.max(offs[b][a]);
+                    if far < best.0 {
+                        best = (far, a);
+                    }
+                }
+                best
+            })
+            .collect();
+        lines.push(next);
+    }
+    let (first, mut b) = (picked.len(), n);
+    for line in lines.iter().rev() {
+        picked.push(looked[b - 1]);
+        b = line[b].1;
+        if b == 0 {
+            break;
+        }
+    }
+    picked[first..].reverse();
+}
+
+/// How far the farthest of `places` is from the line from `a` to `b`, in
+/// pixels.
+fn off_line(places: &[(f64, f64)], a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let scale = if len2 == 0.0 { 1.0 } else { len2 };
+    // The squares of how far, times `scale`: no root nor division for each.
+    let far = places.iter().fold(0.0_f64, |far, &(x, y)| {
+        let (ax, ay, bx, by) = (x - a.0, y - a.1, x - b.0, y - b.1);
+        let along = ax * dx + ay * dy;
+        let across = ax * dy - ay * dx;
+        far.max(if along <= 0.0 {
+            (ax * ax + ay * ay) * scale
+        } else if along >= len2 {
+            (bx * bx + by * by) * scale
+        } else {
+            across * across
+        })
+    });
+    (far / scale).sqrt()
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -2306,8 +2435,8 @@ mod tests {
         drawn: u32,
         /// How late each move or a later one was handled.
         late: Vec<Duration>,
-        /// Moves handled.
-        handled: usize,
+        /// Moves handled, where they went.
+        handled: Vec<(f64, f64)>,
     }
 
     /// Moves at `rate` a second to a compositor that takes `each` for one,
@@ -2315,6 +2444,17 @@ mod tests {
     /// finds nothing to read. In every second it does nothing for the first
     /// `stops`.
     fn simulate(rate: u32, each: Duration, stops: Duration) -> Simulated {
+        simulate_along(rate, each, stops, false, |i| (i as f64, 0.0))
+    }
+
+    /// [`simulate`] with the `i`th move to `at(i)`, a button `held` or not.
+    fn simulate_along(
+        rate: u32,
+        each: Duration,
+        stops: Duration,
+        held: bool,
+        at: impl Fn(usize) -> (f64, f64),
+    ) -> Simulated {
         // The moves [`SEND_BUFFER`] takes, and how many of them leave it
         // writable.
         const FULL: usize = 38;
@@ -2329,22 +2469,40 @@ mod tests {
         let mut out = Simulated {
             drawn: 0,
             late: Vec::new(),
-            handled: 0,
+            handled: Vec::new(),
+        };
+        if held {
+            pace.came(&Op::Button {
+                code: 0x110,
+                down: true,
+            });
+        }
+        let send = |pace: &mut Pace, waiting: &mut Vec<Op>, socket: &mut Vec<Op>, now| {
+            if let Some(goes) = pace.picked(now, waiting.iter()) {
+                let mut goes = goes.into_iter();
+                waiting.retain(|_| goes.next() == Some(true));
+            }
+            waiting.iter().for_each(|op| pace.goes(op));
+            socket.append(waiting);
+            pace.sent();
         };
         let (mut now, mut i) = (start, 0);
         while now < end {
             // The `inject` thread.
             if came(i) <= now {
+                let (x, y) = at(i);
                 let op = Op::MoveTo {
-                    x: i as f32,
-                    y: 0.0,
+                    x: x as f32,
+                    y: y as f32,
                 };
                 i += 1;
                 let apart = pace.apart(now);
+                // This takes the time from the real clock.
+                let waits = pace.waits;
                 queue_op(&mut waiting, &mut pace, op);
+                pace.waits = pace.waits.and(waits.or(Some(now)));
                 if !full && !apart {
-                    waiting.iter().for_each(|op| pace.goes(op));
-                    socket.append(&mut waiting);
+                    send(&mut pace, &mut waiting, &mut socket, now);
                     if socket.len() > FULL {
                         full = true;
                         pace.full(now);
@@ -2359,16 +2517,18 @@ mod tests {
             }
             let room = || socket.len() <= ROOM;
             if !full && !waiting.is_empty() && pace.turn(now, room) == Turn::Send {
-                waiting.iter().for_each(|op| pace.goes(op));
-                socket.append(&mut waiting);
+                send(&mut pace, &mut waiting, &mut socket, now);
             }
             // The compositor.
             let second = (now - start).as_micros() % 1_000_000;
             if now >= busy && second >= stops.as_micros() {
-                if let Some(Op::MoveTo { x, .. }) = reading.pop() {
+                if let Some(Op::MoveTo { x, y }) = reading.pop() {
+                    let to = (x.into(), y.into());
+                    let last = (out.late.len()..i).find(|&i| at(i) == to);
+                    let last = last.expect("a move that was made");
                     out.late
-                        .extend((out.late.len()..=x as usize).map(|i| now - came(i)));
-                    out.handled += 1;
+                        .extend((out.late.len()..=last).map(|i| now - came(i)));
+                    out.handled.push(to);
                     moved = true;
                 }
                 if reading.is_empty() {
@@ -2420,9 +2580,95 @@ mod tests {
             let s = simulate(rate, each, stops);
             let least = rate as f64 * 3.0 * (1.0 - stops.as_secs_f64()) - 1.0;
             let case = format!("{rate} Hz, {each:?} each, stops for {stops:?}");
-            assert!(s.handled as f64 >= least, "{} at {case}", s.handled);
+            let handled = s.handled.len();
+            assert!(handled as f64 >= least, "{handled} at {case}");
             assert!(s.late[s.late.len() / 2] <= each * 2, "late at {case}");
         }
+    }
+
+    /// Moves a second, how long each takes in us, and then: how far off the
+    /// line 99 of 100 places are at most, how many are half a pixel off or
+    /// more, and how often it draws.
+    const STROKES: [(u32, u64, f64, f64, u32); 4] = [
+        (1000, 1200, 0.45, 0.004, 90),
+        (1000, 1300, 0.45, 0.004, 105),
+        (1000, 3000, 0.61, 0.06, 80),
+        (8000, 1300, 0.71, 0.06, 105),
+    ];
+
+    /// The line of a stroke drawn like handwriting, 1 to 2 thousand pixels a
+    /// second, for one that does not keep up. One of a hundred places was 0.5
+    /// to 0.9 pixels off it or more, and one of eight half a pixel at 8000 Hz.
+    #[test]
+    fn a_stroke_keeps_its_line_for_a_compositor_that_is_behind() {
+        let us = Duration::from_micros;
+        for (rate, each, most, half_off, least) in STROKES {
+            let at = |i: usize| {
+                let s = i as f64 / f64::from(rate);
+                let (x, y) = ((2.1 * s).sin(), (3.3 * s).sin());
+                let (dx, dy) = ((17.0 * s).sin(), (19.0 * s).cos() - 1.0);
+                (
+                    (300.0 * x + 60.0 * dx).round(),
+                    (150.0 * y + 60.0 * dy).round(),
+                )
+            };
+            let s = simulate_along(rate, us(each), Duration::ZERO, true, at);
+            let (mut off, mut from) = (Vec::new(), at(0));
+            for &to in &s.handled {
+                let last = (off.len()..).find(|&i| at(i) == to).unwrap();
+                off.extend((off.len()..=last).map(|i| off_line(&[at(i)], from, to)));
+                from = to;
+            }
+            off.sort_by(f64::total_cmp);
+            let half = off.iter().filter(|&&far| far >= 0.5).count() as f64 / off.len() as f64;
+            let p99 = off[off.len() * 99 / 100];
+            let case = format!("{rate} Hz, {each} us each");
+            assert!(p99 <= most && half <= half_off, "{p99}, {half} at {case}");
+            assert!(s.drawn >= least, "{} times at {case}", s.drawn);
+        }
+    }
+
+    /// The fewest whose line passes near enough to all others, the newest
+    /// always, and where they are not enough those that come the nearest.
+    #[test]
+    fn a_stroke_goes_in_with_the_fewest_moves_its_line_takes() {
+        let went = |from: Option<(f64, f64)>, run: &[(f64, f64)], most| {
+            let mut picked = vec![7];
+            line_through(from, run, most, &mut picked);
+            picked
+        };
+        let zero = Some((0.0, 0.0));
+        let line: Vec<_> = (1..=200).map(|i| (f64::from(i), 0.0)).collect();
+        assert_eq!(went(zero, &line[..9], 5), [8]);
+        assert_eq!(went(zero, &line, 5), [199]);
+        assert_eq!(went(None, &line[..9], 5), [0, 8]);
+        assert_eq!(went(None, &line[..9], 1), [8]);
+        assert_eq!(went(None, &line[..1], 5), [0]);
+        assert_eq!(went(zero, &[], 5), []);
+        // Around three corners.
+        let mut turns: Vec<_> = (1..=5).map(|i| (f64::from(i), 0.0)).collect();
+        turns.extend((1..=5).map(|i| (5.0, f64::from(i))));
+        turns.extend((1..=5).map(|i| (5.0 - f64::from(i), 5.0)));
+        assert_eq!(went(zero, &turns, 5), [4, 9, 14]);
+        assert_eq!(went(zero, &turns, 1), [14]);
+        let off = |picked: &[usize]| {
+            let mut last = (0, (0.0, 0.0));
+            let mut far = 0.0_f64;
+            for &i in picked {
+                far = far.max(off_line(&turns[last.0..=i], last.1, turns[i]));
+                last = (i + 1, turns[i]);
+            }
+            far
+        };
+        let two = off(&went(zero, &turns, 2));
+        for i in 0..14 {
+            assert!(two <= off(&[i, 14]), "better through {i}");
+        }
+        // Of a long run some are looked at only: the corners are.
+        let far: Vec<_> = (1..=256)
+            .map(|i| (f64::from(i.min(130)), f64::from((i - 130).max(0))))
+            .collect();
+        assert_eq!(went(zero, &far, 16), [129, 255]);
     }
 
     /// GNOME on a busy computer runs for a moment only now and then, but
