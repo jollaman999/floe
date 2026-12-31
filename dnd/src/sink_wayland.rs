@@ -58,10 +58,11 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::wake::Wake;
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
@@ -75,7 +76,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_l
 
 use crate::Log;
 use crate::sink::{DragSink, Kept, Landing, Lease, Taking};
-use crate::sink_x11::format_uri_list;
+use crate::sink_x11::{Cmds, format_uri_list};
 use crate::source_wayland::exchange;
 use crate::stream::Feed;
 use crate::stream_linux::{CalledOff, Mount};
@@ -100,7 +101,8 @@ const DRAG_MAX: Duration = Duration::from_secs(600);
 /// How long a target the drag just entered may take to say it takes the
 /// drop (see [`Said::taking`]).
 const ANSWER_WAIT: Duration = Duration::from_millis(100);
-/// Longest wait on the Wayland connection before commands are looked at.
+/// How often the drag thread looks at what neither an event nor a command
+/// tells of: that the drag is called off, and the waits that end.
 const POLL: Duration = Duration::from_millis(20);
 /// evdev codes of the left, right and middle buttons.
 const BUTTONS: [u32; 3] = [0x110, 0x111, 0x112];
@@ -157,7 +159,7 @@ enum Cmd {
 /// The Wayland drag sink; see the module comment.
 pub struct WaylandSink {
     log: Log,
-    cmds: Option<Sender<Cmd>>,
+    cmds: Option<Cmds<Cmd>>,
     /// Where the thread of the drag begun last keeps its lease.
     kept: Option<Arc<Kept>>,
     /// Copies still coming in can be mounted to drop at once.
@@ -217,7 +219,7 @@ impl WaylandSink {
         let (log, repress) = (self.log, self.repress.clone());
         let (ended, click) = self.held.as_ref().map(Held::of_drag).unzip();
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx, wake) = Cmds::new()?;
         let kept = Arc::new(Kept::default());
         let done = kept.clone();
         let taking = Arc::new(Taking::default());
@@ -235,7 +237,7 @@ impl WaylandSink {
                         st.off = off;
                         // A drag that never began is not told: `begin`
                         // failed, and the core may try again.
-                        if run(conn, queue, st, &ready_tx, &rx, &mut told, &done) {
+                        if run(conn, queue, st, &ready_tx, (&rx, &wake), &mut told, &done) {
                             told.tell(false);
                         }
                     }
@@ -255,7 +257,7 @@ impl WaylandSink {
             }
             Ok(Err(e)) => Err(e),
             Err(_) => {
-                let _ = tx.send(Cmd::Cancel);
+                tx.send(Cmd::Cancel);
                 Err("the drag surface did not come up under the cursor".into())
             }
         }
@@ -272,7 +274,7 @@ impl DragSink for WaylandSink {
 
     fn cancel(&mut self) {
         if let Some(tx) = self.cmds.take() {
-            let _ = tx.send(Cmd::Cancel);
+            tx.send(Cmd::Cancel);
         }
         if let Some(m) = self.mount.take() {
             m.call_off();
@@ -281,7 +283,7 @@ impl DragSink for WaylandSink {
 
     fn files_in(&mut self) {
         if let Some(tx) = &self.cmds {
-            let _ = tx.send(Cmd::Ready);
+            tx.send(Cmd::Ready);
         }
     }
 
@@ -291,7 +293,7 @@ impl DragSink for WaylandSink {
 
     fn pressed(&mut self, button: u8) {
         if let Some(tx) = &self.cmds {
-            let _ = tx.send(Cmd::Pressed(button));
+            tx.send(Cmd::Pressed(button));
         }
     }
 
@@ -299,7 +301,7 @@ impl DragSink for WaylandSink {
         self.mount = None;
         // The thread ends after the target finished.
         if let Some(tx) = self.cmds.take() {
-            let _ = tx.send(Cmd::Ready);
+            tx.send(Cmd::Ready);
         }
     }
 
@@ -419,18 +421,8 @@ struct St {
 }
 
 impl St {
-    fn open(
-        list: String,
-        log: Log,
-        click: Option<Click>,
-    ) -> Result<(Connection, EventQueue<St>, St), String> {
-        let held = click.is_some();
-        let conn = Connection::connect_to_env()
-            .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
-        let mut queue = conn.new_event_queue();
-        let qh = queue.handle();
-        conn.display().get_registry(&qh, ());
-        let mut st = St {
+    fn new(list: String, log: Log, click: Option<Click>) -> St {
+        St {
             log,
             list,
             compositor: None,
@@ -448,7 +440,7 @@ impl St {
             phase: Phase::Mapping,
             dropped: false,
             finished: false,
-            held,
+            held: click.is_some(),
             click,
             clicked: false,
             repress: None,
@@ -461,7 +453,21 @@ impl St {
             taking: Arc::default(),
             off: Arc::default(),
             shown: None,
-        };
+        }
+    }
+
+    fn open(
+        list: String,
+        log: Log,
+        click: Option<Click>,
+    ) -> Result<(Connection, EventQueue<St>, St), String> {
+        let held = click.is_some();
+        let conn = Connection::connect_to_env()
+            .map_err(|e| format!("cannot connect to the Wayland display: {e}"))?;
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut st = St::new(list, log, click);
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         let (Some(compositor), Some(_), Some(seat), Some(ddm)) = (
             st.compositor.clone(),
@@ -725,7 +731,7 @@ fn run(
     mut queue: EventQueue<St>,
     mut st: St,
     ready: &SyncSender<Result<(), String>>,
-    cmds: &Receiver<Cmd>,
+    (cmds, wake): (&Receiver<Cmd>, &Wake),
     ended: &mut Told,
     landed: &Kept,
 ) -> bool {
@@ -799,7 +805,7 @@ fn run(
             (st.log)(format_args!("drag: Wayland: {e}"));
             break;
         }
-        if let Err(e) = exchange(&conn, &queue, None, Some(POLL)) {
+        if let Err(e) = exchange(&conn, &queue, Some(wake), Some(POLL)) {
             (st.log)(format_args!("drag: Wayland connection lost: {e}"));
             break;
         }
@@ -1126,6 +1132,45 @@ mod tests {
             not_ready(ms(1500), Some(READY_WAIT))
                 .is_some_and(|e| e.contains("not under the cursor"))
         );
+    }
+
+    #[test]
+    fn a_drag_called_off_ends_at_once() {
+        let mut took = Vec::new();
+        for i in 0..20 {
+            // A compositor that says nothing.
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = match Connection::from_socket(ours) {
+                Err(e @ wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("no libwayland-client here ({e}): test skipped");
+                    return;
+                }
+                c => c.unwrap(),
+            };
+            let queue = conn.new_event_queue();
+            let st = St::new(String::new(), |_| {}, None);
+            let (ready, _begun) = mpsc::sync_channel(1);
+            let (tx, rx, wake) = Cmds::new().unwrap();
+            let drag = thread::spawn(move || {
+                run(
+                    conn,
+                    queue,
+                    st,
+                    &ready,
+                    (&rx, &wake),
+                    &mut Told(None),
+                    &Kept::default(),
+                );
+                Instant::now()
+            });
+            thread::sleep(Duration::from_millis(30 + i));
+            let told = Instant::now();
+            tx.send(Cmd::Cancel);
+            took.push(drag.join().unwrap().saturating_duration_since(told));
+        }
+        took.sort();
+        eprintln!("called off to over: {took:?}");
+        assert!(took[10] < Duration::from_millis(5), "{took:?}");
     }
 
     #[test]

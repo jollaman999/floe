@@ -37,6 +37,7 @@
 //!
 //! [`format_uri_list`] is shared with the Wayland sink.
 
+use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use proto::wake::Wake;
 use x11rb::connection::Connection;
 use x11rb::protocol::Event as XEvent;
 use x11rb::protocol::xproto::{self, ConnectionExt as _};
@@ -71,9 +73,10 @@ const PRESS_LANDS: Duration = Duration::from_millis(20);
 const STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the button-up after a cancel.
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
-/// Longest wait on the X connection before commands are looked at.
+/// How often the drag thread looks at what neither an event nor a command
+/// tells of: that the drag is called off, and the waits that end.
 const POLL: Duration = Duration::from_millis(20);
-/// The same once it dropped, when none is taken any more.
+/// The same once it dropped, when no wait is left.
 const DROPPED_POLL: Duration = Duration::from_millis(500);
 /// Where the drag window is once it need not be under the cursor, across and
 /// down.
@@ -101,6 +104,44 @@ pub fn format_uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
+/// The commands for a drag thread, which waits on the socket of its display:
+/// each wakes it, as does the end of them.
+pub(crate) struct Cmds<T> {
+    tx: Option<Sender<T>>,
+    wake: Arc<Wake>,
+}
+
+/// The sending end, and what the thread reads from and waits with.
+type CmdEnds<T> = (Cmds<T>, Receiver<T>, Arc<Wake>);
+
+impl<T> Cmds<T> {
+    /// With what the thread reads them from, and waits with.
+    pub(crate) fn new() -> Result<CmdEnds<T>, String> {
+        let wake = Arc::new(Wake::new().map_err(|e| format!("cannot wake the drag thread: {e}"))?);
+        let (tx, rx) = mpsc::channel();
+        let cmds = Cmds {
+            tx: Some(tx),
+            wake: wake.clone(),
+        };
+        Ok((cmds, rx, wake))
+    }
+
+    pub(crate) fn send(&self, cmd: T) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+            self.wake.wake();
+        }
+    }
+}
+
+impl<T> Drop for Cmds<T> {
+    fn drop(&mut self) {
+        // Before the wake: the thread is to find that none comes any more.
+        self.tx = None;
+        self.wake.wake();
+    }
+}
+
 /// What `cancel` tells the drag thread.
 enum Cmd {
     Cancel,
@@ -114,7 +155,7 @@ enum Cmd {
 pub struct X11Sink {
     log: Log,
     /// The drag going on, until it ends or is cancelled.
-    cmds: Option<Sender<Cmd>>,
+    cmds: Option<Cmds<Cmd>>,
     /// Copies still coming in can be mounted to drop at once.
     streams: bool,
     /// The drag grabs the pointer instead of waiting for its press.
@@ -244,7 +285,7 @@ impl X11Sink {
             return Err("no files to drag".into());
         }
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx, wake) = Cmds::new()?;
         let (log, grab) = (self.log, self.grab);
         let kept = Arc::new(Kept::default());
         let done = kept.clone();
@@ -261,7 +302,7 @@ impl X11Sink {
                         d.ready = ready;
                         d.off = off;
                         d.held = held;
-                        d.run(started, &ready_tx, &rx);
+                        d.run(started, &ready_tx, &rx, &wake);
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -279,7 +320,7 @@ impl X11Sink {
             }
             Ok(Err(e)) => Err(e),
             Err(_) => {
-                let _ = tx.send(Cmd::Cancel);
+                tx.send(Cmd::Cancel);
                 Err(if self.grab {
                     "the drag did not get the pointer".into()
                 } else {
@@ -300,7 +341,7 @@ impl DragSink for X11Sink {
 
     fn cancel(&mut self) {
         if let Some(tx) = self.cmds.take() {
-            let _ = tx.send(Cmd::Cancel);
+            tx.send(Cmd::Cancel);
         }
         if let Some(m) = self.mount.take() {
             m.call_off();
@@ -313,13 +354,13 @@ impl DragSink for X11Sink {
 
     fn pressed(&mut self, _button: u8) {
         if let Some(tx) = &self.cmds {
-            let _ = tx.send(Cmd::Pressed);
+            tx.send(Cmd::Pressed);
         }
     }
 
     fn files_in(&mut self) {
         if let Some(tx) = &self.cmds {
-            let _ = tx.send(Cmd::Ready);
+            tx.send(Cmd::Ready);
         }
     }
 
@@ -328,7 +369,7 @@ impl DragSink for X11Sink {
         // The button-up drops by itself (or did, see the module comment);
         // the thread ends after the target finished.
         if let Some(tx) = self.cmds.take() {
-            let _ = tx.send(Cmd::Ready);
+            tx.send(Cmd::Ready);
         }
     }
 
@@ -700,6 +741,7 @@ impl Drag {
         started: Instant,
         ready: &SyncSender<Result<(), String>>,
         cmds: &Receiver<Cmd>,
+        wake: &Wake,
     ) {
         let armed = if self.grab {
             self.grab()
@@ -709,7 +751,7 @@ impl Drag {
         let ok = armed.is_ok();
         let _ = ready.send(armed);
         if ok {
-            self.events(cmds);
+            self.events(cmds, wake);
         }
         let _ = self.conn.destroy_window(self.win);
         // Once the server answers, it has sent all this drag sent (its last
@@ -726,7 +768,7 @@ impl Drag {
         }
     }
 
-    fn events(&mut self, cmds: &Receiver<Cmd>) {
+    fn events(&mut self, cmds: &Receiver<Cmd>, wake: &Wake) {
         let started = Instant::now();
         let mut since = Instant::now();
         loop {
@@ -787,7 +829,11 @@ impl Drag {
                     // The target may take long to say it is done: it copies
                     // the files, waits for them or asks the user.
                     let dropped = self.phase == Phase::Dropped && self.up.is_none();
-                    wait_readable(&self.conn, if dropped { DROPPED_POLL } else { POLL });
+                    let max = if dropped { DROPPED_POLL } else { POLL };
+                    if let Err(e) = wake.wait(self.conn.stream().as_fd(), Some(max)) {
+                        (self.log)(format_args!("drag: waiting for the X server: {e}"));
+                        return;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -1179,17 +1225,6 @@ impl Drag {
     }
 }
 
-/// Waits until the X connection has something to read, at most `max`.
-fn wait_readable(conn: &RustConnection, max: Duration) {
-    use rustix::event::{PollFd, PollFlags, Timespec};
-    let mut fds = [PollFd::new(conn.stream(), PollFlags::IN)];
-    let t = Timespec::try_from(max).unwrap_or(Timespec {
-        tv_sec: 0,
-        tv_nsec: 20_000_000,
-    });
-    let _ = rustix::event::poll(&mut fds, Some(&t));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1496,6 +1531,38 @@ mod tests {
             assert_eq!(to.heard().0, 2, "the next click, early {early}");
             sink.cancel();
         }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_drop_that_waits_goes_as_soon_as_the_files_are_in() {
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        let mut took = Vec::new();
+        for i in 0..20 {
+            let to = Slow::open();
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            sink.pressed(1);
+            to.heard();
+            to.button(false);
+            assert_eq!(to.heard(), (0, false), "the files are not in");
+            thread::sleep(Duration::from_millis(i));
+            let told = Instant::now();
+            sink.files_in();
+            loop {
+                match to.c.wait_for_event().unwrap() {
+                    XEvent::ClientMessage(m) if m.type_ == to.atoms.drop => break,
+                    _ => {}
+                }
+            }
+            took.push(told.elapsed());
+        }
+        took.sort();
+        eprintln!("files in to XdndDrop: {took:?}");
+        assert!(took[10] < Duration::from_millis(5), "{took:?}");
     }
 
     /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
