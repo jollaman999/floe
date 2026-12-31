@@ -1440,6 +1440,21 @@ fn key_state(code: u32) -> Option<bool> {
     Some(unsafe { GetAsyncKeyState(vk) } < 0)
 }
 
+/// Whether a mouse button is down, as Windows knows, which the strips of the
+/// drag source come up by too: the hook may miss a press as [`key_state`]
+/// says. "Up" is not believed while such a window is in front.
+fn button_state() -> Option<bool> {
+    // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2.
+    // SAFETY: plain calls.
+    let down = [1, 2, 4, 5, 6]
+        .into_iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk) } < 0);
+    if !down && LINK.with(|l| l.try_borrow().is_ok_and(|l| l.raised)) {
+        return None;
+    }
+    Some(down)
+}
+
 /// Puts [`VK_NOTHING`] in down and up, marked [`INJECTED`].
 fn put_nothing_key() {
     let inputs = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
@@ -2376,7 +2391,11 @@ fn capture_thread(
                 },
                 Vec::new(),
             ),
-            engine: p.engine.with_key_state(key_state),
+            engine: p
+                .engine
+                .with_key_state(key_state)
+                .with_button_state(button_state)
+                .with_second_button_ending(),
             motion: p.motion,
             events: p.events,
             out: Vec::new(),

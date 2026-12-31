@@ -72,7 +72,7 @@ use x11rb::protocol::xproto::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use crate::edge::Rect;
-use crate::engine::{Engine, Out};
+use crate::engine::{Engine, KEY_ESC, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{desktop, monitor_at, source_size};
 use crate::pointer;
@@ -92,8 +92,6 @@ const GRAB_RETRY: Duration = Duration::from_secs(1);
 const SINK_LETS_GO: Duration = Duration::from_millis(200);
 /// X key codes are evdev key codes plus this.
 const KEYCODE_OFFSET: u8 = 8;
-/// Evdev code of Escape.
-const KEY_ESC: u32 = 1;
 const NOTCH: i32 = proto::WHEEL_DELTA;
 /// `XIAllDevices`.
 const ALL_DEVICES: u16 = 0;
@@ -360,6 +358,24 @@ impl X {
             .reply()
             .map_err(|e| e.to_string())?;
         Ok((i32::from(p.root_x), i32::from(p.root_y)))
+    }
+
+    /// Has the raw events of all input so far here to be read.
+    fn settle(&self) -> Result<(), String> {
+        let asked = self.raw.get_input_focus().map_err(|e| e.to_string())?;
+        asked.reply().map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Whether the key `keycode` is Escape in the X server's keymap, which
+    /// may have it on another key than the one so labelled.
+    fn is_escape(&self, keycode: u8) -> bool {
+        const XK_ESCAPE: u32 = 0xff1b;
+        self.conn
+            .get_keyboard_mapping(keycode, 1)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some_and(|m| m.keysyms.first() == Some(&XK_ESCAPE))
     }
 
     /// The core buttons 1 to 5 held now (bit n for button n).
@@ -1193,6 +1209,14 @@ impl Ctx {
                 {
                     sink.escape();
                 }
+                // Also as the hotkey's key, which the engine is not told of.
+                let held = self.engine.holds_button();
+                if down
+                    && (code == KEY_ESC && (held || self.x.buttons() != 0)
+                        || held && u8::try_from(e.detail).is_ok_and(|k| self.x.is_escape(k)))
+                {
+                    self.engine.call_off();
+                }
                 self.follow_hotkey();
                 if !self.is_grabbed_hotkey(code) {
                     self.engine.on_evdev_key(code, down, &mut self.out);
@@ -1322,8 +1346,13 @@ impl Ctx {
     /// X server for that.
     fn files_told(&mut self) -> Result<bool, String> {
         let looks = self.engine.files_told(&mut self.out);
-        if looks && self.x.buttons() != 0 {
-            self.local_move()?;
+        if looks {
+            // What was pressed before now may have called the drag off.
+            self.x.settle()?;
+            self.drain()?;
+            if self.engine.rests_at_edge() && self.x.buttons() != 0 {
+                self.local_move()?;
+            }
         }
         self.flush_all();
         Ok(looks)
@@ -2462,6 +2491,11 @@ mod tests {
             ("at rest", true),
             ("back from the edge", false),
             ("let go", false),
+            ("Escape", false),
+            ("Escape, the keyboard grabbed", false),
+            ("Escape, then pushed on", false),
+            ("Escape on another key", false),
+            ("a second button", true),
         ] {
             let plan =
                 layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
@@ -2513,15 +2547,42 @@ mod tests {
             match case {
                 "back from the edge" => put(xproto::MOTION_NOTIFY_EVENT, 1, -20),
                 "let go" => put(xproto::BUTTON_RELEASE_EVENT, 1, 0),
+                "a second button" => put(xproto::BUTTON_PRESS_EVENT, 3, 0),
                 _ => {}
+            }
+            if case.starts_with("Escape") {
+                const ESCAPE: u8 = 9;
+                const CAPS_LOCK: u8 = 66;
+                let mut key = ESCAPE;
+                if case == "Escape, the keyboard grabbed" {
+                    // As the program that drags does.
+                    let grab = xproto::GrabMode::ASYNC;
+                    let got = user.grab_keyboard(false, root, x11rb::CURRENT_TIME, grab, grab);
+                    let got = got.unwrap().reply().unwrap().status;
+                    assert_eq!(got, xproto::GrabStatus::SUCCESS);
+                }
+                if case == "Escape on another key" {
+                    user.change_keyboard_mapping(1, CAPS_LOCK, 1, &[0xff1b])
+                        .unwrap();
+                    key = CAPS_LOCK;
+                }
+                put(xproto::KEY_PRESS_EVENT, key, 0);
+                put(xproto::KEY_RELEASE_EVENT, key, 0);
             }
             // At once: the capture may not have read that yet.
             user.get_input_focus().unwrap().reply().unwrap();
             drag.set_files(vec!["/tmp/a".into()]);
+            if case == "Escape, then pushed on" {
+                thread::sleep(Duration::from_millis(50));
+                put(xproto::MOTION_NOTIFY_EVENT, 1, 20);
+            }
             thread::sleep(Duration::from_millis(300));
             let before = sleeps("capture");
             thread::sleep(Duration::from_millis(500));
             let idle = sleeps("capture") - before;
+            if case == "a second button" {
+                put(xproto::BUTTON_RELEASE_EVENT, 3, 0);
+            }
             put(xproto::BUTTON_RELEASE_EVENT, 1, 0);
             thread::sleep(Duration::from_millis(100));
             let mut told = [0; 4];
@@ -2535,7 +2596,9 @@ mod tests {
                 }
             }
             capture.stop();
-            if told != [i32::from(goes); 4] || idle > 2 {
+            // Each button held goes over with it.
+            let held = if case == "a second button" { 2 } else { 1 };
+            if told != [1, 1, held, held].map(|n| n * i32::from(goes)) || idle > 2 {
                 failed.push(format!("{case}: {told:?}, woke {idle} times at rest"));
             }
         }

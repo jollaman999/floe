@@ -4,6 +4,7 @@
 //! the virtual key is the fallback for input that carries no scan code.
 
 pub const VK_SCROLL: u32 = 0x91;
+pub const VK_ESCAPE: u32 = 0x1B;
 pub const VK_HANGUL: u32 = 0x15;
 pub const VK_HANJA: u32 = 0x19;
 

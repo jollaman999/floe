@@ -108,6 +108,8 @@ enum Mode {
 /// that see evdev codes.
 #[cfg(any(not(windows), test))]
 pub const KEY_SCROLLLOCK: u32 = 70;
+/// Linux evdev code of Escape.
+pub const KEY_ESC: u32 = 1;
 /// Marks `Held::vk` values that stand for an evdev code (Linux capture) instead
 /// of a virtual key.
 #[cfg(any(not(windows), test))]
@@ -118,6 +120,17 @@ const EVDEV_HELD: u32 = 1 << 31;
 struct Held {
     vk: u32,
     code: Option<u32>,
+}
+
+/// See [`Engine::drag_over`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragOver {
+    /// Escape went down, or a second button where that calls a drag off too
+    /// (see [`Engine::with_second_button_ending`]), or the left button went
+    /// up with another held.
+    CalledOff,
+    /// The buttons went up.
+    Up,
 }
 
 pub struct Engine {
@@ -140,6 +153,15 @@ pub struct Engine {
     /// The last local move was at a border it did not go over at for the
     /// button held: it does once that turns out to hold a file drag.
     held_at_edge: bool,
+    /// Why no file drag of the buttons on the server can go on, if so. The
+    /// source may report one a while later all the same, which counts for
+    /// nothing until the next press.
+    drag_over: Option<DragOver>,
+    /// Asks the system whether a mouse button is down, where presses may go
+    /// unseen (see [`Engine::with_button_state`]).
+    button_state: Option<fn() -> Option<bool>>,
+    /// See [`Engine::with_second_button_ending`].
+    second_button_ends: bool,
     /// Bit `n` set: button `n` holds a file drag carried to the client.
     drag_buttons: u32,
     /// The copy and top-level names of the carried drag when it came from
@@ -440,6 +462,9 @@ impl Engine {
             drag: None,
             waking: None,
             held_at_edge: false,
+            drag_over: None,
+            button_state: None,
+            second_button_ends: false,
             drag_buttons: 0,
             relayed: None,
             own: None,
@@ -500,7 +525,60 @@ impl Engine {
         }
         self.check_live(out);
         self.carry_late_drag(out);
-        self.held_at_edge && !self.is_remote() && self.drag.as_ref().is_some_and(|d| d.file_drag())
+        self.rests_at_edge()
+    }
+
+    /// Whether the cursor was stopped at a border for the button held, which
+    /// turned out to hold a file drag.
+    pub fn rests_at_edge(&self) -> bool {
+        self.held_at_edge && !self.is_remote() && self.file_drag()
+    }
+
+    /// Whether the source reports a file drag that is not over.
+    fn file_drag(&self) -> bool {
+        self.drag_over.is_none() && self.drag.as_ref().is_some_and(|d| d.file_drag())
+    }
+
+    /// Whether a button pressed on the server is held.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn holds_button(&self) -> bool {
+        self.local_buttons != 0
+    }
+
+    /// The drag of the buttons held on the server is called off.
+    pub fn call_off(&mut self) {
+        if !self.is_remote() {
+            self.drag_over = Some(DragOver::CalledOff);
+        }
+    }
+
+    /// Escape went down, or repeats: it calls off a drag on the server, also
+    /// one whose press was not seen.
+    fn escape(&mut self) {
+        if self.local_buttons != 0
+            || self.button_state.and_then(|down| down()) == Some(true)
+            || self.drag.as_ref().is_some_and(|d| d.file_drag())
+        {
+            self.call_off();
+        }
+    }
+
+    /// Sees whether a button went down, or the last one up, that was not
+    /// seen since the drag was over. `at_border`: asked for a press only
+    /// there, and not for each move after a click.
+    fn look_at_buttons(&mut self, at_border: bool) {
+        if self.local_buttons != 0
+            || self.drag_over.is_none()
+            || self.drag_over == Some(DragOver::Up) && !at_border
+        {
+            return;
+        }
+        let down = self.button_state.and_then(|down| down());
+        self.drag_over = match (self.drag_over, down) {
+            (Some(DragOver::Up), Some(true)) => None,
+            (Some(DragOver::CalledOff), Some(false)) => Some(DragOver::Up),
+            (over, _) => over,
+        };
     }
 
     /// Lets the cursor leave a client with a button held while `remote`
@@ -517,6 +595,24 @@ impl Engine {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn with_key_state(mut self, state: fn(u32) -> Option<bool>) -> Self {
         self.key_state = Some(state);
+        self
+    }
+
+    /// Has `state` say whether a mouse button is down, `None` when it cannot
+    /// tell, while the cursor is on the server: for a capture that may miss
+    /// presses there, whose drags still go over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn with_button_state(mut self, state: fn() -> Option<bool>) -> Self {
+        self.button_state = Some(state);
+        self
+    }
+
+    /// Takes a drag as called off once a second button goes down during it, as
+    /// on Windows. Elsewhere it goes on: on macOS 26, KWin and sway until the
+    /// left button is up, on X11 and mutter until either is.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn with_second_button_ending(mut self) -> Self {
+        self.second_button_ends = true;
         self
     }
 
@@ -1066,7 +1162,8 @@ impl Engine {
     /// button of a drag that came over from a client and is not let go yet
     /// does not hold the cursor either: that drag goes on to the client,
     /// relayed as one from a client to another, and its button-up there is
-    /// that client's drop. While the server's session is locked the cursor
+    /// that client's drop. Neither goes over once it was called off here
+    /// (see [`DragOver`]). While the server's session is locked the cursor
     /// does not go over.
     pub fn on_local_move(&mut self, hits: &[Entry], out: &mut Vec<Out>) -> bool {
         let was_remote = self.is_remote();
@@ -1075,11 +1172,16 @@ impl Engine {
             return true;
         }
         self.held_at_edge = false;
+        self.look_at_buttons(!hits.is_empty());
         if hits.is_empty() || self.locked() {
             return false;
         }
-        let file_drag = self.drag.as_ref().is_some_and(|d| d.file_drag());
-        let sinking = self.sink_buttons & self.local_buttons;
+        let file_drag = self.file_drag();
+        let sinking = if self.drag_over.is_some() {
+            0
+        } else {
+            self.sink_buttons & self.local_buttons
+        };
         if self.local_buttons & !sinking != 0 && !file_drag {
             self.held_at_edge = true;
             return false;
@@ -1171,7 +1273,11 @@ impl Engine {
             }
             match dragged {
                 Some(m) => self.carry_own(m, out),
-                None if self.local_buttons == 0 && sinking == 0 && self.drag.is_some() => {
+                None if self.local_buttons == 0
+                    && sinking == 0
+                    && self.drag_over.is_none()
+                    && self.drag.is_some() =>
+                {
                     self.late_drag = Some(Instant::now() + LATE_DRAG);
                 }
                 None => {}
@@ -1535,6 +1641,9 @@ impl Engine {
         } else {
             keymap::to_evdev(vk, scan, extended)
         };
+        if down && (vk == keymap::VK_ESCAPE || code == Some(KEY_ESC)) {
+            self.escape();
+        }
         let Some(code) = code else {
             return self.on_plain_key(vk, scan, extended, down, out);
         };
@@ -1614,6 +1723,9 @@ impl Engine {
     #[cfg(any(not(windows), test))]
     pub fn on_evdev_key(&mut self, code: u32, down: bool, out: &mut Vec<Out>) -> bool {
         self.check_live(out);
+        if down && code == KEY_ESC {
+            self.escape();
+        }
         if let Some(swallow) = self.on_combo_key(code, down, out) {
             return swallow;
         }
@@ -1671,11 +1783,26 @@ impl Engine {
                 self.sink_dropped = 0;
             }
             if down {
+                let others = self.local_buttons & !b;
+                if others == 0 {
+                    self.drag_over = None;
+                } else if self.second_button_ends && others & !self.sink_buttons != 0 {
+                    self.drag_over = Some(DragOver::CalledOff);
+                }
                 self.local_buttons |= b;
                 if let Some(d) = &self.drag {
                     d.button_down();
                 }
             } else {
+                // Not for the button of a drag that came from a client: its
+                // press was not seen here, and the next one may not be.
+                if self.sink_buttons & b == 0 {
+                    if self.local_buttons == b {
+                        self.drag_over = Some(DragOver::Up);
+                    } else if button == BUTTON_LEFT {
+                        self.drag_over = Some(DragOver::CalledOff);
+                    }
+                }
                 self.local_buttons &= !b;
                 self.held_at_edge = false;
                 if self.local_buttons == 0
@@ -1862,6 +1989,7 @@ impl Engine {
         self.orphan_keys.clear();
         self.orphan_buttons = 0;
         self.muted = 0;
+        self.drag_over = None;
         self.mode = Mode::Local;
         self.remote.set_on(None);
         if let Some(d) = &self.drag {
@@ -3768,6 +3896,269 @@ pub(crate) mod tests {
         d.set_files(vec!["/src/a.txt".into()]);
         woken(&mut e, 1919, &mut out);
         assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// The cursor thrown to the edge with the left button held, `then`, and
+    /// the files reported before that (`told`) or after it: whether the
+    /// cursor goes over at rest, or as it is pushed on against the edge.
+    fn goes_over(told: bool, then: &dyn Fn(&mut Engine, &mut Vec<Out>)) -> [bool; 2] {
+        [false, true].map(|push| {
+            let d = drag_state(true);
+            let (mut e, mut out, _) = at_rest(&d);
+            let files = || d.set_files(vec!["/src/a.txt".into()]);
+            if told {
+                files();
+            }
+            then(&mut e, &mut out);
+            if !told {
+                files();
+            }
+            if push {
+                e.on_local_move(&hit(1919, 540), &mut out);
+            } else {
+                woken(&mut e, 1919, &mut out);
+            }
+            let carried = |o: &Out| matches!(o, Out::Send(Msg::DragFiles { .. }));
+            assert_eq!(e.is_remote(), out.iter().any(carried), "{out:?}");
+            e.is_remote()
+        })
+    }
+
+    #[test]
+    fn a_file_drag_called_off_with_escape_does_not_go_over() {
+        const ESC: u32 = KEY_ESC;
+        type Keys = fn(&mut Engine, &mut Vec<Out>);
+        let cases: [(&str, Keys); 7] = [
+            ("the hook", |e, out| {
+                assert!(!e.on_key(0x1B, 0x01, false, true, out), "the drag's");
+            }),
+            ("tapped", |e, out| {
+                e.on_key(0x1B, 0x01, false, true, out);
+                e.on_key(0x1B, 0x01, false, false, out);
+            }),
+            ("without its scan code", |e, out| {
+                e.on_key(0x1B, 0, false, true, out);
+            }),
+            ("evdev", |e, out| {
+                assert!(!e.on_evdev_key(ESC, true, out), "the drag's");
+                e.on_evdev_key(ESC, false, out);
+            }),
+            ("repeated", |e, out| {
+                e.down |= key_bit(ESC);
+                e.on_evdev_key(ESC, true, out);
+            }),
+            ("with Shift", |e, out| {
+                e.on_evdev_key(42, true, out);
+                e.on_evdev_key(ESC, true, out);
+            }),
+            ("with Ctrl and Alt", |e, out| {
+                e.on_key(0xA2, 0x1D, false, true, out);
+                e.on_key(0xA4, 0x38, false, true, out);
+                e.on_key(0x1B, 0x01, false, true, out);
+            }),
+        ];
+        for (case, keys) in cases {
+            for told in [false, true] {
+                let went = goes_over(told, &keys);
+                assert_eq!(went, [false; 2], "{case}, told before: {told}");
+            }
+        }
+        // As the key of the hotkey to the next screen, which goes nowhere
+        // with a button held.
+        static CROSSING: AtomicU64 = AtomicU64::new(0);
+        let keys = Combo {
+            mods: Mods::CTRL,
+            key: Some(ESC),
+        };
+        CROSSING.store(
+            crate::crossing::pack(Crossing {
+                cross: Cross::Free,
+                next_screen: Some(keys),
+            }),
+            Ordering::Relaxed,
+        );
+        let went = goes_over(false, &|e, out| {
+            e.crossing = &CROSSING;
+            e.on_evdev_key(29, true, out);
+            e.on_evdev_key(ESC, true, out);
+        });
+        assert_eq!(went, [false; 2], "the hotkey");
+        // Another key ends nothing.
+        for told in [false, true] {
+            let went = goes_over(told, &|e, out| {
+                e.on_evdev_key(30, true, out);
+            });
+            assert_eq!(went, [true; 2], "told before: {told}");
+        }
+    }
+
+    #[test]
+    fn a_drag_after_the_one_escape_called_off_goes_over() {
+        let d = drag_state(true);
+        let (mut e, mut out, _) = at_rest(&d);
+        e.on_evdev_key(KEY_ESC, true, &mut out);
+        e.on_evdev_key(KEY_ESC, false, &mut out);
+        d.set_files(vec!["/src/a.txt".into()]);
+        // Neither back from the edge and at it again.
+        e.on_local_move(&[], &mut out);
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out));
+        // The next press starts anew.
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        d.set_files(vec!["/src/b.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_ne!(e.drag_buttons(), 0);
+        // Escape on the client is the client's, and the drag goes on.
+        out.clear();
+        assert!(e.on_evdev_key(KEY_ESC, true, &mut out));
+        let key = Out::Send(Msg::Key {
+            code: KEY_ESC,
+            down: true,
+        });
+        assert_eq!(out, [key]);
+        assert_ne!(e.drag_buttons(), 0);
+    }
+
+    #[test]
+    fn a_second_button_ends_a_file_drag_only_where_the_capture_says_so() {
+        // Whether it ends the drag, and whether the files were reported
+        // before it.
+        for (ends, told) in [(true, false), (true, true), (false, false), (false, true)] {
+            let case = format!("ends it: {ends}, told before: {told}");
+            let went = goes_over(told, &|e, out| {
+                e.second_button_ends = ends;
+                e.on_button(BUTTON_RIGHT, true, out);
+            });
+            assert_eq!(went[1], !ends, "held, {case}");
+            let went = goes_over(told, &|e, out| {
+                e.second_button_ends = ends;
+                e.on_button(BUTTON_RIGHT, true, out);
+                e.on_button(BUTTON_RIGHT, false, out);
+            });
+            assert_eq!(went[1], !ends, "pressed and let go, {case}");
+            let went = goes_over(told, &|e, out| {
+                e.second_button_ends = ends;
+                e.on_button(BUTTON_RIGHT, true, out);
+                e.on_button(BUTTON_LEFT, false, out);
+            });
+            assert_eq!(went, [false; 2], "the first let go, {case}");
+        }
+    }
+
+    #[test]
+    fn files_reported_after_the_button_went_up_are_not_carried() {
+        // Before the cursor goes over with no button, and after it; where
+        // the system tells of the buttons, and where it does not.
+        for (before, tells) in [(true, true), (true, false), (false, true), (false, false)] {
+            let d = drag_state(true);
+            let (mut e, mut out, _) = at_rest(&d);
+            if tells {
+                e = e.with_button_state(|| Some(false));
+            }
+            e.on_button(BUTTON_LEFT, false, &mut out);
+            if before {
+                d.set_files(vec!["/src/a.txt".into()]);
+            }
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            d.set_files(vec!["/src/a.txt".into()]);
+            e.files_told(&mut out);
+            e.on_raw_motion(5, 0, &mut out);
+            let held = |o: &Out| matches!(o, Out::Send(Msg::DragFiles { .. } | Msg::Button { .. }));
+            assert!(
+                !out.iter().any(held),
+                "told before {before}, buttons told of {tells}: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_drag_whose_press_was_not_seen_goes_over_after_a_click_that_was() {
+        static DOWN: AtomicBool = AtomicBool::new(false);
+        // A click that is seen, then `escapes`: with no button down, with one
+        // down whose press was not seen, and with that one up again and
+        // another down. Whether the files go over at last.
+        let cases = [
+            ([false; 3], true),
+            ([true, false, false], true),
+            ([false, true, false], false),
+            ([true, true, false], false),
+            ([false, true, true], true),
+        ];
+        for ([before, during, again], goes) in cases {
+            for late in [false, true] {
+                let d = drag_state(true);
+                DOWN.store(false, Ordering::Relaxed);
+                let mut e = single(RIGHT, CLIENT)
+                    .with_drag(d.clone())
+                    .with_button_state(|| Some(DOWN.load(Ordering::Relaxed)));
+                let mut out = Vec::new();
+                e.on_button(BUTTON_LEFT, true, &mut out);
+                e.on_button(BUTTON_LEFT, false, &mut out);
+                if before {
+                    e.on_evdev_key(KEY_ESC, true, &mut out);
+                }
+                DOWN.store(true, Ordering::Relaxed);
+                e.on_local_move(&[], &mut out);
+                if during {
+                    e.on_evdev_key(KEY_ESC, true, &mut out);
+                    e.on_local_move(&[], &mut out);
+                }
+                if again {
+                    DOWN.store(false, Ordering::Relaxed);
+                    e.on_local_move(&[], &mut out);
+                    DOWN.store(true, Ordering::Relaxed);
+                }
+                if !late {
+                    d.set_files(vec!["/src/a.txt".into()]);
+                }
+                e.on_local_move(&hit(1919, 540), &mut out);
+                if late {
+                    d.set_files(vec!["/src/a.txt".into()]);
+                    e.files_told(&mut out);
+                }
+                let files = |o: &Out| matches!(o, Out::Send(Msg::DragFiles { .. }));
+                assert_eq!(
+                    out.iter().any(files),
+                    goes,
+                    "Escape {before} {during}, again {again}, told late {late}: {out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escape_with_no_button_down_calls_off_no_later_drag() {
+        // Neither press nor state: as a portal, which tells of neither.
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        e.on_evdev_key(KEY_ESC, true, &mut out);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_ne!(e.drag_buttons(), 0);
+        // One reported before it is the drag it ends.
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        d.set_files(vec!["/src/a.txt".into()]);
+        e.on_evdev_key(KEY_ESC, true, &mut out);
+        e.on_local_move(&hit(1919, 540), &mut out);
+        assert_eq!(e.drag_buttons(), 0);
+    }
+
+    #[test]
+    fn a_drag_from_a_client_called_off_with_escape_here_goes_to_no_client() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d);
+        let mut out = Vec::new();
+        e.on_button(BUTTON_LEFT, true, &mut out);
+        e.sink_buttons = bit(BUTTON_LEFT);
+        e.sink_copy = Some((7, vec!["a.txt".into()]));
+        e.on_evdev_key(KEY_ESC, true, &mut out);
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(out, [Out::SinkUp(BUTTON_LEFT)]);
     }
 
     #[test]

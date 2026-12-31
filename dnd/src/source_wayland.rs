@@ -13,6 +13,12 @@
 //! drag moving several pixels at a time still lands on one) and a drag that
 //! leaves one toward the edge counts as over it for `PANEL_GRACE`.
 //!
+//! A drag that leaves a strip counts as over it for a while
+//! (`LEAVE_GRACE`), and one called off on it leaves it just the same. The
+//! compositor gives no pointer events during a drag, so the plain pointer
+//! coming onto a strip meanwhile ends that. With the button still held after
+//! Escape it does not come (KWin 6.6, mutter 50), and the grace runs out.
+//!
 //! A layer surface goes with its monitor. When the monitors change, or the
 //! compositor closed a strip, the layer strips are placed again, numbered as
 //! the monitors are then.
@@ -1969,6 +1975,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
         else {
             return;
         };
+        // The drag that left the strips ended there (Escape, say): it does
+        // not go over any more. With the cursor on a client it is the hub's.
+        if st.left.is_some() && !st.declining && !st.on_files.away() {
+            st.seen = None;
+            st.forget();
+        }
         if st.sweeping.is_some()
             && (!st.toplevel || st.cover.as_ref().is_some_and(|c| c.surface == surface))
         {
@@ -2396,11 +2408,12 @@ mod tests {
     struct Told {
         files: Mutex<Vec<Vec<PathBuf>>>,
         caught: Mutex<Vec<u64>>,
+        away: AtomicBool,
     }
 
     impl crate::source::CursorState for Told {
         fn away(&self) -> bool {
-            false
+            self.away.load(Ordering::Relaxed)
         }
         fn crossings(&self) -> u64 {
             0
@@ -2574,6 +2587,62 @@ mod tests {
         st.lists_tx.send((second, list("/new"))).unwrap();
         st.take_lists();
         assert_eq!(*told.files.lock().unwrap(), [list("/new")]);
+    }
+
+    #[test]
+    fn the_plain_pointer_on_a_strip_ends_a_drag_that_left_it() {
+        // Whether the cursor is on a client, and whether the drag still
+        // counts as over the strips after the pointer came onto one.
+        for (away, kept) in [(false, false), (true, true)] {
+            let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+                return;
+            };
+            let qh = queue.handle();
+            let mut send = |bytes: Vec<u8>, st: &mut St| {
+                to.write_all(&bytes).unwrap();
+                exchange(&conn, &queue, None, Some(Duration::from_secs(5))).unwrap();
+                queue.dispatch_pending(st).unwrap();
+            };
+            let word = |v: u32| v.to_ne_bytes();
+            let registry = conn.display().get_registry(&qh, ()).id().protocol_id();
+            let mut globals = Vec::new();
+            for (name, interface) in ["wl_compositor", "wl_seat", "wl_data_device_manager"]
+                .into_iter()
+                .enumerate()
+            {
+                let args: [&[u8]; 3] = [&word(name as u32), &string(interface), &word(3)];
+                globals.extend(event(registry, 0, &args));
+            }
+            send(globals, &mut st);
+            let seat = st.seat.clone().unwrap();
+            send(event(seat.id().protocol_id(), 0, &[&word(1)]), &mut st);
+            let pointer = st.pointer.as_ref().unwrap().id().protocol_id();
+            let device = st.ddm.as_ref().unwrap().get_data_device(&seat, &qh, ());
+            let device = device.id().protocol_id();
+            let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+            let surface = surface.id().protocol_id();
+            let offer = 0xff00_0000u32;
+            let mut e = event(device, 0, &[&word(offer)]);
+            e.extend(event(offer, 0, &[&string(URI_LIST)]));
+            let at: [&[u8]; 5] = [&word(1), &word(surface), &word(0), &word(0), &word(offer)];
+            e.extend(event(device, 1, &at));
+            send(e, &mut st);
+            let list = vec![PathBuf::from("/a")];
+            let id = st.over.as_ref().unwrap().list.unwrap();
+            st.lists_tx.send((id, list.clone())).unwrap();
+            st.take_lists();
+            // Left: it may be on its way over.
+            send(event(device, 2, &[]), &mut st);
+            assert_eq!(*told.files.lock().unwrap(), [list.clone()]);
+            told.away.store(away, Ordering::Relaxed);
+            let at: [&[u8]; 4] = [&word(2), &word(surface), &word(0), &word(0)];
+            send(event(pointer, 0, &at), &mut st);
+            assert_eq!(st.left.is_some(), kept, "away {away}");
+            assert_eq!(st.seen.is_some(), kept, "away {away}");
+            let mut want = vec![list];
+            want.extend((!kept).then(Vec::new));
+            assert_eq!(*told.files.lock().unwrap(), want, "away {away}");
+        }
     }
 
     #[test]
