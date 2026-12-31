@@ -989,7 +989,7 @@ impl State {
             }
             match out {
                 Out::Send(msg) => {
-                    let _ = self.events.send(Event::Send(self.motion.place(msg)));
+                    self.motion.put(msg, &self.events);
                 }
                 Out::Motion(x, y, frac) => self.motion.send(x, y, frac),
                 Out::Target(id) => {
@@ -997,10 +997,11 @@ impl State {
                     self.motion.select(id);
                 }
                 Out::Entered { client, server } => {
-                    let _ = self.events.send(Event::Send(self.motion.place(Msg::Enter {
+                    let enter = Msg::Enter {
                         x: client.0,
                         y: client.1,
-                    })));
+                    };
+                    self.motion.put(enter, &self.events);
                     log!(
                         "enter: server ({}, {}) -> client ({}, {})",
                         server.0,
@@ -1017,7 +1018,7 @@ impl State {
                     }
                 }
                 Out::Left { reason, warp } => {
-                    let _ = self.events.send(Event::Send(Msg::Leave));
+                    self.motion.put(Msg::Leave, &self.events);
                     log!(
                         "leave ({reason:?}): server cursor at ({}, {})",
                         warp.0,

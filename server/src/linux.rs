@@ -1377,7 +1377,7 @@ impl Capturer {
             }
             match out {
                 Out::Send(msg) => {
-                    let _ = a.events.send(Event::Send(a.motion.place(msg)));
+                    a.motion.put(msg, &a.events);
                 }
                 Out::Motion(x, y, frac) => a.motion.send(x, y, frac),
                 Out::Target(id) => {
@@ -1385,10 +1385,11 @@ impl Capturer {
                     a.motion.select(id);
                 }
                 Out::Entered { client, server } => {
-                    let _ = a.events.send(Event::Send(a.motion.place(Msg::Enter {
+                    let enter = Msg::Enter {
                         x: client.0,
                         y: client.1,
-                    })));
+                    };
+                    a.motion.put(enter, &a.events);
                     log!(
                         "enter: server ({}, {}) -> client ({}, {})",
                         server.0,
@@ -1413,7 +1414,7 @@ impl Capturer {
                     if reason == LeaveReason::Hotkey {
                         self.hopped = Some(Instant::now());
                     }
-                    let _ = a.events.send(Event::Send(Msg::Leave));
+                    a.motion.put(Msg::Leave, &a.events);
                     log!(
                         "leave ({reason:?}): server cursor at ({}, {})",
                         warp.0,

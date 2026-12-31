@@ -100,7 +100,7 @@ const READ_LEN: usize = 16 * 1024;
 /// Whether `msg` has a number: its place among the others matters. Both sides
 /// have to agree, so this is part of the protocol: what a kind says here can
 /// not change once released.
-fn is_numbered(msg: &Msg) -> bool {
+pub fn is_numbered(msg: &Msg) -> bool {
     !matches!(
         msg,
         Msg::Ping { .. } | Msg::Pong { .. } | Msg::ClipAck { .. }
@@ -217,13 +217,21 @@ impl InputSender {
         }
     }
 
-    /// `msg` goes to the control channel next, at `now`: sends it to a client
-    /// that takes the datagrams. Every message after `Welcome` has to go
-    /// through here, in order. Before the channel, whose write takes as long
-    /// as the datagram's and longer: the click does not wait for it. Should
-    /// the write fail, the session is over, and the client lets go of what a
-    /// datagram had it press.
-    pub fn goes(&mut self, msg: &Msg, now: Instant) {
+    /// The socket the datagrams go out on, to see whether one would wait.
+    pub fn socket(&self) -> &UdpSocket {
+        self.way.socket()
+    }
+
+    /// `msg` goes to the control channel, at `now` or once those queued for
+    /// it before are written: sends it to a client that takes the datagrams.
+    /// Every message after `Welcome` that [`is_numbered`] has to go through
+    /// here, in the order they are written to the channel. Before the
+    /// channel, whose write takes as long as the datagram's and longer: the
+    /// click does not wait for it. Should the write fail, the session is
+    /// over, and the client lets go of what a datagram had it press. Without
+    /// `room` in the socket's buffer it goes with [`InputSender::resend`],
+    /// due at once, so that the caller does not wait.
+    pub fn goes(&mut self, msg: &Msg, now: Instant, room: bool) {
         if !is_numbered(msg) {
             return;
         }
@@ -257,9 +265,13 @@ impl InputSender {
         if !sends {
             return;
         }
-        self.pack(to, self.kept.len().saturating_sub(ALONG + 1), true);
         let run = (self.last.replace(now)).is_some_and(|at| now < at + RUN);
-        let first = now + self.first(run);
+        let first = if room {
+            self.pack(to, self.kept.len().saturating_sub(ALONG + 1), true);
+            now + self.first(run)
+        } else {
+            now
+        };
         // One due sooner stays: messages that keep coming do not put it off.
         let due = self.again.map_or(first, |(.., due)| due.min(first));
         self.again = Some((now, 0, due));
@@ -821,7 +833,7 @@ mod tests {
 
     impl Between {
         fn send(&mut self, m: &Msg, now: Instant) {
-            self.inputs.goes(m, now);
+            self.inputs.goes(m, now, true);
             self.writer.send(m).unwrap();
         }
 

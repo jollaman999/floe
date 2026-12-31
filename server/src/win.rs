@@ -573,7 +573,7 @@ impl Ctx {
         for out in self.out.drain(..) {
             match out {
                 Out::Send(msg) => {
-                    let _ = self.events.send(Event::Send(self.motion.place(msg)));
+                    self.motion.put(msg, &self.events);
                 }
                 Out::Motion(x, y, frac) => self.motion.send(x, y, frac),
                 Out::Target(id) => {
@@ -581,10 +581,11 @@ impl Ctx {
                     self.motion.select(id);
                 }
                 Out::Entered { client, server } => {
-                    let _ = self.events.send(Event::Send(self.motion.place(Msg::Enter {
+                    let enter = Msg::Enter {
                         x: client.0,
                         y: client.1,
-                    })));
+                    };
+                    self.motion.put(enter, &self.events);
                     let at = monitor_at(server).map_or(server, pointer::center);
                     // Not `Ctx::log`: `self.out` is borrowed.
                     log!(
@@ -658,7 +659,7 @@ impl Ctx {
                     self.last_pt = None;
                     self.hold_pending = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
-                    let _ = self.events.send(Event::Send(Msg::Leave));
+                    self.motion.put(Msg::Leave, &self.events);
                     log!("leave ({reason:?}): server cursor at ({}, {})", to.0, to.1);
                     self.anchor.release();
                     self.local_pt = Some(to);

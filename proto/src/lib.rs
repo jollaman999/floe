@@ -89,7 +89,7 @@ pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use crypto::Cipher;
 pub use error::ProtoError;
 pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
-pub use input::{InputAcks, InputPeer, InputReader, InputSender};
+pub use input::{InputAcks, InputPeer, InputReader, InputSender, is_numbered};
 pub use motion::{
     Form, Frac, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
     MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE, Motion, MotionDrop,

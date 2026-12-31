@@ -4743,7 +4743,7 @@ mod tests {
         ];
         let want: Vec<Cmd> = sent.iter().filter_map(command_of).collect();
         for m in &sent {
-            inputs.goes(m, Instant::now());
+            inputs.goes(m, Instant::now(), true);
         }
         let took = |n: usize| -> Vec<Cmd> {
             (0..n)
@@ -4766,7 +4766,7 @@ mod tests {
         // That one once, then one that a datagram brought, and the connection
         // gone before TCP could: it went in, and is let go of.
         for code in [30, 31] {
-            inputs.goes(&key(code, true), Instant::now());
+            inputs.goes(&key(code, true), Instant::now(), true);
         }
         assert_eq!(took(1), [command_of(&key(31, true)).unwrap()]);
         drop(conn);
@@ -4853,12 +4853,12 @@ mod tests {
             down: true,
         };
         let next = || cmds.recv_timeout(Duration::from_secs(5)).unwrap();
-        inputs.goes(&button(true), Instant::now());
+        inputs.goes(&button(true), Instant::now(), true);
         assert_eq!(Some(next()), command_of(&button(true)));
         let (declined, wait) = mpsc::channel();
         assert!(holder.hold(wait).is_none());
         for m in [&button(false), &key] {
-            inputs.goes(m, Instant::now());
+            inputs.goes(m, Instant::now(), true);
         }
         assert_eq!(Some(next()), command_of(&key), "the button-up did not wait");
         assert!(cmds.try_recv().is_err());
@@ -5866,23 +5866,23 @@ mod tests {
         assert_eq!(asked(), None);
         let key = |code| Msg::Key { code, down: true };
         for m in [Msg::Helper(HelperNote::On), Msg::Enter { x: 1, y: 1 }] {
-            inputs.goes(&m, Instant::now());
+            inputs.goes(&m, Instant::now(), true);
         }
         came(Cmd::Enter { x: 1, y: 1 });
         thread::sleep(LATE_AFTER);
-        inputs.goes(&key(31), Instant::now());
+        inputs.goes(&key(31), Instant::now(), true);
         let n = loop {
             if let Some(n) = asked() {
                 break n;
             }
         };
         assert!(rx.try_iter().all(|c| c == Cmd::Turn));
-        inputs.goes(&key(32), Instant::now());
+        inputs.goes(&key(32), Instant::now(), true);
         inputs.aside(&Msg::Pong { t_us: n.into() });
         let want = [31, 32].map(|k| command_of(&key(k)).unwrap());
         assert_eq!(came(want[1]), want);
         // Not asked any more, but for a pause this computer made itself.
-        inputs.goes(&key(33), Instant::now());
+        inputs.goes(&key(33), Instant::now(), true);
         let since = Instant::now();
         while let Some(n) = asked() {
             assert!(since.elapsed() < Duration::from_secs(10), "asks on");

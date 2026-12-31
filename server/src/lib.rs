@@ -24,7 +24,7 @@ use std::fmt;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
@@ -651,6 +651,9 @@ pub(crate) enum Event {
     /// To the hub: the files of a copy to client `session` are all in there,
     /// or do not come any more ([`HelperNote::FilesIn`]).
     FilesInFrom(u64, u64),
+    /// To a session, from [`Outlet`] alone: write this to the control
+    /// channel. It has its number.
+    Write(Msg),
     /// To a session: ping this often from now on.
     PingEvery(Duration),
 }
@@ -681,6 +684,30 @@ pub fn report_takeovers(f: impl Fn(Takeover) + Send + Sync + 'static) {
     *lock(&ON_TAKEOVER) = Some(Arc::new(f));
 }
 
+/// The way of the messages to a client. Each gets its number, goes out in a
+/// datagram and is queued for the control channel with `inputs` held, so both
+/// channels have them in one order whichever thread sends them. Nothing waits
+/// with it held: not for the control channel, which the session's thread
+/// writes to, nor for room in the socket.
+#[derive(Clone)]
+struct Outlet {
+    inputs: Arc<Mutex<InputSender>>,
+    tx: mpsc::Sender<Event>,
+}
+
+impl Outlet {
+    fn send(&self, msg: Msg) {
+        self.queue(&mut lock(&self.inputs), msg);
+    }
+
+    /// [`Outlet::send`] with `inputs`, its own, held.
+    fn queue(&self, inputs: &mut InputSender, msg: Msg) {
+        let room = writable(inputs.socket());
+        inputs.goes(&msg, Instant::now(), room);
+        let _ = self.tx.send(Event::Write(msg));
+    }
+}
+
 /// A session that finished the handshake, as the hub keeps it.
 pub(crate) struct Joined {
     id: u64,
@@ -694,7 +721,7 @@ pub(crate) struct Joined {
     size: edge::Size,
     scale_pct: u16,
     monitors: layout::Monitors,
-    tx: mpsc::Sender<Event>,
+    out: Outlet,
     clip: Arc<ClipSlot>,
     motion: MotionTarget,
     /// It takes `Msg::Helper` (see [`Puncher::notes`]).
@@ -1264,6 +1291,56 @@ struct Sessions {
     targets: Mutex<HashMap<u64, MotionTarget>>,
     /// Held only to look one up.
     lines: Mutex<HashMap<u64, Line>>,
+    /// Held for a moment only, though a message may be sent meanwhile
+    /// ([`Outlet`]).
+    desk: Mutex<Desk>,
+    /// Messages of the capture ([`MotionOut::put`]) the hub has yet to pass
+    /// on.
+    behind: AtomicUsize,
+}
+
+/// How often [`Sessions::send_now`] found another thread at what it takes, in
+/// all the tests that run.
+#[cfg(test)]
+static HELD: AtomicUsize = AtomicUsize::new(0);
+
+/// Where the keys, buttons and wheel turns go, for the capture to send them
+/// itself: through the hub, two threads have to wake before one goes out.
+#[derive(Default)]
+struct Desk {
+    /// The session the hub passes the capture's messages on to.
+    open: Option<Open>,
+    /// What the sessions were sent down. Whoever sends a key or a button, or
+    /// tells a client of those, does with this held: a client is not told of
+    /// what was down before the last of them.
+    pressed: Vec<Pressed>,
+}
+
+struct Open {
+    id: u64,
+    /// The client.
+    name: String,
+    out: Outlet,
+}
+
+impl Desk {
+    /// What session `id`, of client `name`, was sent down.
+    fn of(&mut self, id: u64, name: &str) -> &mut Pressed {
+        let i = match self.pressed.iter().position(|p| p.session == id) {
+            Some(i) => i,
+            None => {
+                self.pressed.push(Pressed {
+                    session: id,
+                    name: name.to_owned(),
+                    sent: 0,
+                    known: 0,
+                    presses: Vec::new(),
+                });
+                self.pressed.len() - 1
+            }
+        };
+        &mut self.pressed[i]
+    }
 }
 
 impl Sessions {
@@ -1275,6 +1352,44 @@ impl Sessions {
         };
         lock(&self.lines).insert(id, line);
         lock(&self.targets).insert(id, t);
+    }
+
+    /// Sends `msg` to session `id` right away, without the hub: a key, a
+    /// button or a wheel turn, once the hub passed on all that the capture
+    /// sent before, and unless that would wait for another thread. Else gives
+    /// it back.
+    fn send_now(&self, id: u64, msg: Msg) -> Result<(), Msg> {
+        let press = Press::of(&msg);
+        if press.is_none() && !matches!(msg, Msg::Wheel { .. })
+            || self.behind.load(Ordering::Acquire) != 0
+        {
+            return Err(msg);
+        }
+        let Some(mut desk) = try_lock(&self.desk) else {
+            #[cfg(test)]
+            HELD.fetch_add(1, Ordering::Relaxed);
+            return Err(msg);
+        };
+        let Desk { open, .. } = &mut *desk;
+        let Some(open) = open.take_if(|o| o.id == id) else {
+            return Err(msg);
+        };
+        let sent = match try_lock(&open.out.inputs) {
+            Some(mut inputs) => {
+                if let Some((press, down)) = press {
+                    desk.of(id, &open.name).takes(press, down);
+                }
+                open.out.queue(&mut inputs, msg);
+                Ok(())
+            }
+            None => {
+                #[cfg(test)]
+                HELD.fetch_add(1, Ordering::Relaxed);
+                Err(msg)
+            }
+        };
+        desk.open = Some(open);
+        sent
     }
 
     /// Sends session `id` a motion with [`proto::MOTION_PROBE`].
@@ -1711,10 +1826,25 @@ impl MotionOut {
             .is_some_and(|l| l.fine.load(Ordering::Relaxed))
     }
 
+    /// Sends `msg`, of the capture, to the selected client: on this thread
+    /// where that cannot wait ([`Sessions::send_now`]), else through the hub,
+    /// at `events`. Every message of the capture to its client goes through
+    /// here, in order.
+    pub fn put(&mut self, msg: Msg, events: &mpsc::Sender<Event>) {
+        let msg = self.place(msg);
+        let sent = match self.current {
+            Some(id) => self.targets.send_now(id, msg),
+            None => Err(msg),
+        };
+        if let Err(msg) = sent {
+            self.targets.behind.fetch_add(1, Ordering::AcqRel);
+            let _ = events.send(Event::Send(msg));
+        }
+    }
+
     /// `msg` as it goes to the selected client, after the positions so far:
-    /// a button with where the cursor is, to a client that takes that. Every
-    /// message of the capture to its client goes through here, in order.
-    pub fn place(&mut self, msg: Msg) -> Msg {
+    /// a button with where the cursor is, to a client that takes that.
+    fn place(&mut self, msg: Msg) -> Msg {
         match msg {
             Msg::Enter { x, y } => {
                 self.spot = Some(Spot { x, y, frac: (0, 0) });
@@ -3822,13 +3952,17 @@ pub(crate) fn session(
     let mut sender = conn.motion_sender(net.udp.try_clone_private()?, default_peer);
     let from = control.local_addr()?.ip();
     sender.set_source(from);
-    let (mut inputs, input) = conn.input_sender(net.udp.try_clone_private()?, from);
+    let (inputs, input) = conn.input_sender(net.udp.try_clone_private()?, from);
     let fine = Arc::new(AtomicBool::new(false));
     let strokes = Arc::new(AtomicBool::new(false));
     let notes = Arc::new(AtomicBool::new(false));
     let pulse: Arc<Mutex<Pulse>> = Arc::default();
     let aside = LastHeard::new();
     let (tx, rx) = mpsc::channel();
+    let out = Outlet {
+        inputs: Arc::new(Mutex::new(inputs)),
+        tx: tx.clone(),
+    };
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
@@ -3872,7 +4006,7 @@ pub(crate) fn session(
         size: client_size,
         scale_pct,
         monitors,
-        tx: tx.clone(),
+        out: out.clone(),
         clip: clip.clone(),
         motion,
         notes: notes.clone(),
@@ -3997,7 +4131,7 @@ pub(crate) fn session(
 
     let result = pump(
         &rx,
-        (&mut writer, &mut inputs),
+        (&mut writer, &out.inputs),
         &clip,
         (&heard, &aside),
         &pulse,
@@ -4016,18 +4150,40 @@ pub(crate) fn session(
     result
 }
 
+/// What the control channel takes next once nothing was queued for it: the
+/// next part of the clipboard, which gets its number here, or what was queued
+/// since, which got one before it. With `inputs` held, so that nothing gets a
+/// number between the look and the part's: the client counts what the control
+/// channel brings, and would take a key for the part and the part for a key.
+fn queued_or_part(
+    rx: &mpsc::Receiver<Event>,
+    inputs: &Mutex<InputSender>,
+    out: &mut ClipSender,
+) -> Result<Event, RecvTimeoutError> {
+    let mut inputs = lock(inputs);
+    match rx.try_recv() {
+        Ok(event) => return Ok(event),
+        Err(mpsc::TryRecvError::Disconnected) => return Err(RecvTimeoutError::Disconnected),
+        Err(mpsc::TryRecvError::Empty) => {}
+    }
+    let part = out.next().ok_or(RecvTimeoutError::Timeout)?;
+    inputs.goes(&part, Instant::now(), true);
+    Ok(Event::Write(part))
+}
+
 /// Writes queued messages, the clipboard and pings until the session ends.
 ///
 /// Messages from the hub go first; the clipboard goes in parts between them,
 /// so a key never waits for more than [`proto::CLIP_WINDOW`] bytes of it. A
 /// key, a button or the like with nothing after it gets a ping behind it (see
-/// [`proto::Tail`]). Each message goes through `inputs` first, for a client that
-/// takes them in datagrams. The client is gone once [`SILENCE_TIMEOUT`] passes
+/// [`proto::Tail`]). A message with a number went through `inputs` as it was
+/// queued ([`Outlet`]), for a client that takes them in datagrams; what is
+/// sent again goes from here. The client is gone once [`SILENCE_TIMEOUT`] passes
 /// without a byte from it, or [`HELD_UP_TIMEOUT`] while it is still heard
 /// `aside`, in datagrams.
 fn pump(
     rx: &mpsc::Receiver<Event>,
-    (writer, inputs): (&mut ConnWriter, &mut InputSender),
+    (writer, inputs): (&mut ConnWriter, &Mutex<InputSender>),
     clip: &ClipSlot,
     (heard, aside): (&LastHeard, &LastHeard),
     pulse: &Mutex<Pulse>,
@@ -4044,21 +4200,25 @@ fn pump(
     loop {
         // A millisecond is one only with the fine timer.
         let now = Instant::now();
-        let soon = inputs.due().filter(|at| *at < now + RESEND_COARSE);
+        let due = lock(inputs).due();
+        let soon = due.filter(|at| *at < now + RESEND_COARSE);
         fine.hold(tail.due().is_some() || soon.is_some());
         let wait = if out.ready() {
             Duration::ZERO
         } else {
-            let due = [tail.due(), inputs.due()].into_iter().flatten().min();
+            let due = [tail.due(), due].into_iter().flatten().min();
             let next = due.map_or(next_ping, |at| at.min(next_ping));
             next.saturating_duration_since(now)
         };
-        match rx.recv_timeout(wait) {
-            Ok(Event::Send(msg)) => {
-                inputs.goes(&msg, Instant::now());
+        let mut event = rx.recv_timeout(wait);
+        if out.ready() && matches!(event, Err(RecvTimeoutError::Timeout)) {
+            event = queued_or_part(rx, inputs, &mut out);
+        }
+        match event {
+            Ok(Event::Send(msg) | Event::Write(msg)) => {
                 writer.send(&msg)?;
                 if matches!(msg, Msg::Pong { .. }) {
-                    inputs.aside(&msg);
+                    lock(inputs).aside(&msg);
                 }
                 tail.wrote(&msg, Instant::now());
                 presses += u64::from(Press::of(&msg).is_some());
@@ -4078,17 +4238,11 @@ fn pump(
                 return Ok(());
             }
             Ok(_) => {}
-            Err(RecvTimeoutError::Timeout) => {
-                if let Some(m) = out.next() {
-                    inputs.goes(&m, Instant::now());
-                    writer.send(&m)?;
-                    tail.wrote(&m, Instant::now());
-                }
-            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
         let now = Instant::now();
-        inputs.resend(now);
+        lock(inputs).resend(now);
         if now >= next_ping {
             let silent = heard.since();
             let gone = aside.since() > SILENCE_TIMEOUT || silent > HELD_UP_TIMEOUT;
@@ -4104,7 +4258,7 @@ fn pump(
             let ping = Msg::Ping { t_us };
             writer.send(&ping)?;
             if silent > HELD_UP_AFTER {
-                inputs.aside(&ping);
+                lock(inputs).aside(&ping);
             }
             tail.wrote(&ping, now);
             next_ping = now + every;
@@ -4337,7 +4491,7 @@ struct Member {
     rate: Option<HelperNote>,
     /// Its placement; `None` when its name is not placed.
     slot: Option<usize>,
-    tx: mpsc::Sender<Event>,
+    out: Outlet,
     clip: Arc<ClipSlot>,
     /// The offer put in its slot last, for a `ClipClear` of it: from a
     /// client (`Some` session) or the server's own, its `seq` there, and
@@ -4495,7 +4649,6 @@ struct Hub<F, C> {
     /// The user's Floe told last that the input goes to its client's other
     /// connection, until the cursor enters a client again.
     passed: Option<u64>,
-    pressed: Vec<Pressed>,
     overdue: Vec<Overdue>,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
@@ -4581,7 +4734,6 @@ where
             handing: None,
             turns: 0,
             passed: None,
-            pressed: Vec::new(),
             overdue: Vec::new(),
             tx,
             watch,
@@ -4595,7 +4747,9 @@ where
         // Open before any client: one connecting later is sent what was
         // copied here before it came.
         self.open_clip();
+        let mut passed_on = false;
         loop {
+            self.open_desk(std::mem::take(&mut passed_on));
             let event = match self.retry_in() {
                 None => rx.recv().ok(),
                 Some(wait) => match rx.recv_timeout(wait) {
@@ -4615,7 +4769,10 @@ where
                     self.quit(rx);
                     return;
                 }
-                Event::Send(msg) => self.to_target(msg),
+                Event::Send(msg) => {
+                    self.to_target(msg);
+                    passed_on = true;
+                }
                 Event::Target(id) => self.target = Some(id),
                 Event::Joined(j) => self.join(*j),
                 Event::Gone(id) => {
@@ -4777,7 +4934,11 @@ where
                     self.recovery.answered(Instant::now());
                     self.settle();
                 }
-                Event::Clip | Event::ClipAcked(_) | Event::Closed(_) | Event::PingEvery(_) => {}
+                Event::Clip
+                | Event::ClipAcked(_)
+                | Event::Closed(_)
+                | Event::PingEvery(_)
+                | Event::Write(_) => {}
             }
         }
         self.members.clear();
@@ -4801,7 +4962,7 @@ where
     /// Sends `msg` to the client of `session`, if it is connected.
     fn send_to(&self, session: u64, msg: Msg) {
         if let Some(m) = self.members.iter().find(|m| m.id == session) {
-            let _ = m.tx.send(Event::Send(msg));
+            m.out.send(msg);
         }
     }
 
@@ -5291,7 +5452,7 @@ where
             self.at_quit(event);
         }
         for m in &self.members {
-            let _ = m.tx.send(Event::Send(Msg::Bye));
+            m.out.send(Msg::Bye);
         }
         // Each session writes Bye before it sees its socket close.
         thread::sleep(Duration::from_millis(200));
@@ -5310,6 +5471,7 @@ where
 
     /// What came while the server quits.
     fn at_quit(&mut self, event: Event) {
+        let passed_on = matches!(event, Event::Send(_));
         match event {
             Event::Send(msg) => self.to_target(msg),
             Event::Target(id) => self.target = Some(id),
@@ -5318,6 +5480,27 @@ where
             // the hub ends.
             Event::Joined(j) => drop(j),
             _ => {}
+        }
+        self.open_desk(passed_on);
+    }
+
+    /// Has the capture send keys, buttons and wheel turns to the session its
+    /// messages go to now by itself; with `passed_on`, one more of those it
+    /// left to the hub is on its way.
+    fn open_desk(&self, passed_on: bool) {
+        let placed = |m: &&Member| Some(m.id) == self.target && m.slot.is_some();
+        let to = self.members.iter().find(placed);
+        let mut desk = lock(&self.motions.desk);
+        if desk.open.as_ref().map(|o| o.id) != to.map(|m| m.id) {
+            desk.open = to.map(|m| Open {
+                id: m.id,
+                name: m.name.clone(),
+                out: m.out.clone(),
+            });
+        }
+        drop(desk);
+        if passed_on {
+            self.motions.behind.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
@@ -5462,7 +5645,7 @@ where
             log!("cursor on client {:?} at ({x}, {y})", m.name);
         }
         let entered = matches!(msg, Msg::Enter { .. });
-        let _ = m.tx.send(Event::Send(msg));
+        m.out.send(msg);
         let id = m.id;
         if entered {
             self.pass_pressed(id);
@@ -5700,7 +5883,7 @@ where
             dragging: None,
             rate: None,
             slot,
-            tx: j.tx,
+            out: j.out,
             clip: j.clip,
             clip_last: None,
             socket,
@@ -5803,7 +5986,7 @@ where
         };
         if m.rate != Some(rate) {
             m.rate = Some(rate);
-            let _ = m.tx.send(Event::Send(Msg::Helper(rate)));
+            m.out.send(Msg::Helper(rate));
         }
     }
 
@@ -5814,34 +5997,17 @@ where
         if press.is_none() && !left {
             return;
         }
-        let known = self.pressed.iter().any(|p| p.session == id);
+        let mut desk = lock(&self.motions.desk);
+        let known = desk.pressed.iter().any(|p| p.session == id);
         let placed = |m: &Member| m.id == id && m.slot.is_some();
         if !known && (press.is_none() || !self.members.iter().any(placed)) {
             return;
         }
-        let p = self.pressed_of(id);
+        let p = desk.of(id, self.name_of(id));
         match press {
             Some((press, down)) => p.takes(press, down),
             None => p.left(),
         }
-    }
-
-    /// What session `id` was sent down.
-    fn pressed_of(&mut self, id: u64) -> &mut Pressed {
-        let i = match self.pressed.iter().position(|p| p.session == id) {
-            Some(i) => i,
-            None => {
-                self.pressed.push(Pressed {
-                    session: id,
-                    name: self.name_of(id).to_owned(),
-                    sent: 0,
-                    known: 0,
-                    presses: Vec::new(),
-                });
-                self.pressed.len() - 1
-            }
-        };
-        &mut self.pressed[i]
     }
 
     /// The cursor entered session `id`: what the server had the client's
@@ -5856,7 +6022,8 @@ where
             return;
         };
         let mut passed = Vec::new();
-        for p in &mut self.pressed {
+        let mut desk = lock(&self.motions.desk);
+        for p in &mut desk.pressed {
             if p.session != id
                 && p.name.eq_ignore_ascii_case(&m.name)
                 && (m.helped || self.shared.live.paired(p.session, id))
@@ -5876,12 +6043,12 @@ where
             return;
         }
         for &(press, down, _) in &passed {
-            let _ = m.tx.send(Event::Send(press.note(down)));
+            m.out.send(press.note(down));
         }
         let down = passed.iter().filter(|p| p.1).map(|&(p, ..)| (p, true, 0));
-        self.pressed_of(id).presses.extend(down);
+        desk.of(id, &m.name).presses.extend(down);
         let members = &self.members;
-        self.pressed
+        desk.pressed
             .retain(|p| !p.presses.is_empty() || members.iter().any(|m| m.id == p.session));
     }
 
@@ -5906,7 +6073,8 @@ where
             return;
         }
         let to = self.beside(back, !m.helper).unwrap_or(back);
-        let p = self.pressed_of(to);
+        let mut desk = lock(&self.motions.desk);
+        let p = desk.of(to, self.name_of(to));
         let mut notes = Vec::new();
         for press in late {
             let was = p.presses.iter().find(|p| p.0 == press);
@@ -5931,7 +6099,10 @@ where
         };
         let answered = lock(&m.pulse).answered;
         if let Some((_, presses)) = answered
-            && let Some(p) = self.pressed.iter_mut().find(|p| p.session == id)
+            && let Some(p) = lock(&self.motions.desk)
+                .pressed
+                .iter_mut()
+                .find(|p| p.session == id)
         {
             p.went_in(presses);
         }
@@ -5997,7 +6168,10 @@ where
     /// not over all the same, or once its files did not get on for
     /// [`DRAG_STILL`] ([`DRAG_TAIL`]) with its buttons up; whether it did.
     fn drag_held_up(&mut self, id: u64) -> bool {
-        let holds = self.pressed.iter().any(|p| p.session == id && p.button());
+        let holds = lock(&self.motions.desk)
+            .pressed
+            .iter()
+            .any(|p| p.session == id && p.button());
         let drag = self.members.iter().find(|m| m.id == id);
         let Some(moved) = drag
             .and_then(|m| m.dragging.as_ref())
@@ -6053,7 +6227,7 @@ where
             );
         }
         m.dragging = None;
-        let _ = m.tx.send(Event::Send(Msg::DragCancel { transfer_id }));
+        m.out.send(Msg::DragCancel { transfer_id });
         if !ended {
             self.stop_dragged(id, transfer_id);
         }
@@ -6134,7 +6308,7 @@ where
             let every = if there(m) { quick } else { PING_INTERVAL };
             if m.pinged != every {
                 m.pinged = every;
-                let _ = m.tx.send(Event::PingEvery(every));
+                let _ = m.out.tx.send(Event::PingEvery(every));
             }
         }
     }
@@ -6201,7 +6375,7 @@ where
             m.behind = false;
             m.rate = None;
             let note = if on { HelperNote::On } else { HelperNote::Off };
-            let _ = m.tx.send(Event::Send(Msg::Helper(note)));
+            m.out.send(Msg::Helper(note));
             // The cursor is on it already, by the helper.
             if on
                 && !m.helper
@@ -6209,7 +6383,7 @@ where
                 && self.target == helper_id
                 && self.watch.get().cursor == layout::Cursor::Client(m.name.clone())
             {
-                let _ = m.tx.send(Event::Send(Msg::Helper(HelperNote::Here)));
+                m.out.send(Msg::Helper(HelperNote::Here));
             }
             if m.helper {
                 log!(
@@ -6248,7 +6422,8 @@ where
         let m = self.members.remove(i);
         self.shared.live.gone(m.id);
         if !replaced {
-            self.pressed
+            lock(&self.motions.desk)
+                .pressed
                 .retain(|p| !p.name.eq_ignore_ascii_case(&m.name));
             self.overdue
                 .retain(|o| !o.name.eq_ignore_ascii_case(&m.name));
@@ -6601,7 +6776,7 @@ where
             let exits = drag::drag_exits(&self.shared.plan, &live, slot, to_server);
             if m.edges.as_ref() != Some(&exits) {
                 m.edges = Some(exits.clone());
-                let _ = m.tx.send(Event::Send(Msg::DragExits { exits }));
+                m.out.send(Msg::DragExits { exits });
             }
         }
     }
@@ -6770,7 +6945,7 @@ where
         );
         m.clip_last = Some((from, seq, out));
         m.clip.expect(out);
-        let to = vec![(m.clip.clone(), m.tx.clone())];
+        let to = vec![(m.clip.clone(), m.out.tx.clone())];
         match maybe {
             Some(shown) => self.clip_jobs.push(ClipJob::Joined {
                 seq: out,
@@ -6801,7 +6976,7 @@ where
         );
         m.clip_last = Some((Some(by), seq, out));
         m.clip.expect(out);
-        let to = vec![(m.clip.clone(), m.tx.clone())];
+        let to = vec![(m.clip.clone(), m.out.tx.clone())];
         self.send_clip(out, to, formats, None);
     }
 
@@ -6814,7 +6989,7 @@ where
             .map(|m| {
                 m.clip.expect(out);
                 m.clip_last = Some((origin.0, origin.1, out));
-                (m.clip.clone(), m.tx.clone())
+                (m.clip.clone(), m.out.tx.clone())
             })
             .collect()
     }
@@ -6937,7 +7112,7 @@ where
             }
             m.clip_last = None;
             if !m.clip.take_if(sent) {
-                let _ = m.tx.send(Event::Send(Msg::ClipClear { seq: sent }));
+                m.out.send(Msg::ClipClear { seq: sent });
             }
         }
     }
@@ -7106,23 +7281,23 @@ mod tests {
     /// What `win.rs` does with the engine's outputs.
     fn deliver(out: &mut Vec<Out>, motion: &mut MotionOut, events: &mpsc::Sender<Event>) {
         for o in out.drain(..) {
-            let _ = match o {
-                Out::Send(m) => events.send(Event::Send(motion.place(m))),
-                Out::Motion(x, y, frac) => {
-                    motion.send(x, y, frac);
-                    Ok(())
-                }
+            match o {
+                Out::Send(m) => motion.put(m, events),
+                Out::Motion(x, y, frac) => motion.send(x, y, frac),
                 Out::Target(id) => {
                     motion.select(id);
-                    events.send(Event::Target(id))
+                    let _ = events.send(Event::Target(id));
                 }
-                Out::Entered { client, .. } => events.send(Event::Send(motion.place(Msg::Enter {
-                    x: client.0,
-                    y: client.1,
-                }))),
-                Out::Left { .. } => events.send(Event::Send(Msg::Leave)),
-                Out::SinkStart { .. } | Out::SinkUp(_) => Ok(()),
-            };
+                Out::Entered { client, .. } => motion.put(
+                    Msg::Enter {
+                        x: client.0,
+                        y: client.1,
+                    },
+                    events,
+                ),
+                Out::Left { .. } => motion.put(Msg::Leave, events),
+                Out::SinkStart { .. } | Out::SinkUp(_) => {}
+            }
         }
     }
 
@@ -11521,13 +11696,35 @@ mod tests {
     /// everything else with the time it came.
     fn answering(client: Conn) -> (Got, Arc<Mutex<ConnWriter>>) {
         let (mut reader, writer) = client.split();
+        answering_with(move || reader.recv(), writer)
+    }
+
+    /// [`answering`] for a client that takes the messages in datagrams too,
+    /// known to the server as one.
+    fn answering_both(client: Conn, server: SocketAddr) -> (Got, Arc<Mutex<ConnWriter>>) {
+        punch_with(&client, server, KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut reader, writer) = client.split_with_input(socket, server).unwrap();
+        reader.set_read_timeout(None, Duration::ZERO);
+        let acks = reader.acks();
+        for _ in 0..3 {
+            acks.send().unwrap();
+            thread::sleep(Duration::from_millis(50));
+        }
+        answering_with(move || reader.recv(), writer)
+    }
+
+    fn answering_with(
+        mut recv: impl FnMut() -> Result<Msg, ProtoError> + Send + 'static,
+        writer: ConnWriter,
+    ) -> (Got, Arc<Mutex<ConnWriter>>) {
         let writer = Arc::new(Mutex::new(writer));
         let (tx, rx) = mpsc::channel();
         let w = writer.clone();
         thread::spawn(move || {
             let mut joiner = proto::ClipJoiner::new();
             loop {
-                let r = reader.recv();
+                let r = recv();
                 let now = Instant::now();
                 let m = match r {
                     Ok(Msg::Ping { t_us }) => {
@@ -11580,6 +11777,229 @@ mod tests {
 
     fn big(fill: u8) -> Formats {
         vec![(clip::MIME_TEXT.to_owned(), vec![fill; 15 << 20])]
+    }
+
+    #[test]
+    fn keys_and_buttons_do_not_wait_for_the_hub() {
+        /// Holds the hub up for as long as it is asked whether it drops.
+        struct Holds(Mutex<mpsc::Receiver<()>>, Arc<AtomicBool>);
+        impl SinkFiles for Holds {
+            fn files(&self, _: u64, _: Vec<std::path::PathBuf>) {}
+            fn coming(&self, _: clip::files::Finished) {}
+            fn cancel(&self, _: u64) {}
+        }
+        impl sink::ServerSink for Holds {
+            fn start(&self, _: u64, _: Vec<String>, _: u32) {}
+            fn up(&self, _: u8) {}
+            fn drops(&self) -> bool {
+                self.1.store(true, Ordering::Release);
+                let _ = lock(&self.0).recv_timeout(Duration::from_secs(2));
+                self.1.store(false, Ordering::Release);
+                false
+            }
+        }
+        for both in [true, false] {
+            let (script, addr, _server) = placed_a();
+            let client = hello(addr, "a", 1920, 1080);
+            let (got, _say) = if both {
+                answering_both(client, addr)
+            } else {
+                answering(client)
+            };
+            let (go_on, held) = mpsc::channel();
+            let holds = Arc::new(AtomicBool::new(false));
+            let sink = Arc::new(Holds(Mutex::new(held), holds.clone()));
+            script.send(Input::Local(1919, 300)).unwrap();
+            assert_eq!(next_got(&got), Msg::Enter { x: 0, y: 300 });
+            script.send(Input::Sink(sink)).unwrap();
+            // Again when the session's thread was at the datagrams just then:
+            // the capture does not wait for it, and gives the key to the hub.
+            for times in 1.. {
+                let before = HELD.load(Ordering::Relaxed);
+                script.send(Input::Hub(Event::SinkDrops)).unwrap();
+                wait_for("the hub held up", || holds.load(Ordering::Acquire));
+                for down in [true, false] {
+                    script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+                }
+                for down in [true, false] {
+                    script.send(Input::Button(BUTTON_LEFT, down)).unwrap();
+                }
+                for want in [(30, true), (30, false), (0, true), (0, false)] {
+                    let came = match next_got(&got) {
+                        Msg::Key { code, down } => (code, down),
+                        Msg::Button { down, .. } | Msg::ButtonAt { down, .. } => (0, down),
+                        m => panic!("{m:?}"),
+                    };
+                    assert_eq!(came, want);
+                }
+                if holds.load(Ordering::Acquire) {
+                    break;
+                }
+                let held = HELD.load(Ordering::Relaxed) != before;
+                assert!(held && times < 5, "they waited for the hub");
+            }
+            go_on.send(()).unwrap();
+            wait_for("the hub", || !holds.load(Ordering::Acquire));
+            // What went by it is known there: the other side hears of it.
+            script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            assert_eq!(next_got(&got), key(30, true));
+        }
+    }
+
+    /// The first key after the cursor entered may be sent by the capture, and
+    /// the `Enter` before it by the hub: each client gets its own, in order.
+    #[test]
+    fn keys_right_after_a_crossing_come_after_it_and_on_that_client_only() {
+        const TIMES: usize = 300;
+        for both in [true, false] {
+            let (script, inputs) = mpsc::channel();
+            let at = |name: &str, side| Placement {
+                name: Some(name.into()),
+                ..Placement::unnamed(side)
+            };
+            let cfg = config(vec![at("a", Side::Right), at("b", Side::Left)]);
+            let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
+            let client = |name| {
+                let c = hello(addr, name, 1920, 1080);
+                if both {
+                    answering_both(c, addr)
+                } else {
+                    answering(c)
+                }
+            };
+            let ((a, _a_say), (b, _b_say)) = (client("a"), client("b"));
+            wait_for("two clients", || watch.get().clients.len() == 2);
+            for _ in 0..TIMES {
+                // Twice on "a", so that it is where the hub still has the
+                // input as the second `Enter` is on its way.
+                for (x, vk, scan, back) in [
+                    (1919, 0x41, 30, -5000),
+                    (1919, 0x41, 30, -5000),
+                    (0, 0x42, 48, 5000),
+                ] {
+                    script.send(Input::Local(500, 300)).unwrap();
+                    script.send(Input::Local(x, 300)).unwrap();
+                    script.send(Input::Key(vk, scan, true)).unwrap();
+                    script.send(Input::Key(vk, scan, false)).unwrap();
+                    // Held as the cursor leaves: let go of before.
+                    script.send(Input::Key(vk, scan, true)).unwrap();
+                    script.send(Input::Raw(back, 0)).unwrap();
+                    script.send(Input::Key(vk, scan, false)).unwrap();
+                }
+            }
+            for (got, x, code, times) in [(&a, 0, 30, 2 * TIMES), (&b, 1919, 48, TIMES)] {
+                for i in 0..times {
+                    let enter = next_got(got);
+                    assert_eq!(enter, Msg::Enter { x, y: 300 }, "{code}, {i}, {both}");
+                    for down in [true, false, true, false] {
+                        assert_eq!(next_got(got), key(code, down), "{i}, {both}");
+                    }
+                    assert_eq!(next_got(got), Msg::Leave, "{code}, {i}, {both}");
+                }
+                assert_eq!(input_of(got, 100), []);
+            }
+        }
+    }
+
+    /// A key queued after the session's thread found nothing to write, and
+    /// before it took a part of the clipboard, as the capture's thread does
+    /// when it runs just then.
+    #[test]
+    fn a_part_of_the_clipboard_goes_after_the_keys_that_got_their_numbers_before_it() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            Conn::client(TcpStream::connect(addr).unwrap(), SECRET, None).unwrap()
+        });
+        let id = Identity::generate().unwrap();
+        let conn = Conn::server(listener.accept().unwrap().0, SECRET, &id).unwrap();
+        let _client = client.join().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (inputs, _) = conn.input_sender(udp, addr.ip());
+        let (tx, rx) = mpsc::channel();
+        let outlet = Outlet {
+            inputs: Arc::new(Mutex::new(inputs)),
+            tx,
+        };
+        let mut out = ClipSender::new();
+        let text = vec![b'z'; 3 * proto::CLIP_PART_MAX];
+        out.offer(1, vec![(clip::MIME_TEXT.to_owned(), text)])
+            .unwrap();
+        let mut next = || match queued_or_part(&rx, &outlet.inputs, &mut out) {
+            Ok(Event::Write(m)) => Some(m),
+            Err(RecvTimeoutError::Timeout) => None,
+            _ => panic!("neither a message nor nothing"),
+        };
+        outlet.send(key(30, true));
+        assert_eq!(next(), Some(key(30, true)));
+        assert!(matches!(next(), Some(Msg::ClipPart { .. })));
+        outlet.send(key(30, false));
+        outlet.send(key(31, true));
+        assert_eq!(next(), Some(key(30, false)));
+        assert_eq!(next(), Some(key(31, true)));
+        assert!(matches!(next(), Some(Msg::ClipPart { .. })));
+    }
+
+    /// The parts of a clipboard get their numbers on the session's thread,
+    /// the keys on the capture's: both channels have them in one order.
+    #[test]
+    fn keys_beside_clipboards_come_once_and_in_order_over_both_channels() {
+        use cliplink::tests::{Boxed, FakeClipboard};
+        const KEYS: usize = 6000;
+        let fake = FakeClipboard::default();
+        let f = fake.clone();
+        let (script, inputs) = mpsc::channel();
+        let (addr, _server) = start(single(), scripted(Arc::default(), inputs), move || {
+            Ok(Box::new(Boxed(f.clone())) as Box<dyn Clipboard + Send>)
+        });
+        let (got, _say) = answering_both(hello(addr, "", 1920, 1080), addr);
+        script.send(Input::Local(1919, 76)).unwrap();
+        wait_got(&got, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        wait_for("the clipboard link", || lock(&fake.watcher).is_some());
+        let text = |n: usize| {
+            let bytes = (0..700_000).map(|i| b'a' + ((i / 1000 + n) % 26) as u8);
+            vec![(clip::MIME_TEXT.to_owned(), bytes.collect())]
+        };
+        let typing = thread::spawn(move || {
+            for i in 0..KEYS {
+                script
+                    .send(Input::Key(0x41, 0x1E, i.is_multiple_of(2)))
+                    .unwrap();
+                thread::sleep(Duration::from_micros(100));
+            }
+            script
+        });
+        let copying = thread::spawn(move || {
+            let mut n = 0;
+            while !typing.is_finished() {
+                fake.change(text(n));
+                n += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            fake.change(text(n));
+            (typing.join().unwrap(), text(n))
+        });
+        let (mut keys, mut last) = (0, None);
+        while keys < KEYS {
+            match wait_got(&got, 10, Some).1 {
+                Msg::Key { code: 30, down } => {
+                    assert_eq!(down, keys.is_multiple_of(2), "key {keys}");
+                    keys += 1;
+                }
+                Msg::ClipOffer { formats, .. } => last = Some(formats),
+                Msg::DragExits { .. } => {}
+                m => panic!("{m:?}"),
+            }
+        }
+        let (_script, newest) = copying.join().unwrap();
+        while last.as_ref() != Some(&newest) {
+            last = wait_got(&got, 10, |m| match m {
+                Msg::ClipOffer { formats, .. } => Some(Some(formats)),
+                Msg::Key { .. } => panic!("a key twice"),
+                _ => None,
+            })
+            .1;
+        }
     }
 
     #[test]
