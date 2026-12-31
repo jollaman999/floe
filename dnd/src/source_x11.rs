@@ -35,7 +35,9 @@
 //! nothing there:
 //! - A client puts its strips up while the server says a button is held
 //!   near the border ([`OnFiles::near`]) and for `LINGER` after, as the
-//!   Wayland source does.
+//!   Wayland source does. GNOME tells them of a drag that starts with the
+//!   cursor at rest on them (`XdndEnter`), and where it is (`XdndPosition`)
+//!   only as the mouse moves: the file list is asked for at the first.
 //! - A server sees no button. GNOME takes the `XdndSelection` when any drag
 //!   starts, so the strips come up then, `SERVER_STRIP` thick. They go down
 //!   when the plain pointer (no drag) comes onto one, which it does right
@@ -790,6 +792,18 @@ impl Xdnd {
         );
     }
 
+    /// Asks for the files of the drag over a strip, once.
+    fn ask(&self, o: &mut Over, time: u32) {
+        if !o.uri_list || o.asked {
+            return;
+        }
+        o.asked = true;
+        let (a, strip) = (&self.atoms, o.strip);
+        let _ = self
+            .conn
+            .convert_selection(strip, a.selection, a.uri_list, a.prop, time);
+    }
+
     /// The type list of a drag that announced more than three.
     fn type_list(&self, source: u32) -> Vec<u32> {
         self.conn
@@ -1263,20 +1277,20 @@ impl Xdnd {
                             reported: false,
                             carried: false,
                         });
+                        if self.hold
+                            && self.wayland.is_some()
+                            && !declining
+                            && let Some(o) = &mut over
+                        {
+                            self.ask(o, x11rb::CURRENT_TIME);
+                        }
                     } else if e.type_ == self.atoms.position {
                         let Some(o) = over.as_mut().filter(|o| o.source == d[0]) else {
                             continue;
                         };
                         o.strip = strip;
-                        if o.uri_list && !o.asked && !declining {
-                            o.asked = true;
-                            let _ = self.conn.convert_selection(
-                                strip,
-                                self.atoms.selection,
-                                self.atoms.uri_list,
-                                self.atoms.prop,
-                                d[3],
-                            );
+                        if !declining {
+                            self.ask(o, d[3]);
                         }
                         if o.uri_list && !declining {
                             wl.seen = Some(Instant::now());
@@ -2181,6 +2195,62 @@ mod tests {
         asks.n.store(1, Ordering::SeqCst);
         thread::sleep(CATCH_UP + Duration::from_millis(200));
         assert_eq!(asks.caught.load(Ordering::SeqCst), 1);
+        source.stop();
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn a_drag_that_starts_at_rest_on_a_clients_strip_is_seen() {
+        struct Held;
+        impl crate::source::CursorState for Held {
+            fn away(&self) -> bool {
+                false
+            }
+            fn crossings(&self) -> u64 {
+                0
+            }
+        }
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let log: Log = |a| eprintln!("{a}");
+        let mut source = X11Source::on_xwayland(log, true, Duration::ZERO, &[edge]).unwrap();
+        let (tx, reports) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let report = Box::new(move |paths| {
+            let _ = tx.lock().unwrap().send(paths);
+        });
+        source
+            .start(vec![edge], OnFiles::new(report, Arc::new(Held)))
+            .unwrap();
+        let d = Dragger::open();
+        let strip = d.strip(Duration::from_secs(2)).expect("no strip came");
+        let a = &d.atoms;
+        d.c.set_selection_owner(d.win, a.selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        // GNOME tells where the drag is only as the mouse moves.
+        d.tell(
+            strip,
+            a.enter,
+            [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+        );
+        let asked = |d: &Dragger| {
+            d.next(|e| match e {
+                XEvent::SelectionRequest(r) => Some(r),
+                _ => None,
+            })
+        };
+        let req = asked(&d).expect("the list was not asked for");
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        let wait = Duration::from_secs(3);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        // Once is enough.
+        let at = (d.at.0 as u32) << 16 | d.at.1 as u32;
+        d.tell(strip, a.position, [d.win, 0, at, 0, a.copy]);
+        assert!(asked(&d).is_none(), "asked for twice");
         source.stop();
     }
 }
