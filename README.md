@@ -381,6 +381,9 @@ next. An X11 session asks nothing.
   GNOME programs wait.
 - On a GNOME server, the first click back on the server after a file drag to
   a client only ends that drag.
+- On a GNOME client, programs get about 1000 moves a second from a faster
+  mouse, each time the newest. GNOME takes a program that is busy and gets
+  more of them for one that hangs, and drops the clicks on it.
 
 </details>
 

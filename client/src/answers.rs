@@ -66,6 +66,13 @@ const STILL_PART: u32 = 3;
 const ALL: u32 = 144;
 const ALL_LEAST: u32 = 64;
 const LATE: Duration = Duration::from_millis(500);
+/// A window that is busy answers late though mutter has nothing left, and only
+/// mutter knows: it is not to get more than 400 moves meanwhile. So many go
+/// out at once, and then one each time this long, a little more than a mouse
+/// sends that reports 1000 times a second. Those of the last turn of a stroke
+/// may come on top (`STROKE_MOST` in [`crate::ei`]).
+const BURST: u32 = 50;
+const EVERY: Duration = Duration::from_micros(950);
 /// A global only mutter has.
 const MUTTER: &str = "gtk_shell1";
 
@@ -82,6 +89,8 @@ struct Count {
     /// How long the compositor took for a move at most, by the last answers.
     took: VecDeque<Duration>,
     waits: Option<Waits>,
+    /// When as many may go out at once again as at first: see [`BURST`].
+    rested: Option<Instant>,
 }
 
 /// Moves wait for an answer.
@@ -133,7 +142,17 @@ impl Count {
         self.left() >= self.most()
     }
 
+    /// How much longer the next move waits so that a window that is busy does
+    /// not get too many: see [`BURST`].
+    fn spare(&self, now: Instant) -> Option<Duration> {
+        let ahead = self.rested?.saturating_duration_since(now);
+        let left = ahead.saturating_sub(EVERY * (BURST - 1));
+        (!left.is_zero()).then_some(left)
+    }
+
     fn sent(&mut self, moves: u32, now: Instant) {
+        let rested = self.rested.map_or(now, |at| at.max(now));
+        self.rested = Some(rested + EVERY * moves);
         self.after = self.after.saturating_add(moves).min(ALL);
         let least = self.least();
         let more = self.all().saturating_sub(self.left());
@@ -236,6 +255,11 @@ impl Answers {
     /// may go.
     pub(crate) fn wait(&mut self, now: Instant) -> Option<Duration> {
         self.count.wait(now)
+    }
+
+    /// How much longer moves are to wait for the sake of the window.
+    pub(crate) fn spare(&self, now: Instant) -> Option<Duration> {
+        self.count.spare(now)
     }
 
     /// Whether more went out than the compositor may have left: what goes in
@@ -482,6 +506,42 @@ mod tests {
                 let most = if stopped < MS(1000) { 176 } else { 400 };
                 assert!(went <= most, "{went} after {stopped:?}");
             }
+        }
+    }
+
+    /// A window that is busy, with mutter answering at once, gets fewer moves
+    /// than mutter counts to while it stands still, and a mouse that reports
+    /// 1000 times a second has none of its moves wait.
+    #[test]
+    fn a_busy_window_gets_few_moves() {
+        let us = Duration::from_micros;
+        for (apart, all) in [(us(1000), true), (us(500), false), (us(125), false)] {
+            let start = Instant::now();
+            let mut c = one_that_takes(MS(0));
+            let (mut went, mut longest) = (Vec::new(), Duration::ZERO);
+            for i in 0..16_000 {
+                let now = start + apart * i;
+                match c.spare(now) {
+                    None => {
+                        // Three at a time where the stroke turns.
+                        let moves = if !all && i % 80 == 0 { 3 } else { 1 };
+                        c.sent(moves, now);
+                        c.answered(c.before.len(), None, now);
+                        went.extend((0..moves).map(|_| now));
+                    }
+                    Some(left) => longest = longest.max(left),
+                }
+            }
+            let most = |stands: Duration| {
+                (0..went.len())
+                    .map(|i| went[i..].partition_point(|&t| t < went[i] + stands))
+                    .max()
+                    .unwrap()
+            };
+            let case = format!("a move each {apart:?}");
+            assert_eq!(went.len() == 16_000, all, "{case}");
+            assert!(most(MS(300)) <= 384, "{} at {case}", most(MS(300)));
+            assert!(longest <= EVERY * 3, "waited {longest:?} at {case}");
         }
     }
 

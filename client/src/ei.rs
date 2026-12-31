@@ -822,11 +822,15 @@ impl Core {
     }
 
     /// How long moves wait at most for the compositor to answer, which is
-    /// behind then.
+    /// behind then, or so that a window that is busy does not get too many.
     fn waits_for_answer(&mut self) -> Option<Duration> {
         let now = Instant::now();
-        let left = self.answers.as_mut()?.wait(now)?;
-        self.pace.full(now);
+        let answers = self.answers.as_mut()?;
+        let (left, spare) = (answers.wait(now), answers.spare(now));
+        if left.is_some() {
+            self.pace.full(now);
+        }
+        let left = left.max(spare)?;
         self.pace.unanswered = true;
         Some(left)
     }
@@ -2081,6 +2085,52 @@ mod tests {
         }
         assert_eq!(r.comp.seen.len(), 1000);
         assert!((62..=125).contains(&asked), "asked {asked} times");
+        r.end();
+    }
+
+    /// Moves that come faster than a busy window may get them go in fewer, the
+    /// newest right before a button and at the end, and then nobody wakes up.
+    #[test]
+    fn gnome_gets_the_newest_of_moves_that_come_too_fast() {
+        let Some((mut r, mut display)) = Running::on_gnome() else {
+            return;
+        };
+        let at = |i: u16| Op::MoveTo {
+            x: i.into(),
+            y: 5.0,
+        };
+        let down = Op::Button {
+            code: 0x110,
+            down: true,
+        };
+        let mut read = |r: &mut Running| {
+            r.comp.read(Duration::from_micros(50));
+            display
+                .asked()
+                .into_iter()
+                .for_each(|id| display.answer(id));
+        };
+        for i in 0..1000 {
+            r.send(at(i));
+            if i == 500 {
+                r.send(down);
+            }
+            read(&mut r);
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while r.comp.seen.last() != Some(&at(999)) && Instant::now() < end {
+            read(&mut r);
+        }
+        let seen = &r.comp.seen;
+        assert_eq!(seen.last(), Some(&at(999)));
+        let pressed = seen.iter().position(|op| *op == down).unwrap();
+        assert_eq!(seen[pressed - 1], at(500));
+        assert!(seen.len() < 1000, "none left out");
+        thread::sleep(Duration::from_millis(50));
+        let before = r.turns.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(200));
+        let woke = r.turns.load(Ordering::Relaxed) - before;
+        assert!(woke <= 2, "woke up {woke} times with nothing to do");
         r.end();
     }
 
