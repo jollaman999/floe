@@ -7,16 +7,22 @@
 //! `NSFilenamesPboardType`). When a drag enters it, the file URLs on the
 //! dragging pasteboard are read and reported. The view answers "copy" while
 //! the drag is over it, so the drag goes on, and refuses the drop: files let
-//! go on the strip stay where they are. The windows are on the screen only
-//! while a mouse button is down with the cursor near the edge ([`Look`]), so
-//! that a click at the very edge goes to what is there, and are put where the
-//! edges are then: the monitors may have changed.
+//! go on the strip stay where they are. The windows lie there always, but let
+//! the mouse through to what is below them until it moves with a button down
+//! ([`Look`]): a click at the very edge goes there, and files thrown at the
+//! edge, there within a tenth of a second, find a strip that is on the screen
+//! already. A window put on it only then may take half a second to come up,
+//! and is not told of a drag that is at rest by then. With each press they
+//! are put where the edges are then: the monitors may have changed.
 //!
 //! A drag that crossed to a client stays alive here: its button-up went to
 //! the client. When it is over there ([`DragSource::end_drag`]) a small
 //! window of the same refusing view is put under the local cursor and a
-//! button-up is posted onto it, behind the capture's event tap: the drag ends
-//! on Floe's own window, declined, and falls onto no other window.
+//! button-up is posted onto it: the drag ends on Floe's own window, declined,
+//! and falls onto no other window. It is posted where the mouse's own events
+//! come in, marked ([`RELEASE_MARK`]) for the capture's event tap to let it
+//! by: that swallowed the mouse's button-up, and macOS drops the next press
+//! of a button it still has down there.
 //!
 //! On a client ([`MacDragSource::holding`]) the server puts the button-up in
 //! right after the crossing, while the cursor is still on the strip: the
@@ -41,17 +47,20 @@ use crate::{Rect, Side};
 
 /// How wide the strip along the edge is, in points.
 const STRIP: f64 = 1.0;
-/// How near the edge the cursor has to be with a button down for the strips
-/// to come up, in points: further than it goes in a [`POLL`].
-const NEAR: f64 = 300.0;
-/// How often the buttons and the cursor are looked at while a drag may begin
-/// or go on; not at all otherwise.
+/// How often the buttons are looked at while a drag may begin or go on; not at
+/// all otherwise.
 const POLL: Duration = Duration::from_millis(50);
+/// The same while a button is down: for the strips to be there before what is
+/// dragged is, and to be gone before the click after it.
+const POLL_DOWN: Duration = Duration::from_millis(10);
+/// How far from where the button went down the cursor has to be for a drag to
+/// go on, in points: a hand that clicks stays within.
+const MOVED: f64 = 3.0;
 /// How long after a press was told of they are looked at: on a client the
 /// press may go in a little later.
 const STIRRED: Duration = Duration::from_secs(1);
-/// How long the strips stay up after the button-up of a drag that is over
-/// them or crossed: it is theirs to decline.
+/// How long at most the strips take the mouse after the button-up of a drag
+/// that is theirs to decline ([`Watch::declines`]).
 const DROP_WAIT: Duration = Duration::from_millis(500);
 
 /// A rectangle in Cocoa screen coordinates: points, origin at the bottom
@@ -62,6 +71,13 @@ struct CocoaRect {
     y: f64,
     w: f64,
     h: f64,
+}
+
+impl CocoaRect {
+    /// Whether the point is in it, and not at its border.
+    fn holds(&self, (x, y): (f64, f64)) -> bool {
+        x > self.x && x < self.x + self.w && y > self.y && y < self.y + self.h
+    }
 }
 
 /// The strip `thickness` points wide along the `side` border of `screen`,
@@ -146,67 +162,82 @@ fn strips_on(edges: &[Edge], monitors: &[Rect], main_height: f64) -> Vec<(Side, 
         .collect()
 }
 
-/// Whether `(x, y)` is within [`NEAR`] of `strip`.
-fn near((x, y): (f64, f64), strip: CocoaRect) -> bool {
-    x >= strip.x - NEAR
-        && x <= strip.x + strip.w + NEAR
-        && y >= strip.y - NEAR
-        && y <= strip.y + strip.h + NEAR
-}
-
 /// What is seen of the mouse in one look at it.
 #[derive(Debug, Clone, Copy, Default)]
 struct Sight {
     /// A button is down.
     down: bool,
-    /// The cursor is near an edge.
-    near: bool,
+    /// Where the cursor is.
+    at: (f64, f64),
     /// On a client: the server holds a button near the border
     /// ([`crate::source::OnFiles::near`]).
     held: bool,
-    /// A file drag is over a strip, or crossed to a client.
+    /// A file drag is a strip's to decline ([`Watch::declines`]).
     drag: bool,
     /// On a client: the cursor is on this screen. No press is told of there.
     here: bool,
 }
 
-/// When the strips are on the screen, and whether the mouse is looked at.
+/// When the strips take the mouse, and whether the mouse is looked at.
 #[derive(Debug, Default)]
 struct Look {
     /// A look is to come.
     going: bool,
-    /// The strips are up.
-    shown: bool,
+    /// The strips take the mouse.
+    taking: bool,
     /// When it was last told that a drag may begin.
     stirred: Option<Instant>,
     /// When a button was last seen down.
     down: Option<Instant>,
-    /// [`Sight::held`] of the look before.
+    /// Where the cursor was as the button went down, or before.
+    from: Option<(f64, f64)>,
+    /// [`Sight::held`] of the look before, and whether that or a button down
+    /// was seen then.
     held: bool,
+    pressed: bool,
 }
 
 impl Look {
-    /// A drag may begin: true when nothing looks yet, and a look is to come.
-    fn stir(&mut self, now: Instant) -> bool {
+    /// A drag may begin with the cursor `at`: true when nothing looks yet, and
+    /// a look is to come.
+    fn stir(&mut self, at: (f64, f64), now: Instant) -> bool {
         self.stirred = Some(now);
+        self.from = Some(at);
         !std::mem::replace(&mut self.going, true)
     }
 
-    /// What `sight` at `now` means: whether the strips are to be up. Another
-    /// look is to come while `going`.
+    /// What `sight` at `now` means: whether the strips are to take the mouse.
+    /// Another look is to come while `going`.
     fn look(&mut self, sight: Sight, now: Instant) -> bool {
         let within = |t: Option<Instant>, d| t.is_some_and(|t| now.duration_since(t) < d);
-        // Held for two looks, so that the press has gone in before a strip
-        // comes up under it.
+        // Held for two looks, so that the press has gone to the window below
+        // before a strip is there for it.
         let held = std::mem::replace(&mut self.held, sight.held) && sight.held;
+        self.pressed = sight.down || sight.held;
         if sight.down || held {
             self.down = Some(now);
-            self.shown |= sight.near || held;
+            let from = *self.from.get_or_insert(sight.at);
+            let moved = (sight.at.0 - from.0).hypot(sight.at.1 - from.1) >= MOVED;
+            self.taking |= held || moved;
         } else {
-            self.shown &= sight.drag && within(self.down, DROP_WAIT);
+            self.from = Some(sight.at);
+            self.taking &= sight.drag && within(self.down, DROP_WAIT);
         }
-        self.going = sight.down || self.shown || sight.here || within(self.stirred, STIRRED);
-        self.shown
+        self.going = sight.down || self.taking || sight.here || within(self.stirred, STIRRED);
+        self.taking
+    }
+
+    /// A press at `at` came to a strip and goes on to what is below: it is
+    /// the user's, made before the button-up of the drag was seen. Whether
+    /// the strips have to be told to let the mouse through.
+    fn let_by(&mut self, at: (f64, f64)) -> bool {
+        self.from = Some(at);
+        self.going && std::mem::replace(&mut self.taking, false)
+    }
+
+    /// In how long the next look is, with a button `down` or not.
+    fn next_in(&self, down: bool) -> Duration {
+        if down || self.taking { POLL_DOWN } else { POLL }
     }
 }
 
@@ -247,6 +278,14 @@ impl Watch {
         self.crossed = true;
     }
 
+    /// Whether the button-up of the drag is still to come to a strip after
+    /// it was seen: on a client (`hold`) that of one that crossed is put in
+    /// there. After any other the next click is the user's, and macOS may
+    /// tell the strip of the drop only much later.
+    fn declines(&self, hold: bool) -> bool {
+        hold && self.over && self.crossed
+    }
+
     /// The drag left a strip, or ended on it. Returns the generation to
     /// [`settle`](Self::settle) a moment later: leaving because the capture
     /// moved the cursor away on crossing comes before the crossing is known.
@@ -263,6 +302,275 @@ impl Watch {
         }
         self.generation += 1;
         true
+    }
+}
+
+/// How many presses on the strips go on at most within [`PASSES_IN`]: more
+/// than a hand makes, and an end to it should one come to the strip again.
+const PASSES: u32 = 6;
+const PASSES_IN: Duration = Duration::from_secs(1);
+/// How often a press that came to the strip again is tried again: macOS keeps
+/// the strip under the mouse until the drag let go there is over for it too.
+const TRIES: u32 = 25;
+
+/// What the events of the clicks that go on wait for.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+enum Step {
+    /// There are none.
+    #[default]
+    Idle,
+    /// The strip to let the mouse through.
+    Soon,
+    /// macOS to take the button from the strip. It keeps a button with the
+    /// window its press came to until it goes up, the next press too.
+    Freeing,
+}
+
+/// The buttons whose press came to a strip and went on to what is below: their
+/// button-up goes there too, that of a drag does not.
+#[derive(Debug, Default)]
+struct Passed {
+    /// Those whose button-up did not come to a strip, as when it went to what
+    /// is below by itself.
+    down: Vec<isize>,
+    /// The button pressed last, until its button-up came.
+    held: Option<isize>,
+    step: Step,
+    /// A press is among the events still to be posted.
+    fresh: bool,
+    /// How often the last press came to the strip again.
+    tries: u32,
+    /// The presses that went on since then.
+    lately: Option<(Instant, u32)>,
+    /// The last press posted, until its button-up is: that may come later.
+    posted: Option<(isize, (f64, f64))>,
+}
+
+impl Passed {
+    /// Whether `button` going `down` or up on a strip at `now` goes on.
+    fn goes(&mut self, button: isize, down: bool, now: Instant) -> bool {
+        if !down {
+            return self.up(button);
+        }
+        let (since, n) = self
+            .lately
+            .filter(|(t, _)| now.duration_since(*t) < PASSES_IN)
+            .unwrap_or((now, 0));
+        if n == PASSES {
+            self.up(button);
+            return false;
+        }
+        self.lately = Some((since, n + 1));
+        self.press(button);
+        self.tries = 0;
+        true
+    }
+
+    /// Whether a button other than `button` is down (`held`, a bit for each)
+    /// that was pressed elsewhere, not on a strip a moment before `now`: a
+    /// drag came to the strip, and goes on.
+    fn drags(&self, button: isize, held: usize, now: Instant) -> bool {
+        let lately = self
+            .lately
+            .is_some_and(|(t, _)| now.duration_since(t) < PASSES_IN);
+        let bit = |b: isize| 1usize.checked_shl(b as u32).unwrap_or(0);
+        let here = self.down.iter().filter(|_| lately);
+        held & !here.fold(bit(button), |bits, b| bits | bit(*b)) != 0
+    }
+
+    fn press(&mut self, button: isize) {
+        self.up(button);
+        self.down.push(button);
+        self.held = Some(button);
+        self.fresh = true;
+    }
+
+    /// Whether the press of `button` went on.
+    fn up(&mut self, button: isize) -> bool {
+        let pressed = self.down.contains(&button);
+        self.down.retain(|b| *b != button);
+        self.held = self.held.filter(|b| *b != button);
+        pressed
+    }
+
+    /// An event that went on came to the strip again: whether it is to go on
+    /// once more.
+    fn again(&mut self, button: isize, down: bool) -> bool {
+        if !down {
+            return self.up(button);
+        }
+        self.tries += 1;
+        if self.tries > TRIES {
+            self.up(button);
+            return false;
+        }
+        self.press(button);
+        true
+    }
+
+    /// The event of `button`, going `down` or up at `at`, is posted: whether
+    /// a move goes in before it.
+    fn move_first(&mut self, button: isize, down: bool, at: (f64, f64)) -> bool {
+        dragged(&mut self.posted, button, down, at)
+    }
+
+    /// An event that goes on is there: whether [`due`](Self::due) is to be
+    /// asked for in a moment.
+    fn wait(&mut self) -> bool {
+        let idle = self.step == Step::Idle;
+        if idle {
+            self.step = Step::Soon;
+        }
+        idle
+    }
+
+    /// The strip lets the mouse through: the button to take from it first,
+    /// by a button-up. With `None` the events are posted now.
+    fn due(&mut self) -> Option<isize> {
+        let held = self.held.filter(|_| self.fresh);
+        self.step = if held.is_some() {
+            Step::Freeing
+        } else {
+            Step::Idle
+        };
+        self.fresh &= held.is_some();
+        held
+    }
+
+    /// That button-up came to the strip, or did not in time: whether the
+    /// events are posted now.
+    fn freed(&mut self) -> bool {
+        let was = self.step == Step::Freeing;
+        if was {
+            self.step = Step::Idle;
+            self.fresh = false;
+        }
+        was
+    }
+}
+
+/// How the drag that crossed ends on the cover window. macOS looks for the
+/// window under a drag only when an event of the mouse comes to it, and may
+/// come to that much later than the event was posted: the cover stays until
+/// the drag ended there. Taken away at a fixed time, the drag would now and
+/// then be dropped on what is below.
+///
+/// One move is posted, no more: those that wait when the drag ends go to the
+/// program it came from, which may take them for the start of another.
+#[derive(Default)]
+struct Cover {
+    /// The button-up was posted.
+    released: bool,
+    /// The drag ended.
+    ended: bool,
+    /// How often [`next`](Self::next) was asked since the cover was put where
+    /// it is, or the button-up was posted.
+    ticks: u32,
+    /// How often the cover went after the cursor.
+    moves: u32,
+}
+
+/// How often [`Cover::next`] is asked before the button-up is posted, for
+/// the cover to be in place: 100 ms.
+const COVER_SETTLE: u32 = 5;
+
+/// How often at most after it, for the drag to end: 2 s.
+const COVER_TICKS: u32 = 100;
+
+/// How often at most the cover goes after the cursor.
+const COVER_MOVES: u32 = 10;
+
+/// kCGEventSourceUserData of the button-up posted for a drag that crossed,
+/// and of the move before it: the capture's tap lets these by.
+pub const RELEASE_MARK: i64 = 0x466c_6f67;
+
+/// What to do next with a [`Cover`].
+#[derive(Debug, PartialEq, Eq)]
+enum CoverStep {
+    Wait,
+    /// Post a move, for the drag to see the cover, and the button-up.
+    Release,
+    Close,
+}
+
+impl Cover {
+    fn next(&mut self) -> CoverStep {
+        self.ticks += 1;
+        if !self.released && self.ticks >= COVER_SETTLE {
+            self.released = true;
+            self.ticks = 0;
+            CoverStep::Release
+        } else if self.released && (self.ended || self.ticks > COVER_TICKS) {
+            CoverStep::Close
+        } else {
+            CoverStep::Wait
+        }
+    }
+
+    /// The cursor is not on the cover: whether that goes after it.
+    fn follows(&mut self) -> bool {
+        let goes = !self.released && self.moves < COVER_MOVES;
+        if goes {
+            self.moves += 1;
+            self.ticks = 0;
+        }
+        goes
+    }
+
+    /// The drag left the cover, or was let go of on it.
+    fn left(&mut self) {
+        self.ended |= self.released;
+    }
+}
+
+/// Whether a move goes before the event of `button`, going `down` or up at
+/// `at`, when the events go on one after the other: with the button-up where
+/// the press was not, the mouse was dragged, and its moves went to the strip.
+/// `pressed` keeps the last press, `None` at the first event.
+fn dragged(
+    pressed: &mut Option<(isize, (f64, f64))>,
+    button: isize,
+    down: bool,
+    at: (f64, f64),
+) -> bool {
+    if down {
+        *pressed = Some((button, at));
+        return false;
+    }
+    pressed
+        .take_if(|(b, _)| *b == button)
+        .is_some_and(|(_, from)| from != at)
+}
+
+/// Set once a press that came to a strip goes on to what is below.
+static GOES_ON: AtomicBool = AtomicBool::new(false);
+
+/// Kept by who has the events of the buttons before macOS finds the window
+/// they go to: where the button was pressed.
+#[derive(Default)]
+pub struct Pressed(Option<(isize, (f64, f64))>);
+
+impl Pressed {
+    /// `button` goes `down` or up at `at`: whether a move to there is to go
+    /// in first. A press that came to a strip goes on a moment later, and
+    /// the strip had the moves made until macOS is done with that. When the
+    /// button-up is the next thing, what is below hears of none that ends
+    /// where it is.
+    pub fn move_first(&mut self, button: isize, down: bool, at: (f64, f64)) -> bool {
+        if down {
+            GOES_ON.store(false, Ordering::Relaxed);
+        }
+        dragged(&mut self.0, button, down, at) && GOES_ON.load(Ordering::Relaxed)
+    }
+}
+
+/// Whether an event of NSEventType `ty` is a button going down (true) or up;
+/// `None` for any other.
+fn button_event(ty: usize) -> Option<bool> {
+    match ty {
+        1 | 3 | 25 => Some(true),
+        2 | 4 | 26 => Some(false),
+        _ => None,
     }
 }
 
@@ -323,11 +631,14 @@ mod imp {
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
-    use std::sync::{Arc, Mutex, MutexGuard, Once};
+    use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, Weak};
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use super::{CocoaRect, Look, POLL, Sight, Watch, Windows, around, near, strips_on};
+    use super::{
+        CocoaRect, Cover, CoverStep, GOES_ON, Look, POLL, Passed, RELEASE_MARK, Sight, Step, Watch,
+        Windows, around, button_event, strips_on,
+    };
     use crate::source::{DragSource, Edge, OnFiles};
     use crate::{Log, Rect};
 
@@ -429,6 +740,11 @@ mod imp {
             button: u32,
         ) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGEventGetFlags(event: *mut c_void) -> u64;
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventGetType(event: *mut c_void) -> u32;
+        fn CGEventGetIntegerValueField(event: *mut c_void, field: u32) -> i64;
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -528,14 +844,20 @@ mod imp {
     const COVER: f64 = 64.0;
     // CGEventType.
     const LEFT_MOUSE_UP: u32 = 2;
+    const RIGHT_MOUSE_UP: u32 = 4;
+    const OTHER_MOUSE_UP: u32 = 26;
+    const MOUSE_MOVED: u32 = 5;
+    const RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const OTHER_MOUSE_DRAGGED: u32 = 27;
     const LEFT_MOUSE_DRAGGED: u32 = 6;
     /// kCGSessionEventTap: after the capture's HID level tap, which so does
     /// not take the events for the client.
     const SESSION_EVENT_TAP: u32 = 1;
-    /// How long the cover is on screen before the button-up is posted onto
-    /// it, and how long it stays after.
-    const COVER_SETTLE: Duration = Duration::from_millis(100);
-    const COVER_KEEP: Duration = Duration::from_millis(500);
+    /// kCGHIDEventTap: where the events of the mouse itself come in, in front
+    /// of the capture's tap.
+    const HID_EVENT_TAP: u32 = 0;
+    /// How often it is looked at how the drag on the cover goes on.
+    const COVER_POLL: Duration = Duration::from_millis(20);
     /// How long after a drag left a strip it is reported gone unless it
     /// crossed: the capture moves the cursor away from the edge on crossing
     /// before the crossing reaches [`DragSource::crossed`].
@@ -550,10 +872,30 @@ mod imp {
     #[cfg(not(target_arch = "aarch64"))]
     const BOOL_ENC: &str = "c";
 
+    /// How long a click that came to a strip waits for the strip to let the
+    /// mouse through, before it goes on to what is below.
+    const PASS_SETTLE: Duration = Duration::from_millis(5);
+    /// The same for one that came to the strip again.
+    const PASS_AGAIN: Duration = Duration::from_millis(20);
+    /// How long at most the button-up that takes the button from the strip is
+    /// waited for.
+    const FREE_WAIT: Duration = Duration::from_millis(50);
+    /// kCGMouseEventButtonNumber.
+    const BUTTON_NUMBER: u32 = 3;
+    /// kCGMouseEventClickState.
+    const CLICK_STATE: u32 = 1;
+    /// kCGEventSourceUserData, and what it is on an event that went on, and
+    /// on the button-up that takes the button from the strip.
+    const USER_DATA: u32 = 42;
+    const WENT_ON: i64 = 0x466c_6f65;
+    const FREES: i64 = WENT_ON + 1;
+
     /// What the strips of one `start` share with the source.
     struct Shared {
         on_files: OnFiles,
         watch: Mutex<Watch>,
+        /// The strips themselves, for a click that comes to one.
+        strips: OnceLock<Weak<Strips>>,
     }
 
     impl Shared {
@@ -566,6 +908,203 @@ mod imp {
         /// The strip views of this (main) thread and whom each reports to.
         /// A cover's view is not here: it reports nothing and refuses all.
         static VIEWS: RefCell<Vec<(Id, Arc<Shared>)>> = const { RefCell::new(Vec::new()) };
+        /// The buttons going on to what is below the strips, and their events
+        /// still to be posted.
+        static PASSED: RefCell<(Passed, Vec<Id>)> =
+            RefCell::default();
+        /// The view of the cover shown last, and how its drag goes on.
+        static COVERED: RefCell<Option<(Id, Cover)>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `f` on what is known of the drag on the cover with this view;
+    /// `None` when there is none, or a later one.
+    fn covered<R>(view: Id, f: impl FnOnce(&mut Cover) -> R) -> Option<R> {
+        COVERED.with(|c| match c.borrow_mut().as_mut() {
+            Some((v, cover)) if *v == view => Some(f(cover)),
+            _ => None,
+        })
+    }
+
+    /// Has a click that came to a strip go on to what is below it, where it
+    /// would have gone without the strip. False when `event` is none.
+    ///
+    /// # Safety
+    /// Main thread only; an NSEvent.
+    unsafe fn pass_on(event: Id) -> bool {
+        unsafe {
+            let Some(down) = button_event(msg!(usize; event, c"type")) else {
+                return false;
+            };
+            let window = msg!(Id; event, c"window");
+            if window.is_null() {
+                return false;
+            }
+            let Some(shared) = shared_of(msg!(Id; window, c"contentView")) else {
+                return false;
+            };
+            let of = msg!(Id; event, c"CGEvent");
+            if of.is_null() {
+                return false;
+            }
+            let mark = CGEventGetIntegerValueField(of, USER_DATA);
+            if mark == FREES {
+                if PASSED.with(|p| p.borrow_mut().0.freed()) {
+                    post_passed();
+                }
+                return true;
+            }
+            let again = mark == WENT_ON;
+            let button = msg!(isize; event, c"buttonNumber");
+            let held = msg!(usize; class(c"NSEvent"), c"pressedMouseButtons");
+            let goes = PASSED.with(|p| {
+                let passed = &mut p.borrow_mut().0;
+                // The strip stays for the drag, or it would not hear of it.
+                if down && !again && passed.drags(button, held, Instant::now()) {
+                    return false;
+                }
+                if again {
+                    passed.again(button, down)
+                } else {
+                    passed.goes(button, down, Instant::now())
+                }
+            });
+            if !goes {
+                return again;
+            }
+            // A new one: a copy keeps the window it went to, the strip.
+            let new = click_event(
+                msg!(usize; event, c"type") as u32,
+                button,
+                CGEventGetLocation(of),
+                CGEventGetIntegerValueField(of, CLICK_STATE),
+                CGEventGetFlags(of),
+                WENT_ON,
+            );
+            if new.is_null() {
+                return false;
+            }
+            let at = CGEventGetLocation(of);
+            if let Some(strips) = shared.strips.get().and_then(Weak::upgrade)
+                && down
+            {
+                strips.let_by(if again { pointer() } else { (at.x, at.y) });
+            }
+            if down {
+                GOES_ON.store(true, Ordering::Relaxed);
+            }
+            let first = PASSED.with(|p| {
+                let (passed, waiting) = &mut *p.borrow_mut();
+                waiting.push(new);
+                passed.wait()
+            });
+            if first {
+                on_main_after(if again { PASS_AGAIN } else { PASS_SETTLE }, || {
+                    let Some(button) = PASSED.with(|p| p.borrow_mut().0.due()) else {
+                        post_passed();
+                        return;
+                    };
+                    let (x, y) = pointer();
+                    let up = match button {
+                        0 => LEFT_MOUSE_UP,
+                        1 => RIGHT_MOUSE_UP,
+                        _ => OTHER_MOUSE_UP,
+                    };
+                    let up = click_event(up, button, NSPoint { x, y }, 1, 0, FREES);
+                    if !up.is_null() {
+                        CGEventPost(SESSION_EVENT_TAP, up);
+                        CFRelease(up as *const c_void);
+                    }
+                    on_main_after(FREE_WAIT, || {
+                        if PASSED.with(|p| p.borrow_mut().0.freed()) {
+                            post_passed();
+                        }
+                    });
+                });
+            }
+            true
+        }
+    }
+
+    /// A mouse event of type `ty`, marked `mark` ([`WENT_ON`], [`FREES`]); the
+    /// caller's to release. Null when it cannot be made.
+    ///
+    /// # Safety
+    /// Calls into Quartz.
+    unsafe fn click_event(
+        ty: u32,
+        button: isize,
+        at: NSPoint,
+        clicks: i64,
+        flags: u64,
+        mark: i64,
+    ) -> Id {
+        unsafe {
+            let e = CGEventCreateMouseEvent(null_mut(), ty, at, button as u32);
+            if !e.is_null() {
+                CGEventSetIntegerValueField(e, CLICK_STATE, clicks);
+                CGEventSetIntegerValueField(e, USER_DATA, mark);
+                CGEventSetFlags(e, flags);
+            }
+            e
+        }
+    }
+
+    /// The type of a move with `button` held.
+    fn drag_type(button: isize) -> u32 {
+        match button {
+            0 => LEFT_MOUSE_DRAGGED,
+            1 => RIGHT_MOUSE_DRAGGED,
+            _ => OTHER_MOUSE_DRAGGED,
+        }
+    }
+
+    /// Posts the events of the clicks that go on, in the order they came,
+    /// behind the capture's tap, which had them already.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn post_passed() {
+        let (events, held) = PASSED.with(|p| {
+            let (passed, waiting) = &mut *p.borrow_mut();
+            (std::mem::take(waiting), passed.held)
+        });
+        let (x, y) = pointer();
+        let mut moved = false;
+        // The modifiers held, for the moves put in too.
+        let mut flags = 0;
+        for e in events {
+            // SAFETY: made by `click_event`, let go of here.
+            unsafe {
+                let at = CGEventGetLocation(e);
+                moved |= (at.x, at.y) != (x, y);
+                flags = CGEventGetFlags(e);
+                let button = CGEventGetIntegerValueField(e, BUTTON_NUMBER) as isize;
+                let down = button_event(CGEventGetType(e) as usize) == Some(true);
+                if PASSED.with(|p| p.borrow_mut().0.move_first(button, down, (at.x, at.y))) {
+                    let drag = click_event(drag_type(button), button, at, 0, flags, WENT_ON);
+                    if !drag.is_null() {
+                        CGEventPost(SESSION_EVENT_TAP, drag);
+                        CFRelease(drag as *const c_void);
+                    }
+                }
+                CGEventPost(SESSION_EVENT_TAP, e);
+                CFRelease(e as *const c_void);
+            }
+        }
+        // A press puts the cursor where it was made, a button-up after it
+        // does not: back to where it is.
+        if moved {
+            let ty = held.map_or(MOUSE_MOVED, drag_type);
+            // SAFETY: made and let go of here.
+            unsafe {
+                let button = held.unwrap_or(0);
+                let e = click_event(ty, button, NSPoint { x, y }, 0, flags, WENT_ON);
+                if !e.is_null() {
+                    CGEventPost(SESSION_EVENT_TAP, e);
+                    CFRelease(e as *const c_void);
+                }
+            }
+        }
     }
 
     /// The `Shared` of a strip view.
@@ -682,7 +1221,9 @@ mod imp {
                 if event.is_null() {
                     break;
                 }
-                msg!((); app, c"sendEvent:", event => Id);
+                if !pass_on(event) {
+                    msg!((); app, c"sendEvent:", event => Id);
+                }
             }
         }
     }
@@ -736,11 +1277,11 @@ mod imp {
     }
 
     unsafe extern "C" fn dragging_entered(this: Id, _sel: Sel, info: Id) -> usize {
-        // SAFETY: called by AppKit on the main thread with the drag.
-        let paths = unsafe { dragged_files(info) };
         let Some(shared) = shared_of(this) else {
             return DRAG_NONE;
         };
+        // SAFETY: called by AppKit on the main thread with the drag.
+        let paths = unsafe { dragged_files(info) };
         if paths.is_empty() {
             return DRAG_NONE;
         }
@@ -757,7 +1298,13 @@ mod imp {
         }
     }
 
+    /// A drag that was on the view ended, there or elsewhere.
+    unsafe extern "C" fn dragging_ended(this: Id, _sel: Sel, _info: Id) {
+        covered(this, Cover::left);
+    }
+
     unsafe extern "C" fn dragging_exited(this: Id, _sel: Sel, _info: Id) {
+        covered(this, Cover::left);
         if let Some(s) = shared_of(this)
             && s.watch().over
         {
@@ -768,6 +1315,7 @@ mod imp {
     /// Refuses the drop: the strip only watches drags go by. A drag let go
     /// on it ended without crossing.
     unsafe extern "C" fn refuse_drop(this: Id, _sel: Sel, _info: Id) -> u8 {
+        covered(this, Cover::left);
         if let Some(s) = shared_of(this)
             && s.watch().over
         {
@@ -795,11 +1343,13 @@ mod imp {
                 let entered: unsafe extern "C" fn(Id, Sel, Id) -> usize = dragging_entered;
                 let updated: unsafe extern "C" fn(Id, Sel, Id) -> usize = dragging_updated;
                 let exited: unsafe extern "C" fn(Id, Sel, Id) = dragging_exited;
+                let ended: unsafe extern "C" fn(Id, Sel, Id) = dragging_ended;
                 let refuse: unsafe extern "C" fn(Id, Sel, Id) -> u8 = refuse_drop;
-                let methods: [(&CStr, *const c_void, *const c_char); 5] = [
+                let methods: [(&CStr, *const c_void, *const c_char); 6] = [
                     (c"draggingEntered:", entered as *const c_void, op.as_ptr()),
                     (c"draggingUpdated:", updated as *const c_void, op.as_ptr()),
                     (c"draggingExited:", exited as *const c_void, none.as_ptr()),
+                    (c"draggingEnded:", ended as *const c_void, none.as_ptr()),
                     (
                         c"prepareForDragOperation:",
                         refuse as *const c_void,
@@ -929,6 +1479,16 @@ mod imp {
         }
     }
 
+    /// Has a window of `open_window` take the mouse, and what is dragged, or
+    /// let it through to what is below.
+    ///
+    /// # Safety
+    /// Main thread only; `window` from `open_window`.
+    unsafe fn take_mouse(window: Id, on: bool) {
+        let _pool = Pool::new();
+        unsafe { msg!((); window, c"setIgnoresMouseEvents:", u8::from(!on) => u8) };
+    }
+
     /// Takes a window of `open_window` away.
     ///
     /// # Safety
@@ -956,29 +1516,79 @@ mod imp {
         (p.x, p.y)
     }
 
-    /// Posts a left drag move and button-up where the cursor is, behind the
-    /// capture's tap: the drag still held here sees the window under the
-    /// cursor (the cover) and ends there.
+    /// Where the cursor is, in global display coordinates; on any thread.
+    fn pointer() -> (f64, f64) {
+        // SAFETY: plain calls; the event is let go of here.
+        unsafe {
+            let probe = CGEventCreate(null_mut());
+            if probe.is_null() {
+                return (0.0, 0.0);
+            }
+            let at = CGEventGetLocation(probe);
+            CFRelease(probe as *const c_void);
+            (at.x, at.y)
+        }
+    }
+
+    /// Posts a left drag move where the cursor is, and a button-up: the drag
+    /// still held here sees the window under the cursor (the cover), and ends
+    /// there. In front of the capture's tap, so that the button is up also in
+    /// what macOS keeps of the mouse itself ([`RELEASE_MARK`]).
     ///
     /// # Safety
     /// Calls into Quartz.
     unsafe fn post_release() {
-        unsafe {
-            let probe = CGEventCreate(null_mut());
-            if probe.is_null() {
-                return;
-            }
-            let at = CGEventGetLocation(probe);
-            CFRelease(probe as *const c_void);
-            for ty in [LEFT_MOUSE_DRAGGED, LEFT_MOUSE_UP] {
-                let e = CGEventCreateMouseEvent(null_mut(), ty, at, 0);
+        let (x, y) = pointer();
+        for ty in [LEFT_MOUSE_DRAGGED, LEFT_MOUSE_UP] {
+            // SAFETY: made and let go of here.
+            unsafe {
+                let e = CGEventCreateMouseEvent(null_mut(), ty, NSPoint { x, y }, 0);
                 if !e.is_null() {
-                    CGEventPost(SESSION_EVENT_TAP, e);
+                    CGEventSetIntegerValueField(e, USER_DATA, RELEASE_MARK);
+                    CGEventPost(HID_EVENT_TAP, e);
                     CFRelease(e as *const c_void);
                 }
             }
         }
-        log!("the drag that crossed ended on the cover window");
+    }
+
+    /// Has the drag still held here end on `cover`, shown around `at`, and
+    /// takes the cover away then ([`Cover`]). Until the button-up it goes after
+    /// a cursor put elsewhere meanwhile: the drop is not to go to what is there.
+    fn end_on(cover: Window, mut at: (f64, f64)) {
+        on_main_after(COVER_POLL, move || {
+            // SAFETY: on the main thread; the cover is made by `open_window`
+            // and used by nothing after it is closed.
+            unsafe {
+                let view = msg!(Id; cover.id(), c"contentView");
+                let now = cursor();
+                if !around(at, COVER).holds(now) && covered(view, Cover::follows) == Some(true) {
+                    let to = around(now, COVER);
+                    msg!((); cover.id(), c"setFrameOrigin:",
+                        NSPoint { x: to.x, y: to.y } => NSPoint);
+                    at = now;
+                }
+                match covered(view, |c| (c.next(), c.ended)) {
+                    Some((CoverStep::Wait, _)) => {}
+                    Some((CoverStep::Release, _)) => post_release(),
+                    Some((CoverStep::Close, ended)) => {
+                        log!(
+                            "the drag that crossed ended on the cover window{}",
+                            if ended { "" } else { ", which did not see it" }
+                        );
+                        COVERED.with(|c| c.take());
+                        close_window(cover.id());
+                        return;
+                    }
+                    // A later one took over.
+                    None => {
+                        close_window(cover.id());
+                        return;
+                    }
+                }
+            }
+            end_on(cover, at);
+        });
     }
 
     /// A window, to hand to the main thread.
@@ -994,7 +1604,7 @@ mod imp {
         }
     }
 
-    /// The strips of one start, made, shown and hidden on the main thread.
+    /// The strips of one start, made and changed on the main thread.
     struct Strips {
         edges: Vec<Edge>,
         shared: Arc<Shared>,
@@ -1014,13 +1624,26 @@ mod imp {
         /// does. Not at once, for the press to reach the window it is on.
         /// Called with locks of the caller's held.
         fn stir(self: &Arc<Strips>) {
-            if self.look().stir(Instant::now()) {
+            let at = pointer();
+            if self.look().stir(at, Instant::now()) {
                 let strips = self.clone();
                 on_main_after(POLL, move || strips.look_now());
             }
         }
 
-        /// Looks at the mouse and has the strips up or not; on the main
+        /// A press at `at` came to a strip and goes on to what is below; on
+        /// the main thread.
+        fn let_by(&self, at: (f64, f64)) {
+            if self.look().let_by(at) {
+                self.take(false);
+            }
+            // The drag it came after is over, its end was not seen yet.
+            if self.shared.watch().over {
+                left(&self.shared);
+            }
+        }
+
+        /// Looks at the mouse and has the strips take it or not; on the main
         /// thread.
         fn look_now(self: &Arc<Strips>) {
             if self.windows.stopped() {
@@ -1031,52 +1654,55 @@ mod imp {
             // SAFETY: a plain query.
             let down = unsafe { msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") } != 0;
             let held = self.hold && self.shared.on_files.near();
-            let was = self.look().shown;
-            if (down || held) && !was {
+            // A press on its way to what is below must find no strip there.
+            if PASSED.with(|p| p.borrow().0.step != Step::Idle) {
+                self.let_by(pointer());
+            }
+            let (was, pressed) = {
+                let look = self.look();
+                (look.taking, look.pressed)
+            };
+            if (down || held) && !pressed {
                 self.place();
             }
-            // SAFETY: on the main thread.
-            let at = unsafe { cursor() };
             let sight = Sight {
                 down,
+                at: pointer(),
                 held,
-                near: down && self.windows.with(|w| w.iter().any(|(r, _)| near(at, *r))),
-                drag: {
-                    let watch = self.shared.watch();
-                    watch.over || watch.crossed
-                },
+                drag: self.shared.watch().declines(self.hold),
                 here,
             };
-            let (shown, going) = {
+            let (taking, next) = {
                 let mut look = self.look();
-                (look.look(sight, Instant::now()), look.going)
+                let taking = look.look(sight, Instant::now());
+                (taking, look.going.then(|| look.next_in(down)))
             };
-            if shown != was {
-                self.show(shown);
+            if taking != was {
+                self.take(taking);
+                // One that ended on a strip without a word to it.
+                if !taking && self.shared.watch().over {
+                    left(&self.shared);
+                }
             }
-            if going {
+            if let Some(next) = next {
                 let strips = self.clone();
-                on_main_after(POLL, move || strips.look_now());
+                on_main_after(next, move || strips.look_now());
             }
         }
 
-        fn show(&self, up: bool) {
+        /// Has the strips take the mouse or let it through; on the main
+        /// thread.
+        fn take(&self, on: bool) {
             self.windows.with(|w| {
                 for (_, w) in w {
                     // SAFETY: on the main thread; made by `open_window`.
-                    unsafe {
-                        if up {
-                            show_window(w.id());
-                        } else {
-                            msg!((); w.id(), c"orderOut:", null_mut::<c_void>() => Id);
-                        }
-                    }
+                    unsafe { take_mouse(w.id(), on) };
                 }
             });
         }
 
-        /// Makes the windows where the edges are now, unless they are there
-        /// already; on the main thread.
+        /// Puts the windows where the edges are now, letting the mouse through,
+        /// unless they are there already; on the main thread.
         fn place(&self) {
             let wanted = strips_on(&self.edges, &monitors(), main_height());
             let there = self.windows.with(|made| {
@@ -1092,6 +1718,11 @@ mod imp {
                 // SAFETY: on the main thread.
                 match unsafe { open_window(frame, Some(&self.shared), STATUS_LEVEL) } {
                     Ok(w) => {
+                        // SAFETY: on the main thread; made above.
+                        unsafe {
+                            take_mouse(w, false);
+                            show_window(w);
+                        }
                         log!(
                             "file drags watched at the {side:?} edge of ({}, {})-({}, {})",
                             s.left,
@@ -1162,11 +1793,13 @@ mod imp {
                 shared: Arc::new(Shared {
                     on_files,
                     watch: Mutex::new(Watch::default()),
+                    strips: OnceLock::new(),
                 }),
                 windows: Windows::default(),
                 look: Mutex::default(),
                 hold: self.hold,
             });
+            let _ = strips.shared.strips.set(Arc::downgrade(&strips));
             self.strips = Some(strips.clone());
             // What is told is kept by what the source reports into, which
             // the strips hold on to.
@@ -1184,7 +1817,7 @@ mod imp {
                         // One may be going on already.
                         strips.stir();
                     } else {
-                        strips.show(true);
+                        strips.take(true);
                     }
                 }
                 let _ = made_tx.send(());
@@ -1216,8 +1849,9 @@ mod imp {
             }
             on_main(|| {
                 // SAFETY: on the main thread.
-                let cover = match unsafe { open_window(around(cursor(), COVER), None, COVER_LEVEL) }
-                {
+                let at = unsafe { cursor() };
+                // SAFETY: as above.
+                let cover = match unsafe { open_window(around(at, COVER), None, COVER_LEVEL) } {
                     Ok(w) => Window(w),
                     Err(e) => {
                         log!("the drag that crossed is not ended here: {e}");
@@ -1225,16 +1859,12 @@ mod imp {
                     }
                 };
                 // SAFETY: on the main thread; made above.
-                unsafe { show_window(cover.id()) };
-                // Once the cover is on screen, the release goes onto it.
-                on_main_after(COVER_SETTLE, move || {
-                    // SAFETY: plain event calls.
-                    unsafe { post_release() };
-                    on_main_after(COVER_KEEP, move || {
-                        // SAFETY: on the main thread; made above.
-                        unsafe { close_window(cover.id()) };
-                    });
-                });
+                unsafe {
+                    let view = msg!(Id; cover.id(), c"contentView");
+                    COVERED.with(|c| *c.borrow_mut() = Some((view, Cover::default())));
+                    show_window(cover.id());
+                }
+                end_on(cover, at);
             });
         }
 
@@ -1268,6 +1898,7 @@ mod imp {
                     c"draggingEntered:",
                     c"draggingUpdated:",
                     c"draggingExited:",
+                    c"draggingEnded:",
                     c"prepareForDragOperation:",
                     c"performDragOperation:",
                 ] {
@@ -1303,6 +1934,100 @@ mod tests {
 
     fn cocoa(x: f64, y: f64, w: f64, h: f64) -> CocoaRect {
         CocoaRect { x, y, w, h }
+    }
+
+    #[test]
+    fn the_cover_stays_until_the_crossed_drag_ended_on_it() {
+        let step = |c: &mut Cover, n: u32| (0..n).map(|_| c.next()).collect::<Vec<_>>();
+        let mut c = Cover::default();
+        assert!(
+            step(&mut c, COVER_SETTLE - 1)
+                .iter()
+                .all(|s| *s == CoverStep::Wait)
+        );
+        assert_eq!(c.next(), CoverStep::Release);
+        // macOS is late: however long, the cover stays, and nothing more is
+        // posted that would wait there.
+        assert!(step(&mut c, 80).iter().all(|s| *s == CoverStep::Wait));
+        c.left();
+        assert_eq!(c.next(), CoverStep::Close);
+
+        // It goes after the cursor, and settles again: not without end, and
+        // not once the button-up was posted.
+        let mut c = Cover::default();
+        for _ in 0..COVER_MOVES {
+            step(&mut c, COVER_SETTLE - 1);
+            assert!(c.follows());
+        }
+        step(&mut c, COVER_SETTLE - 1);
+        assert!(!c.follows());
+        assert_eq!(c.next(), CoverStep::Release);
+        let mut c = Cover::default();
+        step(&mut c, COVER_SETTLE);
+        assert!(!c.follows());
+
+        // One that left it before the button-up did not end; and one never
+        // seen does not keep the cover there.
+        let mut c = Cover::default();
+        c.left();
+        let steps = step(&mut c, COVER_SETTLE + COVER_TICKS + 1);
+        assert_eq!(steps.last(), Some(&CoverStep::Close));
+        assert_eq!(
+            steps.iter().filter(|s| **s == CoverStep::Release).count(),
+            1
+        );
+        assert_eq!(steps.iter().filter(|s| **s == CoverStep::Close).count(), 1);
+    }
+
+    #[test]
+    fn a_button_up_after_a_press_that_goes_on_has_a_move_go_in_first() {
+        let (a, b) = ((1919.0, 5.0), (1823.0, 5.0));
+        let mut p = Pressed::default();
+        // No strip had this press: what is below had every move of it.
+        assert!(!p.move_first(0, true, a) && !p.move_first(0, false, b));
+        // The strip hears of the press after it was let by.
+        assert!(!p.move_first(0, true, a));
+        GOES_ON.store(true, Ordering::Relaxed);
+        assert!(p.move_first(0, false, b));
+        // Once, and a click is none, nor the button-up of another button.
+        assert!(!p.move_first(0, false, b));
+        assert!(!p.move_first(1, true, a));
+        GOES_ON.store(true, Ordering::Relaxed);
+        assert!(!p.move_first(0, false, b) && !p.move_first(1, false, a));
+        // Forgotten at the next press.
+        assert!(!p.move_first(0, true, a) && !p.move_first(0, false, b));
+    }
+
+    #[test]
+    fn a_button_up_posted_after_its_press_was_has_a_move_go_in_first() {
+        let (a, b, now) = ((1919.0, 5.0), (1823.0, 5.0), Instant::now());
+        let mut p = Passed::default();
+        // The press is posted once the strip has the button no more.
+        assert!(p.goes(0, true, now) && p.wait() && p.due() == Some(0) && p.freed());
+        assert!(!p.move_first(0, true, a));
+        // Then its button-up comes to the strip, and is posted by itself.
+        assert!(p.goes(0, false, now) && p.wait() && p.due().is_none());
+        assert!(p.move_first(0, false, b));
+        // A click has none.
+        assert!(p.goes(0, true, now) && !p.move_first(0, true, a));
+        assert!(p.goes(0, false, now) && !p.move_first(0, false, a));
+    }
+
+    #[test]
+    fn a_drag_that_was_over_on_the_strip_goes_on_with_a_move() {
+        let (a, b) = ((1919.0, 735.0), (1819.0, 735.0));
+        let mut p = None;
+        // A click: none.
+        assert!(!dragged(&mut p, 0, true, a) && !dragged(&mut p, 0, false, a));
+        // Pressed at one place and let go of at another.
+        assert!(!dragged(&mut p, 0, true, a) && dragged(&mut p, 0, false, b));
+        // The next click starts anew.
+        assert!(!dragged(&mut p, 0, true, b) && !dragged(&mut p, 0, false, b));
+        // The button-up alone, its press never seen.
+        assert!(!dragged(&mut p, 0, false, a));
+        // Another button's.
+        assert!(!dragged(&mut p, 1, true, a) && !dragged(&mut p, 0, false, b));
+        assert!(dragged(&mut p, 1, false, b));
     }
 
     #[test]
@@ -1343,6 +2068,10 @@ mod tests {
     #[test]
     fn the_cover_is_centred_on_the_cursor() {
         assert_eq!(around((100.0, 50.0), 64.0), cocoa(68.0, 18.0, 64.0, 64.0));
+        let cover = around((960.0, 540.0), 40.0);
+        assert!(cover.holds((960.0, 540.0)) && cover.holds((979.0, 521.0)));
+        // Put back at the edge meanwhile.
+        assert!(!cover.holds((1919.0, 540.0)) && !cover.holds((960.0, 560.0)));
     }
 
     #[test]
@@ -1399,27 +2128,47 @@ mod tests {
     }
 
     #[test]
-    fn the_strips_are_up_only_while_a_button_is_down_near_the_edge() {
+    fn the_strips_take_the_mouse_only_once_it_moves_with_a_button_down() {
         let at = Instant::now();
         let ms = |n| at + Duration::from_millis(n);
-        let up = Sight::default();
-        let away = Sight { down: true, ..up };
-        let close = Sight { near: true, ..away };
+        let up = |x| Sight {
+            at: (x, 500.0),
+            ..Sight::default()
+        };
+        let down = |x| Sight {
+            down: true,
+            ..up(x)
+        };
         let mut l = Look::default();
-        assert!(l.stir(at));
-        assert!(!l.stir(ms(10)), "one look is to come already");
-        // A click elsewhere, and none for a while after it: no more looks.
-        assert!(!l.look(away, ms(50)));
-        assert!(!l.look(up, ms(100)) && l.going);
-        assert!(!l.look(up, ms(1200)) && !l.going);
-        // A press that goes in late, dragged to the edge and let go there.
-        assert!(l.stir(ms(2000)));
-        assert!(!l.look(up, ms(2050)) && l.going);
-        assert!(!l.look(away, ms(2100)));
-        assert!(l.look(close, ms(4000)));
-        assert!(l.look(away, ms(4050)) && l.going, "up until it is let go");
-        assert!(!l.look(up, ms(4100)), "gone for the next click");
+        assert!(l.stir((900.0, 500.0), at));
+        assert!(
+            !l.stir((900.0, 500.0), ms(10)),
+            "one look is to come already"
+        );
+        // Thrown at the edge, and at rest there by the first look.
+        assert!(l.look(down(1919.0), ms(50)) && l.going);
+        assert_eq!(l.next_in(true), POLL_DOWN);
+        assert!(l.look(down(1919.0), ms(4000)) && l.going);
+        assert!(l.look(down(900.0), ms(4010)), "until it is let go");
+        assert!(!l.look(up(900.0), ms(4020)), "not for the next click");
         assert!(!l.going);
+        // Clicks, long and short and one after the other, by a hand that is
+        // not quite still, and none for a while after them: no more looks.
+        assert!(l.stir((1917.0, 500.0), ms(5000)));
+        for t in 5..100 {
+            assert!(!l.look(down(1917.0 + (t % 3) as f64), ms(5000 + 10 * t)));
+        }
+        assert!(!l.look(up(1919.0), ms(5995)));
+        assert_eq!(l.next_in(false), POLL);
+        assert!(!l.stir((1919.0, 500.0), ms(6010)));
+        assert!(!l.look(down(1919.0), ms(6020)));
+        assert!(!l.look(up(1919.0), ms(6060)) && l.going && !l.pressed);
+        assert!(!l.look(up(1919.0), ms(7100)) && !l.going);
+        // On a client no press is told of: from where it was before.
+        let mut l = Look::default();
+        assert!(!l.look(up(1919.0), at));
+        assert!(!l.look(down(1919.0), ms(50)));
+        assert!(l.look(down(1900.0), ms(60)));
     }
 
     #[test]
@@ -1428,7 +2177,6 @@ mod tests {
         let ms = |n| at + Duration::from_millis(n);
         let held = Sight {
             down: true,
-            near: true,
             drag: true,
             ..Sight::default()
         };
@@ -1437,13 +2185,127 @@ mod tests {
             ..held
         };
         let mut l = Look::default();
-        l.stir(at);
+        l.stir((9.0, 0.0), at);
         assert!(l.look(held, ms(50)));
         assert!(l.look(dropped, ms(100)) && l.going);
         assert!(l.look(dropped, ms(500)));
         assert!(!l.look(dropped, ms(600)));
-        // One that crossed before does not bring them up without a button.
+        // One that crossed before does not have them take it without a button.
         assert!(!l.look(dropped, ms(650)));
+    }
+
+    #[test]
+    fn a_second_button_on_a_strip_does_not_go_on_during_a_drag() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let (left, right, both) = (1, 2, 3);
+        let mut p = Passed::default();
+        assert!(!p.drags(1, right, ms(0)), "nothing else held");
+        assert!(!p.drags(1, 0, ms(0)), "up again already");
+        assert!(p.drags(1, both, ms(0)), "the left one came with a drag");
+        assert!(p.drags(0, both, ms(0)), "or the right one");
+        assert!(!p.goes(1, false, ms(0)), "nor does its button-up");
+        // Both pressed on the strip: the second goes where the first went.
+        assert!(!p.drags(0, left, ms(0)) && p.goes(0, true, ms(0)));
+        assert!(!p.drags(1, both, ms(100)));
+        // The button-up of the first did not come here: a later drag.
+        assert!(p.drags(1, both, ms(1500)));
+    }
+
+    #[test]
+    fn a_click_that_came_to_a_strip_goes_on_to_what_is_below() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let down = |x| Sight {
+            down: true,
+            at: (x, 500.0),
+            ..Sight::default()
+        };
+        let mut l = Look::default();
+        l.stir((900.0, 500.0), at);
+        assert!(l.look(down(1919.0), ms(50)));
+        // Let go and pressed again between two looks: neither was seen.
+        assert!(l.let_by((1919.0, 500.0)));
+        assert!(!l.look(down(1919.0), ms(60)), "the click is not a drag");
+        assert!(l.look(down(1900.0), ms(70)), "until it moves");
+        // Nothing to tell strips that let the mouse through already.
+        let mut l = Look::default();
+        l.stir((1919.0, 500.0), at);
+        assert!(!l.let_by((1919.0, 500.0)));
+
+        let mut p = Passed::default();
+        assert!(!p.goes(0, false, at), "the button-up of a drag");
+        assert!(p.goes(0, true, at) && p.goes(1, true, at));
+        assert!(p.goes(0, false, at) && !p.goes(0, false, at));
+        assert!(p.goes(1, false, at));
+        // A click whose button is up already goes on whole.
+        let mut p = Passed::default();
+        assert!(p.goes(0, true, at) && p.wait() && p.goes(0, false, at) && !p.wait());
+        assert_eq!(p.due(), None);
+        assert!(!p.freed());
+        // One still held is taken from the strip before.
+        assert!(p.goes(0, true, at) && p.wait());
+        assert_eq!(p.due(), Some(0));
+        assert!(!p.wait(), "what comes meanwhile goes with it");
+        assert!(p.freed() && !p.freed());
+        // Its button-up comes to the strip after all: nothing to take.
+        assert!(p.goes(0, false, at) && p.wait());
+        assert_eq!(p.due(), None);
+        // One whose button-up went to what is below by itself is not the
+        // button to take from the strip later.
+        let mut p = Passed::default();
+        assert!(p.goes(1, true, at) && p.wait());
+        assert_eq!(p.due(), Some(1));
+        assert!(p.freed());
+        assert!(p.goes(0, true, at) && p.wait() && p.goes(0, false, at));
+        assert_eq!((p.due(), p.held), (None, None));
+        assert!(p.goes(0, true, at) && p.wait());
+        assert_eq!((p.due(), p.held), (Some(0), Some(0)));
+        // A press that comes to the strip again is tried again, held or not,
+        // and its button-up with it, but not without end.
+        let mut p = Passed::default();
+        assert!(p.goes(0, true, at) && p.wait() && p.due().is_some() && p.freed());
+        assert!(p.again(0, true) && p.wait());
+        assert!(
+            p.goes(0, false, at) && !p.wait(),
+            "let go before the next try"
+        );
+        assert_eq!(p.due(), None);
+        for _ in 1..TRIES {
+            assert!(p.again(0, true) && p.wait() && p.again(0, false));
+            assert_eq!(p.due(), None);
+        }
+        assert!(!p.again(0, true) && !p.again(0, false));
+        assert!(
+            p.goes(0, true, at) && p.again(0, true),
+            "the next has its own"
+        );
+        // One that comes again and again ends; clicks of a hand never do.
+        let mut p = Passed::default();
+        let n = (0..100).filter(|_| p.goes(0, true, ms(500))).count();
+        assert_eq!(n, PASSES as usize);
+        assert!(
+            !p.goes(0, false, ms(510)),
+            "nor the button-up of one that did not"
+        );
+        for t in 2..50 {
+            assert!(p.goes(0, true, ms(1000 * t)) && p.goes(0, false, ms(1000 * t + 80)));
+            assert!(p.goes(0, true, ms(1000 * t + 200)) && p.goes(0, false, ms(1000 * t + 280)));
+        }
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 25, 26, 27].map(button_event),
+            [
+                Some(true),
+                Some(false),
+                Some(true),
+                Some(false),
+                None,
+                None,
+                Some(true),
+                Some(false),
+                None
+            ]
+        );
     }
 
     #[test]
@@ -1454,25 +2316,16 @@ mod tests {
             ..Sight::default()
         };
         let mut l = Look::default();
-        assert!(l.stir(at));
+        assert!(l.stir((0.0, 0.0), at));
         let late = at + Duration::from_secs(60);
         assert!(!l.look(here, late) && l.going);
         assert!(!l.look(Sight::default(), late) && !l.going);
-        assert!(l.stir(late), "the cursor came back");
+        assert!(l.stir((0.0, 0.0), late), "the cursor came back");
         // The server holds a button near the border, the press on its way.
         let held = Sight { held: true, ..here };
         assert!(!l.look(held, late), "not under the press");
         assert!(l.look(held, late));
         assert!(!l.look(here, late));
-    }
-
-    #[test]
-    fn a_cursor_is_near_a_strip_within_reach_of_it() {
-        let s = strip(Side::Right, rect(0, 0, 1920, 1080), MAIN, STRIP);
-        assert!(near((1919.5, 500.0), s));
-        assert!(near((1919.0 - NEAR, 1080.0 + NEAR), s));
-        assert!(!near((1918.0 - NEAR, 500.0), s));
-        assert!(!near((1919.0, -1.0 - NEAR), s));
     }
 
     #[test]
@@ -1499,6 +2352,22 @@ mod tests {
         w.crossed();
         let g = w.left();
         assert!(!w.settle(g));
+    }
+
+    #[test]
+    fn only_a_drag_that_crossed_from_a_client_is_waited_for() {
+        let mut w = Watch::default();
+        assert!(!w.declines(true));
+        w.entered();
+        assert!(
+            !w.declines(true),
+            "let go on the strip: the next click is near"
+        );
+        w.crossed();
+        assert!(w.declines(true));
+        assert!(!w.declines(false), "a server ends it on the cover");
+        w.left();
+        assert!(!w.declines(true));
     }
 
     #[test]

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dnd::source_mac::Pressed;
 use proto::mac_keys::evdev_to_mac;
 use proto::status::Status;
 
@@ -766,6 +767,7 @@ struct Injector {
     keys: KeySwap,
     clicks: Clicks,
     still: Still,
+    pressed: Pressed,
     wheel: WheelLines,
     /// evdev key codes already logged as having no macOS key.
     unmapped: BTreeSet<u32>,
@@ -817,6 +819,7 @@ impl Injector {
             keys: KeySwap::default(),
             clicks: Clicks::default(),
             still: Still::default(),
+            pressed: Pressed::default(),
             wheel: WheelLines::default(),
             unmapped: BTreeSet::new(),
             moves: 0,
@@ -876,8 +879,12 @@ impl Injector {
     }
 
     fn post(&mut self, op: Op) {
-        if matches!(op, Op::Button { down: false, .. })
-            && self.still.needs_move(dnd::sink_mac::carrying())
+        if let Op::Button { code, down } = op
+            && let Some(b) = mac_button(code)
+            && (self
+                .pressed
+                .move_first(b.number as isize, down, (self.pos.x, self.pos.y))
+                | (!down && self.still.needs_move(dnd::sink_mac::carrying())))
         {
             self.post(Op::MoveTo {
                 x: self.pos.x as f32,

@@ -30,6 +30,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use dnd::source_mac::{Pressed, RELEASE_MARK};
 use proto::status::Status;
 use proto::{BUTTON_LEFT, BUTTON_RIGHT, Msg};
 
@@ -108,9 +109,11 @@ unsafe extern "C" {
     ) -> CGEventRef;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventTapPostEvent(proxy: CGEventTapProxy, event: CGEventRef);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
     fn CGEventGetFlags(event: CGEventRef) -> u64;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
@@ -203,6 +206,7 @@ const MOUSE_DELTA_Y: u32 = 5;
 const KEYBOARD_KEYCODE: u32 = 9;
 const SCROLL_FIXED_DELTA_AXIS_1: u32 = 93;
 const SCROLL_FIXED_DELTA_AXIS_2: u32 = 94;
+const SOURCE_USER_DATA: u32 = 42;
 
 const EVENTS: [u32; 14] = [
     LEFT_MOUSE_DOWN,
@@ -412,6 +416,64 @@ unsafe fn before_back(ty: u32, event: CGEventRef) -> bool {
     })
 }
 
+/// Whether the event is one the drag source put in to end a drag that
+/// crossed to a client. The engine is not told of it: it had the mouse's own
+/// button-up, and a press after that one may be held on the client by now.
+///
+/// # Safety
+/// `event` is an event.
+unsafe fn put_in_for_drag(ty: u32, event: CGEventRef) -> bool {
+    matches!(ty, LEFT_MOUSE_DRAGGED | LEFT_MOUSE_UP)
+        && unsafe { CGEventGetIntegerValueField(event, SOURCE_USER_DATA) } == RELEASE_MARK
+}
+
+/// The move that is to go in before `event` of type `ty`, a button let by
+/// (see [`Pressed`]); the caller's to release. Null when none is.
+///
+/// # Safety
+/// `event` is an event.
+unsafe fn move_first(pressed: &mut Pressed, ty: u32, event: CGEventRef) -> CGEventRef {
+    let down = match ty {
+        LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => true,
+        LEFT_MOUSE_UP | RIGHT_MOUSE_UP | OTHER_MOUSE_UP => false,
+        _ => return null_mut(),
+    };
+    // SAFETY: as the caller says.
+    unsafe {
+        let at = CGEventGetLocation(event);
+        let number = CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER);
+        if pressed.move_first(number as isize, down, (at.x, at.y)) {
+            move_to_up(ty, event)
+        } else {
+            null_mut()
+        }
+    }
+}
+
+/// A move with the button of the button-up `event` of type `ty` held, to
+/// where that is; the caller's to release. Null when it cannot be made.
+///
+/// # Safety
+/// `event` is an event.
+unsafe fn move_to_up(ty: u32, event: CGEventRef) -> CGEventRef {
+    let moved = match ty {
+        LEFT_MOUSE_UP => LEFT_MOUSE_DRAGGED,
+        RIGHT_MOUSE_UP => RIGHT_MOUSE_DRAGGED,
+        _ => OTHER_MOUSE_DRAGGED,
+    };
+    // SAFETY: as the caller says; the event made is checked.
+    unsafe {
+        let number = CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER);
+        let e =
+            CGEventCreateMouseEvent(null_mut(), moved, CGEventGetLocation(event), number as u32);
+        if !e.is_null() {
+            CGEventSetIntegerValueField(e, MOUSE_BUTTON_NUMBER, number);
+            CGEventSetFlags(e, CGEventGetFlags(event));
+        }
+        e
+    }
+}
+
 /// Runs `f` on the capture state unless it is missing or already borrowed.
 fn with_ctx<R>(f: impl FnOnce(&mut Ctx) -> R) -> Option<R> {
     CTX.with(|c| c.try_borrow_mut().ok()?.as_mut().map(f))
@@ -435,6 +497,8 @@ struct Stats {
 }
 
 struct Ctx {
+    /// The button pressed last that was not for a client.
+    pressed: Pressed,
     /// The clients next to the server.
     roots: Vec<Root>,
     engine: Engine,
@@ -871,7 +935,7 @@ fn log_screens(monitors: &[Rect]) {
 }
 
 unsafe extern "C" fn tap_callback(
-    _proxy: CGEventTapProxy,
+    proxy: CGEventTapProxy,
     ty: u32,
     event: CGEventRef,
     _user: *mut c_void,
@@ -890,15 +954,31 @@ unsafe extern "C" fn tap_callback(
         return null_mut();
     }
     // SAFETY: as above.
+    if unsafe { put_in_for_drag(ty, event) } {
+        return event;
+    }
+    // SAFETY: as above.
     let done = with_ctx(|c| {
         let swallow = unsafe { c.on_event(ty, event) };
         let action = c.flush();
         let calls = std::mem::take(&mut c.sink_out);
-        (swallow, action, calls, c.sink.clone())
+        let first = if swallow {
+            null_mut()
+        } else {
+            unsafe { move_first(&mut c.pressed, ty, event) }
+        };
+        (swallow, action, calls, c.sink.clone(), first)
     });
     match done {
-        Some((swallow, action, calls, sink)) => {
+        Some((swallow, action, calls, sink, first)) => {
             have_done(action, calls, &sink);
+            if !first.is_null() {
+                // SAFETY: the proxy the tap was called with; made above.
+                unsafe {
+                    CGEventTapPostEvent(proxy, first);
+                    CFRelease(first);
+                }
+            }
             if swallow { null_mut() } else { event }
         }
         None => event,
@@ -925,6 +1005,7 @@ fn capture_thread(
     engine.wake_with(move || this.stop());
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
+            pressed: Pressed::default(),
             roots,
             engine,
             motion: p.motion,
@@ -1157,5 +1238,60 @@ mod tests {
         assert!(took < Duration::from_secs(10), "{took:?}");
         // The thread is gone, its run loop is still there to be told.
         other.stop();
+    }
+
+    #[test]
+    fn the_move_before_a_button_up_is_made_of_it() {
+        const OPTION: u64 = 0x8_0000;
+        for (ty, moved, number) in [
+            (LEFT_MOUSE_UP, LEFT_MOUSE_DRAGGED, 0),
+            (RIGHT_MOUSE_UP, RIGHT_MOUSE_DRAGGED, 1),
+            (OTHER_MOUSE_UP, OTHER_MOUSE_DRAGGED, 4),
+        ] {
+            // SAFETY: made and released here; nothing is posted.
+            unsafe {
+                let up = CGEventCreateMouseEvent(null_mut(), ty, point((9, 5)), number);
+                assert!(!up.is_null());
+                CGEventSetFlags(up, OPTION);
+                // No press came to a strip.
+                assert!(move_first(&mut Pressed::default(), ty, up).is_null());
+                let e = move_to_up(ty, up);
+                assert!(!e.is_null());
+                let at = CGEventGetLocation(e);
+                assert_eq!((CGEventGetType(e), at.x, at.y), (moved, 9.0, 5.0));
+                assert_eq!(
+                    CGEventGetIntegerValueField(e, MOUSE_BUTTON_NUMBER),
+                    i64::from(number)
+                );
+                assert_eq!(CGEventGetFlags(e) & OPTION, OPTION);
+                CFRelease(e);
+                CFRelease(up);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_marked_end_of_a_drag_goes_by_the_engine() {
+        let cases = [
+            (LEFT_MOUSE_UP, RELEASE_MARK, true),
+            (LEFT_MOUSE_DRAGGED, RELEASE_MARK, true),
+            // The mouse's own, and a click that goes on from a strip.
+            (LEFT_MOUSE_UP, 0, false),
+            (LEFT_MOUSE_DRAGGED, 0, false),
+            (LEFT_MOUSE_UP, RELEASE_MARK - 1, false),
+            (LEFT_MOUSE_UP, RELEASE_MARK - 2, false),
+            // No press is put in.
+            (LEFT_MOUSE_DOWN, RELEASE_MARK, false),
+        ];
+        for (ty, mark, by) in cases {
+            // SAFETY: made and released here; nothing is posted.
+            unsafe {
+                let e = CGEventCreateMouseEvent(null_mut(), ty, point((5, 5)), 0);
+                assert!(!e.is_null());
+                CGEventSetIntegerValueField(e, SOURCE_USER_DATA, mark);
+                assert_eq!(put_in_for_drag(ty, e), by, "type {ty} mark {mark:#x}");
+                CFRelease(e);
+            }
+        }
     }
 }
