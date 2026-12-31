@@ -64,6 +64,14 @@ const RESEND_AFTER: [Duration; 11] = [
     Duration::from_secs(1),
 ];
 
+/// Where the client answers sooner, the first goes this long after the
+/// message at the earliest, or once its answer is overdue ([`Trip`]): a click
+/// whose datagram was lost is then still less than a millisecond late. Not
+/// for a message this soon after another, as a wheel turns: the next one's
+/// datagram takes it along ([`ALONG`]).
+const RESEND_SOON: Duration = Duration::from_micros(800);
+const RUN: Duration = Duration::from_millis(2);
+
 /// The most messages kept to send again, and how long: past the last
 /// re-send, TCP is ahead.
 const KEPT_MOST: usize = 256;
@@ -118,9 +126,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Where a client takes the datagrams, once it said so, and the number of
-/// the first message it does not have.
+/// the first message it does not have, with when it first said that.
 #[derive(Debug, Default)]
-pub struct InputPeer(Mutex<Option<(SocketAddr, u64)>>);
+pub struct InputPeer(Mutex<Option<(SocketAddr, u64, Instant)>>);
 
 impl InputPeer {
     /// The client's datagram `m` came from `from`; whether that is new, and
@@ -130,11 +138,31 @@ impl InputPeer {
         let has = word & ((1 << NUMBER_BITS) - 1);
         let asks = (word >> NUMBER_BITS) as u16;
         let mut p = lock(&self.0);
-        let was = p.replace((from, has));
+        let since = p.filter(|(_, had, _)| *had == has).map(|(.., at)| at);
+        let was = p.replace((from, has, since.unwrap_or_else(Instant::now)));
         (
-            was.is_none_or(|(at, _)| at != from),
+            was.is_none_or(|(at, ..)| at != from),
             (asks != 0).then_some(asks),
         )
+    }
+}
+
+/// How long the client's answers take, as TCP keeps it: the mean, and how far
+/// they are off it.
+#[derive(Clone, Copy)]
+struct Trip(Duration, Duration);
+
+impl Trip {
+    /// With an answer that took `d`.
+    fn with(trip: Option<Trip>, d: Duration) -> Trip {
+        trip.map_or(Trip(d, d / 2), |Trip(mean, off)| {
+            Trip((mean * 7 + d) / 8, (off * 3 + mean.abs_diff(d)) / 4)
+        })
+    }
+
+    /// After which an answer is overdue.
+    fn most(self) -> Duration {
+        self.0 + 4 * self.1
     }
 }
 
@@ -142,6 +170,10 @@ impl InputPeer {
 struct Kept {
     number: u64,
     at: Instant,
+    /// It went in a datagram at once, and the client answers.
+    sent: bool,
+    /// It went again since: which of them an answer is to is not known.
+    again: bool,
     /// `None`: it goes over TCP only.
     bytes: Option<Vec<u8>>,
 }
@@ -160,6 +192,11 @@ pub struct InputSender {
     /// When the last message that is urgent went, which of [`RESEND_AFTER`]
     /// comes next and when.
     again: Option<(Instant, usize, Instant)>,
+    /// When the last one went that was sent at once.
+    last: Option<Instant>,
+    trip: Option<Trip>,
+    /// The last message answered had gone again.
+    doubt: bool,
     buf: Vec<u8>,
 }
 
@@ -173,6 +210,9 @@ impl InputSender {
             index: 0,
             kept: VecDeque::new(),
             again: None,
+            last: None,
+            trip: None,
+            doubt: false,
             buf: Vec::with_capacity(PACKET_MAX),
         }
     }
@@ -210,13 +250,16 @@ impl InputSender {
         self.kept.push_back(Kept {
             number,
             at: now,
+            sent: sends,
+            again: false,
             bytes,
         });
         if !sends {
             return;
         }
         self.pack(to, self.kept.len().saturating_sub(ALONG + 1), true);
-        let first = now + RESEND_AFTER[0];
+        let run = (self.last.replace(now)).is_some_and(|at| now < at + RUN);
+        let first = now + self.first(run);
         // One due sooner stays: messages that keep coming do not put it off.
         let due = self.again.map_or(first, |(.., due)| due.min(first));
         self.again = Some((now, 0, due));
@@ -263,16 +306,40 @@ impl InputSender {
         while at < self.kept.len() {
             at = self.pack(to, at, false);
         }
+        for k in &mut self.kept {
+            k.again = true;
+        }
         self.again = (n..RESEND_AFTER.len())
             .map(|n| (from, n, from + RESEND_AFTER[n]))
             .find(|&(.., due)| due > now);
     }
 
+    /// How long after a message what the client does not have goes again
+    /// first; `run`: it came right after another.
+    fn first(&self, run: bool) -> Duration {
+        let trip = self.trip.filter(|_| !run);
+        trip.map_or(RESEND_AFTER[0], |t| {
+            t.most().clamp(RESEND_SOON, RESEND_AFTER[0])
+        })
+    }
+
     /// Where the client takes the datagrams, with those it has forgotten.
     fn has(&mut self) -> Option<SocketAddr> {
-        let (to, has) = (*lock(&self.peer.0))?;
-        while self.kept.front().is_some_and(|k| k.number < has) {
-            self.kept.pop_front();
+        let (to, has, since) = (*lock(&self.peer.0))?;
+        while let Some(k) = self.kept.pop_front_if(|k| k.number < has) {
+            if k.number + 1 == has && k.sent {
+                // One that went again was lost, and tells nothing of how long
+                // an answer takes. Two in a row were not: they take longer
+                // now than was thought.
+                if !k.again || self.doubt {
+                    let took = since.saturating_duration_since(k.at);
+                    self.trip = Some(Trip::with(self.trip, took.min(RESEND_AFTER[1])));
+                }
+                self.doubt = k.again;
+            }
+        }
+        if self.kept.is_empty() {
+            self.again = None;
         }
         Some(to)
     }
@@ -1286,6 +1353,79 @@ mod tests {
             assert!(due <= t0 + MS * i + RESEND_AFTER[0]);
             b.inputs.resend(t0 + MS * i);
         }
+    }
+
+    /// [`first_after_each`], with all answered `took` after they went.
+    fn first_after(took: Duration, apart: Duration) -> (Duration, usize) {
+        first_after_each(20, |_| took, apart)
+    }
+
+    /// Sends `n` presses, each answered `took` after it, and one more that is
+    /// not: when that goes again, and how often one went again before.
+    fn first_after_each(
+        n: u64,
+        took: impl Fn(u64) -> Duration,
+        apart: Duration,
+    ) -> (Duration, usize) {
+        let mut b = between();
+        b.says();
+        let here = b.udp.local_addr().unwrap();
+        let mut t = Instant::now();
+        let (mut has, mut heard) = (0, VecDeque::new());
+        let mut again = 0;
+        for i in 0..n {
+            b.send(&press(30, i % 2 == 0), t);
+            heard.push_back((i + 1, t + took(i)));
+            let next = t + apart;
+            while let Some(at) = b.inputs.due().filter(|at| *at < next) {
+                while let Some((n, at)) = heard.pop_front_if(|h| h.1 <= at) {
+                    has = n;
+                    *lock(&b.peer.0) = Some((here, has, at));
+                }
+                let sent = b.inputs.index;
+                b.inputs.resend(at);
+                again += (b.inputs.index - sent) as usize;
+            }
+            while let Some((n, at)) = heard.pop_front_if(|h| h.1 <= next) {
+                has = n;
+                *lock(&b.peer.0) = Some((here, has, at));
+            }
+            t = next;
+        }
+        assert!(has > 0);
+        b.send(&press(30, true), t);
+        (b.inputs.due().unwrap() - t, again)
+    }
+
+    #[test]
+    fn a_press_goes_again_once_its_answer_is_overdue_and_not_before() {
+        let us = Duration::from_micros;
+        // Before the client was heard to answer that soon, as ever.
+        let mut b = between();
+        b.says();
+        let t = Instant::now();
+        b.send(&press(30, true), t);
+        assert_eq!(b.inputs.due(), Some(t + RESEND_AFTER[0]));
+        // A wired network: less than a millisecond, and nothing twice.
+        assert_eq!(first_after(us(200), 20 * MS), (RESEND_SOON, 0));
+        // A slower one: later than its answers, and nothing twice.
+        let (first, again) = first_after(us(1200), 20 * MS);
+        assert!(us(1200) < first && first <= RESEND_AFTER[0], "{first:?}");
+        assert_eq!(again, 0);
+        // One slower than the first re-send ever was: not more than then.
+        assert_eq!(first_after(5 * MS, 20 * MS), (RESEND_AFTER[0], 20));
+        // One in ten lost, and answered once it went again: still as soon.
+        let lost = |i| if i % 10 == 5 { us(1000) } else { us(200) };
+        assert_eq!(first_after_each(100, lost, 20 * MS), (RESEND_SOON, 10));
+        // Answers that take longer from some time on: a few go twice, then
+        // none.
+        let slower = |i| if i < 20 { us(200) } else { us(1500) };
+        let (first, again) = first_after_each(100, slower, 20 * MS);
+        assert!(us(1500) < first && first <= RESEND_AFTER[0], "{first:?}");
+        assert!((1..10).contains(&again), "{again}");
+        // A wheel that turns: the next one's datagram has it.
+        let (first, again) = first_after(us(200), MS);
+        assert_eq!((first, again), (RESEND_AFTER[0], 0));
     }
 
     #[test]
