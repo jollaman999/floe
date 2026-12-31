@@ -7911,6 +7911,12 @@ const SETTINGS_WINDOW: &str = "floe-settings";
 /// The same of the info window.
 const INFO_WINDOW: &str = "floe-info";
 
+/// The files of their locks, and those saying where they listen.
+pub const SETTINGS_LOCK: &str = "floe-settings.lock";
+pub const SETTINGS_PORT: &str = "floe-settings.port";
+pub const INFO_LOCK: &str = "floe-info.lock";
+pub const INFO_PORT: &str = "floe-info.port";
+
 /// Where a window listens for other Floes, not blocking, and the key they
 /// send first.
 type Wake = std::sync::Arc<(std::net::TcpListener, String)>;
@@ -14174,6 +14180,10 @@ mod tests {
             .join("own");
         let settings = single_in(&dir, SETTINGS_WINDOW).unwrap();
         let info = single_in(&dir, INFO_WINDOW).unwrap();
+        // The files uninstalling takes away.
+        for f in [SETTINGS_LOCK, SETTINGS_PORT, INFO_LOCK, INFO_PORT] {
+            assert!(dir.join(f).exists(), "{f}");
+        }
         let own = OpenWindows {
             settings: true,
             info: false,

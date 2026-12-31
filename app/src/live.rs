@@ -176,22 +176,114 @@ pub fn lock(name: &str, wait: Duration) -> io::Result<Option<Held>> {
     lock_in(&dir, name, wait)
 }
 
-/// [`lock`] in `dir`.
+/// [`lock`] in `dir`. Uninstalling takes the files of the locks away
+/// ([`forget_locks`]): one opened just before that is not the lock any more,
+/// which the next to come makes anew, so what was locked is looked at again.
 pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<Held>> {
-    make_dir(dir)?;
-    let f = open_private(&dir.join(name), false)?;
+    let path = dir.join(name);
     let until = Instant::now() + wait;
+    let going = Instant::now() + GOING_WAIT;
     loop {
-        match f.try_lock() {
-            Ok(()) => return Ok(Some(Held(f))),
-            Err(fs::TryLockError::WouldBlock) => {}
-            Err(fs::TryLockError::Error(e)) => return Err(e),
+        let f = match make_dir(dir).and_then(|()| open_private(&path, false)) {
+            Ok(f) => f,
+            Err(e) if is_going(&e) && Instant::now() < going => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        loop {
+            match f.try_lock() {
+                Ok(()) if gone(&f)? => break,
+                Ok(()) => return Ok(Some(Held(f))),
+                Err(fs::TryLockError::WouldBlock) => {}
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            thread::sleep(Duration::from_millis(100));
         }
-        if Instant::now() >= until {
-            return Ok(None);
-        }
-        thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// How long [`lock_in`] tries again to open a lock whose file or folder is
+/// just being taken away.
+const GOING_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether opening a lock failed with `e` as its folder went just as it was
+/// made or right after, or, on Windows, as its file goes but is still open
+/// somewhere.
+fn is_going(e: &io::Error) -> bool {
+    use io::ErrorKind::{AlreadyExists, NotFound, PermissionDenied};
+    matches!(e.kind(), NotFound | AlreadyExists) || cfg!(windows) && e.kind() == PermissionDenied
+}
+
+/// Whether the file `f` was taken away since it was opened.
+fn gone(f: &File) -> io::Result<bool> {
+    #[cfg(unix)]
+    return Ok(std::os::unix::fs::MetadataExt::nlink(&f.metadata()?) == 0);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_STANDARD_INFO, FileStandardInfo, GetFileInformationByHandleEx,
+        };
+        // SAFETY: plain data; zero is a valid value of every field.
+        let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: a handle alive for the call and a buffer of the size given.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                std::os::windows::io::AsRawHandle::as_raw_handle(f),
+                FileStandardInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.NumberOfLinks == 0 || info.DeletePending != 0)
+    }
+}
+
+/// How long [`forget_locks`] waits for a lock to be let go of: a window
+/// closes a moment after the server or client that quit asked it to.
+const FORGET_WAIT: Duration = Duration::from_secs(2);
+
+/// Takes away the files of the locks in `dir`, `locks` naming each with the
+/// files its holder keeps beside it, for uninstalling: not those of a lock
+/// another Floe holds. Each goes while it is held here, so nobody takes it
+/// meanwhile, and one who opened it before looks again ([`lock_in`]).
+pub fn forget_locks(dir: &Path, locks: &[(&str, &[&str])]) -> io::Result<()> {
+    let until = Instant::now() + FORGET_WAIT;
+    let mut failed = Ok(());
+    for (name, beside) in locks {
+        let r = forget_lock(dir, name, beside, until);
+        failed = failed.and(r);
+    }
+    failed
+}
+
+fn forget_lock(dir: &Path, name: &str, beside: &[&str], until: Instant) -> io::Result<()> {
+    let there = |r: io::Result<()>| match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    };
+    // Made when it is not there: what is beside it may be there alone.
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let wait = until.saturating_duration_since(Instant::now());
+    let Some(held) = lock_in(dir, name, wait)? else {
+        return Ok(());
+    };
+    let mut failed = Ok(());
+    for f in beside {
+        failed = failed.and(there(fs::remove_file(dir.join(f))));
+    }
+    failed = failed.and(there(fs::remove_file(dir.join(name))));
+    drop(held);
+    failed
 }
 
 /// A lock taken with [`lock`], let go of when dropped. It is unlocked before
@@ -214,9 +306,12 @@ impl Drop for Held {
     }
 }
 
+/// The status file's name.
+pub const STATUS_NAME: &str = "floe-status";
+
 /// The status file, in [`dir`].
 fn path() -> Option<PathBuf> {
-    dir().map(|d| d.join("floe-status"))
+    dir().map(|d| d.join(STATUS_NAME))
 }
 
 /// Where a server or client started again after a settings change writes
@@ -1232,6 +1327,104 @@ mod tests {
         }
         fs::remove_dir(&dir).unwrap();
         fs::remove_dir(dir.parent().unwrap()).unwrap();
+    }
+
+    /// Its own folder for a test, not there yet.
+    fn lock_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("floe-live-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn locks_nobody_holds_go_with_what_is_beside_them() {
+        let dir = lock_dir("forget");
+        let locks: [(&str, &[&str]); 2] = [("x.lock", &["x.port"]), ("y.lock", &["y.port"])];
+        // No folder: nothing to do, and none is made.
+        forget_locks(&dir, &locks).unwrap();
+        assert!(!dir.exists());
+        drop(lock_in(&dir, "x.lock", Duration::ZERO).unwrap().unwrap());
+        let held = lock_in(&dir, "y.lock", Duration::ZERO).unwrap().unwrap();
+        for f in ["x.port", "y.port", "other"] {
+            fs::write(dir.join(f), "1").unwrap();
+        }
+        forget_locks(&dir, &locks).unwrap();
+        let left = |f: &str| dir.join(f).exists();
+        assert!(!left("x.lock") && !left("x.port"));
+        assert!(left("y.lock") && left("y.port") && left("other"));
+        assert!(lock_in(&dir, "y.lock", Duration::ZERO).unwrap().is_none());
+        // One let go of a moment later goes too.
+        let later = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        forget_locks(&dir, &locks).unwrap();
+        later.join().unwrap();
+        assert!(!left("y.lock") && !left("y.port") && left("other"));
+        fs::remove_file(dir.join("other")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_taken_away_while_waited_for_is_not_taken() {
+        let dir = lock_dir("waited");
+        let first = lock_in(&dir, "x.lock", Duration::ZERO).unwrap().unwrap();
+        let (d, wait) = (dir.clone(), Duration::from_secs(5));
+        let second = thread::spawn(move || lock_in(&d, "x.lock", wait).unwrap());
+        thread::sleep(Duration::from_millis(300));
+        // The one holding it takes its file away, as `forget_locks` does.
+        fs::remove_file(dir.join("x.lock")).unwrap();
+        drop(first);
+        let second = second.join().unwrap();
+        assert!(second.is_some());
+        // The one that waited holds the lock everybody else finds.
+        assert!(lock_in(&dir, "x.lock", Duration::ZERO).unwrap().is_none());
+        drop(second);
+        fs::remove_file(dir.join("x.lock")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_never_hold_a_lock_that_is_taken_away_again_and_again() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = Arc::new(lock_dir("race"));
+        let (inside, taken) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (both, end) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let takers: Vec<_> = (0..4)
+            .map(|_| {
+                let (dir, inside, taken) = (dir.clone(), inside.clone(), taken.clone());
+                let (both, end) = (both.clone(), end.clone());
+                thread::spawn(move || {
+                    while !end.load(Ordering::SeqCst) {
+                        let Some(held) = lock_in(&dir, "x.lock", Duration::ZERO).unwrap() else {
+                            thread::yield_now();
+                            continue;
+                        };
+                        if inside.fetch_add(1, Ordering::SeqCst) > 0 {
+                            both.store(true, Ordering::SeqCst);
+                        }
+                        thread::yield_now();
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                        taken.fetch_add(1, Ordering::SeqCst);
+                        drop(held);
+                    }
+                })
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+            forget_locks(&dir, &[("x.lock", &[])]).unwrap();
+            let _ = fs::remove_dir(&*dir);
+        }
+        end.store(true, Ordering::SeqCst);
+        for t in takers {
+            t.join().unwrap();
+        }
+        assert!(!both.load(Ordering::SeqCst));
+        assert!(taken.load(Ordering::SeqCst) > 100);
+        let _ = fs::remove_file(dir.join("x.lock"));
+        let _ = fs::remove_dir(&*dir);
     }
 
     #[test]

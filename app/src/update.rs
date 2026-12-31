@@ -1074,7 +1074,7 @@ fn replace(me: &Path, program: &[u8]) -> std::io::Result<()> {
 }
 
 /// The lock held while a program is put in place, with its name.
-const PUT_LOCK: &str = "floe-put.lock";
+pub(crate) const PUT_LOCK: &str = "floe-put.lock";
 /// How long one waits for another Floe putting a program in place, which
 /// writes a few MB.
 const PUT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);

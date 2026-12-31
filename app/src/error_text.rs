@@ -121,6 +121,7 @@ pub enum E {
     PartSettings,
     PartPermissions,
     PartLog,
+    PartLocks,
     InstMake,
     InstRemove,
     InstNoProgram,
@@ -222,7 +223,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 197] = [
+    const ALL: [E; 198] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -323,6 +324,7 @@ impl E {
         E::PartSettings,
         E::PartPermissions,
         E::PartLog,
+        E::PartLocks,
         E::InstMake,
         E::InstRemove,
         E::InstNoProgram,
@@ -1466,6 +1468,16 @@ impl E {
                 "Protokoll",
                 "le journal",
                 "el registro",
+            ],
+            E::PartLocks => [
+                "lock files",
+                "잠금 파일",
+                "ロックファイル",
+                "锁文件",
+                "鎖定檔",
+                "Sperrdateien",
+                "les fichiers de verrou",
+                "los archivos de bloqueo",
             ],
             E::InstMake => [
                 "{a}: {b}",
@@ -2640,6 +2652,7 @@ fn part(p: Part, lang: Lang) -> &'static str {
         Part::Settings => E::PartSettings,
         Part::Permissions => E::PartPermissions,
         Part::Log => E::PartLog,
+        Part::Locks => E::PartLocks,
     };
     k.text(lang)
 }
@@ -3021,6 +3034,7 @@ mod tests {
             Part::Settings,
             Part::Permissions,
             Part::Log,
+            Part::Locks,
         ];
         for p in parts {
             match p {
@@ -3045,7 +3059,8 @@ mod tests {
                 | Part::ReceivedFiles
                 | Part::Settings
                 | Part::Permissions
-                | Part::Log => {}
+                | Part::Log
+                | Part::Locks => {}
             }
         }
         let mut all: Vec<InstallError> = parts.iter().map(|&p| I::Make(p, why())).collect();

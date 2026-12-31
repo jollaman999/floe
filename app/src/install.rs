@@ -22,6 +22,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use crate::config;
+use crate::settings_ui::{INFO_LOCK, INFO_PORT, SETTINGS_LOCK, SETTINGS_PORT};
 
 /// A copy of Floe that a package manager put in place and keeps up to date:
 /// Install leaves the program where it is and only starts it at login, and
@@ -428,6 +429,7 @@ pub enum Part {
     Settings,
     Permissions,
     Log,
+    Locks,
 }
 
 impl Part {
@@ -456,6 +458,7 @@ impl Part {
             Part::Settings => "settings",
             Part::Permissions => "remembered permissions",
             Part::Log => "log",
+            Part::Locks => "lock files",
         }
     }
 }
@@ -953,6 +956,46 @@ pub(crate) mod detached {
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn start_program(_role: &str) -> Started {
     Started::Failed(Error::Unsupported)
+}
+
+/// The locks a Floe takes in [`crate::live::dir`], each with what its holder
+/// keeps beside it there.
+const LOCKS: [(&str, &[&str]); 4] = [
+    (crate::LOCK_NAME, &[crate::live::STATUS_NAME]),
+    (crate::update::PUT_LOCK, &[]),
+    (SETTINGS_LOCK, &[SETTINGS_PORT]),
+    (INFO_LOCK, &[INFO_PORT]),
+];
+
+/// Takes away the locks in `dir` that no Floe holds, with what is beside
+/// them, and, when it is a folder of Floe's `own` that is empty then, `dir`.
+fn remove_locks(dir: &Path, own: bool) -> std::io::Result<()> {
+    crate::live::forget_locks(dir, &LOCKS)?;
+    if own {
+        // Another Floe holds a lock in it, or takes one just now: it stays.
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(())
+}
+
+/// Removes the cache folder `dir` and what is in it, but for the locks when
+/// it is the folder `locks` they are in: [`remove_locks`] takes those that
+/// may go.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn remove_cache(dir: &Path, locks: Option<&Path>) -> std::io::Result<()> {
+    if locks != Some(dir) {
+        return remove_dir(dir);
+    }
+    let is_lock = |p: &Path| {
+        LOCKS
+            .iter()
+            .flat_map(|(lock, beside)| beside.iter().chain([lock]))
+            .any(|n| p.file_name().is_some_and(|f| f == *n))
+    };
+    match clear_dir_but(dir, is_lock) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
 }
 
 /// `floe uninstall [--purge]`: takes away what `install` made; with
@@ -2155,9 +2198,15 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     }
     if purge {
         out.push((Part::Permissions, said(remove_dir(&paths::state()))));
-        out.push((Part::ReceivedFiles, said(remove_dir(&paths::cache()))));
+        let locks = crate::live::dir();
+        let received = remove_cache(&paths::cache(), locks.as_deref());
+        out.push((Part::ReceivedFiles, said(received)));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
             out.push((Part::Settings, said(remove_dir(&dir))));
+        }
+        if let Some(dir) = locks {
+            let own = dir == paths::cache();
+            out.push((Part::Locks, said(remove_locks(&dir, own))));
         }
     }
     out
@@ -3108,6 +3157,9 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
     if purge && let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
         out.push((Part::Settings, said(remove_dir(&dir))));
     }
+    if purge && let Some(dir) = crate::live::dir() {
+        out.push((Part::Locks, said(remove_locks(&dir, false))));
+    }
     out
 }
 
@@ -3141,7 +3193,7 @@ fn program_and_files(
         out.push((
             Part::ReceivedFiles,
             said(match &left {
-                Some(left) => clear_dir_but(dir, left),
+                Some(left) => clear_dir_but(dir, |p| p == left),
                 None => remove_dir(dir),
             }),
         ));
@@ -3149,15 +3201,14 @@ fn program_and_files(
     out
 }
 
-/// Removes what is in the folder `dir` except `keep`; the first that could
-/// not go, after the others.
-#[cfg(any(windows, test))]
-fn clear_dir_but(dir: &Path, keep: &Path) -> std::io::Result<()> {
+/// Removes what is in the folder `dir` except what `keep` says; the first
+/// that could not go, after the others.
+fn clear_dir_but(dir: &Path, keep: impl Fn(&Path) -> bool) -> std::io::Result<()> {
     let mut failed = Ok(());
     for e in fs::read_dir(dir)? {
         let e = e?;
         let path = e.path();
-        if path == keep {
+        if keep(&path) {
             continue;
         }
         let gone = if e.file_type()?.is_dir() {
@@ -3662,10 +3713,16 @@ fn do_uninstall(purge: bool) -> Vec<(Part, Result<(), Error>)> {
         let _ = remove(&paths::version());
     }
     if purge {
-        out.push((Part::ReceivedFiles, said(remove_dir(&paths::cache()))));
+        let locks = crate::live::dir();
+        let received = remove_cache(&paths::cache(), locks.as_deref());
+        out.push((Part::ReceivedFiles, said(received)));
         out.push((Part::Log, said(remove_dir(&paths::state()))));
         if let Some(dir) = config::path().and_then(|p| p.parent().map(Path::to_path_buf)) {
             out.push((Part::Settings, said(remove_dir(&dir))));
+        }
+        if let Some(dir) = locks {
+            let own = dir.ends_with("Library/Caches/floe");
+            out.push((Part::Locks, said(remove_locks(&dir, own))));
         }
     }
     out
@@ -4088,6 +4145,63 @@ mod start_tests {
             assert!(!run_turned_off(&query(on)), "{on}");
         }
         assert!(!run_turned_off(""));
+    }
+
+    #[test]
+    fn removing_everything_takes_the_locks_nobody_holds() {
+        let dir = std::env::temp_dir().join(format!("floe-purge-locks-{}", std::process::id()));
+        let names = || {
+            let all = fs::read_dir(&dir).into_iter().flatten();
+            let mut n: Vec<_> = all
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            n.sort();
+            n
+        };
+        let fill = || {
+            fs::create_dir_all(dir.join("incoming")).unwrap();
+            for f in [
+                "floe.lock",
+                "floe-put.lock",
+                "floe-status",
+                "floe-settings.lock",
+                "floe-settings.port",
+                "floe-info.lock",
+                "floe-info.port",
+                "other",
+            ] {
+                fs::write(dir.join(f), b"").unwrap();
+            }
+        };
+        // Among others' files (the runtime or the temporary folder).
+        fill();
+        remove_locks(&dir, false).unwrap();
+        assert_eq!(names(), ["incoming", "other"]);
+        // In the cache folder, which goes when nothing holds a lock in it.
+        fill();
+        remove_cache(&dir, Some(&dir)).unwrap();
+        remove_locks(&dir, true).unwrap();
+        assert!(!dir.exists());
+        // One held stays, with what its holder keeps beside it.
+        fill();
+        let held = crate::live::lock_in(&dir, SETTINGS_LOCK, Duration::ZERO).unwrap();
+        assert!(held.is_some());
+        remove_cache(&dir, Some(&dir)).unwrap();
+        remove_locks(&dir, true).unwrap();
+        assert_eq!(names(), ["floe-settings.lock", "floe-settings.port"]);
+        assert!(
+            crate::live::lock_in(&dir, SETTINGS_LOCK, Duration::ZERO)
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+        // The locks elsewhere: all of the cache folder goes.
+        fill();
+        remove_cache(&dir, None).unwrap();
+        assert!(!dir.exists());
+        remove_cache(&dir, Some(&dir)).unwrap();
+        remove_locks(&dir, true).unwrap();
+        assert!(!dir.exists());
     }
 
     #[test]
