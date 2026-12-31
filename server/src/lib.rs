@@ -1325,6 +1325,15 @@ const REACH: Reach = Reach {
 /// takes all of them along, for the end of the stroke.
 const TRAIL_MOST: usize = 256;
 
+/// How far back the trail of a [`MotionOut::flush_newest`] goes, which sends
+/// one datagram where [`REACH`] is meant for one each position: past the last
+/// one, should that be lost ([`MotionOut::fills_a_trail`]).
+const ALL: Reach = Reach {
+    least: TRAIL_MOST,
+    most: TRAIL_MOST,
+    ..REACH
+};
+
 /// Once the cursor on a client stops, its last position goes out again this
 /// long after the last move, each time. Motion goes over UDP and a position
 /// lost on the way is only made up for by the next one, so without these the
@@ -1510,6 +1519,12 @@ impl Pending {
             self.trail.push_back((q.index, made, q.count, spot));
         }
         q
+    }
+
+    /// Whether the client takes strokes.
+    fn strokes(&self) -> bool {
+        let line = self.line.as_ref();
+        line.is_some_and(|l| l.strokes.load(Ordering::Relaxed))
     }
 
     /// The positions of the stroke numbered just before `index`, oldest
@@ -1758,6 +1773,25 @@ impl MotionOut {
     /// (after [`MotionOut::set_direct`]; else there are none): on this
     /// thread as far as that cannot wait, the rest on the other one.
     pub fn flush(&mut self) {
+        self.flush_as(false);
+    }
+
+    /// As [`MotionOut::flush`], for a caller that has more to read yet and
+    /// must get on with that: sends the newest position alone, a stroke's
+    /// with all the others in its trail.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn flush_newest(&mut self) {
+        self.flush_as(true);
+    }
+
+    /// Whether so much is kept that [`MotionOut::flush_newest`] should not
+    /// wait: half a trail, so that the next one takes these along again.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn fills_a_trail(&self) -> bool {
+        self.held.len() + self.over.len() >= TRAIL_MOST / 2
+    }
+
+    fn flush_as(&mut self, newest: bool) {
         if self.held.is_empty() {
             return;
         }
@@ -1776,9 +1810,23 @@ impl MotionOut {
                 p.number(id, at, frac, made);
             }
         }
+        let mut after = self.held.len();
         for (id, at, frac) in self.held.drain(..) {
+            after -= 1;
+            // Of a stroke without trails each of them is all the client gets.
+            let skip = newest && after > 0 && (p.buttons == 0 || p.strokes());
+            if skip && p.buttons == 0 {
+                continue;
+            }
             let q = p.number(id, at, frac, made);
-            p.trail_of(&q, &mut self.trail);
+            if skip {
+                continue;
+            }
+            if newest && q.held {
+                p.before(q.index, Some((ALL, q.count)), &mut self.trail);
+            } else {
+                p.trail_of(&q, &mut self.trail);
+            }
             if p.queue.is_empty()
                 && !p.sending
                 && let Some(sent) = send_now(&self.targets, &q, &self.trail)
@@ -2145,7 +2193,7 @@ mod motion_tests {
 
     /// A [`MotionOut`] whose session 1 sends to `to`, with the client end of
     /// its connection.
-    fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
+    pub(crate) fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
         motion_out_with(to, |_| true)
     }
 
@@ -2361,7 +2409,7 @@ mod motion_tests {
     }
 
     /// A socket for the client end, which gives up waiting after `wait`.
-    fn client_socket(wait: Duration) -> UdpSocket {
+    pub(crate) fn client_socket(wait: Duration) -> UdpSocket {
         super::tests::more_files();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         sock.set_read_timeout(Some(wait)).unwrap();
@@ -2677,6 +2725,68 @@ mod motion_tests {
     }
 
     #[test]
+    fn direct_while_more_is_read_only_the_newest_position_goes_out() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.set_direct();
+        out.flush_newest();
+        for x in 1..=50 {
+            out.send(x, 7, (0, 0));
+        }
+        out.flush_newest();
+        assert_eq!(out.sent(), 1);
+        out.flush();
+        assert_eq!(out.sent(), 1, "it went out before");
+        // A client without trails gets a stroke's positions one by one.
+        button(&mut out, true);
+        for x in 51..=60 {
+            out.send(x, 7, (0, 0));
+        }
+        out.flush_newest();
+        assert_eq!(out.sent(), 11);
+        let mut got = xs(&arrivals(&mut rx, &out, 0));
+        got.dedup();
+        assert_eq!(got, Vec::from_iter(50..=60));
+    }
+
+    /// Read in one go, as after a while the capture did not run.
+    #[test]
+    fn direct_a_long_stroke_goes_out_whole_in_few_datagrams_though_some_are_lost() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        take_strokes(&out, true);
+        out.set_direct();
+        button(&mut out, true);
+        // As far apart as a fast mouse with a high rate makes them.
+        for x in 1..=1000 {
+            out.send(x * 9, x * 7, (x as u8, 3));
+            if out.fills_a_trail() {
+                out.flush_newest();
+            }
+        }
+        assert_eq!(out.sent(), 1000 / (TRAIL_MOST as u64 / 2));
+        out.flush();
+        let sent = datagrams(&sock);
+        for lost in [None, Some(0), Some(1)] {
+            let mut rx = MotionFilter::new(client.udp_rx_key());
+            let mut got = Vec::new();
+            for (i, d) in sent.iter().enumerate() {
+                // Never the last of those: the stroke goes on after it.
+                if i < 6 && lost == Some(i % 2) {
+                    continue;
+                }
+                if let Ok(m) = rx.open(d) {
+                    got.extend(rx.passed().iter().map(|m| m.x));
+                    got.push(m.x);
+                }
+            }
+            got.dedup();
+            assert_eq!(got, Vec::from_iter((1..=1000).map(|x| x * 9)), "{lost:?}");
+        }
+    }
+
+    #[test]
     fn direct_sends_re_send_the_last_position_and_never_an_older_one_after_a_newer() {
         let sock = client_socket(Duration::from_millis(300));
         let (mut out, client) = motion_out(sock.local_addr().unwrap());
@@ -2836,7 +2946,7 @@ mod motion_tests {
     }
 
     /// The client of session 1 takes strokes, with fractions or not.
-    fn take_strokes(out: &MotionOut, fine: bool) {
+    pub(crate) fn take_strokes(out: &MotionOut, fine: bool) {
         let targets = lock(&out.targets.targets);
         let t = targets.get(&1).unwrap();
         t.strokes.store(true, Ordering::Relaxed);
@@ -2920,7 +3030,11 @@ mod motion_tests {
 
     /// The x of each position a client takes from `sock` when only the
     /// datagrams `keep` picks come, each number once.
-    fn taken(sock: &UdpSocket, client: &Conn, keep: impl Fn(&proto::Motion) -> bool) -> Vec<i32> {
+    pub(crate) fn taken(
+        sock: &UdpSocket,
+        client: &Conn,
+        keep: impl Fn(&proto::Motion) -> bool,
+    ) -> Vec<i32> {
         let mut peek = MotionFilter::new(client.udp_rx_key());
         let mut rx = MotionFilter::new(client.udp_rx_key());
         let mut got = Vec::new();

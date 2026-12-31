@@ -899,6 +899,11 @@ const REGRAB_EVERY: Duration = Duration::from_millis(100);
 /// other never comes (a button mapped to none) is not held up for longer.
 const BUTTON_BOTH: Duration = Duration::from_millis(2);
 
+/// How long the capture reads on before the moves it read go out. One that
+/// was kept from running finds many, and reading them all took 11 ms while
+/// more came.
+const READ_ON: Duration = Duration::from_micros(500);
+
 /// Puts the buttons, which come on the grab's connection, among the moves,
 /// which come on the raw one: each is on both while grabbed, on the raw one
 /// in its place among the moves. Without this a button read together with
@@ -1523,9 +1528,15 @@ impl Ctx {
     }
 
     /// Handles every event that arrived on either connection, then sends the
-    /// newest position; an error when a connection broke.
+    /// newest position, and each [`READ_ON`] while more are read; an error
+    /// when a connection broke.
     fn drain(&mut self) -> Result<(), String> {
+        let mut sent = Instant::now();
         loop {
+            if sent.elapsed() >= READ_ON || self.motion.fills_a_trail() {
+                self.motion.flush_newest();
+                sent = Instant::now();
+            }
             let ev = self.order.next(
                 self.held.is_some(),
                 |until| next_on(&self.x.raw, until),
@@ -2313,31 +2324,20 @@ mod tests {
         }
     }
 
-    /// Starts an X server of its own, as the test above.
-    #[test]
-    #[ignore = "needs Xvfb"]
-    fn on_a_real_x_server_buttons_read_late_keep_their_place_among_the_moves() {
-        use x11rb::protocol::xtest::ConnectionExt as _;
-        let (mut server, _alone) = x_server();
+    /// A capture on the X server in `DISPLAY`, with a client to the right,
+    /// to be read by the test itself. `motion` sends to that client, session
+    /// `id`.
+    fn remote_ctx(id: u64, mut motion: MotionOut) -> (Ctx, mpsc::Receiver<Event>) {
         let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
         let live = Arc::new(layout::Live::new(plan.len()));
         live.set(
             0,
             Some(layout::Present {
-                id: 7,
+                id,
                 size: crate::edge::Size { w: 1280, h: 720 },
                 scale_pct: 100,
                 monitors: layout::Monitors::default(),
             }),
-        );
-        let targets: crate::Motions = Arc::default();
-        crate::lock(&targets.lines).insert(
-            7,
-            crate::Line {
-                fine: Arc::default(),
-                strokes: Arc::new(AtomicBool::new(true)),
-                next: Arc::default(),
-            },
         );
         let x = X::connect().unwrap();
         x.select_input().unwrap();
@@ -2346,9 +2346,8 @@ mod tests {
             live,
         });
         let (events, rx) = mpsc::channel();
-        let mut motion = MotionOut::start(targets, Arc::default()).unwrap();
         motion.set_direct();
-        let mut c = Ctx {
+        let c = Ctx {
             roots: engine.roots(),
             monitors: x.monitors(),
             absolute: Absolute {
@@ -2372,6 +2371,26 @@ mod tests {
             x_errors: 0,
             stats: Stats::default(),
         };
+        (c, rx)
+    }
+
+    /// Starts an X server of its own, as the test above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_buttons_read_late_keep_their_place_among_the_moves() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (mut server, _alone) = x_server();
+        let targets: crate::Motions = Arc::default();
+        crate::lock(&targets.lines).insert(
+            7,
+            crate::Line {
+                fine: Arc::default(),
+                strokes: Arc::new(AtomicBool::new(true)),
+                next: Arc::default(),
+            },
+        );
+        let motion = MotionOut::start(targets, Arc::default()).unwrap();
+        let (mut c, rx) = remote_ctx(7, motion);
 
         let (user, screen) = RustConnection::connect(None).unwrap();
         let root = user.setup().roots[screen].root;
@@ -2413,6 +2432,130 @@ mod tests {
         server.wait().unwrap();
         assert_eq!(end, 48);
         assert_eq!(buttons, [(true, 6), (false, 26)]);
+    }
+
+    /// Starts an X server of its own, as the tests above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_moves_go_out_while_more_are_still_read() {
+        use crate::motion_tests::{client_socket, motion_out, take_strokes, taken};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (mut server, _alone) = x_server();
+        let sock = client_socket(Duration::from_millis(300));
+        let (motion, client) = motion_out(sock.local_addr().unwrap());
+        take_strokes(&motion, false);
+        let (mut c, rx) = remote_ctx(1, motion);
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        let put = |ty: u8, detail: u8, x: i16| {
+            user.xtest_fake_input(ty, detail, 0, root, x, 0, 0).unwrap();
+        };
+        let go = |x: i16| put(xproto::MOTION_NOTIFY_EVENT, 1, x);
+        let done = || {
+            user.get_input_focus().unwrap().reply().unwrap();
+        };
+        // What the client took, until nothing came for a while.
+        let hear = |while_read: &mut dyn FnMut()| {
+            let mut to = client.motion_receiver(sock.try_clone().unwrap());
+            let over = AtomicBool::new(false);
+            thread::scope(|s| {
+                let hearing = s.spawn(|| {
+                    let mut xs = Vec::new();
+                    loop {
+                        let last = over.load(Ordering::Acquire);
+                        match to.recv() {
+                            Ok((m, _)) => xs.push((Instant::now(), m.x)),
+                            Err(_) if last => return xs,
+                            Err(_) => {}
+                        }
+                    }
+                });
+                while_read();
+                over.store(true, Ordering::Release);
+                hearing.join().unwrap()
+            })
+        };
+        go(2000);
+        done();
+        c.drain().unwrap();
+        assert!(c.held.is_some(), "not on the client");
+        go(600);
+        done();
+        c.drain().unwrap();
+        while sock.recv(&mut [0; 2048]).is_ok() {}
+        let start = c.engine.virtual_cursor().unwrap().0;
+
+        // Read as they come: each goes out once, as before.
+        let had = c.motion.sent();
+        hear(&mut || {
+            for _ in 0..50 {
+                (0..4).for_each(|_| go(1));
+                done();
+                c.drain().unwrap();
+            }
+        });
+        assert_eq!(c.motion.sent() - had, 200);
+
+        // A backlog, as of a capture that did not run for a while.
+        let had = c.motion.sent();
+        for i in 0..20_000 {
+            go(if i % 2 == 0 { 1 } else { -1 });
+        }
+        go(5);
+        done();
+        let began = Instant::now();
+        let mut took = Duration::ZERO;
+        let mut xs = hear(&mut || {
+            c.drain().unwrap();
+            took = began.elapsed();
+        });
+        let went = c.motion.sent() - had;
+        assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 205);
+        assert_eq!(
+            xs.last().map(|x| x.1),
+            Some(start + 205),
+            "the client is elsewhere"
+        );
+        // Without the last one sent again.
+        xs.dedup_by_key(|x| x.1);
+        let last = xs.last().unwrap().0 - began;
+        eprintln!("a backlog of {took:?}: {went} of 20001 went out, the last after {last:?}");
+
+        // A stroke in one, with moves before it and after it.
+        while rx.try_recv().is_ok() {}
+        (0..400).for_each(|_| go(-1));
+        go(200);
+        go(200);
+        put(xproto::BUTTON_PRESS_EVENT, 1, 0);
+        (0..200).for_each(|_| go(1));
+        done();
+        c.drain().unwrap();
+        let from = start + 205;
+        let mut stroke = taken(&sock, &client, |m| m.held);
+        put(xproto::BUTTON_RELEASE_EVENT, 1, 0);
+        done();
+        c.drain().unwrap();
+        let mut buttons = Vec::new();
+        for e in rx.try_iter() {
+            if let Event::Send(Msg::ButtonAt {
+                down, at, trail, ..
+            }) = e
+            {
+                buttons.push((down, at.x - from));
+                stroke.extend(trail.iter().map(|s| s.x));
+            }
+        }
+        stroke.sort();
+        stroke.dedup();
+        stroke.retain(|x| *x > from);
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert_eq!(buttons, [(true, 0), (false, 200)]);
+        assert_eq!(stroke, Vec::from_iter(from + 1..=from + 200));
+
+        // At most that many go out at once.
+        let once = crate::QUEUE_MAX as u64;
+        assert!(went > once, "{went} went out, all at the end of {took:?}");
     }
 
     /// Starts an X server of its own, as the tests above, and changes how the
