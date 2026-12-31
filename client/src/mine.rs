@@ -4,12 +4,15 @@
 //!
 //! So the offer the client is met with is not put when it is one both sides
 //! had before the copy here, and the copy goes to the server a moment later
-//! ([`SETTLES`]). An offer not known here is newer, as far as can be told.
+//! ([`SETTLES`]). An offer not known here was made meanwhile too: the later
+//! of the two wins, by how old each was as the connection came up
+//! ([`clip::age`]). A server up to 0.4.4 does not say; its own wins then.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clip::age::{self, Moment};
 use clip::files;
 use clip::{Formats, Here, fingerprint};
 use proto::Fingerprint;
@@ -43,6 +46,8 @@ pub(crate) struct Mine {
     since: Option<Instant>,
     /// When it was there again.
     met: Option<Instant>,
+    /// `met`, for how old a copy was then.
+    came: Option<Moment>,
     /// The server is met: its offer came, or something was copied since.
     passed: bool,
 }
@@ -51,11 +56,14 @@ struct Copied {
     fp: u64,
     formats: Arc<Formats>,
     at: Instant,
+    /// The copying of it, `at` being when it went.
+    here: Here,
     sent: bool,
 }
 
-/// What [`Mine::due`] says is to go to the server.
-pub(crate) type Due = (u64, Arc<Formats>);
+/// What [`Mine::due`] says is to go to the server, and how old it was as the
+/// connection came up.
+pub(crate) type Due = (u64, Arc<Formats>, Duration);
 
 /// What to do with an offer of the server's.
 #[derive(Debug, PartialEq, Eq)]
@@ -83,12 +91,12 @@ impl Mine {
 
     /// `formats`, of fingerprint `fp`, were copied here, and sent as `seq`
     /// or not. Nothing is kept before the first connection.
-    pub fn copied(&mut self, fp: Option<u64>, formats: Formats, sent: Sent, now: Instant) {
+    pub fn copied(&mut self, fp: Option<u64>, formats: Formats, sent: Sent, here: Here) {
         self.got_there();
         if self.server.is_none() {
             return;
         }
-        self.changed(false, now);
+        self.changed(here);
         let Some(fp) = fp.or_else(|| fingerprint(&formats)) else {
             return;
         };
@@ -98,14 +106,15 @@ impl Mine {
         self.last = Some(Copied {
             fp,
             formats: Arc::new(formats),
-            at: now,
+            at: here.at,
+            here,
             sent: sent != Sent::Not,
         });
     }
 
-    fn changed(&mut self, emptied: bool, at: Instant) {
+    fn changed(&mut self, here: Here) {
         self.passed = true;
-        self.here = Some(Here { at, emptied });
+        self.here = Some(here);
     }
 
     /// `last` is not newer than what comes now.
@@ -126,9 +135,9 @@ impl Mine {
     }
 
     /// The clipboard was emptied here.
-    pub fn emptied(&mut self, now: Instant) {
+    pub fn emptied(&mut self, here: Here) {
         self.got_there();
-        self.changed(true, now);
+        self.changed(here);
     }
 
     /// The connection is gone. Files sent are left to the file channel (see
@@ -152,14 +161,15 @@ impl Mine {
         }
     }
 
-    /// The server is there again. Returns whether [`Mine::due`] is to be
-    /// asked [`SETTLES`] from now, for the connection of `now`.
-    pub fn back(&mut self, now: Instant) -> bool {
+    /// The server is there again, now and at `came`. Returns whether
+    /// [`Mine::due`] is to be asked [`SETTLES`] from now, for the connection
+    /// of `now`.
+    pub fn back(&mut self, now: Instant, came: Moment) -> bool {
         let kept = |l: &Copied| now.saturating_duration_since(l.at) < KEPT;
         if !self.last.as_ref().is_some_and(kept) {
             self.last = None;
         }
-        self.met = Some(now);
+        (self.met, self.came) = (Some(now), Some(came));
         self.passed = false;
         self.last.as_ref().is_some_and(|l| !l.sent)
     }
@@ -172,7 +182,8 @@ impl Mine {
         }
         let l = self.last.as_mut().filter(|l| !l.sent)?;
         (l.sent, l.at) = (true, Instant::now());
-        Some((l.fp, l.formats.clone()))
+        let age = l.here.made.age_at(self.came?);
+        Some((l.fp, l.formats.clone(), age))
     }
 
     /// What [`Mine::due`] said went as `seq`.
@@ -180,15 +191,36 @@ impl Mine {
         self.there = Some((fp, seq));
     }
 
-    /// The server offers `fp`. `here` is the change made here last, unless
-    /// something of the server's is newer.
-    pub fn offered(&mut self, fp: Option<u64>, here: Option<Here>, now: Instant) -> Offer {
+    /// Whether the copy made here last is newer than one that was `age` old
+    /// as the connection came up. None if that is not what was changed here
+    /// last. Nor for files that went before the connection was lost: what of
+    /// them did not get there does not go again after the offer.
+    fn newer_than(&self, age: Duration, here: Option<Here>) -> Option<bool> {
+        let (came, l, here) = (self.came?, self.last.as_ref()?, here?);
+        let copied_last = !here.emptied && here.at <= l.here.at;
+        (copied_last && (!l.sent || files::files_of(&l.formats).is_none()))
+            .then(|| age::clients_is_later(l.here.made.age_at(came), age))
+    }
+
+    /// The server offers `fp`, which was `age` old as the connection came up
+    /// if it says so: not of what it has from here. `here` is the change made
+    /// here last, unless something of the server's is newer.
+    pub fn offered(
+        &mut self,
+        fp: Option<u64>,
+        age: Option<Duration>,
+        here: Option<Here>,
+        now: Instant,
+    ) -> Offer {
+        let newer = age.and_then(|age| self.newer_than(age, here));
         let fresh = |at: Instant, long: Duration| now.saturating_duration_since(at) < long;
         let here =
             here.filter(|h| self.since.is_some_and(|since| h.at >= since) && fresh(h.at, KEPT));
         let last = self.last.as_ref().map(|l| l.fp);
         if let (Some(fp), Some(here)) = (fp, here)
             && !self.passed
+            // What both had was copied there again since.
+            && newer != Some(false)
             && self.met.is_some_and(|met| fresh(met, MET))
             && (last == Some(fp)
                 || self.known.contains(&fp)
@@ -206,6 +238,10 @@ impl Mine {
                 }
                 _ => Offer::Older,
             };
+        }
+        if newer == Some(true) && self.last.as_ref().map(|l| l.fp) != fp {
+            self.passed = true;
+            return Offer::Older;
         }
         self.theirs(fp);
         Offer::Put
@@ -250,18 +286,129 @@ mod tests {
         proto::Identity::generate().unwrap().fingerprint()
     }
 
+    /// `now` as a moment, for a computer that did not sleep.
+    fn real(now: Instant) -> Moment {
+        static START: std::sync::OnceLock<(Instant, Moment)> = std::sync::OnceLock::new();
+        let (at, moment) = *START.get_or_init(|| (Instant::now(), Moment::now()));
+        moment.after(now.saturating_duration_since(at))
+    }
+
+    fn changed(at: Instant) -> Here {
+        Here {
+            at,
+            made: real(at),
+            emptied: false,
+        }
+    }
+
+    fn emptied(at: Instant) -> Here {
+        Here {
+            emptied: true,
+            ..changed(at)
+        }
+    }
+
     /// Connected before, with "old" on both sides.
     fn mine(now: Instant) -> Mine {
         let mut m = Mine::default();
         m.server_is(server());
-        assert!(!m.back(now));
+        assert!(!m.back(now, real(now)));
         assert_eq!(offered(&mut m, "old", now), Offer::Put);
         m
     }
 
     fn offered(m: &mut Mine, t: &str, now: Instant) -> Offer {
         let here = m.here();
-        m.offered(fp(t), here, now)
+        m.offered(fp(t), None, here, now)
+    }
+
+    /// [`offered`], `age` old as the connection came up.
+    fn offered_aged(m: &mut Mine, t: &str, age: Duration, now: Instant) -> Offer {
+        let here = m.here();
+        m.offered(fp(t), Some(age), here, now)
+    }
+
+    #[test]
+    fn of_two_copies_made_while_the_connection_was_lost_the_later_wins() {
+        let secs = Duration::from_secs;
+        for (ours, theirs, want) in [
+            (secs(5), secs(20), Offer::Older),
+            (secs(20), secs(5), Offer::Put),
+        ] {
+            let now = Instant::now() + secs(60);
+            let mut m = mine(now);
+            m.lost(now);
+            m.copied(None, text("new"), Sent::Not, changed(now + secs(30) - ours));
+            let met = now + secs(30);
+            assert!(m.back(met, real(met)));
+            assert_eq!(offered_aged(&mut m, "theirs", theirs, met), want);
+            let due = m.due(met).map(|(f, _, age)| (Some(f), age));
+            let goes = want == Offer::Older;
+            assert_eq!(due, goes.then_some((fp("new"), ours)));
+
+            // Its offer, a large one, came after that went.
+            let mut m = mine(now);
+            m.lost(now);
+            m.copied(None, text("new"), Sent::Not, changed(now + secs(30) - ours));
+            assert!(m.back(met, real(met)));
+            assert!(m.due(met).is_some());
+            let late = met + MET * 2;
+            assert_eq!(offered_aged(&mut m, "theirs", theirs, late), want);
+        }
+    }
+
+    /// [`Instant`] stands still while a computer sleeps on Linux and macOS:
+    /// what was copied hours before seemed made just before it was back.
+    #[test]
+    fn a_copy_is_as_old_as_it_is_though_the_computer_slept_since() {
+        let secs = Duration::from_secs;
+        let hours = |h: u64| secs(h * 3600);
+        for (theirs, want) in [
+            // Copied there while it slept, and before the copy here.
+            (hours(1), Offer::Put),
+            (hours(9), Offer::Older),
+            // At the same moment: the server's.
+            (hours(8) + secs(2), Offer::Put),
+            (hours(8) + secs(2) + Duration::from_millis(1), Offer::Older),
+        ] {
+            for what in ["theirs", "old"] {
+                let now = Instant::now() + secs(60);
+                let mut m = mine(now);
+                m.lost(now);
+                m.copied(None, text("new"), Sent::Not, changed(now));
+                let met = now + secs(2);
+                assert!(m.back(met, real(met).after(hours(8))));
+                assert_eq!(offered_aged(&mut m, what, theirs, met), want);
+                let due = m.due(met).map(|(f, _, age)| (Some(f), age));
+                let goes = want == Offer::Older;
+                let age = hours(8) + secs(2);
+                assert_eq!(due, goes.then_some((fp("new"), age)), "{what}, {theirs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_was_emptied_or_is_a_secret_here_does_not_win_by_its_time() {
+        let secs = Duration::from_secs;
+        let now = Instant::now() + secs(60);
+        let lost = || {
+            let mut m = mine(now);
+            m.lost(now);
+            m.copied(None, text("new"), Sent::Not, changed(now + secs(1)));
+            m
+        };
+        let met = now + secs(30);
+        let mut m = lost();
+        m.emptied(emptied(now + secs(2)));
+        m.back(met, real(met));
+        assert_eq!(offered_aged(&mut m, "theirs", secs(29), met), Offer::Put);
+
+        // A change after the copy, which only the clipboard knows of.
+        let mut m = lost();
+        assert!(m.back(met, real(met)));
+        let secret = changed(now + secs(2));
+        let got = m.offered(fp("theirs"), Some(secs(29)), Some(secret), met);
+        assert_eq!(got, Offer::Put);
     }
 
     #[test]
@@ -269,13 +416,13 @@ mod tests {
         for sent in [Sent::As(3), Sent::Not] {
             let now = Instant::now() + Duration::from_secs(60);
             let mut m = mine(now);
-            m.copied(None, text("new"), sent, now);
+            m.copied(None, text("new"), sent, changed(now));
             m.lost(now + Duration::from_secs(5));
             let back = now + Duration::from_secs(8);
-            assert!(m.back(back));
+            assert!(m.back(back, real(back)));
             assert_eq!(offered(&mut m, "old", back), Offer::Older, "{sent:?}");
             assert_eq!(m.due(now), None, "another connection");
-            let (f, t) = m.due(back).unwrap();
+            let (f, t, _) = m.due(back).unwrap();
             assert_eq!((Some(f), &*t), (fp("new"), &text("new")));
             assert_eq!(m.due(back), None, "twice");
             // Copied there again meanwhile.
@@ -288,16 +435,16 @@ mod tests {
         let now = Instant::now() + Duration::from_secs(60);
         let mut m = mine(now);
         m.lost(now);
-        m.copied(None, text("new"), Sent::Not, now);
+        m.copied(None, text("new"), Sent::Not, changed(now));
         let mut at = now;
         for _ in 0..4 {
             at += Duration::from_secs(5);
-            assert!(m.back(at));
+            assert!(m.back(at, real(at)));
             at += Duration::from_millis(500);
             m.lost(at);
         }
         at += Duration::from_secs(5);
-        assert!(m.back(at));
+        assert!(m.back(at, real(at)));
         assert_eq!(offered(&mut m, "old", at), Offer::Older);
         assert!(m.due(at).is_some());
     }
@@ -307,15 +454,15 @@ mod tests {
         let now = Instant::now() + Duration::from_secs(60);
         let mut m = mine(now);
         m.lost(now);
-        m.copied(None, text("new"), Sent::Not, now);
-        assert!(m.back(now));
+        m.copied(None, text("new"), Sent::Not, changed(now));
+        assert!(m.back(now, real(now)));
         assert_eq!(offered(&mut m, "theirs", now), Offer::Put);
         assert_eq!(m.due(now), None, "newer there");
 
         let mut m = mine(now);
-        m.copied(None, text("new"), Sent::As(1), now);
+        m.copied(None, text("new"), Sent::As(1), changed(now));
         m.lost(now);
-        assert!(m.back(now));
+        assert!(m.back(now, real(now)));
         assert_eq!(offered(&mut m, "new", now), Offer::Older);
         assert_eq!(m.due(now), None, "it had it");
     }
@@ -324,10 +471,10 @@ mod tests {
     fn a_copy_that_got_there_or_long_ago_does_not_go_again() {
         let now = Instant::now() + Duration::from_secs(60);
         let mut m = mine(now);
-        m.copied(None, text("new"), Sent::As(1), now);
+        m.copied(None, text("new"), Sent::As(1), changed(now));
         let lost = now + UNHEARD + Duration::from_secs(1);
         m.lost(lost);
-        assert!(!m.back(lost));
+        assert!(!m.back(lost, real(lost)));
         assert_eq!(
             offered(&mut m, "old", lost),
             Offer::Put,
@@ -336,18 +483,18 @@ mod tests {
 
         let mut m = mine(now);
         m.lost(now);
-        m.copied(None, text("new"), Sent::Not, now);
-        assert!(!m.back(now + KEPT));
+        m.copied(None, text("new"), Sent::Not, changed(now));
+        assert!(!m.back(now + KEPT, real(now + KEPT)));
 
         let mut m = mine(now);
         m.lost(now);
-        m.copied(None, text("new"), Sent::Not, now);
+        m.copied(None, text("new"), Sent::Not, changed(now));
         m.server_is(server());
-        assert!(!m.back(now), "another server");
+        assert!(!m.back(now, real(now)), "another server");
 
         let mut m = Mine::default();
-        m.copied(None, text("new"), Sent::Not, now);
-        assert!(!m.back(now), "never connected");
+        m.copied(None, text("new"), Sent::Not, changed(now));
+        assert!(!m.back(now, real(now)), "never connected");
     }
 
     #[test]
@@ -356,42 +503,42 @@ mod tests {
         let later = now + Duration::from_secs(300);
         // The copy here got there long ago, and the server is to empty it.
         let mut m = mine(now);
-        m.copied(None, text("secret"), Sent::As(4), now);
+        m.copied(None, text("secret"), Sent::As(4), changed(now));
         m.lost(later);
-        m.emptied(later);
-        assert!(!m.back(later));
+        m.emptied(emptied(later));
+        assert!(!m.back(later, real(later)));
         assert_eq!(offered(&mut m, "secret", later), Offer::Emptied(4));
 
         // It went right before, so that it may not have got there.
         let mut m = mine(now);
-        m.copied(None, text("secret"), Sent::As(4), now);
+        m.copied(None, text("secret"), Sent::As(4), changed(now));
         m.lost(now);
-        m.emptied(now);
-        assert!(!m.back(now));
+        m.emptied(emptied(now));
+        assert!(!m.back(now, real(now)));
         assert_eq!(offered(&mut m, "secret", now), Offer::Emptied(4));
 
         // Another copied since instead.
         let mut m = mine(now);
-        m.copied(None, text("one"), Sent::As(4), now);
+        m.copied(None, text("one"), Sent::As(4), changed(now));
         m.lost(now);
-        m.copied(None, text("two"), Sent::Not, now);
-        assert!(m.back(now));
+        m.copied(None, text("two"), Sent::Not, changed(now));
+        assert!(m.back(now, real(now)));
         assert_eq!(offered(&mut m, "one", now), Offer::Older);
-        assert_eq!(m.due(now).map(|(f, _)| f), fp("two"));
+        assert_eq!(m.due(now).map(|(f, ..)| f), fp("two"));
 
         // The server's own stays there.
         let mut m = mine(now);
         m.lost(now);
-        m.copied(None, text("new"), Sent::Not, now);
-        m.emptied(now);
-        assert!(!m.back(now));
+        m.copied(None, text("new"), Sent::Not, changed(now));
+        m.emptied(emptied(now));
+        assert!(!m.back(now, real(now)));
         assert_eq!(offered(&mut m, "old", now), Offer::Older);
 
         // Emptied, and told, long before.
         let mut m = mine(now);
-        m.emptied(now);
+        m.emptied(emptied(now));
         m.lost(later);
-        assert!(!m.back(later));
+        assert!(!m.back(later, real(later)));
         assert_eq!(offered(&mut m, "old", later), Offer::Put);
     }
 }

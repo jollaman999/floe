@@ -24,6 +24,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clip::age::Moment;
 use clip::files::{self, Paste};
 use clip::{Clipboard, Formats, OnChange};
 use proto::Msg;
@@ -877,6 +878,13 @@ impl ClipLink {
             q.putting = putting;
             self.inner.wake.notify_one();
         }
+    }
+
+    /// When what the clipboard holds was copied here, if it was: files too.
+    pub fn copied_at(&self) -> Option<Moment> {
+        let s = self.sharing.as_ref()?;
+        let here = s.here().filter(|h| !h.emptied)?;
+        s.mine().is_some().then_some(here.made)
     }
 
     /// A client connected: what to send it of what the clipboard holds,

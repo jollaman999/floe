@@ -19,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
+use crate::age::Moment;
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES, Notice, TooLarge};
 use crate::used::Unused;
@@ -204,6 +205,8 @@ enum Held {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Here {
     pub at: Instant,
+    /// `at`, on the clock its age is told by.
+    pub made: Moment,
     /// It left the clipboard empty.
     pub emptied: bool,
 }
@@ -212,6 +215,7 @@ impl Here {
     pub fn new(emptied: bool) -> Here {
         Here {
             at: Instant::now(),
+            made: Moment::now(),
             emptied,
         }
     }

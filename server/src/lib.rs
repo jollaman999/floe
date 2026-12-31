@@ -30,6 +30,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clip::age::Moment;
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::{Rate, Status};
 use proto::{
@@ -488,6 +489,8 @@ where
     }
     let (hub_tx, hub_rx) = mpsc::channel();
     let files_root = filelink::incoming_root();
+    #[cfg(test)]
+    let slept = tests::SLEPT.with_borrow(Clone::clone);
     let hub = {
         let tx = hub_tx.clone();
         let status = status.clone();
@@ -495,6 +498,10 @@ where
             proto::prio::raise_current_thread_aside("hub");
             let mut hub = Hub::new(plan, tx, watch, status, start_capture, open_clipboard);
             hub.files_root = files_root;
+            #[cfg(test)]
+            {
+                hub.slept = slept;
+            }
             hub.run(&hub_rx)
         })?
     };
@@ -805,13 +812,18 @@ impl ClipSlot {
 /// A client an offer waits for: its slot and its session.
 type ClipTo = (Arc<ClipSlot>, mpsc::Sender<Event>);
 
-/// Encodes offer `seq` for the clients `to` whose slot still expects it.
-fn encode_clip(to: &[ClipTo], seq: u32, formats: Arc<Formats>) {
+/// Encodes offer `seq` for the clients `to` whose slot still expects it, with
+/// its `age` for one that connected ([`clip::age`]).
+fn encode_clip(to: &[ClipTo], seq: u32, formats: Arc<Formats>, age: Option<Duration>) {
     if !to.iter().any(|(slot, _)| slot.expects(seq)) {
         return;
     }
     let mut encoded = ClipSender::new();
-    match encoded.offer(seq, Arc::unwrap_or_clone(formats)) {
+    let mut formats = Arc::unwrap_or_clone(formats);
+    if let Some(age) = age {
+        clip::age::add(&mut formats, clip::age::OF_SERVER, age);
+    }
+    match encoded.offer(seq, formats) {
         Ok(()) => {
             for (slot, tx) in to {
                 slot.fill(tx, seq, encoded.clone());
@@ -836,6 +848,7 @@ enum ClipJob {
         seq: u32,
         to: Vec<ClipTo>,
         formats: Arc<Formats>,
+        age: Option<Duration>,
         here: Option<Here>,
     },
     /// Encodes what the local clipboard holds, numbered `seq`, for the
@@ -845,6 +858,7 @@ enum ClipJob {
         to: Vec<ClipTo>,
         link: Weak<cliplink::ClipLink>,
         shown: Arc<cliplink::Shown>,
+        age: Option<Duration>,
     },
     /// Empties the local clipboard if it still holds this offer.
     Clear(Weak<cliplink::ClipLink>, u32),
@@ -972,21 +986,23 @@ impl ClipJobs {
     }
 
     fn run(job: ClipJob) {
-        let (seq, to, formats, here) = match job {
+        let (seq, to, formats, age, here) = match job {
             ClipJob::Offer {
                 seq,
                 to,
                 formats,
+                age,
                 here,
-            } => (seq, to, formats, here),
+            } => (seq, to, formats, age, here),
             ClipJob::Joined {
                 seq,
                 to,
                 link,
                 shown,
+                age,
             } => {
                 if link.upgrade().is_some_and(|l| l.still_shared(&shown)) {
-                    encode_clip(&to, seq, shown.formats.clone());
+                    encode_clip(&to, seq, shown.formats.clone(), age);
                 } else {
                     for (slot, _) in &to {
                         slot.take_if(seq);
@@ -1002,10 +1018,10 @@ impl ClipJobs {
             }
         };
         let Some(here) = here else {
-            return encode_clip(&to, seq, formats);
+            return encode_clip(&to, seq, formats, age);
         };
         if !to.is_empty() {
-            encode_clip(&to, seq, formats.clone());
+            encode_clip(&to, seq, formats.clone(), age);
         }
         if let Some(link) = here.link.upgrade() {
             link.offer(here.turn, here.seq, formats);
@@ -4518,6 +4534,9 @@ struct Member {
     /// client (`Some` session) or the server's own, its `seq` there, and
     /// the `seq` it went to this client as.
     clip_last: Option<(Option<u64>, u32, u32)>,
+    /// When it connected: what it offers of the time before says how old it
+    /// was then ([`clip::age`]).
+    met: Moment,
     socket: TcpStream,
     /// The `DragExits` it was sent last.
     edges: Option<Vec<proto::DragExit>>,
@@ -4620,6 +4639,11 @@ struct Hub<F, C> {
     /// for the server's own) and its `seq` there, for a `ClipClear` of it
     /// to reach a client that got it as it connected.
     clip_origin: Option<(Option<u64>, u32)>,
+    /// When what the clients were offered last was copied.
+    clip_at: Option<Moment>,
+    /// The milliseconds this computer slept, in a test.
+    #[cfg(test)]
+    slept: Arc<AtomicU64>,
     /// The session and the name of the client whose offer came last, which
     /// may empty it on a later connection.
     clip_by: Option<(u64, String)>,
@@ -4741,6 +4765,9 @@ where
             clip_jobs: ClipJobs::start(),
             clip_local: None,
             clip_origin: None,
+            clip_at: None,
+            #[cfg(test)]
+            slept: Arc::default(),
             clip_by: None,
             clip_seq: Arc::default(),
             files_root: None,
@@ -4764,6 +4791,14 @@ where
             start_capture,
             open_clipboard,
         }
+    }
+
+    /// Now, for how old what was copied is.
+    fn moment(&self) -> Moment {
+        let now = Moment::now();
+        #[cfg(test)]
+        let now = now.after(Duration::from_millis(self.slept.load(Ordering::Relaxed)));
+        now
     }
 
     fn run(mut self, rx: &mpsc::Receiver<Event>) {
@@ -4843,13 +4878,14 @@ where
                 Event::ClipLocal(Msg::ClipOffer { seq, formats }) => {
                     self.clip_local = None;
                     self.clip_origin = Some((None, seq));
+                    self.clip_at = Some(self.moment());
                     let to = self.clip_to(None, seq, (None, seq));
                     // Newer than the clients' offers not put here yet.
                     self.clip_jobs.changed_here();
                     if let Some(link) = &self.clip {
                         link.heard();
                     }
-                    self.send_clip(seq, to, Arc::new(formats), None);
+                    self.send_clip(seq, to, Arc::new(formats), None, None);
                 }
                 Event::ClipLocal(Msg::ClipClear { seq }) => self.clear_members(None, seq),
                 Event::ClipLocal(_) => {}
@@ -5881,6 +5917,7 @@ where
         if !j.monitors.list().is_empty() {
             self.status.set_screen(&j.name, j.monitors.list());
         }
+        let met = self.moment();
         self.members.push(Member {
             id: j.id,
             name: j.name,
@@ -5911,6 +5948,7 @@ where
             out: j.out,
             clip: j.clip,
             clip_last: None,
+            met,
             socket,
             edges: None,
         });
@@ -7036,6 +7074,10 @@ where
         );
         m.clip_last = Some((from, seq, out));
         m.clip.expect(out);
+        // Its own of before is older than what was copied there since,
+        // however long it took to come: not told by its age.
+        let age = self.clip_at.filter(|_| from != Some(id));
+        let age = age.map(|at| at.age_at(m.met));
         let to = vec![(m.clip.clone(), m.out.tx.clone())];
         match maybe {
             Some(shown) => self.clip_jobs.push(ClipJob::Joined {
@@ -7043,8 +7085,9 @@ where
                 to,
                 link,
                 shown,
+                age,
             }),
-            None => self.send_clip(out, to, formats, None),
+            None => self.send_clip(out, to, formats, age, None),
         }
     }
 
@@ -7067,8 +7110,9 @@ where
         );
         m.clip_last = Some((Some(by), seq, out));
         m.clip.expect(out);
+        let age = self.clip_at.map(|at| at.age_at(m.met));
         let to = vec![(m.clip.clone(), m.out.tx.clone())];
-        self.send_clip(out, to, formats, None);
+        self.send_clip(out, to, formats, age, None);
     }
 
     /// Has the slots of the clients other than `but` expect offer `out`,
@@ -7085,13 +7129,21 @@ where
             .collect()
     }
 
-    /// Sends offer `seq` to the clients `to`, whose slots expect it, and
-    /// puts it on the local clipboard as `here` says.
+    /// Sends offer `seq` to the clients `to`, whose slots expect it, with
+    /// its `age` for one that connected, and puts it on the local clipboard
+    /// as `here` says.
     /// A small one is encoded in place, so it goes ahead of the keys that
     /// come after it.
-    fn send_clip(&self, seq: u32, mut to: Vec<ClipTo>, formats: Arc<Formats>, here: Option<Here>) {
+    fn send_clip(
+        &self,
+        seq: u32,
+        mut to: Vec<ClipTo>,
+        formats: Arc<Formats>,
+        age: Option<Duration>,
+        here: Option<Here>,
+    ) {
         if clip::offer_len(&formats) <= proto::CLIP_PART_MAX {
-            encode_clip(&to, seq, formats.clone());
+            encode_clip(&to, seq, formats.clone(), age);
             to.clear();
         }
         if !to.is_empty() || here.is_some() {
@@ -7099,6 +7151,7 @@ where
                 seq,
                 to,
                 formats,
+                age,
                 here,
             });
         }
@@ -7108,8 +7161,29 @@ where
     /// other clients, numbered anew (`clip_seq`). The copies of files
     /// passed on between the clients before it are called off. One older
     /// than files the client copied after it, which came first on its file
-    /// channel, is dropped, and calls nothing off.
-    fn clip_from(&mut self, id: u64, seq: u32, formats: Formats) {
+    /// channel, is dropped, and calls nothing off; so is one copied before
+    /// the client connected ([`clip::age`]) when something newer is here.
+    fn clip_from(&mut self, id: u64, seq: u32, mut formats: Formats) {
+        let mut at = self.moment();
+        if let Some(age) = clip::age::take(&mut formats, clip::age::OF_CLIENT)
+            && let Some(m) = self.members.iter().find(|m| m.id == id)
+        {
+            at = m.met.before(age);
+            // The client was offered that as it connected, and tells which
+            // is the later the same way. Not its own of before: that is
+            // older.
+            let offered = m.clip_last.is_some_and(|(from, ..)| from != Some(id));
+            let offered = self.clip_at.filter(|_| offered);
+            let copied = self.clip.as_ref().and_then(|l| l.copied_at());
+            let later = |c: Moment| !clip::age::clients_is_later(age, c.age_at(m.met));
+            if offered.is_some_and(later) || copied.is_some_and(later) {
+                log!(
+                    "clipboard {seq} from client {:?}: what was copied here is newer; dropped",
+                    m.name
+                );
+                return;
+            }
+        }
         if let Some(f) = &self.files
             && !f.clip_from(id, seq)
         {
@@ -7152,6 +7226,7 @@ where
         if let Some(m) = self.members.iter().find(|m| m.id == id) {
             self.clip_by = Some((id, m.name.clone()));
         }
+        self.clip_at = Some(at);
         // Newer than the copies passed on between the clients.
         if let Some(f) = &self.files {
             f.cancel_relays();
@@ -7164,7 +7239,7 @@ where
         } else {
             log!("ignoring ClipOffer: no clipboard");
         }
-        self.send_clip(out, to, formats, here);
+        self.send_clip(out, to, formats, None, here);
     }
 
     /// Client `id` emptied its clipboard, which held its offer `seq`:
@@ -7645,6 +7720,12 @@ mod tests {
         start_on(loopback_ports(), files_root, cfg, capture, clipboard)
     }
 
+    thread_local! {
+        /// The milliseconds the computer of the server a test starts slept,
+        /// for the clock copies are told as old by ([`Hub::moment`]).
+        pub(super) static SLEPT: std::cell::RefCell<Arc<AtomicU64>> = std::cell::RefCell::default();
+    }
+
     /// [`start_in`], on `ports`.
     fn start_on<C>(
         (listener, udp): (TcpListener, UdpSocket),
@@ -7660,8 +7741,10 @@ mod tests {
         let watch = Arc::new(Watch::default());
         let status = Arc::new(Status::new());
         let (w, st) = (watch.clone(), status.clone());
+        let slept = SLEPT.with_borrow(Clone::clone);
         let thread = thread::spawn(move || {
             filelink::TEST_ROOT.set(files_root);
+            SLEPT.set(slept);
             serve(listener, udp, &cfg, w, st, capture, clipboard)
         });
         let server = Running {
@@ -8130,7 +8213,9 @@ mod tests {
         });
         let first_join = |want: Msg| {
             let mut client = hello(addr, "", 100, 100);
-            let got = [next(&mut client), next(&mut client)];
+            let mut got = [next(&mut client), next(&mut client)];
+            let ages = got.iter_mut().filter_map(age_said).count();
+            assert_eq!(ages, 1, "{got:?}");
             assert!(got.contains(&Msg::Enter { x: 0, y: 7 }), "{got:?}");
             assert!(got.contains(&want), "{got:?}");
             client
@@ -8164,6 +8249,168 @@ mod tests {
                 formats: text("between")
             }
         );
+    }
+
+    /// Takes out of an offer how old it says it was as the client connected.
+    fn age_said(m: &mut Msg) -> Option<Duration> {
+        match m {
+            Msg::ClipOffer { formats, .. } => clip::age::take(formats, clip::age::OF_SERVER),
+            _ => None,
+        }
+    }
+
+    /// Both copied while a client was away: the server's own won, however
+    /// much older.
+    #[test]
+    fn what_a_client_copied_before_it_connected_goes_only_over_something_older() {
+        use cliplink::tests::{Gated, text};
+        let t = Scratch::new("aged");
+        let file = t.0.join("f.txt");
+        std::fs::write(&file, b"f").unwrap();
+        let files = vec![(
+            clip::files::MIME_FILES.to_owned(),
+            clip::files::uri_list(&[file]),
+        )];
+        for (here, older, goes) in [
+            (text("here"), Duration::ZERO, true),
+            (text("here"), Duration::from_secs(3600), false),
+            (files.clone(), Duration::ZERO, true),
+            (files, Duration::from_secs(3600), false),
+        ] {
+            let case = format!("{}, {older:?}", here[0].0);
+            let gated = Gated::default();
+            let g = gated.clone();
+            let of = |name: &str, side| Placement {
+                name: Some(name.into()),
+                ..Placement::unnamed(side)
+            };
+            let (addr, watch) = start_in(
+                Some(t.0.join("in")),
+                config(vec![of("a", Side::Right), of("b", Side::Left)]),
+                fake_capture(Arc::default()),
+                move || Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>),
+            );
+            let (b, _b_say) = answering(hello(addr, "b", 100, 100));
+            wait_for("b", || watch.get().clients.len() == 1);
+            wait_for("the clipboard watched", || {
+                gated.change(here.clone()) == clip::Delivery::Sent
+            });
+            thread::sleep(Duration::from_millis(500));
+
+            let mut a = hello(addr, "a", 100, 100);
+            wait_for("a", || watch.get().clients.len() == 2);
+            let mut formats = text("on a");
+            clip::age::add(&mut formats, clip::age::OF_CLIENT, older);
+            a.send(&Msg::ClipOffer { seq: 1, formats }).unwrap();
+            let until = Instant::now() + Duration::from_secs(1);
+            let mut got = false;
+            while let Ok((_, m)) = b.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                // As it was copied, with no age.
+                got |= matches!(m, Ok(Msg::ClipOffer { formats, .. }) if formats == text("on a"));
+            }
+            assert_eq!(got, goes, "{case}");
+        }
+    }
+
+    /// The time the server's computer slept counts, and just one of the two
+    /// copies goes over the other, whichever way it is: the client puts the
+    /// server's when its own is as old as that or older.
+    #[test]
+    fn a_copy_is_as_old_as_it_is_though_the_servers_computer_slept_since() {
+        use cliplink::tests::{Gated, text};
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        let ms = Duration::from_millis(1);
+        for (less, goes) in [(hours(1), true), (ms, true), (Duration::ZERO, false)] {
+            let gated = Gated::default();
+            let g = gated.clone();
+            let of = |name: &str, side| Placement {
+                name: Some(name.into()),
+                ..Placement::unnamed(side)
+            };
+            let slept = SLEPT.with_borrow(Clone::clone);
+            slept.store(0, Ordering::Relaxed);
+            let (addr, watch) = start(
+                config(vec![of("a", Side::Right), of("b", Side::Left)]),
+                fake_capture(Arc::default()),
+                move || Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>),
+            );
+            let (b, _b_say) = answering(hello(addr, "b", 100, 100));
+            wait_for("b", || watch.get().clients.len() == 1);
+            wait_for("the clipboard watched", || {
+                gated.change(text("here")) == clip::Delivery::Sent
+            });
+            wait_got(&b, 5, |m| matches!(m, Msg::ClipOffer { .. }).then_some(()));
+            slept.store(hours(8).as_millis() as u64, Ordering::Relaxed);
+
+            let (a, a_say) = answering(hello(addr, "a", 100, 100));
+            let (_, told) = wait_got(&a, 5, |mut m| age_said(&mut m));
+            assert!(told >= hours(8), "{told:?}");
+            let mut formats = text("on a");
+            clip::age::add(&mut formats, clip::age::OF_CLIENT, told - less);
+            lock(&a_say)
+                .send(&Msg::ClipOffer { seq: 1, formats })
+                .unwrap();
+            let until = Instant::now() + Duration::from_secs(1);
+            let mut got = false;
+            while let Ok((_, m)) = b.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                got |= matches!(m, Ok(Msg::ClipOffer { formats, .. }) if formats == text("on a"));
+            }
+            assert_eq!(got, goes, "{less:?} younger");
+        }
+    }
+
+    /// Its own copy of before came later than it made the next: that one
+    /// went nowhere, taken for the older.
+    #[test]
+    fn what_a_client_copied_since_goes_over_its_own_that_came_late() {
+        use cliplink::tests::{Gated, text};
+        let gated = Gated::default();
+        let g = gated.clone();
+        let of = |name: &str, side| Placement {
+            name: Some(name.into()),
+            ..Placement::unnamed(side)
+        };
+        let (addr, watch) = start(
+            config(vec![of("a", Side::Right), of("b", Side::Left)]),
+            fake_capture(Arc::default()),
+            move || Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>),
+        );
+        let (b, _b_say) = answering(hello(addr, "b", 100, 100));
+        let mut a = hello(addr, "a", 100, 100);
+        wait_for("both", || watch.get().clients.len() == 2);
+        wait_for("the clipboard watched", || {
+            gated.change(text("here")) == clip::Delivery::Sent
+        });
+        a.send(&Msg::ClipOffer {
+            seq: 1,
+            formats: text("one"),
+        })
+        .unwrap();
+        wait_got(&b, 5, |m| {
+            matches!(m, Msg::ClipOffer { formats, .. } if formats == text("one")).then_some(())
+        });
+        drop(a);
+        wait_for("a gone", || watch.get().clients.len() == 1);
+
+        let (a, a_say) = answering(hello(addr, "a", 100, 100));
+        let (_, mut offered) = wait_got(&a, 5, |m| match m {
+            Msg::ClipOffer { formats, .. } => Some(formats),
+            _ => None,
+        });
+        let age = clip::age::take(&mut offered, clip::age::OF_SERVER);
+        assert_eq!((age, offered), (None, text("one")));
+        let mut formats = text("two");
+        clip::age::add(
+            &mut formats,
+            clip::age::OF_CLIENT,
+            Duration::from_secs(3600),
+        );
+        lock(&a_say)
+            .send(&Msg::ClipOffer { seq: 1, formats })
+            .unwrap();
+        wait_got(&b, 5, |m| {
+            matches!(m, Msg::ClipOffer { formats, .. } if formats == text("two")).then_some(())
+        });
     }
 
     #[test]
@@ -12253,10 +12500,10 @@ mod tests {
         assert!(slot.expects(1));
         // A newer one waits: the older, encoded late, is not sent.
         slot.expect(2);
-        encode_clip(&to, 1, Arc::new(formats("one")));
+        encode_clip(&to, 1, Arc::new(formats("one")), None);
         assert!(woken.try_recv().is_err());
         assert!(slot.take().is_none());
-        encode_clip(&to, 2, Arc::new(formats("two")));
+        encode_clip(&to, 2, Arc::new(formats("two")), None);
         assert!(matches!(woken.try_recv(), Ok(Event::Clip)));
         assert_eq!(
             sent(&slot),
@@ -12268,7 +12515,7 @@ mod tests {
         // Emptied while it is encoded.
         slot.expect(3);
         assert!(slot.take_if(3));
-        encode_clip(&to, 3, Arc::new(formats("three")));
+        encode_clip(&to, 3, Arc::new(formats("three")), None);
         assert!(woken.try_recv().is_err());
         assert!(slot.take().is_none());
         // Too large to encode: nothing is left waiting.
@@ -12277,6 +12524,7 @@ mod tests {
             &to,
             4,
             Arc::new(vec![(String::new(), vec![0; proto::MAX_FRAME_LEN + 1])]),
+            None,
         );
         assert!(!slot.expects(4));
         assert!(woken.try_recv().is_err());
@@ -12295,6 +12543,7 @@ mod tests {
                 seq,
                 to: vec![(slot.clone(), tx.clone())],
                 formats: Arc::new(formats),
+                age: None,
                 here: here.then(|| Here {
                     link: link.clone(),
                     seq,
@@ -12477,7 +12726,10 @@ mod tests {
                     let left = || until.saturating_duration_since(Instant::now());
                     let mut got = None;
                     while let Ok((_, m)) = b.recv_timeout(left()) {
-                        if let Ok(Msg::ClipOffer { formats, .. }) = m {
+                        if let Ok(mut m) = m
+                            && age_said(&mut m).is_some()
+                            && let Msg::ClipOffer { formats, .. } = m
+                        {
                             got = Some(formats);
                             break;
                         }

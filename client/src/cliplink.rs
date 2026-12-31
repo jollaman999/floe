@@ -26,8 +26,9 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clip::age::Moment;
 use clip::files::{self, Files, Paste};
-use clip::{Clipboard, Formats, OnChange};
+use clip::{Clipboard, Formats, Here, OnChange};
 use proto::{ClipWhole, Conn, Fingerprint, Msg};
 
 use crate::mine::{self, Mine, Offer, Sent};
@@ -219,10 +220,11 @@ struct Inner {
 }
 
 impl Inner {
-    /// Whether the peer's offer `seq`, of fingerprint `fp`, is not to be put,
-    /// as what was changed here while the connection was lost is newer. What
-    /// was emptied here then is emptied there too.
-    fn is_older(&self, seq: u32, fp: Option<u64>) -> bool {
+    /// Whether the peer's offer `seq`, of fingerprint `fp` and `age` if it
+    /// says so, is not to be put, as what was changed here while the
+    /// connection was lost is newer. What was emptied here then is emptied
+    /// there too.
+    fn is_older(&self, seq: u32, fp: Option<u64>, age: Option<Duration>) -> bool {
         // Held across: what is copied now comes after it.
         let mut peer = lock(&self.peer);
         let offer = {
@@ -231,7 +233,7 @@ impl Inner {
                 Some(s) => s.here(),
                 None => mine.here(),
             };
-            mine.offered(fp, here, Instant::now())
+            mine.offered(fp, age, here, Instant::now())
         };
         if offer == Offer::Put {
             return false;
@@ -776,7 +778,7 @@ impl ClipLink {
         drop(before);
         self.watch();
         let now = Instant::now();
-        if lock(&self.inner.mine).back(now) {
+        if lock(&self.inner.mine).back(now, Moment::now()) {
             self.send_mine_soon(now);
         }
     }
@@ -807,12 +809,16 @@ impl ClipLink {
                 let Some(send) = peer.as_mut() else {
                     return;
                 };
-                let Some((fp, formats)) = lock(&inner.mine).due(now) else {
+                let Some((fp, formats, age)) = lock(&inner.mine).due(now) else {
                     return;
                 };
                 if sharing.is_none_or(|s| s.sending(fp, &formats)) {
                     note("what was copied here while the connection was lost goes to the peer now");
-                    send(formats.to_vec());
+                    let mut formats = formats.to_vec();
+                    if files::files_of(&formats).is_none() {
+                        clip::age::add(&mut formats, clip::age::OF_CLIENT, age);
+                    }
+                    send(formats);
                     if let Some(seq) = *lock(&inner.sent) {
                         lock(&inner.mine).went(fp, seq);
                     }
@@ -864,8 +870,8 @@ impl ClipLink {
                     None => Sent::Files,
                 };
                 match kept {
-                    Some(k) => lock(&mine).copied(fp, k, went, Instant::now()),
-                    None => lock(&mine).emptied(Instant::now()),
+                    Some(k) => lock(&mine).copied(fp, k, went, Here::new(false)),
+                    None => lock(&mine).emptied(Here::new(true)),
                 }
                 drop(peer);
                 // A copy coming in may have asked to go there until it was
@@ -967,9 +973,10 @@ fn set_loop(inner: &Inner) {
                 inner.set(formats, fp, here);
             }
             Job::Set(Set::Offer(seq, offered)) => {
-                let formats = files::without_files(offered.into_formats());
+                let mut formats = files::without_files(offered.into_formats());
+                let age = clip::age::take(&mut formats, clip::age::OF_SERVER);
                 let fp = clip::fingerprint(&formats);
-                if inner.is_older(seq, fp) {
+                if inner.is_older(seq, fp, age) {
                     continue;
                 }
                 last = fp.map(|fp| (seq, fp));
@@ -1130,6 +1137,8 @@ pub(crate) mod tests {
             ("sent", true),
             ("not sent", true),
             ("newer there", false),
+            ("newer there, it says", false),
+            ("older there, it says", true),
             ("emptied", false),
             ("another server", false),
         ] {
@@ -1150,6 +1159,7 @@ pub(crate) mod tests {
             if case == "emptied" {
                 fake.change(Vec::new());
             }
+            thread::sleep(Duration::from_millis(20));
 
             link.peer_is(if case == "another server" {
                 server()
@@ -1161,17 +1171,28 @@ pub(crate) mod tests {
             let Msg::ClipOffer { seq, formats } = old(1) else {
                 unreachable!()
             };
-            let there = if case == "newer there" {
+            let there = if case.contains(" there") {
                 text("theirs")
             } else {
                 formats
             };
-            link.offer(seq, there.clone());
+            let mut offered = there.clone();
+            if case.contains("it says") {
+                // Copied here a moment before it was back.
+                let age = if case.starts_with("newer") { 0 } else { 3600 };
+                clip::age::add(&mut offered, clip::age::OF_SERVER, Duration::from_secs(age));
+            }
+            link.offer(seq, offered);
             thread::sleep(mine::SETTLES + Duration::from_millis(500));
             let got: Vec<Formats> = lock(&got)
                 .iter()
                 .map(|m| match m {
-                    Msg::ClipOffer { formats, .. } => formats.clone(),
+                    Msg::ClipOffer { formats, .. } => {
+                        let mut f = formats.clone();
+                        let age = clip::age::take(&mut f, clip::age::OF_CLIENT);
+                        assert!(age.is_some(), "{case}");
+                        f
+                    }
                     m => panic!("{m:?}"),
                 })
                 .collect();

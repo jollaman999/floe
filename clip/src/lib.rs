@@ -41,6 +41,7 @@
 
 use std::fmt;
 
+pub mod age;
 pub mod bitmap;
 pub mod convert;
 pub mod files;
