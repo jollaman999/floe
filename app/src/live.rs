@@ -184,14 +184,7 @@ pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<Held
     let until = Instant::now() + wait;
     let going = Instant::now() + GOING_WAIT;
     loop {
-        let f = match make_dir(dir).and_then(|()| open_private(&path, false)) {
-            Ok(f) => f,
-            Err(e) if is_going(&e) && Instant::now() < going => {
-                thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-            Err(e) => return Err(e),
-        };
+        let f = open_lock(going, || make_dir(dir), || open_private(&path, false))?;
         loop {
             match f.try_lock() {
                 Ok(()) if gone(&f)? => break,
@@ -211,12 +204,39 @@ pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<Held
 /// just being taken away.
 const GOING_WAIT: Duration = Duration::from_secs(1);
 
+/// Makes the folder of a lock with `make` and opens its file with `open`,
+/// both again until `until` while one is just being taken away.
+fn open_lock(
+    until: Instant,
+    make: impl Fn() -> io::Result<()>,
+    open: impl Fn() -> io::Result<File>,
+) -> io::Result<File> {
+    loop {
+        let made = make().map_err(|e| (is_going(&e), e));
+        let opened =
+            made.and_then(|()| open().map_err(|e| (is_going(&e) || is_going_on_mac(&e), e)));
+        match opened {
+            Ok(f) => return Ok(f),
+            Err((true, _)) if Instant::now() < until => {}
+            Err((_, e)) => return Err(e),
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Whether opening a lock failed with `e` as its folder went just as it was
 /// made or right after, or, on Windows, as its file goes but is still open
 /// somewhere.
 fn is_going(e: &io::Error) -> bool {
     use io::ErrorKind::{AlreadyExists, NotFound, PermissionDenied};
     matches!(e.kind(), NotFound | AlreadyExists) || cfg!(windows) && e.kind() == PermissionDenied
+}
+
+/// Whether opening the file of a lock failed with `e` as macOS has it fail
+/// now and then, as an invalid argument (EINVAL), while its folder is being
+/// taken away. Not for making the folder, which does not fail so.
+fn is_going_on_mac(e: &io::Error) -> bool {
+    cfg!(target_os = "macos") && e.raw_os_error() == Some(22)
 }
 
 /// Whether the file `f` was taken away since it was opened.
@@ -1380,6 +1400,41 @@ mod tests {
         drop(second);
         fs::remove_file(dir.join("x.lock")).unwrap();
         fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_invalid_argument_is_a_lock_going_only_for_opening_it_on_macos() {
+        use std::cell::Cell;
+        let invalid = || io::Error::from_raw_os_error(22);
+        let (path, tries) = (lock_dir("invalid"), Cell::new(0));
+        let mac = cfg!(target_os = "macos");
+        let count = || tries.replace(tries.get() + 1);
+        let wait = || Instant::now() + GOING_WAIT;
+        // Over in a moment: opened then.
+        let twice = || match count() {
+            0 | 1 => Err(invalid()),
+            _ => open_private(&path, false),
+        };
+        assert_eq!(open_lock(wait(), || Ok(()), twice).is_ok(), mac);
+        assert_eq!(tries.replace(0), if mac { 3 } else { 1 });
+        let _ = fs::remove_file(&path);
+        // Going on: an error once the time is over.
+        let start = Instant::now();
+        let always = || {
+            count();
+            Err(invalid())
+        };
+        let e = open_lock(wait(), || Ok(()), always).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(22));
+        assert_eq!(start.elapsed() >= GOING_WAIT, mac);
+        assert_eq!(tries.replace(0) > 1, mac);
+        // From making the folder: an error at once.
+        let make = || {
+            count();
+            Err(invalid())
+        };
+        let e = open_lock(wait(), make, || open_private(&path, false)).unwrap_err();
+        assert_eq!((e.raw_os_error(), tries.get()), (Some(22), 1));
     }
 
     #[test]
