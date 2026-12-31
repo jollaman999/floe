@@ -11,7 +11,7 @@
 //! how many are left. A `wl_display` sync is read where the answers are, and
 //! so is answered once there were none left: one goes out with every
 //! [`ASK_AFTER`] moves, and past [`MOST`] without an answer the moves wait
-//! for it. The newest still goes in now and then (see [`STILL_EVERY`]), so
+//! for it. The newest still goes in now and then (see [`STILL_PART`]), so
 //! that the cursor is where it is to be when a compositor that stopped goes
 //! on. Keys, buttons and the wheel do not wait. Nothing goes out, and nobody
 //! wakes up, while nothing moves.
@@ -35,23 +35,36 @@ const ASK_AFTER: u32 = 8;
 /// with an older libwayland); with more the connection may be given up.
 const ASKED_MOST: usize = 32;
 /// How many moves that the compositor may not have handled make the next ones
-/// wait: about as many as the libei socket takes that were not read. The last
-/// to go out before that may be 41 together (`MOVE_COST`,
-/// [`crate::inject::SHAPE_BUDGET`]).
+/// wait: as many as it handles in [`MOST_TIME`] (see [`Count::each`]), but no
+/// fewer than the first, about as many as the libei socket takes that were
+/// not read, and no more than the last. The last to go out before that may
+/// be 41 together (`MOVE_COST`, [`crate::inject::SHAPE_BUDGET`]).
 const MOST: u32 = 32;
-/// While moves wait the newest goes in this long after the one before, or an
-/// eighth of how long they had waited by then: a compositor that stopped for
-/// a while finds the cursor about that much behind at most. Later where more
-/// than one went in, as of a stroke. No more once [`STILL_MOST`] did, for one
-/// each time after about a second, but one each [`LATE`], so that the cursor
-/// does not stop for good where no answer comes.
-///
-/// Up to 16 go in at once of a stroke, there and with the button that ends
-/// it, so in all 127 at most before that: mutter looks for a window's answer
-/// three times before it counts to 400. With one stroke after the other and
-/// no answer it takes over eight seconds to get there.
+const MOST_FAST: u32 = 56;
+const MOST_TIME: Duration = Duration::from_millis(10);
+/// Of so many answers the third shortest time tells how long a move takes.
+const TOOK: usize = 8;
+/// While moves wait the newest goes in still, so that a compositor that
+/// stopped for a while finds the cursor about where it is to be. After the
+/// time it takes for so many moves, within these bounds, or, the longer it
+/// has stopped and the fewer may go in yet (see [`ALL`]), so many times how
+/// long that is by how many those are. Later where more than one went in, as
+/// of a stroke.
+const STILL_MOVES: u32 = 12;
+const STILL_LEAST: Duration = Duration::from_millis(4);
 const STILL_EVERY: Duration = Duration::from_millis(16);
-const STILL_MOST: u32 = 24;
+const STILL_PART: u32 = 3;
+/// Most moves that go in without an answer, less those that the last two
+/// answers were for, but no fewer than the last. Then the newest goes in but
+/// once each [`LATE`], so that the cursor does not stop for good where no
+/// answer comes.
+///
+/// Mutter looks for a window's answer three times before it counts to 400:
+/// three such times come to fewer than 300 where no more than three go in at
+/// once. Up to 16 do of a stroke that turns as often, there and with the
+/// button that ends it: with that all three times it is 400 after a second.
+const ALL: u32 = 144;
+const ALL_LEAST: u32 = 64;
 const LATE: Duration = Duration::from_millis(500);
 /// A global only mutter has.
 const MUTTER: &str = "gtk_shell1";
@@ -60,34 +73,79 @@ const MUTTER: &str = "gtk_shell1";
 /// handled all.
 #[derive(Default)]
 struct Count {
-    /// Before each question that is not answered yet, the oldest first, and
-    /// after the last.
-    before: VecDeque<u32>,
+    /// Before each question that is not answered yet, the oldest first, with
+    /// when it was asked, and after the last.
+    before: VecDeque<(u32, Instant)>,
     after: u32,
+    /// How many the last answers were for, the newest first.
+    answered: [u32; 2],
+    /// How long the compositor took for a move at most, by the last answers.
+    took: VecDeque<Duration>,
     waits: Option<Waits>,
 }
 
 /// Moves wait for an answer.
 struct Waits {
+    /// Since when the compositor has not answered.
     since: Instant,
-    /// When some went in still, or `since`.
-    went: Instant,
-    /// How many did.
-    still: u32,
+    /// When the newest may go in still.
+    next: Instant,
 }
 
 impl Count {
+    fn left(&self) -> u32 {
+        self.before.iter().map(|b| b.0).sum::<u32>() + self.after
+    }
+
+    /// How long the compositor takes for a move, once enough answers told. All
+    /// the time there was, by the moves that went out in it, also has that in
+    /// which it had nothing to do, or did not get to run at all on a computer
+    /// busy with other things: no reason to send it fewer when it does.
+    fn each(&self) -> Option<Duration> {
+        let mut took: Vec<_> = self.took.iter().collect();
+        took.sort_unstable();
+        (took.len() == TOOK).then(|| *took[2])
+    }
+
+    /// How many without an answer make the next wait.
+    fn most(&self) -> u32 {
+        let fast = self.each().map_or(MOST, |each| {
+            let most = MOST_TIME.as_micros() / each.as_micros().max(1);
+            most.min(MOST_FAST.into()) as u32
+        });
+        fast.min(self.all() / 2).max(MOST)
+    }
+
+    /// How many without an answer end that the newest goes in: see [`ALL`].
+    fn all(&self) -> u32 {
+        ALL.saturating_sub(self.answered.iter().sum())
+            .max(ALL_LEAST)
+    }
+
+    /// The shortest time between two moves that go in while moves wait.
+    fn least(&self) -> Duration {
+        self.each().map_or(STILL_EVERY, |each| {
+            (each * STILL_MOVES).clamp(STILL_LEAST, STILL_EVERY)
+        })
+    }
+
     fn over(&self) -> bool {
-        self.before.iter().sum::<u32>() + self.after >= MOST
+        self.left() >= self.most()
     }
 
     fn sent(&mut self, moves: u32, now: Instant) {
-        self.after = self.after.saturating_add(moves).min(MOST);
+        self.after = self.after.saturating_add(moves).min(ALL);
+        let least = self.least();
+        let more = self.all().saturating_sub(self.left());
         if let Some(w) = &mut self.waits
             && moves > 0
         {
-            w.went = now;
-            w.still = w.still.saturating_add(moves);
+            let late = now + LATE;
+            w.next = (0..moves).fold(now, |at, _| match more {
+                0 => late,
+                _ => at + least.max((at - w.since) * STILL_PART / more),
+            });
+            w.next = w.next.min(late);
         }
     }
 
@@ -98,40 +156,57 @@ impl Count {
             self.waits = None;
             return None;
         }
-        let w = self.waits.get_or_insert(Waits {
-            since: now,
-            went: now,
-            still: 0,
-        });
-        let next = if w.still < STILL_MOST {
-            let after = (0..=w.still).fold(Duration::ZERO, |t, _| t + STILL_EVERY.max(t / 8));
-            (w.since + after).max(w.went + STILL_EVERY)
-        } else {
-            w.went + LATE
-        };
-        let left = next.saturating_duration_since(now);
+        let next = now + self.least();
+        let since = self.before.front().map_or(now, |b| b.1);
+        let w = self.waits.get_or_insert(Waits { since, next });
+        let left = w.next.saturating_duration_since(now);
         (!left.is_zero()).then_some(left)
     }
 
     fn behind(&self) -> bool {
-        let since: u32 = self.before.iter().skip(1).sum();
+        let since: u32 = self.before.iter().skip(1).map(|b| b.0).sum();
         !self.before.is_empty() && since + self.after >= ASK_AFTER / 4
     }
 
     /// Whether to ask now; it counts as asked.
-    fn ask(&mut self) -> bool {
+    fn ask(&mut self, now: Instant) -> bool {
         let least = if self.waits.is_some() { 1 } else { ASK_AFTER };
         let most = if self.waits.is_some() { ASKED_MOST } else { 1 };
         if self.after < least || self.before.len() >= most {
             return false;
         }
-        self.before.push_back(std::mem::take(&mut self.after));
+        self.before
+            .push_back((std::mem::take(&mut self.after), now));
         true
     }
 
-    fn answered(&mut self, questions: usize) {
-        self.before.drain(..questions.min(self.before.len()));
+    /// So many questions were answered. `since` is when the first move after
+    /// the last answer was written, and how many were since. Returns how long
+    /// a move takes.
+    fn answered(
+        &mut self,
+        questions: usize,
+        since: Option<(Instant, u32)>,
+        now: Instant,
+    ) -> Option<Duration> {
+        let n = questions.min(self.before.len());
+        let asked = self
+            .before
+            .drain(..n)
+            .fold((0, None), |all, (moves, at)| (all.0 + moves, Some(at)));
         self.waits = None;
+        let (moves, Some(at)) = asked else {
+            return self.each();
+        };
+        self.answered = [moves, self.answered[0]];
+        // It had none left then and has none now, so it takes no longer than
+        // this for each of those since, nor for the last before the question.
+        let each = since.map_or(now - at, |(first, moves)| {
+            ((now - first) / moves.max(1)).min(now - at)
+        });
+        self.took.truncate(TOOK - 1);
+        self.took.push_front(each);
+        self.each()
     }
 }
 
@@ -178,7 +253,7 @@ impl Answers {
     /// Asks if it is time to. After the moves were flushed: they are to be
     /// there before the question.
     pub(crate) fn ask(&mut self) {
-        if self.count.ask() {
+        if self.count.ask(Instant::now()) {
             self.conn.display().sync(&self.queue, ());
             // What the socket does not take is kept (see [`ASKED_MOST`]). The
             // connection's end is told where it is read.
@@ -186,12 +261,11 @@ impl Answers {
         }
     }
 
-    /// So many questions were answered. Returns how long the compositor took
-    /// for each move since the last answer: it had none left then, and has none now.
+    /// So many questions were answered. Returns how long the compositor takes
+    /// for a move, once known.
     pub(crate) fn answered(&mut self, questions: usize) -> Option<Duration> {
-        self.count.answered(questions);
-        let (at, moves) = self.since.take()?;
-        Some(at.elapsed() / moves)
+        let since = self.since.take();
+        self.count.answered(questions, since, Instant::now())
     }
 
     #[cfg(test)]
@@ -289,23 +363,34 @@ impl Dispatch<wl_callback::WlCallback, ()> for Seen {
 mod tests {
     use super::*;
 
+    const MS: fn(u64) -> Duration = Duration::from_millis;
+
+    /// One that answered before, taking `each` for a move.
+    fn one_that_takes(each: Duration) -> Count {
+        Count {
+            took: vec![each; TOOK].into(),
+            ..Count::default()
+        }
+    }
+
     #[test]
     fn what_went_out_after_the_question_is_not_answered_with_it() {
+        let now = Instant::now();
         let mut c = Count {
             after: ASK_AFTER - 1,
             ..Count::default()
         };
-        assert!(!c.ask(), "too few");
+        assert!(!c.ask(now), "too few");
         c.after += 1;
-        assert!(c.ask() && !c.ask(), "one question at a time");
+        assert!(c.ask(now) && !c.ask(now), "one question at a time");
         c.after = MOST - ASK_AFTER - 1;
         assert!(!c.over());
         c.after += 1;
-        assert!(c.over() && !c.ask());
-        c.answered(1);
+        assert!(c.over() && !c.ask(now));
+        c.answered(1, None, now);
         assert!(!c.over());
         assert_eq!((c.before.len(), c.after), (0, MOST - ASK_AFTER));
-        assert!(c.ask());
+        assert!(c.ask(now));
     }
 
     /// One that stopped, and then handled all there was, answered for it all:
@@ -315,48 +400,132 @@ mod tests {
         let start = Instant::now();
         let mut c = Count::default();
         for i in 0..200 {
-            let now = start + Duration::from_millis(i);
+            let now = start + MS(i);
             if c.wait(now).is_none() {
                 c.sent(1, now);
-                c.ask();
+                c.ask(now);
             }
         }
         assert!(c.over() && c.behind());
         let questions = c.before.len();
         assert!((2..=20).contains(&questions), "{questions} questions");
-        c.answered(1);
+        c.answered(1, None, start);
         assert!(c.before.len() == questions - 1);
-        c.answered(questions - 1);
+        c.answered(questions - 1, None, start);
         assert!(!c.over() && !c.behind() && c.after == 0);
+    }
+
+    /// How fast moves come does not tell how long one takes, as there is
+    /// nothing to do most of the time at 1000 a second. Nor does a stop now
+    /// and then, on a computer busy with other things.
+    #[test]
+    fn a_fast_compositor_gets_more_before_moves_wait() {
+        let us = Duration::from_micros;
+        for (takes, stops, most) in [
+            (us(60), 0, MOST_FAST),
+            (us(60), 45, MOST_FAST),
+            (us(1200), 0, MOST),
+        ] {
+            for apart in [us(1000), us(125)] {
+                let start = Instant::now();
+                let (mut c, mut since) = (Count::default(), None);
+                // When it has handled all it was sent: it answers then.
+                let (mut free, mut asked) = (start, false);
+                assert_eq!(c.most(), MOST, "not known yet");
+                for i in 0..4000 {
+                    let now = start + apart * i;
+                    if asked && free <= now {
+                        c.answered(1, since.take(), free);
+                        asked = false;
+                    }
+                    if stops > 0 && i % 1600 == 0 {
+                        free = free.max(now) + MS(stops);
+                    }
+                    if c.wait(now).is_none() {
+                        c.sent(1, now);
+                        since.get_or_insert((now, 0)).1 += 1;
+                        free = free.max(now) + takes;
+                        asked |= c.ask(now);
+                    }
+                }
+                c.answered = [0; 2];
+                let case = format!("{takes:?} for a move each {apart:?}");
+                assert_eq!(c.most(), most, "{case}");
+                assert!(c.each() >= Some(takes), "{case}: {:?}", c.each());
+            }
+        }
     }
 
     /// Moves at 1000 a second, or a stroke that takes 16 each time some go
     /// in, and a compositor that does not answer.
     #[test]
     fn the_newest_goes_in_now_and_then_without_an_answer() {
-        let ms = Duration::from_millis;
         for each in [1, 3, 16] {
             let start = Instant::now();
-            let (mut c, mut went, mut last) = (Count::default(), 0, start);
+            let mut c = one_that_takes(MS(0));
+            let (mut went, mut last) = (0, start);
             for i in 0..8000 {
-                let now = start + ms(i);
+                let now = start + MS(i);
                 if c.wait(now).is_none() {
                     let moves = if c.over() { each } else { 1 };
                     c.sent(moves, now);
-                    c.ask();
+                    c.ask(now);
                     (went, last) = (went + moves, now);
                 }
                 let (behind, stopped) = (now - last, now - start);
                 let most = match each {
-                    16 => LATE,
-                    _ if stopped > ms(800) => LATE,
-                    n => (ms(17) + stopped / 8) * n,
+                    1 if stopped < MS(2000) => MS(5) + stopped / 8,
+                    3 if stopped < MS(600) => MS(15) + stopped / 4,
+                    _ => MS(500),
                 };
                 assert!(behind <= most, "{behind:?} behind after {stopped:?}");
-                let most = if stopped < ms(1000) { 80 } else { 330 };
+                let most = if stopped < MS(1000) { 176 } else { 400 };
                 assert!(went <= most, "{went} after {stopped:?}");
             }
         }
+    }
+
+    /// Mutter looks for a window's answer three times before it takes it for
+    /// one that hangs, however long it stops.
+    #[test]
+    fn no_three_answers_are_for_more_than_mutter_counts_to() {
+        let start = Instant::now();
+        let mut most = [0; 2];
+        for stops in 0..5 * 5 * 5 {
+            let stop = |n: u32| MS([1, 30, 100, 300, 1000][stops / 5_usize.pow(n) % 5]);
+            // Moves that go in at once, right before some wait and after, and
+            // with the button that ends the stroke.
+            for (i, first, still, last) in [(0, 1, 1, 1), (0, 3, 3, 3), (1, 41, 16, 16)] {
+                let (mut now, mut all) = (start, 0);
+                let mut c = one_that_takes(MS(0));
+                for n in 0..3 {
+                    let until = now + stop(n);
+                    let mut sent = 0;
+                    while now < until {
+                        if c.wait(now).is_none() {
+                            // As many at once as bring it the farthest.
+                            let moves = match c.over() {
+                                true => still,
+                                false if c.left() + 1 == c.most() => first,
+                                false => 1,
+                            };
+                            c.sent(moves, now);
+                            c.ask(now);
+                            sent += moves;
+                        }
+                        now += Duration::from_micros(125);
+                    }
+                    c.sent(last, now);
+                    c.ask(now);
+                    all += sent + last;
+                    c.answered(c.before.len(), None, now);
+                    c.after = 0;
+                }
+                most[i] = all.max(most[i]);
+            }
+        }
+        let [few, turns] = most;
+        assert!(few < 300 && turns <= 400, "{few}, or {turns} of a stroke");
     }
 
     /// A GNOME that hangs, for five minutes with the mouse moving: it is left
@@ -366,18 +535,18 @@ mod tests {
         let start = Instant::now();
         let mut c = Count::default();
         for i in 0..300_000 {
-            let now = start + Duration::from_millis(i);
+            let now = start + MS(i);
             if c.wait(now).is_none() {
                 c.sent(1, now);
-                c.ask();
+                c.ask(now);
             }
         }
         assert_eq!(c.before.len(), ASKED_MOST);
         // Those after the last question are asked for as at first.
-        c.answered(ASKED_MOST);
+        c.answered(ASKED_MOST, None, start);
         assert!(c.before.is_empty() && c.after > 0);
-        assert!(c.ask());
-        c.answered(1);
+        assert!(c.ask(start));
+        c.answered(1, None, start);
         assert!(!c.over() && c.after == 0);
     }
 
@@ -404,8 +573,7 @@ mod tests {
         let now = Instant::now();
         answers.count.waits = Some(Waits {
             since: now,
-            went: now,
-            still: 0,
+            next: now,
         });
         for _ in 0..ASKED_MOST + 10 {
             answers.sent(1);

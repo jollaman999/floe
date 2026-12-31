@@ -86,8 +86,6 @@ const LOOKS_AGAIN: u32 = 8;
 /// at 1000 a second in 30.
 const LOOKS_FULL: u32 = 10;
 const REFILLED: Duration = Duration::from_millis(16);
-/// Most answers looked at for how long a move takes (see [`Pace::took`]).
-const TOOK_MOST: usize = 256;
 /// What a compositor that is behind gets on top of the time it takes for the
 /// moves it is sent, before the next: the time for this many more, to draw.
 const REST: u32 = 2;
@@ -145,7 +143,10 @@ pub(crate) struct Pace {
     watch: Option<Watch>,
     /// Moves go apart until then.
     apart: Option<Instant>,
-    /// The time a move takes, by how fast they went in before.
+    /// The time a move takes, as the compositor's answers tell (see
+    /// [`crate::answers`]).
+    takes: Option<Duration>,
+    /// By that, or by how fast they went in before.
     each: Duration,
     /// That time bounded by [`EACH_LAST`] alone.
     whole: Duration,
@@ -176,8 +177,6 @@ struct Watch {
     sent: u32,
     /// Where moves were apart right before: see [`LOOKS_AGAIN`].
     still: Option<u32>,
-    /// See [`Pace::took`].
-    took: Vec<Duration>,
 }
 
 impl Watch {
@@ -189,7 +188,6 @@ impl Watch {
             since: now,
             sent: 0,
             still,
-            took: Vec::new(),
         }
     }
 
@@ -271,19 +269,6 @@ impl Pace {
         self.judge(now);
     }
 
-    /// The compositor told that it took so long for each of some moves. The
-    /// median of these is what a move takes it: all the time there was, by
-    /// the moves that went out in it, also has that in which it did not get
-    /// to run at all, on a computer busy with other things. That is no
-    /// reason to send it fewer when it does.
-    pub(crate) fn took(&mut self, each: Duration) {
-        if let Some(w) = &mut self.watch
-            && w.took.len() < TOOK_MOST
-        {
-            w.took.push(each);
-        }
-    }
-
     fn judge(&mut self, now: Instant) {
         let Some(w) = self.watch.take_if(|w| match w.still {
             Some(n) => n >= LOOKS_AGAIN || now - w.since > AGAIN,
@@ -296,12 +281,7 @@ impl Pace {
             self.each = self.whole;
         } else if w.still.is_none() && mostly(w.behind, w.looks) {
             self.length = APART;
-            let mut took = w.took;
-            took.sort_unstable();
-            let each = match took.get(took.len() / 2) {
-                Some(&each) => each,
-                None => (now - w.since) / w.sent.max(1),
-            };
+            let each = (self.takes).unwrap_or_else(|| (now - w.since) / w.sent.max(1));
             self.whole = each.clamp(EACH_MIN, EACH_LAST);
             self.each = self.whole.min(EACH_MAX);
         } else {
@@ -1105,14 +1085,13 @@ impl Reader {
             Ok(0) => {}
             Ok(n) => {
                 let core = &mut *lock(&self.core);
-                if let Some(each) = core.answers.as_mut().and_then(|a| a.answered(n)) {
-                    core.pace.took(each);
-                }
+                core.pace.takes = core.answers.as_mut().and_then(|a| a.answered(n));
             }
             Err(e) => {
                 log(format!("Wayland connection: {e}"));
                 self.answers = None;
-                lock(&self.core).answers = None;
+                let core = &mut *lock(&self.core);
+                (core.answers, core.pace.takes) = (None, None);
             }
         }
     }
@@ -1914,7 +1893,7 @@ mod tests {
         let seen = &r.comp.seen;
         let moves = seen.iter().filter(is_move).count();
         // With the shape of the stroke, and the move before each button.
-        assert!(moves <= 127, "{moves} moves it did not handle");
+        assert!(moves <= 175, "{moves} moves it did not handle");
         let asks = asked.len();
         assert!(asks <= 32, "asked {asks} times without an answer");
         for (i, op) in [(1000, button(true)), (2000, button(false))] {
@@ -2023,31 +2002,24 @@ mod tests {
             assert_eq!(r.comp.seen.last(), Some(&at(i)));
             start.elapsed()
         };
-        // The newest is there soon, until too many went in.
-        let mut late = Duration::ZERO;
-        for i in 0..40 {
+        for i in 0..60 {
             r.send(at(i));
-            newest(&mut r, i, Duration::from_secs(10));
+            newest(&mut r, i, Duration::from_secs(1));
         }
-        for i in 40..60 {
-            r.send(at(i));
-            late = newest(&mut r, i, Duration::from_secs(10));
-            if late > Duration::from_millis(300) {
-                break;
-            }
-        }
-        assert!(late > Duration::from_millis(300), "after {late:?}");
-        let moves = r.comp.seen.len();
-        assert!(moves <= 32 + 24 + 1, "{moves} moves went out");
+        assert_eq!(r.comp.seen.len(), 60);
         for i in 500..1500 {
             r.send(at(i));
         }
-        let late = newest(&mut r, 1499, Duration::from_secs(10));
-        assert!(late > Duration::from_millis(300), "after {late:?}");
+        newest(&mut r, 1499, Duration::from_secs(1));
         r.send(at(1600));
         drop(display);
         let late = newest(&mut r, 1600, Duration::from_secs(10));
         assert!(late < Duration::from_millis(300), "after {late:?}");
+        let end = Instant::now() + Duration::from_secs(10);
+        while lock(&r.inj.core).answers.is_some() {
+            assert!(Instant::now() < end, "still waits for answers");
+            thread::sleep(Duration::from_millis(1));
+        }
         let before = r.comp.seen.len();
         for i in 0..500 {
             r.send(at(i));
@@ -2685,9 +2657,8 @@ mod tests {
                 pace.goes(&Op::MoveTo { x: 0.0, y: 0.0 });
             }
             now += ms(45);
-            pace.took(ms(45) / 32);
+            pace.takes = Some(Duration::from_micros(125));
             pace.room(now);
-            (0..3).for_each(|_| pace.took(Duration::from_micros(125)));
             now += ms(5);
         }
         assert_eq!((pace.each, pace.whole), (EACH_MIN, EACH_MIN));
