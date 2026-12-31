@@ -1577,6 +1577,10 @@ fn hangs(beat: &mut Beat, cmds: &CmdSender, direct: Option<&dyn DirectMotion>) -
 /// be looked at first (see [`Late`]).
 const LATE_AFTER: Duration = Duration::from_millis(400);
 
+/// [`LATE_AFTER`] while the cursor is elsewhere, with a ping a second: the
+/// `Enter` that ends the pause may be as old as what comes after it.
+const LATE_ENTER_AFTER: Duration = Duration::from_millis(1500);
+
 /// Finds what is out of date after this side, or its connection, hung: the
 /// input went over to the client's other connection meanwhile, and the keys
 /// before that would go in beside what the user types there now. What comes
@@ -1604,10 +1608,15 @@ impl Late {
         now: Instant,
         ready: &mut VecDeque<Msg>,
     ) -> Option<Msg> {
+        let after = if self.here {
+            LATE_AFTER
+        } else {
+            LATE_ENTER_AFTER
+        };
         let paused = self
             .last
             .replace(now)
-            .is_some_and(|at| now.saturating_duration_since(at) >= LATE_AFTER);
+            .is_some_and(|at| now.saturating_duration_since(at) >= after);
         if self.waits
             && msg
                 == (Msg::Pong {
@@ -1622,7 +1631,7 @@ impl Late {
             return None;
         }
         let mut ask = None;
-        if !self.waits && helped && self.here && paused {
+        if !self.waits && helped && paused {
             self.waits = true;
             self.asked = self.asked.checked_add(1).unwrap_or(1);
             ask = Some(Msg::Ping {
@@ -5945,7 +5954,7 @@ mod tests {
         let enter = Msg::Enter { x: 0, y: 0 };
         let t = Instant::now();
         // What goes on of `came` after a pause, once the ping is answered.
-        let after = |here: bool, helped: bool, came: &[Msg]| {
+        let after = |here: bool, helped: bool, pause: Duration, came: &[Msg]| {
             let (mut late, mut ready) = (Late::default(), VecDeque::new());
             if here {
                 assert_eq!(late.came(enter.clone(), helped, t, &mut ready), None);
@@ -5955,19 +5964,19 @@ mod tests {
             ready.clear();
             let mut asked = None;
             for m in came {
-                let ask = late.came(m.clone(), helped, t + LATE_AFTER, &mut ready);
+                let ask = late.came(m.clone(), helped, t + pause, &mut ready);
                 assert!(asked.is_none() || ask.is_none(), "asked twice");
                 asked = asked.or(ask);
             }
             let before: Vec<Msg> = ready.drain(..).collect();
             if let Some(Msg::Ping { t_us }) = asked {
-                late.came(Msg::Pong { t_us }, helped, t + LATE_AFTER, &mut ready);
+                late.came(Msg::Pong { t_us }, helped, t + pause, &mut ready);
             }
             (before, Vec::from(ready))
         };
         let came = [ping.clone(), key(30), kept.clone(), enter.clone(), key(31)];
         assert_eq!(
-            after(true, true, &came),
+            after(true, true, LATE_AFTER, &came),
             (
                 vec![ping.clone()],
                 vec![kept.clone(), enter.clone(), key(31)]
@@ -5975,13 +5984,23 @@ mod tests {
         );
         // The input stayed: nothing is lost.
         assert_eq!(
-            after(true, true, &[key(30), key(31)]),
+            after(true, true, LATE_AFTER, &[key(30), key(31)]),
             (vec![], vec![key(30), key(31)])
         );
         // Not where the cursor is elsewhere, nor where the two take turns.
         for (here, helped) in [(false, true), (true, false)] {
-            assert_eq!(after(here, helped, &came), (came.to_vec(), vec![]));
+            let got = after(here, helped, LATE_AFTER, &came);
+            assert_eq!(got, (came.to_vec(), vec![]));
         }
+        // Held up while the cursor came here and left again: what was
+        // clicked and typed here in between is out of date too.
+        let came = [enter.clone(), key(30), kept.clone(), ping.clone()];
+        let rest = vec![enter.clone(), kept.clone()];
+        let want = (vec![ping.clone()], rest);
+        assert_eq!(after(false, true, LATE_ENTER_AFTER, &came), want);
+        // An `Enter` after a usual rest does not wait.
+        let rest = Duration::from_millis(1100);
+        assert_eq!(after(false, true, rest, &came), (came.to_vec(), vec![]));
     }
 
     #[test]
