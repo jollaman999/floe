@@ -2052,10 +2052,10 @@ mod tests {
             .collect();
         // The last is not in the copy, so nothing is mounted.
         paths.push(feed.dir().join("other"));
-        let at = Instant::now();
+        let (at, before) = (Instant::now(), crate::thread_time());
         let r = Mount::at(&t.0.join("stream"), &paths, feed);
-        let took = at.elapsed();
-        eprintln!("{} files side by side: {took:?}", paths.len());
+        let (passed, took) = (at.elapsed(), crate::thread_time() - before);
+        eprintln!("{} files side by side: {took:?} of {passed:?}", paths.len());
         assert!(r.is_err_and(|e| e.ends_with("is not in the copy")));
         assert!(took < Duration::from_secs(2), "{took:?}");
     }

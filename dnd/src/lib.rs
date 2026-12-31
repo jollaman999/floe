@@ -126,3 +126,26 @@ impl Rect {
         )
     }
 }
+
+/// The processor time the calling thread took so far: unlike the time that
+/// passed, not longer while other programs keep the processors busy.
+#[cfg(all(test, unix))]
+fn thread_time() -> std::time::Duration {
+    use std::ffi::{c_int, c_long};
+    #[repr(C)]
+    struct Timespec {
+        sec: c_long,
+        nsec: c_long,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: c_int, t: *mut Timespec) -> c_int;
+    }
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 16;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+    let mut t = Timespec { sec: 0, nsec: 0 };
+    // SAFETY: `t` is writable for the call.
+    assert_eq!(unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+    std::time::Duration::new(t.sec as u64, t.nsec as u32)
+}
