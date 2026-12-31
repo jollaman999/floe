@@ -532,6 +532,14 @@ impl Engine {
         self.held_at_edge && !self.is_remote() && self.file_drag()
     }
 
+    /// The drag held at a border ended with the button that went up, though
+    /// another is held: only a move against the border takes over what the
+    /// source reports now.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn rest_no_more(&mut self) {
+        self.held_at_edge = false;
+    }
+
     /// Whether the source reports a file drag that is not over.
     fn file_drag(&self) -> bool {
         self.drag_over.is_none() && self.drag.as_ref().is_some_and(|d| d.file_drag())
@@ -1802,7 +1810,9 @@ impl Engine {
                     }
                 }
                 self.local_buttons &= !b;
-                self.held_at_edge = false;
+                // A click of another button does not end the wait of a drag
+                // that rests there.
+                self.held_at_edge &= self.local_buttons != 0;
                 if self.local_buttons == 0
                     && let Some(d) = &self.drag
                 {
@@ -4034,7 +4044,7 @@ pub(crate) mod tests {
                 e.on_button(BUTTON_RIGHT, true, out);
                 e.on_button(BUTTON_RIGHT, false, out);
             });
-            assert_eq!(went[1], !ends, "pressed and let go, {case}");
+            assert_eq!(went, [!ends; 2], "pressed and let go, {case}");
             let went = goes_over(told, &|e, out| {
                 e.second_button_ends = ends;
                 e.on_button(BUTTON_RIGHT, true, out);

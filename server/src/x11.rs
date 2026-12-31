@@ -1178,6 +1178,10 @@ impl Ctx {
                 match press_of(e.detail) {
                     Some(Press::Button(b)) => {
                         self.engine.on_button(b, down, out);
+                        // GTK and Qt end a drag here as any button goes up.
+                        if !down {
+                            self.engine.rest_no_more();
+                        }
                     }
                     Some(Press::Wheel(dx, dy)) if down && self.engine.is_remote() => {
                         self.engine.on_wheel(dx, dy, out);
@@ -2496,6 +2500,7 @@ mod tests {
             ("Escape, then pushed on", false),
             ("Escape on another key", false),
             ("a second button", true),
+            ("a click of a second button", false),
         ] {
             let plan =
                 layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
@@ -2548,6 +2553,10 @@ mod tests {
                 "back from the edge" => put(xproto::MOTION_NOTIFY_EVENT, 1, -20),
                 "let go" => put(xproto::BUTTON_RELEASE_EVENT, 1, 0),
                 "a second button" => put(xproto::BUTTON_PRESS_EVENT, 3, 0),
+                "a click of a second button" => {
+                    put(xproto::BUTTON_PRESS_EVENT, 3, 0);
+                    put(xproto::BUTTON_RELEASE_EVENT, 3, 0);
+                }
                 _ => {}
             }
             if case.starts_with("Escape") {
