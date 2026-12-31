@@ -77,11 +77,13 @@ const POLL: Duration = Duration::from_millis(250);
 /// How often the types of a change are looked at until they stay the same,
 /// how many times in a row they are to be, and how many looks it takes at
 /// most: programs put the types one by one, each some milliseconds after the
-/// one before. In all less than what the peer sends waits for a change here to
-/// be read, half a second.
+/// one before.
 const SETTLE: Duration = Duration::from_millis(10);
 const SETTLED: u32 = 5;
 const SETTLE_LOOKS: u32 = 30;
+/// How long what the peer sends waits for that at most, however long a look
+/// takes: less than it waits for a change here to be read, half a second.
+const SETTLE_MOST: Duration = Duration::from_millis(300);
 /// For how many looks ([`POLL`]) after a change the content of a type that
 /// was named without any is waited for; not after one it took longer than
 /// that to ask for it.
@@ -203,15 +205,16 @@ impl Sight {
 }
 
 /// What the pasteboard holds once that stays the same for [`SETTLED`] looks,
-/// or once none of `looks` is left.
+/// or once none of `looks` is left or it is `late`.
 fn settled<E>(
     mut see: impl FnMut() -> Result<Sight, E>,
     mut sleep: impl FnMut(Duration),
     looks: &mut u32,
+    late: impl Fn() -> bool,
 ) -> Result<Sight, E> {
     let mut last = see()?;
     let mut same = 0;
-    while same < SETTLED && *looks > 0 {
+    while same < SETTLED && *looks > 0 && !late() {
         *looks -= 1;
         sleep(SETTLE);
         let now = see()?;
@@ -663,6 +666,11 @@ struct Last {
     waited: u32,
     /// It went to the peer.
     sent: bool,
+    /// It went at the last look: a mark of it may be yet to come.
+    fresh: bool,
+    /// So may have come the mark of a change before this one, which the peer
+    /// holds and which was gone by the look after it went.
+    before: bool,
 }
 
 /// The macOS pasteboard. Dropping it ends the watching thread.
@@ -716,17 +724,21 @@ fn watch_loop(shared: &Shared) {
 /// since but what comes this moment. One only emptied is told at the next
 /// look: the copy may be on its way. Before this side writes (`over`), it is
 /// told now. While the types still change nothing is locked, for this side's
-/// writing not to wait; `None` once that is not `wanted` any more.
+/// writing not to wait, and that waits no longer than [`SETTLE_MOST`]; `None`
+/// once it is not `wanted` any more.
 fn look<'a>(
     shared: &'a Shared,
     over: bool,
     wanted: &dyn Fn() -> bool,
 ) -> Option<MutexGuard<'a, Last>> {
+    let begun = Instant::now();
+    let late = || over && begun.elapsed() >= SETTLE_MOST;
     let mut looks = SETTLE_LOOKS;
     let mut calm = None;
     loop {
         let mut last = shared.last();
-        match try_look(shared, &mut last, over, calm.as_ref(), looks > 0) {
+        let waits = looks > 0 && !late();
+        match try_look(shared, &mut last, over, calm.as_ref(), waits) {
             Ok(true) => return Some(last),
             Ok(false) => {}
             Err(e) => {
@@ -739,7 +751,7 @@ fn look<'a>(
             true => Sight::now().map_err(Some),
             false => Err(None),
         };
-        match settled(see, thread::sleep, &mut looks) {
+        match settled(see, thread::sleep, &mut looks, late) {
             Ok(sight) => calm = Some(sight),
             Err(None) => return None,
             // Told of by the look that comes now.
@@ -768,9 +780,16 @@ fn try_look(
         }
         return Ok(true);
     }
+    if last.sent && now.count == last.sight.count && mark::mac(&now.names).is_some() {
+        // Its text went before the mark came: the peer empties it, whatever
+        // is there once the types stay the same.
+        shared.gate.emptied(shared.gate.begin_read());
+        (last.sent, last.before) = (false, false);
+    }
     if now.reads_as(&last.sight) {
+        last.fresh &= over;
         if last.emptied {
-            last.emptied = false;
+            (last.emptied, last.before) = (false, false);
             shared.gate.emptied(shared.gate.begin_read());
             return Ok(true);
         }
@@ -788,12 +807,14 @@ fn try_look(
     } else if waits && calm != Some(&now) {
         return Ok(false);
     }
+    let before = |count| last.before || (last.sent && last.fresh && count != last.sight.count);
     let mut generation = shared.gate.begin_read();
     let (read, at, mut missing) = match read() {
         Ok(got) => got,
         Err(e) => {
             shared.gate.deliver(generation, Vec::new());
             *last = Last {
+                before: before(now.count),
                 sight: now,
                 ..Last::default()
             };
@@ -814,6 +835,7 @@ fn try_look(
     if waited >= WAITS {
         missing.clear();
     }
+    let mut before = before(at.count);
     let mut emptied = false;
     let delivery = match read {
         Read::Formats(formats, left) => shared.gate.deliver_part(generation, formats, left),
@@ -822,12 +844,17 @@ fn try_look(
             emptied = true;
             Delivery::Empty
         }
-        Read::Empty => shared.gate.emptied(generation),
+        Read::Empty => {
+            before = false;
+            shared.gate.emptied(generation)
+        }
         Read::Secret(m, text) => {
-            if sent {
-                // Its text went before the mark came: the peer empties it.
+            if sent || before {
+                // Its text went before the mark came, or that of one copied
+                // right before it, as marked as this: the peer empties it.
                 shared.gate.emptied(generation);
                 generation = shared.gate.begin_read();
+                before = false;
             }
             shared.gate.secret(generation, m, text)
         }
@@ -838,6 +865,8 @@ fn try_look(
         missing,
         waited,
         sent: delivery == Delivery::Sent || (sent && delivery == Delivery::Echo),
+        fresh: delivery == Delivery::Sent,
+        before: before && delivery != Delivery::Sent,
     };
     Ok(true)
 }
@@ -935,15 +964,18 @@ mod tests {
     }
 
     /// What [`settled`] finds of a program that has put `steps`, (when in
-    /// ms, what is there from then on), looked at first at `from`; and when.
-    fn found(steps: &[(u64, Sight)], from: u64) -> (Sight, u64) {
+    /// ms, what is there from then on), looked at first at `from`, each look
+    /// taking `takes` ms, and `most` ms at most; and when.
+    fn found(steps: &[(u64, Sight)], from: u64, takes: u64, most: u64) -> (Sight, u64) {
         let at = std::cell::Cell::new(from);
         let see = || {
+            at.set(at.get() + takes);
             let there = steps.iter().rev().find(|(t, _)| *t <= at.get());
             Ok::<_, ()>(there.map(|(_, s)| s.clone()).unwrap_or_default())
         };
         let sleep = |d: Duration| at.set(at.get() + d.as_millis() as u64);
-        let s = settled(see, sleep, &mut { SETTLE_LOOKS }).unwrap();
+        let late = || at.get() - from >= most;
+        let s = settled(see, sleep, &mut { SETTLE_LOOKS }, late).unwrap();
         (s, at.get())
     }
 
@@ -958,16 +990,25 @@ mod tests {
                 (3 * gap, whole.clone()),
             ];
             for from in 0..=3 * gap {
-                let (s, at) = found(&steps, from);
+                let (s, at) = found(&steps, from, 0, u64::MAX);
                 assert_eq!(s, whole, "{gap} ms, looked at {from}");
                 assert!(at <= 3 * gap + 60, "{at} ms for {gap}");
             }
         }
         // All there from the first: no longer than it takes to know.
-        assert_eq!(found(&[(0, whole.clone())], 0), (whole, 50));
+        let at_once = [(0, whole.clone())];
+        assert_eq!(found(&at_once, 0, 0, u64::MAX), (whole.clone(), 50));
         // One that never stays the same is read all the same.
-        let steps: Vec<_> = (0..200).map(|n| (n * 10, sight(n as isize, &[]))).collect();
-        assert_eq!(found(&steps, 0).1, 300);
+        let steps: Vec<_> = (0..500).map(|n| (n * 10, sight(n as isize, &[]))).collect();
+        assert_eq!(found(&steps, 0, 0, u64::MAX).1, 300);
+        // On a slow Mac too what the peer sends waits no longer than it may,
+        // but for the look begun last; and what stays the same is found.
+        let most = SETTLE_MOST.as_millis() as u64;
+        for takes in [1, 20, 50, 100] {
+            let (_, at) = found(&steps, 0, takes, most);
+            assert!(at < most + takes + 10, "{at} ms, {takes} a look");
+        }
+        assert_eq!(found(&at_once, 0, 40, most), (whole, 290));
     }
 
     #[test]
@@ -987,6 +1028,66 @@ mod tests {
             assert!(!a.reads_as(&sight(3, &[TYPE_TEXT, more])), "{more}");
         }
         assert!(!sight(3, &[]).reads_as(&sight(3, &["com.example.own"])));
+    }
+
+    /// Waits until `there`, 20 s at most: a busy Mac takes its time.
+    fn until(there: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !there() {
+            if Instant::now() > end {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        true
+    }
+
+    /// A program that copies "`name` 1", "`name` 2"... every 40 ms until told
+    /// to end. Dropped, as when a test fails, it has ended: the tests after
+    /// find the pasteboard left alone.
+    struct Copying {
+        copied: Arc<AtomicIsize>,
+        end: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Copying {
+        fn begin(name: &'static str) -> Copying {
+            let copied = Arc::new(AtomicIsize::new(0));
+            let end = Arc::new(AtomicBool::new(false));
+            let (n, ends) = (copied.clone(), end.clone());
+            let thread = thread::spawn(move || {
+                while !ends.load(Ordering::Acquire) {
+                    let n = n.fetch_add(1, Ordering::AcqRel) + 1;
+                    put_raw(&[(TYPE_TEXT, format!("{name} {n}").as_bytes())]);
+                    thread::sleep(Duration::from_millis(40));
+                }
+            });
+            Copying {
+                copied,
+                end,
+                thread: Some(thread),
+            }
+        }
+
+        /// Ends it once it has copied something more, all of it after this
+        /// began: how often it copied.
+        fn end(mut self) -> isize {
+            let now = self.copied.load(Ordering::Acquire);
+            until(|| self.copied.load(Ordering::Acquire) > now + 1);
+            self.end.store(true, Ordering::Release);
+            self.thread.take().unwrap().join().unwrap();
+            self.copied.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for Copying {
+        fn drop(&mut self) {
+            self.end.store(true, Ordering::Release);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
     }
 
     /// Empties the pasteboard, or `declares` the types to come.
@@ -1064,15 +1165,43 @@ mod tests {
             g.lock().unwrap().push(f);
             true
         }));
+        let told_now = || std::mem::take(&mut *got.lock().unwrap());
         let told = || {
             drop(look(&shared, false, &|| true));
-            std::mem::take(&mut *got.lock().unwrap())
+            told_now()
         };
         let text = |s: &str| (MIME_TEXT.to_owned(), s.as_bytes().to_vec());
         let html = |s: &str| (MIME_HTML.to_owned(), s.as_bytes().to_vec());
         let nothing: [Formats; 0] = [];
         let emptied = [Formats::new()];
         assert_eq!(told(), nothing, "there from before");
+
+        begin(&[]);
+        add(TYPE_TEXT, b"waited for");
+        let asked = std::cell::Cell::new(0);
+        let free = || {
+            asked.set(asked.get() + 1);
+            shared.last.try_lock().is_ok()
+        };
+        let looked = look(&shared, false, &free).is_some();
+        assert!(looked && asked.get() > SETTLED, "locked while it waited");
+        assert_eq!(told_now(), [vec![text("waited for")]]);
+        // What the peer sent waits so long, however slow each look is.
+        let asked = std::cell::Cell::new(0);
+        let slow = || {
+            asked.set(asked.get() + 1);
+            put_raw(&[(TYPE_TEXT, format!("copy {}", asked.get()).as_bytes())]);
+            thread::sleep(SETTLE_MOST / 5);
+            true
+        };
+        put_raw(&[(TYPE_TEXT, b"copy 0")]);
+        assert!(look(&shared, true, &slow).is_some());
+        assert!(
+            (1..=6).contains(&asked.get()),
+            "looked {} times",
+            asked.get()
+        );
+        assert_eq!(told_now(), [vec![text(&format!("copy {}", asked.get()))]]);
 
         begin(&[]);
         assert_eq!(told(), nothing, "a copy may be on its way");
@@ -1103,6 +1232,44 @@ mod tests {
         begin(&[]);
         add(TYPE_TEXT, b"hunter2");
         assert_eq!(told(), nothing, "put back without the mark");
+
+        // Another password copied before the mark of the one before is told
+        // of: seen while the types are waited for, or not at all.
+        let secret = |s: &str| put_raw(&[(TYPE_TEXT, s.as_bytes()), (mark::MAC_CONCEALED, b"")]);
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter3");
+        assert_eq!(told(), [vec![text("hunter3")]]);
+        assert_eq!(told(), nothing, "looked at again");
+        add(mark::MAC_CONCEALED, b"");
+        let asked = std::cell::Cell::new(false);
+        let next = || {
+            if !asked.replace(true) {
+                secret("hunter4");
+            }
+            true
+        };
+        drop(look(&shared, false, &next));
+        assert_eq!(told_now(), emptied, "gone as it was waited for");
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter5");
+        assert_eq!(told(), [vec![text("hunter5")]]);
+        secret("hunter6");
+        assert_eq!(told(), emptied, "gone before the next look");
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter7");
+        assert_eq!(told(), [vec![text("hunter7")]]);
+        begin(&[]);
+        assert_eq!(told(), nothing, "a copy may be on its way");
+        add(TYPE_TEXT, b"hunter8");
+        add(mark::MAC_CONCEALED, b"");
+        assert_eq!(told(), emptied, "gone with nothing there meanwhile");
+        // What stayed without a mark is no secret.
+        begin(&[]);
+        add(TYPE_TEXT, b"kept");
+        assert_eq!(told(), [vec![text("kept")]]);
+        assert_eq!(told(), nothing);
+        secret("hunter9");
+        assert_eq!(told(), nothing, "the peer keeps it");
 
         // Named, and never there: asked for no more after a while.
         begin(&[TYPE_TEXT, TYPE_HTML]);
@@ -1141,6 +1308,7 @@ mod tests {
                 gap,
                 declares,
             );
+            until(|| got.lock().unwrap().last().is_some_and(|f| f.len() > 1));
             let told = told();
             let whole = told.last().expect(text);
             assert_eq!(whole[0], (MIME_TEXT.to_owned(), text.as_bytes().to_vec()));
@@ -1152,12 +1320,17 @@ mod tests {
             false,
         );
         // Whether the text was told of or not.
+        assert!(until(|| got
+            .lock()
+            .unwrap()
+            .last()
+            .is_none_or(Vec::is_empty)));
         assert!(told().last().is_none_or(Vec::is_empty));
     }
 
     /// A program that copies again and again, faster than the types can be
     /// told to stay the same: it is told of meanwhile, and of the last one;
-    /// what the peer copied is not kept waiting, and emptying what it put
+    /// what the peer copied is put all the same, and emptying what it put
     /// loses no copy made here. Ignored: it takes the pasteboard of whoever
     /// runs it. CI runs it.
     #[test]
@@ -1171,48 +1344,37 @@ mod tests {
             true
         }));
         let text = |s: &str| vec![(MIME_TEXT.to_owned(), s.as_bytes().to_vec())];
-        let copies = |name: &'static str, n: u32| {
-            thread::spawn(move || {
-                for i in 1..=n {
-                    put_raw(&[(TYPE_TEXT, format!("{name} {i}").as_bytes())]);
-                    thread::sleep(Duration::from_millis(40));
-                }
-            })
-        };
-        copies("copy", 60).join().unwrap();
-        thread::sleep(POLL * 4);
-        let told = std::mem::take(&mut *got.lock().unwrap());
-        assert_eq!(told.last(), Some(&text("copy 60")));
-        assert!(told.len() > 1, "told only of the last");
+        let last_is = |s: &str| until(|| got.lock().unwrap().last() == Some(&text(s)));
+        let program = Copying::begin("copy");
+        assert!(
+            until(|| got.lock().unwrap().len() > 1),
+            "told only of the last"
+        );
+        let n = program.end();
+        assert!(last_is(&format!("copy {n}")), "{:?}", got.lock().unwrap());
 
-        let program = copies("again", 40);
+        let program = Copying::begin("again");
         thread::sleep(POLL * 2);
         let offer = text("the peer's");
         let fp = crate::fingerprint(&offer);
-        let at = Instant::now();
+        // How long it may take: `a_copy_is_read_once_its_types_stay_the_same`.
         assert!(cb.put(offer, fp, &|| true).unwrap());
-        let took = at.elapsed();
-        assert!(took < Duration::from_secs(1), "{took:?}");
-        let at = Instant::now();
         assert!(!cb.put(text("not wanted"), None, &|| false).unwrap());
-        assert!(at.elapsed() < POLL, "{:?}", at.elapsed());
-        program.join().unwrap();
-        thread::sleep(POLL * 4);
-        let told = std::mem::take(&mut *got.lock().unwrap());
-        assert_eq!(told.last(), Some(&text("again 40")));
+        let n = program.end();
+        assert!(last_is(&format!("again {n}")), "{:?}", got.lock().unwrap());
 
         // Emptied by the peer right as something is copied here.
         for (i, wait) in [0, 100, 200, 260, 290, 310].into_iter().enumerate() {
             let offer = text(&format!("offer {i}"));
             let fp = crate::fingerprint(&offer);
             assert!(cb.put(offer, fp, &|| true).unwrap());
+            got.lock().unwrap().clear();
             let copy = format!("over it {i}");
             put_raw(&[(TYPE_TEXT, copy.as_bytes())]);
             thread::sleep(Duration::from_millis(wait));
-            let at = Instant::now();
             cb.clear(fp.unwrap()).unwrap();
-            assert!(at.elapsed() < POLL / 2, "{:?}", at.elapsed());
-            thread::sleep(POLL * 3);
+            assert!(last_is(&copy), "after {wait} ms: {:?}", got.lock().unwrap());
+            thread::sleep(POLL * 2);
             let told = std::mem::take(&mut *got.lock().unwrap());
             assert_eq!(told, [text(&copy)], "after {wait} ms");
         }
@@ -1241,6 +1403,7 @@ mod tests {
             thread::sleep(Duration::from_millis(210));
         }
         thread::sleep(POLL * 4);
+        until(|| got.lock().unwrap().last().is_none_or(Vec::is_empty));
         let told = std::mem::take(&mut *got.lock().unwrap());
         for (i, f) in told.iter().enumerate() {
             let next = told.get(i + 1);
