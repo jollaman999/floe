@@ -47,6 +47,7 @@
 //! The clipboard is shared through the `CLIPBOARD` selection (text, HTML and
 //! PNG; see `clip::x11`).
 
+use std::cell::Cell;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,6 +178,11 @@ struct X {
     blank: xproto::Cursor,
     /// The XTEST pointer, through which the sink puts its buttons in.
     xtest_pointer: Option<u16>,
+    /// The number of the last [`X::warp`] on `conn`.
+    warped: Cell<u64>,
+    /// The number of the event last read from `conn`: that of the last
+    /// request the X server had done when it sent the event.
+    read: Cell<u64>,
 }
 
 impl X {
@@ -225,6 +231,8 @@ impl X {
             xfixes,
             blank,
             xtest_pointer,
+            warped: Cell::new(0),
+            read: Cell::new(0),
         })
     }
 
@@ -367,9 +375,18 @@ impl X {
 
     fn warp(&self, (x, y): (i32, i32)) {
         let c = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        let _ = self
+        let asked = self
             .conn
             .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, c(x), c(y));
+        if let Ok(asked) = asked {
+            self.warped.set(asked.sequence_number());
+        }
+    }
+
+    /// Whether the event last read from `conn` was sent before the X server
+    /// did the last [`X::warp`]: the pointer is no longer where it says.
+    fn read_before_warp(&self) -> bool {
+        self.read.get() < self.warped.get()
     }
 
     /// Grabs the pointer and the keyboard, hides the cursor and puts it at
@@ -979,13 +996,14 @@ fn is_button(ev: &XEvent) -> bool {
         if !WHEEL.contains(&u32::from(e.detail)))
 }
 
-/// The next event on `conn`, waiting for it until `until`, if given.
+/// The next event on `conn` and its number, waiting for it until `until`, if
+/// given.
 fn next_on(
     conn: &RustConnection,
     until: Option<Instant>,
-) -> Result<Option<XEvent>, x11rb::errors::ConnectionError> {
+) -> Result<Option<(XEvent, u64)>, x11rb::errors::ConnectionError> {
     loop {
-        let ev = conn.poll_for_event()?;
+        let ev = conn.poll_for_event_with_sequence()?;
         let left = until.map_or(Duration::ZERO, |t| {
             t.saturating_duration_since(Instant::now())
         });
@@ -1201,7 +1219,10 @@ impl Ctx {
                 }
             }
             XEvent::MotionNotify(e) => {
-                if let Some(at) = self.held {
+                // Of a backlog, each one would put the cursor back again.
+                if let Some(at) = self.held
+                    && !self.x.read_before_warp()
+                {
                     let (x, y) = (i32::from(e.root_x), i32::from(e.root_y));
                     if (x - at.0).abs() > DRIFT || (y - at.1).abs() > DRIFT {
                         self.x.warp(at);
@@ -1553,8 +1574,14 @@ impl Ctx {
             }
             let ev = self.order.next(
                 self.held.is_some(),
-                |until| next_on(&self.x.raw, until),
-                |until| next_on(&self.x.conn, until),
+                |until| next_on(&self.x.raw, until).map(|got| got.map(|(ev, _)| ev)),
+                |until| {
+                    let got = next_on(&self.x.conn, until)?;
+                    Ok(got.map(|(ev, number)| {
+                        self.x.read.set(number);
+                        ev
+                    }))
+                },
             );
             match ev {
                 Ok(Some(ev)) => self.on_event(ev)?,
@@ -2679,6 +2706,161 @@ mod tests {
         // At most that many go out at once.
         let once = crate::QUEUE_MAX as u64;
         assert!(went > once, "{went} went out, all at the end of {took:?}");
+    }
+
+    /// Starts an X server of its own, as the tests above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_moves_made_before_the_cursor_was_put_back_put_it_back_no_more() {
+        use crate::motion_tests::{client_socket, motion_out};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (mut server, _alone) = x_server();
+        let sock = client_socket(Duration::from_millis(300));
+        let (motion, _client) = motion_out(sock.local_addr().unwrap());
+        let (mut c, _rx) = remote_ctx(1, motion);
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        let go = |x: i16| {
+            user.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, root, x, 0, 0)
+                .unwrap();
+        };
+        let done = || {
+            user.get_input_focus().unwrap().reply().unwrap();
+        };
+        // How many requests a drain made: each puts the cursor back.
+        let puts = |c: &mut Ctx| {
+            let number = |c: &Ctx| {
+                let asked = c.x.conn.get_input_focus().unwrap();
+                let n = asked.sequence_number();
+                asked.reply().unwrap();
+                n
+            };
+            let had = number(c);
+            // The X server may answer one connection before it writes the
+            // last events to another.
+            c.x.raw.get_input_focus().unwrap().reply().unwrap();
+            c.drain().unwrap();
+            number(c) - had - 1
+        };
+        let off = |held: (i32, i32)| {
+            let p = user.query_pointer(root).unwrap().reply().unwrap();
+            let (x, y) = (i32::from(p.root_x) - held.0, i32::from(p.root_y) - held.1);
+            x.abs().max(y.abs())
+        };
+        go(2000);
+        done();
+        c.drain().unwrap();
+        let held = c.held.expect("not on the client");
+        go(600);
+        done();
+        puts(&mut c);
+        // What putting it back made of moves.
+        puts(&mut c);
+        assert_eq!(off(held), 0);
+        let start = c.engine.virtual_cursor().unwrap().0;
+
+        // A backlog, all of it made before the first of it is read.
+        (0..300).for_each(|_| go(1));
+        done();
+        assert_eq!(off(held), 300);
+        assert_eq!(puts(&mut c), 1, "for 300 moves");
+        assert_eq!(off(held), 0);
+        assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 300);
+
+        // Moves made after it.
+        for _ in 0..3 {
+            go(-100);
+            done();
+            assert_eq!(puts(&mut c), 1);
+            assert_eq!(off(held), 0);
+        }
+        assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 0);
+
+        // As far as the edge of the screen, and as if on past it.
+        go(-500);
+        done();
+        assert_eq!(puts(&mut c), 1);
+        go(1000);
+        done();
+        assert_eq!(off(held), 1279 - held.0);
+        assert_eq!(puts(&mut c), 1);
+        assert_eq!(off(held), 0);
+        assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 500);
+        go(-500);
+        done();
+        assert_eq!(puts(&mut c), 1);
+
+        // After half as many requests as the 16 bits of an event's number
+        // count, with no event in between.
+        for i in 0..3 {
+            for _ in 0..0x8000 {
+                c.x.conn.no_operation().unwrap();
+            }
+            go(if i % 2 == 0 { -100 } else { 100 });
+            done();
+            assert_eq!(puts(&mut c), 1, "{i}");
+            assert_eq!(off(held), 0);
+        }
+        go(100);
+        done();
+        assert_eq!(puts(&mut c), 1);
+
+        // Moves made before those bits go round, put back for about there.
+        for last in 0xfffa..=0xffff {
+            while c.x.conn.no_operation().unwrap().sequence_number() & 0xffff != last {}
+            c.x.conn.flush().unwrap();
+            (0..200).for_each(|_| go(1));
+            (0..200).for_each(|_| go(-1));
+            go(100);
+            done();
+            assert_eq!(puts(&mut c), 1, "{last}");
+            assert_eq!(off(held), 0);
+            go(-100);
+            done();
+            assert_eq!(puts(&mut c), 1, "{last}");
+        }
+        assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 0);
+
+        // Another program puts it elsewhere, before the capture reads that
+        // it had moved, and after.
+        for before in [true, false] {
+            if before {
+                (0..100).for_each(|_| go(1));
+            }
+            user.warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 3, 3)
+                .unwrap();
+            done();
+            assert_eq!(puts(&mut c), 1, "moved before {before}");
+            assert_eq!(off(held), 0);
+        }
+        go(-600);
+        done();
+        assert_eq!(puts(&mut c), 1);
+        let start = c.engine.virtual_cursor().unwrap().0;
+
+        // While it is read, back and forth, farther than the edge is.
+        let over = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                for i in 0..40 {
+                    (0..1000).for_each(|_| go(if i % 2 == 0 { 1 } else { -1 }));
+                    done();
+                }
+                go(7);
+                done();
+                over.store(true, Ordering::Release);
+            });
+            while !over.load(Ordering::Acquire) {
+                c.drain().unwrap();
+            }
+        });
+        puts(&mut c);
+        // What it was last put back for.
+        puts(&mut c);
+        assert!(off(held) <= DRIFT, "{} off", off(held));
+        assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 7);
+        server.kill().unwrap();
+        server.wait().unwrap();
     }
 
     /// Starts an X server of its own, as the tests above, and changes how the
