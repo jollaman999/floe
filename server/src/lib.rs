@@ -1560,6 +1560,9 @@ impl Pending {
 #[derive(Default)]
 struct MotionShared {
     pending: Mutex<Pending>,
+    /// [`Pending::selection`], for the thread to look at right before it
+    /// sends, with `pending` let go.
+    selection: AtomicU64,
     ready: Condvar,
     sent: AtomicU64,
     errors: AtomicU64,
@@ -1654,6 +1657,7 @@ impl MotionOut {
         // after the cursor went elsewhere, and take it back there.
         p.queue.clear();
         p.selection += 1;
+        self.shared.selection.store(p.selection, Ordering::Release);
         p.line = self.line.clone();
         p.buttons = 0;
         p.trail.clear();
@@ -1880,10 +1884,20 @@ impl MotionOut {
     }
 }
 
-/// Sends `q`, with `trail` before it, to its session: `None` when the session
-/// is gone, else whether the datagram went out.
-fn send_queued(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<bool> {
+/// Sends `q`, with `trail` before it, to its session: `Some(None)` when the
+/// session is gone, else whether the datagram went out. `None`, and nothing
+/// sent, once a session was selected after `q` was made: this thread may have
+/// been kept from running since it took `q`, and `q` would follow the Enter.
+fn send_queued(
+    shared: &MotionShared,
+    targets: &Motions,
+    q: &Queued,
+    trail: &[Spot],
+) -> Option<Option<bool>> {
     let mut targets = lock(&targets.targets);
+    if shared.selection.load(Ordering::Acquire) != q.selection {
+        return None;
+    }
     let mut failed = None;
     let sent = targets.get_mut(&q.id).map(|t| {
         if t.peer.changed.swap(false, Ordering::AcqRel) {
@@ -1904,7 +1918,7 @@ fn send_queued(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<bool> {
                 log!("motion could not go out from {ip}, so it goes from where routing picks: {e}");
             });
     }
-    sent
+    Some(sent)
 }
 
 /// Sends `q` to its session as [`send_queued`] does, but only when nothing
@@ -2150,9 +2164,12 @@ fn motion_loop<F: FnMut(bool) -> bool>(
         // socket.
         p.sending = true;
         drop(p);
-        let sent = send_queued(targets, &q, &trail);
+        let sent = send_queued(shared, targets, &q, &trail);
         p = lock(&shared.pending);
         p.sending = false;
+        let Some(sent) = sent else {
+            continue;
+        };
         if !again {
             p.last = Some((q, Instant::now(), 0));
         } else if sent.is_none() {
@@ -2608,6 +2625,27 @@ mod motion_tests {
             got.len() == 1 && out.shared.resent.load(Ordering::Relaxed) == 0
         });
         assert!(called_off);
+    }
+
+    #[test]
+    fn a_re_send_on_its_way_as_another_screen_is_selected_does_not_follow() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let mut rx = client.motion_receiver(sock);
+        out.send(5, 7, (0, 0));
+        // The thread has a re-send to send, and does not get on with it.
+        let targets = out.targets.clone();
+        let held = lock(&targets.targets);
+        let until = Instant::now() + Duration::from_secs(10);
+        while !lock(&out.shared.pending).sending {
+            assert!(Instant::now() < until, "no re-send");
+            thread::sleep(Duration::from_micros(200));
+        }
+        datagrams(rx.socket());
+        out.select(1);
+        drop(held);
+        let got = arrivals(&mut rx, &out, 1 + out.shared.resent.load(Ordering::Relaxed));
+        assert!(got.is_empty(), "{got:?}");
     }
 
     #[test]
