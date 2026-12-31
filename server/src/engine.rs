@@ -96,6 +96,10 @@ struct Remote {
     /// client next to the server.
     piece: Option<Piece>,
     root_piece: Option<Piece>,
+    /// The side of the client the cursor was stopped at for the button held,
+    /// while it is there: it goes over once that turns out to hold a file
+    /// drag (see [`Engine::files_told`]).
+    stopped_at: Option<Side>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,15 +519,39 @@ impl Engine {
     /// mouse may be at rest by then. One that just went over as a plain
     /// cursor is carried (see [`LATE_DRAG`]). True when the cursor was
     /// stopped at a border for the button held: the capture then looks where
-    /// it is now, as after a move ([`Engine::on_local_move`]). Costs next to
-    /// nothing when nothing was reported.
+    /// it is now, as after a move ([`Engine::on_local_move`]). One stopped at
+    /// a side of a client goes over here, if that client reported the drag.
+    /// Costs next to nothing when nothing was reported.
     pub fn files_told(&mut self, out: &mut Vec<Out>) -> bool {
         if !self.drag.as_ref().is_some_and(|d| d.take_told()) {
             return false;
         }
         self.check_live(out);
         self.carry_late_drag(out);
+        self.go_on_from_client(out);
         self.rests_at_edge()
+    }
+
+    /// Takes the cursor over the side of the client it was stopped at for the
+    /// button held, as one more move against it would, if the client reported
+    /// a file drag there since: a quick drag is at rest there by then.
+    fn go_on_from_client(&mut self, out: &mut Vec<Out>) {
+        let Mode::Remote(r) = self.mode else {
+            return;
+        };
+        let Some(side) = r.stopped_at else {
+            return;
+        };
+        if self.held_buttons == 0 || self.drag_buttons != 0 || !self.remote.file_drag() {
+            return;
+        }
+        let (dx, dy) = match side {
+            Side::Left => (-SUBPIXELS, 0),
+            Side::Right => (SUBPIXELS, 0),
+            Side::Top => (0, -SUBPIXELS),
+            Side::Bottom => (0, SUBPIXELS),
+        };
+        self.step(r, dx, dy, out);
     }
 
     /// Whether the cursor was stopped at a border for the button held, which
@@ -915,6 +943,7 @@ impl Engine {
             root_side,
             piece,
             root_piece,
+            stopped_at: None,
         })
     }
 
@@ -1228,6 +1257,7 @@ impl Engine {
                 root_side: hit.side,
                 piece,
                 root_piece: piece,
+                stopped_at: None,
             });
             out.push(Out::Target(id));
             out.push(Out::Entered {
@@ -1445,13 +1475,18 @@ impl Engine {
     pub fn on_fine_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
         self.check_live(out);
         self.carry_late_drag(out);
-        let Mode::Remote(mut r) = self.mode else {
+        let Mode::Remote(r) = self.mode else {
             return;
         };
         let (dx, dy) = self.scaled(r.slot, r.v, dx, dy);
-        if dx == 0 && dy == 0 {
-            return;
+        if dx != 0 || dy != 0 {
+            self.step(r, dx, dy, out);
         }
+    }
+
+    /// Moves the cursor on the client by this much of its screen, in
+    /// 1/[`SUBPIXELS`] of a pixel.
+    fn step(&mut self, mut r: Remote, dx: i32, dy: i32, out: &mut Vec<Out>) {
         let (whole, frac) = fine_step(r.v, r.frac, dx, dy);
         // How far past `at` the cursor is: none on an axis it stopped on.
         let keep = |at: i32, whole: i64, f: u8| if i64::from(at) == whole { f } else { 0 };
@@ -1512,6 +1547,9 @@ impl Engine {
                 None => {
                     if at != r.v || past(at) != r.frac {
                         self.moved(r, at, past(at), out);
+                    }
+                    if let Mode::Remote(r) = &mut self.mode {
+                        r.stopped_at = Some(side);
                     }
                     return;
                 }
@@ -1588,6 +1626,7 @@ impl Engine {
                 r.v = v;
                 r.frac = (0, 0);
                 r.piece = piece;
+                r.stopped_at = None;
                 if slot == r.root {
                     r.root_v = v;
                     r.root_piece = piece;
@@ -1635,6 +1674,11 @@ impl Engine {
     }
 
     fn moved(&mut self, mut r: Remote, to: (i32, i32), frac: Frac, out: &mut Vec<Out>) {
+        // Along that side it stays there.
+        r.stopped_at = r.stopped_at.filter(|side| match side {
+            Side::Left | Side::Right => to.0 == r.v.0,
+            Side::Top | Side::Bottom => to.1 == r.v.1,
+        });
         r.v = to;
         r.frac = frac;
         if r.slot == r.root {
@@ -1858,6 +1902,10 @@ impl Engine {
         }
         if down {
             self.held_buttons |= b;
+            // What is dragged from now on was not stopped yet.
+            if let Mode::Remote(r) = &mut self.mode {
+                r.stopped_at = None;
+            }
             out.push(Out::Send(Msg::Button { button, down }));
             return true;
         }
@@ -2867,6 +2915,141 @@ pub(crate) mod tests {
         );
         assert!(!r.file_drag(), "forgotten with the cursor back");
         assert!(!r.set_over(1, 1, vec!["a.txt".into()]));
+    }
+
+    /// The cursor on the client with the left button held, pushed against
+    /// the side it came in by, its drag not reported yet.
+    fn stopped_on_client() -> (Engine, Arc<RemoteDrag>, Arc<DragState>, Vec<Out>) {
+        let (r, d) = (RemoteDrag::new(), drag_state(true));
+        let (e, mut out) = entered();
+        let mut e = e.with_remote_drag(r.clone()).with_drag(d.clone());
+        r.set_on(Some(1));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        e.on_raw_motion(-5, 3, &mut out);
+        assert!(e.is_remote());
+        out.clear();
+        (e, r, d, out)
+    }
+
+    /// As the hub does with what a client reports.
+    fn reports(r: &RemoteDrag, d: &DragState, side: u8, names: &[&str]) {
+        assert!(r.set_over(1, side, names.iter().map(|n| n.to_string()).collect()));
+        if !names.is_empty() {
+            d.tell();
+        }
+    }
+
+    #[test]
+    fn a_drag_a_client_reports_late_goes_over_with_the_mouse_at_rest() {
+        // Moved along the side since, it is there still.
+        for along in [0, 40] {
+            let (mut e, r, d, mut out) = stopped_on_client();
+            e.on_raw_motion(0, along, &mut out);
+            out.clear();
+            assert!(!e.files_told(&mut out));
+            assert!(out.is_empty(), "nothing reported: {out:?}");
+            reports(&r, &d, 0, &["a.txt"]);
+            e.files_told(&mut out);
+            assert!(!e.is_remote());
+            let started = |o: &Out| {
+                matches!(o, Out::SinkStart { names, buttons, .. }
+                    if names == &["a.txt"] && *buttons == 1 << BUTTON_LEFT)
+            };
+            assert_eq!(out.iter().filter(|o| started(o)).count(), 1, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_reported_late_stays_where_it_does_not_rest_on_its_side_any_more() {
+        type Since = fn(&mut Engine, &mut Vec<Out>);
+        let (left, let_go, again): (Since, Since, Since) = (
+            |e, out| e.on_raw_motion(9, 0, out),
+            |e, out| assert!(e.on_button(BUTTON_LEFT, false, out)),
+            |e, out| {
+                assert!(e.on_button(BUTTON_LEFT, false, out));
+                assert!(e.on_button(BUTTON_LEFT, true, out));
+            },
+        );
+        for (what, since) in [("left", left), ("let go", let_go), ("pressed again", again)] {
+            let (mut e, r, d, mut out) = stopped_on_client();
+            since(&mut e, &mut out);
+            out.clear();
+            reports(&r, &d, 0, &["a.txt"]);
+            e.files_told(&mut out);
+            assert!(e.is_remote() && out.is_empty(), "{what}: {out:?}");
+        }
+        // Over another side, and over none any more, as after Escape.
+        for (side, then_over) in [(1, false), (0, true)] {
+            let (mut e, r, d, mut out) = stopped_on_client();
+            reports(&r, &d, side, &["a.txt"]);
+            if then_over {
+                reports(&r, &d, side, &[]);
+            }
+            e.files_told(&mut out);
+            assert!(e.is_remote() && out.is_empty(), "side {side}: {out:?}");
+        }
+    }
+
+    /// Whatever else is held or lies there: the drag goes, or stays, as with
+    /// one more move against the side.
+    #[test]
+    fn a_drag_reported_late_goes_as_with_one_more_move() {
+        type Before = fn(&mut Engine, &mut Vec<Out>);
+        let cases: [(&str, bool, Before); 4] = [
+            ("alone", true, |_, _| {}),
+            ("a second button", true, |e, out| {
+                assert!(e.on_button(BUTTON_RIGHT, true, out));
+                e.on_raw_motion(-5, 0, out);
+            }),
+            ("a key", true, |e, out| {
+                assert!(e.on_key(VK_A, 0x1E, false, true, out));
+            }),
+            ("nothing any more", false, |e, out| {
+                assert!(e.on_button(BUTTON_LEFT, false, out));
+            }),
+        ];
+        for (what, goes, before) in cases {
+            let went = [false, true].map(|told| {
+                let (mut e, r, d, mut out) = stopped_on_client();
+                before(&mut e, &mut out);
+                out.clear();
+                reports(&r, &d, 0, &["a.txt"]);
+                if told || !goes {
+                    e.files_told(&mut out);
+                } else {
+                    e.on_raw_motion(-1, 0, &mut out);
+                }
+                // Each has a number of its own.
+                let shown = format!("{out:?}");
+                let ids = |o: &Out| match o {
+                    Out::SinkStart { id, .. } => Some(*id),
+                    _ => None,
+                };
+                let id = out.iter().find_map(ids).map(|id| id.to_string());
+                let shown = id.map_or(shown.clone(), |id| shown.replace(&id, "ID"));
+                (e.is_remote(), e.local_buttons, e.held_buttons, shown)
+            });
+            assert_eq!(went[0], went[1], "{what}");
+            assert_eq!(went[1].0, !goes, "{what}");
+        }
+    }
+
+    /// The report of a client is none of the server's own: a button held at
+    /// its edge goes on holding the cursor.
+    #[test]
+    fn what_a_client_reports_late_takes_nothing_of_the_server_over() {
+        let (r, d) = (RemoteDrag::new(), drag_state(true));
+        let mut e = single(RIGHT, CLIENT)
+            .with_remote_drag(r.clone())
+            .with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        // The cursor is not on that client: the hub does not even tell.
+        assert!(!r.set_over(1, 0, vec!["a.txt".into()]));
+        d.tell();
+        woken(&mut e, 1919, &mut out);
+        assert!(!e.is_remote() && out.is_empty(), "{out:?}");
     }
 
     #[test]

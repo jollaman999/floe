@@ -104,7 +104,7 @@ pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
 pub(crate) struct DragState {
     /// `inner.paths` is `Some`: lets the engine look without the lock.
     over: AtomicBool,
-    /// `over` came on since [`DragState::take_told`].
+    /// [`DragState::tell`] since [`DragState::take_told`].
     told: AtomicBool,
     waker: Mutex<Option<Waker>>,
     /// The cursor is on a client.
@@ -134,11 +134,17 @@ impl DragState {
         let was = self.over.swap(over, Ordering::AcqRel);
         drop(inner);
         if over && !was {
-            self.told.store(true, Ordering::Release);
-            let waker = lock(&self.waker).clone();
-            if let Some(wake) = waker {
-                wake();
-            }
+            self.tell();
+        }
+    }
+
+    /// Has the capture look at a file drag reported just now: one of the
+    /// source's, or a client's ([`RemoteDrag::set_over`]).
+    pub fn tell(&self) {
+        self.told.store(true, Ordering::Release);
+        let waker = lock(&self.waker).clone();
+        if let Some(wake) = waker {
+            wake();
         }
     }
 
@@ -154,7 +160,7 @@ impl DragState {
         lock(&self.waker).take_if(|w| Arc::ptr_eq(w, waker));
     }
 
-    /// Whether a file drag came over an edge since the last call.
+    /// Whether a file drag was reported since the last call.
     pub fn take_told(&self) -> bool {
         self.told.load(Ordering::Relaxed) && self.told.swap(false, Ordering::AcqRel)
     }

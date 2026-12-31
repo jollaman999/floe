@@ -4892,9 +4892,10 @@ where
                             .helper_of(session)
                             .is_some_and(|h| self.remote.set_over(h, side, names));
                     if taken {
-                        #[cfg(target_os = "linux")]
                         if n > 0 {
+                            #[cfg(target_os = "linux")]
                             remote_desktop::need();
+                            self.drag.tell();
                         }
                         log!(
                             "client {:?}: file drag of {n} item(s) at side {side}",
@@ -14015,6 +14016,26 @@ mod tests {
         });
         two.script.send(Input::Raw(-3000, 0)).unwrap();
         assert_eq!(sunk.recv_timeout(Duration::from_secs(5)), Ok((id, None)));
+    }
+
+    #[test]
+    fn a_drag_a_client_reports_once_the_mouse_is_at_rest_leaves_it() {
+        let two = two_clients("relay-late-report", false, false);
+        let _sunk = with_sink(&two);
+        two.press_on_a();
+        // Against the side the server is at, and no further move.
+        for _ in 0..3 {
+            two.script.send(Input::Raw(-3000, 0)).unwrap();
+        }
+        none_within(&two.a, 300, |m| matches!(m, Msg::Leave));
+        two.say_a(Msg::DragOver {
+            side: 0,
+            names: vec!["dragged.txt".into()],
+        });
+        wait_got(&two.a, 5, |m| {
+            matches!(m, Msg::DragSend { .. }).then_some(())
+        });
+        wait_got(&two.a, 5, |m| (m == Msg::Leave).then_some(()));
     }
 
     #[test]
