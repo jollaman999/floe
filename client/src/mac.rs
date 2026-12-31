@@ -334,16 +334,17 @@ impl DirectMotion for Direct {
     /// meanwhile: a button does not wait.
     fn settle(&self, hurry: &dyn Fn() -> bool) -> bool {
         let started = Instant::now();
-        let (awaited, patience) = {
+        let (awaited, patience, most) = {
             let mut inj = self.0.lock();
-            (inj.landing.awaited(started), inj.landing.patience())
+            let l = &mut inj.landing;
+            (l.awaited(started), l.patience(), l.most())
         };
         let Some((ty, all)) = awaited else {
             return true;
         };
         let was = taken(ty);
         let moves = all.wrapping_sub(was) as i32;
-        let mut wait = LandWait::new(all, was, patience);
+        let mut wait = LandWait::new(all, was, patience, most);
         let mut looked = started;
         while rises_to(taken(ty), all) {
             if hurry() {
@@ -354,6 +355,10 @@ impl DirectMotion for Direct {
             match wait.look(taken(ty), now - looked) {
                 Look::Landed => break,
                 Look::Wait => looked = now,
+                Look::Over => {
+                    self.0.lock().landing.over();
+                    return true;
+                }
                 Look::Lost => {
                     let off = self.0.lock().landing.lost(now, wait.rose);
                     if let Some(off) = off
@@ -901,7 +906,9 @@ impl Injector {
                     };
                     let held = self.buttons.iter().next().and_then(|c| mac_button(*c));
                     let (ty, number) = held.map_or((MOUSE_MOVED, 0), |b| (b.dragged, b.number));
-                    self.landing.posting(ty, taken(ty));
+                    if self.landing.posting(ty, taken(ty)) && proto::status::verbose() {
+                        log(format!("moves of type {ty} taken again, waiting for them"));
+                    }
                     let e = CGEventCreateMouseEvent(self.source, ty, to, number);
                     if !e.is_null() {
                         // Between whole points, so the deltas of moves by

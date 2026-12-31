@@ -246,11 +246,20 @@ impl Still {
 /// a queue the cursor stood still behind for a second more when the first
 /// were late only. When none is taken for [`LATE_MOST`] such waits,
 /// nothing is awaited for a while, and for longer each time it comes again.
+///
+/// What took the moves out may be gone long before that is over. From then
+/// on the window server takes them all, and on a busy Mac those posted
+/// without a wait make a queue, 0.3 s of moves and more. The count, read for
+/// each move anyway, tells: it stays where it is while they are taken out.
+/// Once it rises after that, the queue is let run out, and all is as before.
+/// How many are in the queue is not known: some were taken out, and the
+/// window server may take none for 0.3 s first. Where only some are taken
+/// out, the count rises all the time, and that time is not cut short.
 #[derive(Debug, Default)]
 pub struct Landing {
     /// The type of the moves posted last, and its count once all are taken.
     awaited: Option<(u32, u32)>,
-    /// Nothing is awaited until then.
+    /// Nothing is awaited until then. `None` once all were taken.
     off_until: Option<Instant>,
     /// How long that was the last time.
     off: Duration,
@@ -258,6 +267,56 @@ pub struct Landing {
     fine: u32,
     /// What the waits for nothing add up to since all were taken.
     late: u32,
+    /// The moves posted last, to see whether they are taken again.
+    run: Run,
+    /// The queue is run out: the wait is for the count to stay where it is.
+    draining: bool,
+    /// So many times the queue may be run out once more.
+    drains: u32,
+    /// Whether all are taken out in this time without waiting.
+    out: Out,
+}
+
+/// The moves posted in a time without waiting while the count stayed where
+/// it is.
+#[derive(Debug, Default)]
+struct Out {
+    posted: u32,
+    /// How long they were, pauses of the mouse left out.
+    time: Duration,
+    looked: Option<Instant>,
+    /// They were enough: all are taken out.
+    all: bool,
+}
+
+impl Out {
+    fn look(&mut self, now: Instant) {
+        if let Some(was) = self.looked.replace(now) {
+            self.time += now.saturating_duration_since(was).min(LOOK_MOST);
+        }
+        self.all |= self.posted >= RUN && self.time >= OUT_WAIT;
+    }
+}
+
+/// Up to [`RUN`] moves of one type.
+#[derive(Debug, Default)]
+struct Run {
+    ty: u32,
+    /// The count before the first of them.
+    from: u32,
+    posted: u32,
+}
+
+impl Run {
+    /// One more is about to be posted. Returns how far the count rose since
+    /// the first of them.
+    fn posting(&mut self, ty: u32, count: u32) -> u32 {
+        if self.ty != ty || self.posted == RUN {
+            (self.ty, self.from, self.posted) = (ty, count, 0);
+        }
+        self.posted += 1;
+        count.wrapping_sub(self.from)
+    }
 }
 
 /// How long the moves are waited for: longer than the 250 ms one event was
@@ -278,22 +337,75 @@ const OFF_MOST: Duration = Duration::from_secs(600);
 /// So many times all were taken in a row: what was in the way is gone.
 const FINE: u32 = 200;
 
+/// Moves are taken again when the count rises by so much, in a run of so
+/// many. The few of another program that come behind what takes the moves
+/// out are no sign.
+const RUN_TAKEN: u32 = 8;
+const RUN: u32 = 64;
+/// How long the count stays where it is once the queue ran out, and how
+/// often it is run out: a busy Mac may take none for longer than that and go
+/// on then.
+const DRAIN_WAIT: Duration = Duration::from_millis(50);
+const DRAINS: u32 = 5;
+/// All are taken out when the count stays where it is for so long while
+/// moves are posted.
+const OUT_WAIT: Duration = Duration::from_millis(250);
+/// More than there are in a queue.
+const DRAIN_ALL: u32 = 1 << 24;
+/// The queue is run out for so long at most: the count goes on rising while
+/// another mouse moves.
+const DRAIN_MOST: Duration = Duration::from_secs(1);
+
 impl Landing {
-    /// A move of type `ty` is about to be posted, with `count` taken.
-    pub fn posting(&mut self, ty: u32, count: u32) {
+    /// A move of type `ty` is about to be posted, with `count` taken. True
+    /// when that ends a time without waiting.
+    pub fn posting(&mut self, ty: u32, count: u32) -> bool {
         let behind = match self.awaited {
             // More than awaited when another mouse moves too.
             Some((t, all)) if t == ty && rises_to(count, all) => all,
             _ => count,
         };
         self.awaited = Some((ty, behind.wrapping_add(1)));
+        let off = self.off_until.is_some();
+        if self.draining || !off && self.drains == 0 {
+            return false;
+        }
+        let rose = self.run.posting(ty, count);
+        if off {
+            let again = rose >= RUN_TAKEN;
+            if !(again && self.out.all) {
+                self.out.posted += 1;
+                if again {
+                    self.out = Out::default();
+                    self.run = Run::default();
+                }
+                return false;
+            }
+            self.off_until = None;
+            self.drains = DRAINS;
+        } else if rose < self.run.posted + RUN_TAKEN {
+            if self.run.posted == RUN {
+                // No more than were posted since: the queue is gone.
+                self.drains = 0;
+            }
+            return false;
+        }
+        self.drains -= 1;
+        self.draining = true;
+        self.awaited = Some((ty, count.wrapping_add(DRAIN_ALL)));
+        off
     }
 
     /// The type and the count to wait for at `now`; `None` when there is
     /// nothing to wait for.
     pub fn awaited(&mut self, now: Instant) -> Option<(u32, u32)> {
-        if self.off_until.is_some_and(|t| now < t) {
-            self.awaited = None;
+        if let Some(until) = self.off_until {
+            if now < until {
+                self.awaited = None;
+            }
+            if self.out.posted > 0 {
+                self.out.look(now);
+            }
         }
         self.awaited
     }
@@ -302,22 +414,51 @@ impl Landing {
     pub fn landed(&mut self) {
         self.fine = self.fine.saturating_add(1);
         self.late = 0;
+        self.off_until = None;
+        self.draining = false;
     }
 
     /// How long the count may stay where it is before the wait ends.
     pub fn patience(&self) -> Duration {
-        if self.late == 0 { LAND_WAIT } else { LATE_WAIT }
+        match self.late {
+            _ if self.draining => DRAIN_WAIT,
+            0 => LAND_WAIT,
+            _ => LATE_WAIT,
+        }
+    }
+
+    /// How long the wait may take although the count rises.
+    pub fn most(&self) -> Duration {
+        if self.draining {
+            DRAIN_MOST
+        } else {
+            Duration::MAX
+        }
+    }
+
+    /// The wait took that long: the queue is not run out again.
+    pub fn over(&mut self) {
+        self.awaited = None;
+        self.draining = false;
+        self.drains = 0;
     }
 
     /// The count did not rise for as long as it is waited for, but had
     /// before in the same wait when `rose`. Returns how long nothing is
     /// awaited now; `None` when the next moves are waited for as well.
     pub fn lost(&mut self, now: Instant, rose: bool) -> Option<Duration> {
+        if std::mem::take(&mut self.draining) {
+            self.awaited = None;
+            self.run = Run::default();
+            return None;
+        }
         self.late += if rose { LATE_SOME } else { LATE_NONE };
         if self.late < LATE_MOST {
             return None;
         }
         self.late = 0;
+        self.out = Out::default();
+        self.run = Run::default();
         self.off = if self.off.is_zero() || self.fine >= FINE {
             OFF_FIRST
         } else {
@@ -338,6 +479,8 @@ pub struct LandWait {
     /// How long the count stayed at `was`.
     quiet: Duration,
     patience: Duration,
+    /// What is left of the longest the wait may take.
+    left: Duration,
     /// Whether it rose at all.
     pub rose: bool,
 }
@@ -353,15 +496,18 @@ pub enum Look {
     Landed,
     Wait,
     Lost,
+    /// It took as long as it may.
+    Over,
 }
 
 impl LandWait {
-    pub fn new(all: u32, count: u32, patience: Duration) -> Self {
+    pub fn new(all: u32, count: u32, patience: Duration, most: Duration) -> Self {
         Self {
             all,
             was: count,
             quiet: Duration::ZERO,
             patience,
+            left: most,
             rose: false,
         }
     }
@@ -370,6 +516,10 @@ impl LandWait {
     pub fn look(&mut self, count: u32, since: Duration) -> Look {
         if !rises_to(count, self.all) {
             return Look::Landed;
+        }
+        self.left = self.left.saturating_sub(since);
+        if self.left.is_zero() {
+            return Look::Over;
         }
         if count != self.was {
             self.was = count;
@@ -852,6 +1002,139 @@ mod tests {
         );
     }
 
+    /// Posts up to `n` moves, 1 ms apart; before each, the window server
+    /// takes what `takes` makes of the count. Returns how many it took to
+    /// have a time without waiting ended.
+    fn posts(
+        l: &mut Landing,
+        (now, count): (&mut Instant, &mut u32),
+        n: u32,
+        takes: impl Fn(u32) -> u32,
+    ) -> Option<u32> {
+        (0..n).find(|&i| {
+            *now += Duration::from_millis(1);
+            *count += takes(i);
+            let ended = l.posting(6, *count);
+            assert_eq!(l.awaited(*now).is_some(), ended, "{i}");
+            ended
+        })
+    }
+
+    #[test]
+    fn moves_taken_again_are_awaited_at_once_when_the_queue_ran_out() {
+        let mut now = Instant::now();
+        let mut l = Landing::default();
+        for _ in 0..4 {
+            lose(&mut l, now, false);
+        }
+        // Taken out, for as long as it goes on.
+        let mut count = 100;
+        assert_eq!(posts(&mut l, (&mut now, &mut count), 20_000, |_| 0), None);
+        // What took them out is gone. The window server takes none for a
+        // while, and all then.
+        let late = |i| u32::from(i >= 1000);
+        let ended = posts(&mut l, (&mut now, &mut count), 2000, late);
+        assert!((1007..1007 + RUN).contains(&ended.unwrap()), "{ended:?}");
+        let drained = |l: &mut Landing, count: u32| {
+            let (_, all) = l.awaited(now).expect("the queue");
+            assert_eq!(l.patience(), DRAIN_WAIT);
+            assert!(rises_to(count + 100_000, all), "however many it takes");
+        };
+        drained(&mut l, count);
+        // It took none for long, with half of them in the queue still.
+        count += 500;
+        assert_eq!(l.lost(now, true), None);
+        l.posting(6, count);
+        assert_eq!(l.awaited(now), Some((6, count + 1)));
+        assert_eq!(l.patience(), LAND_WAIT, "not a wait for nothing");
+        l.landed();
+        // More are taken than were posted since: once more.
+        assert!(!l.posting(6, count + 20));
+        drained(&mut l, count);
+        count += 500;
+        assert_eq!(l.lost(now, true), None);
+        // No more than those: as ever.
+        for _ in 0..10 * RUN {
+            l.posting(6, count);
+            assert_eq!(l.awaited(now), Some((6, count + 1)));
+            count += 1;
+            l.landed();
+        }
+        // Also when another mouse moves later.
+        l.posting(6, count + 1000);
+        assert_eq!(l.awaited(now), Some((6, count + 1001)));
+    }
+
+    #[test]
+    fn a_queue_is_not_run_out_without_end_while_another_mouse_moves() {
+        let mut now = Instant::now();
+        let mut l = Landing::default();
+        assert_eq!(l.most(), Duration::MAX);
+        lose(&mut l, now, false);
+        let mut count = 0;
+        assert_eq!(posts(&mut l, (&mut now, &mut count), 400, |_| 0), None);
+        assert!(posts(&mut l, (&mut now, &mut count), 100, |_| 1).is_some());
+        let (_, all) = l.awaited(now).expect("the queue");
+        let mut wait = LandWait::new(all, count, l.patience(), l.most());
+        // One more each 8 ms.
+        let looks = (1..)
+            .find(|_| {
+                count += 1;
+                wait.look(count, Duration::from_millis(8)) == Look::Over
+            })
+            .unwrap();
+        assert_eq!(looks, 125);
+        l.over();
+        assert_eq!(l.awaited(now), None);
+        // Each move is awaited again, and no more than that.
+        for _ in 0..10 * RUN {
+            assert!(!l.posting(6, count));
+            assert_eq!(l.awaited(now), Some((6, count + 1)));
+            assert_eq!(l.most(), Duration::MAX);
+            count += 2;
+            l.landed();
+        }
+    }
+
+    #[test]
+    fn a_time_without_waiting_is_not_ended_early_where_only_some_are_taken_out() {
+        for nth in [2, 3, 10, 50] {
+            let mut now = Instant::now();
+            let mut l = Landing::default();
+            let mut count = 0;
+            for _ in 0..4 {
+                // The few moves between two strokes may all be out.
+                let (_, off) = lose(&mut l, now, false);
+                l.posting(6, count);
+                assert_eq!(l.awaited(now), None);
+                now += off / 4;
+                let n = off.as_millis() as u32 / 2;
+                let some = |i| u32::from(i % nth != 0);
+                let ended = posts(&mut l, (&mut now, &mut count), n, some);
+                assert_eq!(ended, None, "one of {nth}, {off:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn where_all_are_taken_out_again_the_time_without_waiting_ends_early_again() {
+        let mut now = Instant::now();
+        let mut l = Landing::default();
+        let mut count = 0;
+        for n in 0..8 {
+            lose(&mut l, now, false);
+            let mut posts = |ms, takes| posts(&mut l, (&mut now, &mut count), ms, |_| takes);
+            // Gone for a moment too soon.
+            assert_eq!(posts(240, 0), None, "{n}");
+            assert_eq!(posts(100, 1), None, "{n}");
+            assert_eq!(posts(300, 0), None, "{n}");
+            assert!(posts(100, 1).is_some(), "{n}");
+            // The queue ran out, a few are taken, and all are out again.
+            l.lost(now, true);
+            l.landed();
+        }
+    }
+
     #[test]
     fn after_all_are_taken_for_long_the_next_loss_is_a_first_one() {
         let now = Instant::now();
@@ -885,7 +1168,7 @@ mod tests {
     #[test]
     fn a_wait_ends_when_all_are_taken_or_none_for_long() {
         let ms = Duration::from_millis;
-        let mut w = LandWait::new(12, 10, ms(100));
+        let mut w = LandWait::new(12, 10, ms(100), Duration::MAX);
         for _ in 0..9 {
             assert_eq!(w.look(10, ms(10)), Look::Wait);
         }
@@ -903,7 +1186,7 @@ mod tests {
     #[test]
     fn the_time_this_process_was_stopped_is_not_waited() {
         let ms = Duration::from_millis;
-        let mut w = LandWait::new(11, 10, ms(300));
+        let mut w = LandWait::new(11, 10, ms(300), Duration::MAX);
         assert_eq!(w.look(10, ms(1200)), Look::Wait);
         assert_eq!(w.look(11, ms(1)), Look::Landed);
     }
