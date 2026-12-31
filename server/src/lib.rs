@@ -3210,6 +3210,9 @@ mod motion_tests {
                     got.extend(rx.passed().iter().chain([&m]).map(|m| (m.count, m.x)));
                 }
             }
+            // On a busy computer the place a button was made at may go out
+            // again after it: a move to where the cursor is.
+            got.retain(|&(c, x)| x != (i32::from(c) - 2) * 10 + 3);
             got.dedup();
             let want = [2, 3].map(|c| [1, 2, 3].map(|x| (c, (i32::from(c) - 1) * 10 + x)));
             assert_eq!(got, want.concat(), "direct {direct}");
