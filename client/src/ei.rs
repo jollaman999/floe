@@ -29,6 +29,7 @@ use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::ClientError;
+use crate::answers::{self, Answers, Reading};
 use crate::cliplink::ClipLink;
 use crate::inject::{
     self, Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, Pos, Rect, Screen, Shared,
@@ -85,6 +86,8 @@ const LOOKS_AGAIN: u32 = 8;
 /// at 1000 a second in 30.
 const LOOKS_FULL: u32 = 10;
 const REFILLED: Duration = Duration::from_millis(16);
+/// Most answers looked at for how long a move takes (see [`Pace::took`]).
+const TOOK_MOST: usize = 256;
 /// What a compositor that is behind gets on top of the time it takes for the
 /// moves it is sent, before the next: the time for this many more, to draw.
 const REST: u32 = 2;
@@ -103,7 +106,8 @@ const AGAIN: Duration = Duration::from_secs(1);
 /// where the stroke turns (see [`inject::pick`]), in all one for each time
 /// this long that they waited and up to so many. A slow compositor is not to
 /// be held up by them, and one that stopped for a while takes them at once.
-/// Moves that go apart leave time for two such places each.
+/// Moves that go apart leave time for two such places each. One that answered
+/// that it has none left (see [`crate::answers`]) takes as many at once too.
 const STROKE_EVERY: Duration = Duration::from_millis(8);
 const STROKE_MOST: u32 = 16;
 /// Most moves of a stroke kept before they are picked from.
@@ -142,6 +146,9 @@ pub(crate) struct Pace {
     raw: usize,
     /// Since when moves of a stroke wait.
     waits: Option<Instant>,
+    /// They wait for the compositor to have none left (see
+    /// [`STROKE_EVERY`]).
+    unanswered: bool,
 }
 
 struct Watch {
@@ -153,6 +160,8 @@ struct Watch {
     sent: u32,
     /// Where moves were apart right before: see [`LOOKS_AGAIN`].
     still: Option<u32>,
+    /// See [`Pace::took`].
+    took: Vec<Duration>,
 }
 
 impl Watch {
@@ -164,6 +173,7 @@ impl Watch {
             since: now,
             sent: 0,
             still,
+            took: Vec::new(),
         }
     }
 
@@ -245,6 +255,19 @@ impl Pace {
         self.judge(now);
     }
 
+    /// The compositor told that it took so long for each of some moves. The
+    /// median of these is what a move takes it: all the time there was, by
+    /// the moves that went out in it, also has that in which it did not get
+    /// to run at all, on a computer busy with other things. That is no
+    /// reason to send it fewer when it does.
+    pub(crate) fn took(&mut self, each: Duration) {
+        if let Some(w) = &mut self.watch
+            && w.took.len() < TOOK_MOST
+        {
+            w.took.push(each);
+        }
+    }
+
     fn judge(&mut self, now: Instant) {
         let Some(w) = self.watch.take_if(|w| match w.still {
             Some(n) => n >= LOOKS_AGAIN || now - w.since > AGAIN,
@@ -257,7 +280,12 @@ impl Pace {
             self.each = self.whole;
         } else if w.still.is_none() && mostly(w.behind, w.looks) {
             self.length = APART;
-            let each = (now - w.since) / w.sent.max(1);
+            let mut took = w.took;
+            took.sort_unstable();
+            let each = match took.get(took.len() / 2) {
+                Some(&each) => each,
+                None => (now - w.since) / w.sent.max(1),
+            };
             self.whole = each.clamp(EACH_MIN, EACH_LAST);
             self.each = self.whole.min(EACH_MAX);
         } else {
@@ -352,7 +380,11 @@ impl Pace {
         }
         let waited = self.waits.map_or(Duration::ZERO, |at| now - at);
         let most = waited.as_micros() / STROKE_EVERY.as_micros();
-        let least = if self.apart.is_some() { 3 } else { 1 };
+        let least = match self.apart {
+            Some(_) => 3,
+            None if self.unanswered => STROKE_MOST as usize,
+            None => 1,
+        };
         let most = (most.min(STROKE_MOST.into()) as usize).max(least);
         let ops: Vec<&Op> = ops.collect();
         let (mut goes, mut picked) = (Vec::with_capacity(ops.len()), Vec::new());
@@ -376,6 +408,7 @@ impl Pace {
     pub(crate) fn sent(&mut self) {
         self.asked = false;
         self.waits = None;
+        self.unanswered = false;
     }
 }
 
@@ -461,6 +494,10 @@ pub(crate) fn start(
                 proto::prio::raise_current_thread("libei");
                 let conv = EiEventConverter::new(&ei_ctx, resp);
                 let _ = conn_tx.send(conv.connection().clone());
+                let answers = answers::open().map(|(asking, reading)| {
+                    lock(&ei_core).answers = Some(asking);
+                    reading
+                });
                 let mut reader = Reader {
                     closed: Box::new(move || session.closed()),
                     ctx: ei_ctx,
@@ -472,6 +509,7 @@ pub(crate) fn start(
                     tell_at: Some(Instant::now() + DEVICE_WAIT),
                     stop: ei_stop,
                     out: ei_out,
+                    answers,
                 };
                 if let Some(why) = reader.run() {
                     let _ = reader.events.send(Event::InjectorFailed(why));
@@ -660,6 +698,8 @@ struct Core {
     /// thread to send (see [`queue_op`]).
     waiting: Vec<Op>,
     pace: Pace,
+    /// On GNOME: how many moves it may not have handled.
+    answers: Option<Answers>,
     /// Operation kinds already logged as having no device.
     unroutable: BTreeSet<&'static str>,
     ignored_logged: Ignored,
@@ -670,6 +710,23 @@ impl Core {
         self.infos.clear();
         self.infos
             .extend(self.devices.iter().map(|d| d.info.clone()));
+    }
+
+    /// How long moves wait at most for the compositor to answer, which is
+    /// behind then.
+    fn waits_for_answer(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        let left = self.answers.as_mut()?.wait(now)?;
+        self.pace.full(now);
+        self.pace.unanswered = true;
+        Some(left)
+    }
+
+    /// What was written is flushed.
+    fn flushed(&mut self) {
+        if let Some(a) = &mut self.answers {
+            a.ask();
+        }
     }
 }
 
@@ -758,21 +815,32 @@ impl Out {
     }
 }
 
-/// Blocks until `fd` is readable (or hung up), a wake came, `timeout` passed
-/// (`None`: no limit) or, with `room`, `fd` takes more.
+/// Blocks until `fd` or `answers` is readable (or hung up), a wake came,
+/// `timeout` passed (`None`: no limit) or, with `room`, `fd` takes more.
 fn wait(
     fd: BorrowedFd<'_>,
+    answers: Option<BorrowedFd<'_>>,
     wake: &Wake,
     room: bool,
     timeout: Option<Duration>,
 ) -> std::io::Result<()> {
-    if !room {
+    if !room && answers.is_none() {
         return wake.wait(fd, timeout).map(|_| ());
     }
-    let mut fds = [
-        PollFd::new(&fd, PollFlags::IN | PollFlags::OUT),
+    let out = if room {
+        PollFlags::OUT
+    } else {
+        PollFlags::empty()
+    };
+    let mut fds = vec![
+        PollFd::new(&fd, PollFlags::IN | out),
         PollFd::new(wake, PollFlags::IN),
     ];
+    fds.extend(
+        answers
+            .iter()
+            .map(|a| PollFd::from_borrowed_fd(*a, PollFlags::IN)),
+    );
     let timeout = timeout.and_then(|d| Timespec::try_from(d).ok());
     match poll(&mut fds, timeout.as_ref()) {
         Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -797,6 +865,8 @@ struct Reader {
     /// Set by the `inject` thread, with a wake, when it ends.
     stop: Arc<AtomicBool>,
     out: Out,
+    /// Goes with [`Core::answers`].
+    answers: Option<Reading>,
 }
 
 fn now_us() -> u64 {
@@ -828,6 +898,7 @@ impl Reader {
             if let Err(why) = self.read_ei() {
                 return Some(why);
             }
+            self.read_answers();
             let turn = self.send_rest();
             let timeout = match self.tell_at {
                 Some(at) if lock(&self.core).state.is_none() => {
@@ -848,7 +919,8 @@ impl Reader {
                 _ => last.or(timeout),
             };
             let room = turn == Turn::Room;
-            if let Err(e) = wait(self.ctx.as_fd(), &self.out.wake, room, timeout) {
+            let answers = self.answers.as_ref().map(AsFd::as_fd);
+            if let Err(e) = wait(self.ctx.as_fd(), answers, &self.out.wake, room, timeout) {
                 return Some(format!("libei poll: {e}"));
             }
         }
@@ -862,7 +934,17 @@ impl Reader {
             core.pace.full(Instant::now());
             return Turn::Room;
         }
-        core.pace.room(Instant::now());
+        if !core.waiting.is_empty()
+            && only_moves(&core.waiting)
+            && let Some(left) = core.waits_for_answer()
+        {
+            return Turn::After(left);
+        }
+        // What goes in while no answer came says nothing about how fast it
+        // is.
+        if !core.answers.as_ref().is_some_and(Answers::over) {
+            core.pace.room(Instant::now());
+        }
         if core.waiting.is_empty() {
             core.pace.sent();
             return Turn::Send;
@@ -875,11 +957,35 @@ impl Reader {
         }
         let conn = self.conv.connection();
         core.write_waiting(conn, &self.status, &mut Vec::new());
-        if self.out.flush_rest() {
+        let full = self.out.flush_rest();
+        core.flushed();
+        if full {
             core.pace.full(Instant::now());
             return Turn::Room;
         }
         Turn::Send
+    }
+
+    /// Without the connection the moves go out as anywhere else: the
+    /// compositor's end shows on the libei socket.
+    fn read_answers(&mut self) {
+        let Some(answers) = &mut self.answers else {
+            return;
+        };
+        match answers.read() {
+            Ok(0) => {}
+            Ok(n) => {
+                let core = &mut *lock(&self.core);
+                if let Some(each) = core.answers.as_mut().and_then(|a| a.answered(n)) {
+                    core.pace.took(each);
+                }
+            }
+            Err(e) => {
+                log(format!("Wayland connection: {e}"));
+                self.answers = None;
+                lock(&self.core).answers = None;
+            }
+        }
     }
 
     fn read_ei(&mut self) -> Result<(), String> {
@@ -1064,8 +1170,9 @@ impl Injector {
     fn send_ops(&mut self, core: &mut Core) {
         let full = self.out.full.load(Ordering::Acquire);
         let apart = core.pace.apart(Instant::now());
+        let unanswered = core.waits_for_answer().is_some();
         self.ops.iter().for_each(|op| core.pace.came(op));
-        if full || apart || !core.waiting.is_empty() {
+        if full || apart || unanswered || !core.waiting.is_empty() {
             for &op in &self.ops {
                 if queue_op(&mut core.waiting, &mut core.pace, op) {
                     self.coalesced += 1;
@@ -1079,7 +1186,7 @@ impl Injector {
             if full {
                 return;
             }
-            if apart && only_moves(&core.waiting) {
+            if (apart || unanswered) && only_moves(&core.waiting) {
                 if core.pace.ask() {
                     self.out.wake.wake();
                 }
@@ -1091,10 +1198,13 @@ impl Injector {
             self.moves += core.write_ops(&self.ops, &self.conn, &self.status, &mut self.touched);
         }
         self.out.flush();
+        core.flushed();
         if self.out.full.load(Ordering::Acquire) {
             core.pace.full(Instant::now());
         }
-        core.pace.moved(Instant::now(), || writable(&self.out.ctx));
+        let behind = core.answers.as_ref().is_some_and(Answers::behind);
+        core.pace
+            .moved(Instant::now(), || !behind && writable(&self.out.ctx));
     }
 }
 
@@ -1186,6 +1296,9 @@ impl Core {
             }
         }
         end_frame(conn, self, touched);
+        if let Some(a) = &mut self.answers {
+            a.sent(moves);
+        }
         moves
     }
 }
@@ -1491,6 +1604,26 @@ mod tests {
 
     impl Running {
         fn new() -> Running {
+            Running::with(None)
+        }
+
+        /// With GNOME's Wayland socket besides, for the test to answer on.
+        /// `None`, with a note, where floe uses the system's libwayland and
+        /// there is none.
+        fn on_gnome() -> Option<(Running, Display)> {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            theirs.set_nonblocking(true).unwrap();
+            let conn = match wayland_client::Connection::from_socket(ours) {
+                Err(e @ wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("no libwayland-client here ({e}): GNOME test skipped");
+                    return None;
+                }
+                c => c.unwrap(),
+            };
+            Some((Running::with(Some(conn)), Display(theirs)))
+        }
+
+        fn with(display: Option<wayland_client::Connection>) -> Running {
             let (ours, theirs) = UnixStream::pair().unwrap();
             let ready = Arc::new(AtomicBool::new(false));
             let ready2 = ready.clone();
@@ -1519,6 +1652,11 @@ mod tests {
             let thread = thread::spawn(move || {
                 let conv = EiEventConverter::new(&ctx, resp);
                 conn_tx.send(conv.connection().clone()).unwrap();
+                let answers = display.map(|conn| {
+                    let (asking, reading) = answers::on(conn);
+                    lock(&core2).answers = Some(asking);
+                    reading
+                });
                 Reader {
                     closed: Box::new(move || {
                         turns2.fetch_add(1, Ordering::Relaxed);
@@ -1533,6 +1671,7 @@ mod tests {
                     tell_at: Some(Instant::now() + DEVICE_WAIT),
                     stop: stop2,
                     out: out2,
+                    answers,
                 }
                 .run()
             });
@@ -1582,6 +1721,266 @@ mod tests {
             self.inj.out.wake.wake();
             assert_eq!(self.thread.join().unwrap(), None);
         }
+    }
+
+    /// GNOME's end of a Wayland connection that only asks for answers.
+    struct Display(UnixStream);
+
+    impl Display {
+        /// The questions that came, as the ids of their callbacks.
+        fn asked(&mut self) -> Vec<u32> {
+            use std::io::Read;
+            let mut buf = [0u8; 4096];
+            let n = self.0.read(&mut buf).unwrap_or(0);
+            let word = |b: &[u8]| u32::from_ne_bytes(b.try_into().unwrap());
+            buf[..n]
+                .chunks(12)
+                .map(|m| {
+                    // `wl_display.sync`: object 1, 12 bytes, opcode 0.
+                    assert_eq!((word(&m[..4]), word(&m[4..8])), (1, 12 << 16));
+                    word(&m[8..])
+                })
+                .collect()
+        }
+
+        fn answer(&mut self, id: u32) {
+            use std::io::Write;
+            // `wl_callback.done`, then `wl_display.delete_id`.
+            for m in [[id, 12 << 16, 0], [1, 12 << 16 | 1, id]] {
+                self.0.write_all(&m.map(u32::to_ne_bytes).concat()).unwrap();
+            }
+        }
+    }
+
+    /// GNOME takes the moves off the socket long before it handles them, and
+    /// took a window it had more than 400 of them for for one that hangs: a
+    /// button let go then never got there. The ones past what it may have
+    /// left wait, but nothing else does.
+    #[test]
+    fn gnome_gets_no_more_moves_than_it_has_time_for() {
+        let Some((mut r, mut display)) = Running::on_gnome() else {
+            return;
+        };
+        let at = |i: usize| Op::MoveTo {
+            x: (i % 1920) as f32,
+            y: (i / 1920) as f32,
+        };
+        let button = |down| Op::Button { code: 0x110, down };
+        let is_move = |op: &&Op| matches!(op, Op::MoveTo { .. });
+        let mut asked = Vec::new();
+        // It reads all there is each time, and handles none of it. A stroke
+        // starts and ends after the first are held back.
+        for i in 0..3000 {
+            r.send(at(i));
+            if let 1000 | 2000 = i {
+                let op = button(i == 1000);
+                r.send(op);
+                r.comp.read(Duration::ZERO);
+                assert_eq!(r.comp.seen.last(), Some(&op), "not at once");
+            }
+            r.comp.read(Duration::ZERO);
+            asked.extend(display.asked());
+        }
+        r.comp.read(Duration::from_millis(100));
+        let seen = &r.comp.seen;
+        let moves = seen.iter().filter(is_move).count();
+        // With the shape of the stroke, and the move before each button.
+        assert!(moves <= 127, "{moves} moves it did not handle");
+        let asks = asked.len();
+        assert!(asks <= 32, "asked {asks} times without an answer");
+        for (i, op) in [(1000, button(true)), (2000, button(false))] {
+            assert!(
+                seen.windows(2).any(|w| w == [at(i), op]),
+                "not where the cursor was: {op:?}"
+            );
+        }
+
+        // It handled them.
+        asked.extend(display.asked());
+        asked.iter().for_each(|&id| display.answer(id));
+        let end = Instant::now() + Duration::from_secs(10);
+        while r.comp.seen.last() != Some(&at(2999)) && Instant::now() < end {
+            r.comp.read(Duration::from_millis(20));
+        }
+        assert_eq!(r.comp.seen.last(), Some(&at(2999)));
+
+        // Not asked again, and nobody woke up, with nothing to do.
+        let mut again = 0;
+        for _ in 0..20 {
+            for id in display.asked() {
+                again += 1;
+                display.answer(id);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(again <= 1);
+        let before = r.turns.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(300));
+        let woke = r.turns.load(Ordering::Relaxed) - before;
+        assert!(woke <= 2, "woke up {woke} times with nothing to do");
+        assert!(display.asked().is_empty());
+        r.end();
+    }
+
+    /// A stroke that waited for GNOME keeps its corners, and does not leave
+    /// GNOME behind again with all of its moves at once.
+    #[test]
+    fn a_stroke_that_waited_for_gnome_keeps_its_corners() {
+        let Some((mut r, mut display)) = Running::on_gnome() else {
+            return;
+        };
+        let at = |x: i32, y: i32| Op::MoveTo {
+            x: x as f32,
+            y: y as f32,
+        };
+        r.send(Op::Button {
+            code: 0x110,
+            down: true,
+        });
+        let mut asked = Vec::new();
+        let mut held = false;
+        for x in 0..200 {
+            r.send(at(x, 0));
+            r.comp.read(Duration::ZERO);
+            asked.extend(display.asked());
+            held = !lock(&r.inj.core).waiting.is_empty();
+            if held {
+                break;
+            }
+        }
+        assert!(held, "not one waits");
+        // Too short for one move of each 8 ms that they waited.
+        let corners = [(300, 0), (300, 60), (240, 60), (240, 20), (280, 20)];
+        for w in corners.windows(2) {
+            for n in 1..=10 {
+                let part = |a: i32, b: i32| a + (b - a) * n / 10;
+                r.send(at(part(w[0].0, w[1].0), part(w[0].1, w[1].1)));
+            }
+        }
+        r.comp.read(Duration::ZERO);
+        let before = r.comp.seen.len();
+        asked.extend(display.asked());
+        asked.iter().for_each(|&id| display.answer(id));
+        let end = Instant::now() + Duration::from_secs(10);
+        while r.comp.seen.last() != Some(&at(280, 20)) && Instant::now() < end {
+            r.comp.read(Duration::from_millis(20));
+        }
+        // Some may have gone in before the answer.
+        let seen = &r.comp.seen;
+        for (x, y) in &corners[1..] {
+            assert!(seen.contains(&at(*x, *y)), "cut off {x},{y}: {seen:?}");
+        }
+        let went = seen.len() - before;
+        assert!(went <= 16, "{went} at once");
+        r.end();
+    }
+
+    /// The cursor goes on where no answer ever comes, if late, and as
+    /// anywhere else once the connection is gone.
+    #[test]
+    fn moves_do_not_wait_for_good_for_an_answer() {
+        let Some((mut r, display)) = Running::on_gnome() else {
+            return;
+        };
+        let at = |i: usize| Op::MoveTo {
+            x: i as f32,
+            y: 5.0,
+        };
+        let newest = |r: &mut Running, i: usize, within: Duration| {
+            let start = Instant::now();
+            while r.comp.seen.last() != Some(&at(i)) && start.elapsed() < within {
+                r.comp.read(Duration::from_millis(5));
+            }
+            assert_eq!(r.comp.seen.last(), Some(&at(i)));
+            start.elapsed()
+        };
+        // The newest is there soon, until too many went in.
+        let mut late = Duration::ZERO;
+        for i in 0..40 {
+            r.send(at(i));
+            newest(&mut r, i, Duration::from_secs(10));
+        }
+        for i in 40..60 {
+            r.send(at(i));
+            late = newest(&mut r, i, Duration::from_secs(10));
+            if late > Duration::from_millis(300) {
+                break;
+            }
+        }
+        assert!(late > Duration::from_millis(300), "after {late:?}");
+        let moves = r.comp.seen.len();
+        assert!(moves <= 32 + 24 + 1, "{moves} moves went out");
+        for i in 500..1500 {
+            r.send(at(i));
+        }
+        let late = newest(&mut r, 1499, Duration::from_secs(10));
+        assert!(late > Duration::from_millis(300), "after {late:?}");
+        r.send(at(1600));
+        drop(display);
+        let late = newest(&mut r, 1600, Duration::from_secs(10));
+        assert!(late < Duration::from_millis(300), "after {late:?}");
+        let before = r.comp.seen.len();
+        for i in 0..500 {
+            r.send(at(i));
+            r.comp.read(Duration::from_millis(100));
+        }
+        assert_eq!(r.comp.seen.len() - before, 500);
+        r.end();
+    }
+
+    /// GNOME that stopped for a moment finds the cursor about where it is to
+    /// be when it goes on: it was where it had been when GNOME stopped.
+    #[test]
+    fn gnome_that_stopped_goes_on_with_a_recent_place() {
+        let Some((mut r, _display)) = Running::on_gnome() else {
+            return;
+        };
+        let start = Instant::now();
+        let mut sent = Vec::new();
+        while start.elapsed() < Duration::from_millis(400) {
+            let x = sent.len() as f32;
+            sent.push(Instant::now());
+            r.send(Op::MoveTo { x, y: 5.0 });
+            // It takes them, but handles none.
+            r.comp.read(Duration::from_millis(1));
+        }
+        let now = Instant::now();
+        let Some(&Op::MoveTo { x, .. }) = r.comp.seen.last() else {
+            panic!("no move went in");
+        };
+        let old = now - sent[x as usize];
+        assert!(old < (now - start) / 2, "{old:?} old");
+        r.end();
+    }
+
+    /// One that keeps up gets them all.
+    #[test]
+    fn gnome_gets_every_move_while_it_answers() {
+        let Some((mut r, mut display)) = Running::on_gnome() else {
+            return;
+        };
+        let mut asked = 0;
+        for i in 0..1000 {
+            r.send(Op::MoveTo {
+                x: i as f32,
+                y: 5.0,
+            });
+            r.comp.read(Duration::from_millis(100));
+            for id in display.asked() {
+                asked += 1;
+                display.answer(id);
+                let core = &r.inj.core;
+                let end = Instant::now() + Duration::from_secs(10);
+                while lock(core).answers.as_ref().is_some_and(Answers::asked)
+                    && Instant::now() < end
+                {
+                    thread::sleep(Duration::from_micros(100));
+                }
+            }
+        }
+        assert_eq!(r.comp.seen.len(), 1000);
+        assert!((62..=125).contains(&asked), "asked {asked} times");
+        r.end();
     }
 
     /// The last input sent while the compositor does not read gets there
@@ -1735,7 +2134,12 @@ mod tests {
     /// `most`. Returns how
     /// often it did, the operations sent, and for how many moves each button
     /// waited.
-    fn draws(r: &mut Running, least: u32, most: Duration) -> (u32, Vec<Op>, Vec<usize>) {
+    fn draws(
+        r: &mut Running,
+        mut display: Option<Display>,
+        least: u32,
+        most: Duration,
+    ) -> (u32, Vec<Op>, Vec<usize>) {
         let (inj, comp) = (&mut r.inj, &mut r.comp);
         let (done, drawn) = (AtomicBool::new(false), AtomicU32::new(0));
         let (handled, buttons) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1770,11 +2174,17 @@ mod tests {
                 (sent, pressed)
             });
             let mut last = Instant::now();
-            let mut came = Vec::new();
+            let (mut came, mut asked) = (Vec::new(), Vec::new());
+            let mut next = comp.seen.len();
             while !done.load(Ordering::Acquire) {
-                let had = comp.seen.len();
-                comp.read(Duration::from_millis(1));
-                for op in &comp.seen[had..] {
+                let had = next;
+                let idle = had == comp.seen.len();
+                asked.extend(display.iter_mut().flat_map(Display::asked));
+                comp.read(Duration::from_millis(idle.into()));
+                // GNOME reads again after each.
+                let most = if display.is_some() { 1 } else { usize::MAX };
+                for op in comp.seen[had..].iter().take(most) {
+                    next += 1;
                     if only_moves([op]) {
                         thread::sleep(Duration::from_millis(2));
                         handled.fetch_add(1, Ordering::Relaxed);
@@ -1783,7 +2193,13 @@ mod tests {
                         buttons.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                if comp.seen.len() == had && last.elapsed() >= Duration::from_millis(16) {
+                if next > had {
+                    continue;
+                }
+                for id in asked.drain(..) {
+                    display.as_mut().unwrap().answer(id);
+                }
+                if last.elapsed() >= Duration::from_millis(16) {
                     drawn.fetch_add(1, Ordering::Relaxed);
                     last = Instant::now();
                 }
@@ -1806,9 +2222,23 @@ mod tests {
     /// not wait for the gap, and the last move gets there.
     #[test]
     fn a_compositor_that_stays_behind_gets_time_to_draw() {
-        let mut r = Running::new();
+        gets_time_to_draw(Running::new(), None, 110);
+    }
+
+    /// GNOME takes all there is off the socket first, and draws once it
+    /// handled it: the socket never showed that it was behind, and it did not
+    /// draw at all, with a button as late as the moves before it.
+    #[test]
+    fn gnome_that_stays_behind_gets_time_to_draw() {
+        let Some((r, display)) = Running::on_gnome() else {
+            return;
+        };
+        gets_time_to_draw(r, Some(display), 88);
+    }
+
+    fn gets_time_to_draw(mut r: Running, display: Option<Display>, late: usize) {
         let most = Duration::from_secs(20);
-        let (drawn, sent, waited) = draws(&mut r, 5, most);
+        let (drawn, sent, waited) = draws(&mut r, display, 5, most);
         let end = Instant::now() + Duration::from_secs(10);
         while r.comp.seen.last() != sent.last() && Instant::now() < end {
             r.comp.read(Duration::from_millis(20));
@@ -1821,9 +2251,12 @@ mod tests {
         let want: Vec<Op> = (0..before.len()).map(|i| nth_move(i * 200 + 150)).collect();
         assert_eq!(before, want);
         assert!(drawn >= 5, "drew {drawn} times in {most:?}");
-        // What the socket holds, twice, and what is kept of a stroke.
+        let paced = lock(&r.inj.core).pace.length > Duration::ZERO;
+        assert!(paced, "not seen to be behind");
+        // What the socket holds, twice, or what GNOME may have left, and what
+        // is kept of a stroke.
         let waited = waited.iter().max().unwrap();
-        assert!(*waited <= 110, "a button came {waited} moves late");
+        assert!(*waited <= late, "a button came {waited} moves late");
         r.end();
     }
 
@@ -1990,6 +2423,28 @@ mod tests {
             assert!(s.handled as f64 >= least, "{} at {case}", s.handled);
             assert!(s.late[s.late.len() / 2] <= each * 2, "late at {case}");
         }
+    }
+
+    /// GNOME on a busy computer runs for a moment only now and then, but
+    /// takes no time for a move then. Moves go out close together when they
+    /// go apart, not as if each took it as long as it had to wait to run.
+    #[test]
+    fn one_that_seldom_gets_to_run_is_not_slow_at_moves() {
+        let ms = Duration::from_millis;
+        let (mut pace, mut now) = (Pace::default(), Instant::now());
+        while pace.length.is_zero() {
+            // It stops with a few answered, and more of them once it runs.
+            pace.full(now);
+            for _ in 0..32 {
+                pace.goes(&Op::MoveTo { x: 0.0, y: 0.0 });
+            }
+            now += ms(45);
+            pace.took(ms(45) / 32);
+            pace.room(now);
+            (0..3).for_each(|_| pace.took(Duration::from_micros(125)));
+            now += ms(5);
+        }
+        assert_eq!((pace.each, pace.whole), (EACH_MIN, EACH_MIN));
     }
 
     /// Stopping for a moment now and then is not staying behind.
@@ -2178,6 +2633,7 @@ mod tests {
                     status,
                     tell_at: Some(Instant::now() + Duration::from_millis(100)),
                     stop,
+                    answers: None,
                 };
                 reader.run()
             })

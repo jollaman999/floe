@@ -41,6 +41,8 @@ use std::sync::Arc;
 
 use proto::status::Status;
 
+#[cfg(target_os = "linux")]
+mod answers;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod cliplink;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
