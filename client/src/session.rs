@@ -5601,31 +5601,46 @@ mod tests {
         let key = |code, down| Msg::Key { code, down };
         let kept = || Msg::Helper(HelperNote::Kept);
         let mut conn = accept(&listener);
-        // The commands that came within `ms`, applied.
-        let came = |ms| {
-            thread::sleep(Duration::from_millis(ms));
-            let mut got: Vec<Cmd> = rx.try_iter().collect();
+        // Hears the client out until `done` says so of all it said, answering
+        // its own pings only when `answer`. However long that takes on a
+        // busy computer: what is waited for either comes or is missing.
+        let hear = |conn: &mut Conn, answer: bool, done: &mut dyn FnMut(&[Msg]) -> bool| {
+            conn.set_read_timeout(Some(Duration::from_millis(10)))
+                .unwrap();
+            let (mut got, since) = (Vec::new(), Instant::now());
+            while !done(&got) {
+                assert!(since.elapsed() < Duration::from_secs(10), "only {got:?}");
+                match conn.recv() {
+                    Ok(Msg::Ping { t_us }) if answer => {
+                        conn.send(&Msg::Pong { t_us }).unwrap();
+                    }
+                    Ok(m) => got.push(m),
+                    Err(_) => {}
+                }
+            }
+            got
+        };
+        let answered = |conn: &mut Conn, answer: bool, t_us| {
+            conn.send(&Msg::Ping { t_us }).unwrap();
+            hear(conn, answer, &mut |got| got.contains(&Msg::Pong { t_us }))
+        };
+        // Takes commands off the queue until `last` is there. They are not
+        // applied yet: to the client they wait still.
+        let taken = |conn: &mut Conn, batch: &mut Vec<Cmd>, last: Cmd| {
+            hear(conn, true, &mut |_| {
+                batch.extend(rx.try_iter());
+                batch.contains(&last)
+            })
+        };
+        let apply = |batch: &mut Vec<Cmd>| {
+            let mut got = std::mem::take(batch);
             let n = got.len();
             rx.drop_stale(&mut got);
             rx.applied(n);
             got.retain(|c| *c != Cmd::Turn);
             got
         };
-        // What came of the client within `ms`; its own pings are answered
-        // only when `answer`.
-        let heard = |conn: &mut Conn, ms, answer: bool| {
-            conn.set_read_timeout(Some(Duration::from_millis(ms)))
-                .unwrap();
-            let mut got = Vec::new();
-            while let Ok(m) = conn.recv() {
-                if let (Msg::Ping { t_us }, true) = (&m, answer) {
-                    conn.send(&Msg::Pong { t_us: *t_us }).unwrap();
-                } else {
-                    got.push(m);
-                }
-            }
-            got
-        };
+        let mut batch = Vec::new();
         // A motion that moves nothing: told of, and not put in.
         let mut filter = MotionFilter::new(conn.udp_rx_key());
         let mut buf = [0u8; 64];
@@ -5636,18 +5651,21 @@ mod tests {
         motion
             .send(proto::MOTION_PROBE, proto::MOTION_PROBE)
             .unwrap();
-        let said = heard(&mut conn, 300, true);
         let hears = Msg::Helper(HelperNote::Hears);
-        assert_eq!(said.iter().filter(|m| **m == hears).count(), 1, "{said:?}");
-        assert!(!came(0).iter().any(|c| matches!(c, Cmd::Motion(_))));
+        hear(&mut conn, true, &mut |got| got.contains(&hears));
         motion.send(5, 6).unwrap();
-        assert!(!heard(&mut conn, 100, true).contains(&hears));
-        assert_eq!(came(0), [Cmd::Motion(Pos::new(5, 6))]);
+        let at = Cmd::Motion(Pos::new(5, 6));
+        let mut said = taken(&mut conn, &mut batch, at);
+        let mut got = apply(&mut batch);
+        got.retain(|c| matches!(c, Cmd::Motion(_)));
+        assert_eq!(got, [at]);
 
         conn.send(&Msg::Helper(HelperNote::On)).unwrap();
         conn.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
-        assert!(came(200).contains(&Cmd::Enter { x: 1, y: 1 }));
-        heard(&mut conn, 50, true);
+        said.extend(taken(&mut conn, &mut batch, Cmd::Enter { x: 1, y: 1 }));
+        apply(&mut batch);
+        said.extend(answered(&mut conn, true, 5001));
+        assert!(!said.contains(&hears), "told of once: {said:?}");
 
         // Pinged often, it says that it gets on past the control channel too,
         // and no more once it does not.
@@ -5669,48 +5687,73 @@ mod tests {
         for t_us in [6001, 6002] {
             conn.send(&Msg::Ping { t_us }).unwrap();
         }
-        assert!(beats(&heard_on, &mut filter, 500) >= 2);
+        let two_beats = |filter: &mut MotionFilter| {
+            let (since, mut n) = (Instant::now(), 0);
+            while n < 2 {
+                assert!(since.elapsed() < Duration::from_secs(10), "{n} beats");
+                n += beats(&heard_on, filter, 50);
+            }
+        };
+        two_beats(&mut filter);
         conn.send(&key(29, true)).unwrap();
-        heard(&mut conn, 100, true);
-        beats(&heard_on, &mut filter, 500);
-        assert_eq!(beats(&heard_on, &mut filter, 500), 0, "a key waits");
-        assert_eq!(came(0).len(), 1);
-        assert!(beats(&heard_on, &mut filter, 500) >= 2, "it went in");
-        // What it asks after the pause is answered, and the next ping comes
-        // late enough for it to look again.
-        conn.send(&Msg::Ping { t_us: 6003 }).unwrap();
-        heard(&mut conn, BEAT.as_millis() as u64 + 20, true);
+        let down = |code| command_of(&key(code, true)).unwrap();
+        taken(&mut conn, &mut batch, down(29));
+        // It beats for [`BEATS_FOR`] after the pings if it does not notice,
+        // about 30 times; a busy computer only makes that fewer.
+        let mut after = 0;
+        loop {
+            let n = beats(&heard_on, &mut filter, 500);
+            after += n;
+            assert!(after < 10, "a key waits");
+            if n == 0 {
+                break;
+            }
+        }
+        assert_eq!(apply(&mut batch), [down(29)]);
+        for t_us in [6003, 6004] {
+            answered(&mut conn, true, t_us);
+        }
+        two_beats(&mut filter);
+        // The next ping comes late enough for it to look again, after one
+        // that found nothing waiting.
+        thread::sleep(BEAT);
+        answered(&mut conn, true, 6005);
+        thread::sleep(BEAT);
 
         // Keys wait in the injector for a while: pings go unanswered.
         conn.send(&key(30, true)).unwrap();
-        conn.send(&Msg::Ping { t_us: 7001 }).unwrap();
-        assert_eq!(heard(&mut conn, 100, true), [Msg::Pong { t_us: 7001 }]);
+        taken(&mut conn, &mut batch, down(30));
+        answered(&mut conn, true, 7001);
         thread::sleep(BEAT);
         conn.send(&Msg::Ping { t_us: 7002 }).unwrap();
-        assert_eq!(heard(&mut conn, 100, true), []);
         // The input went elsewhere: that key does not go in here any more.
         conn.send(&kept()).unwrap();
-        heard(&mut conn, 100, true);
-        assert_eq!(came(100), [Cmd::Kept]);
+        let mut said = taken(&mut conn, &mut batch, Cmd::Kept);
+        assert_eq!(apply(&mut batch), [Cmd::Kept]);
         thread::sleep(BEAT);
-        conn.send(&Msg::Ping { t_us: 7003 }).unwrap();
-        assert_eq!(heard(&mut conn, 100, true), [Msg::Pong { t_us: 7003 }]);
+        said.extend(answered(&mut conn, true, 7003));
+        assert_eq!(said, [Msg::Pong { t_us: 7003 }]);
 
         // Here again, then nothing comes for a while: what comes then waits
         // for the server to say what else is on the way.
+        let enter = Cmd::Enter { x: 2, y: 2 };
         conn.send(&Msg::Enter { x: 2, y: 2 }).unwrap();
-        thread::sleep(LATE_AFTER + Duration::from_millis(100));
-        assert_eq!(came(0), [Cmd::Enter { x: 2, y: 2 }]);
+        taken(&mut conn, &mut batch, enter);
+        assert_eq!(apply(&mut batch), [enter]);
+        thread::sleep(LATE_AFTER);
         conn.send(&key(31, true)).unwrap();
-        let asked = heard(&mut conn, 100, false);
-        assert!(matches!(asked[..], [Msg::Ping { .. }]), "{asked:?}");
-        let Msg::Ping { t_us } = asked[0] else {
-            unreachable!()
+        let asked = hear(&mut conn, false, &mut |got| !got.is_empty());
+        let [Msg::Ping { t_us }] = asked[..] else {
+            panic!("{asked:?}");
         };
-        assert_eq!(came(0), []);
+        // Pings are answered meanwhile, and nothing goes in.
+        assert_eq!(answered(&mut conn, false, 8001), [Msg::Pong { t_us: 8001 }]);
+        batch.extend(rx.try_iter());
+        assert_eq!(apply(&mut batch), []);
         conn.send(&kept()).unwrap();
         conn.send(&Msg::Pong { t_us }).unwrap();
-        assert_eq!(came(200), [Cmd::Kept]);
+        taken(&mut conn, &mut batch, Cmd::Kept);
+        assert_eq!(apply(&mut batch), [Cmd::Kept]);
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
@@ -5760,9 +5803,15 @@ mod tests {
                 }
             }
         };
-        let came = |ms| {
-            thread::sleep(Duration::from_millis(ms));
-            let mut got: Vec<Cmd> = rx.try_iter().collect();
+        // The commands until `last`, however long a busy computer takes.
+        let came = |last: Cmd| {
+            let mut got = Vec::new();
+            while !got.contains(&last) {
+                match rx.recv_timeout(Duration::from_secs(10)) {
+                    Ok(c) => got.push(c),
+                    Err(e) => panic!("no {last:?} after {got:?}: {e}"),
+                }
+            }
             rx.applied(got.len());
             got.retain(|c| *c != Cmd::Turn);
             got
@@ -5772,7 +5821,7 @@ mod tests {
         for m in [Msg::Helper(HelperNote::On), Msg::Enter { x: 1, y: 1 }] {
             inputs.goes(&m, Instant::now());
         }
-        assert!(came(200).contains(&Cmd::Enter { x: 1, y: 1 }));
+        came(Cmd::Enter { x: 1, y: 1 });
         thread::sleep(LATE_AFTER);
         inputs.goes(&key(31), Instant::now());
         let n = loop {
@@ -5780,15 +5829,20 @@ mod tests {
                 break n;
             }
         };
-        assert_eq!(came(0), []);
+        assert!(rx.try_iter().all(|c| c == Cmd::Turn));
         inputs.goes(&key(32), Instant::now());
         inputs.aside(&Msg::Pong { t_us: n.into() });
         let want = [31, 32].map(|k| command_of(&key(k)).unwrap());
-        assert_eq!(came(200), want);
-        // Not asked any more.
+        assert_eq!(came(want[1]), want);
+        // Not asked any more, but for a pause this computer made itself.
         inputs.goes(&key(33), Instant::now());
-        while asked().is_some() {}
-        assert_eq!(came(100), [command_of(&key(33)).unwrap()]);
+        let since = Instant::now();
+        while let Some(n) = asked() {
+            assert!(since.elapsed() < Duration::from_secs(10), "asks on");
+            inputs.aside(&Msg::Pong { t_us: n.into() });
+        }
+        let last = command_of(&key(33)).unwrap();
+        assert_eq!(came(last), [last]);
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }
