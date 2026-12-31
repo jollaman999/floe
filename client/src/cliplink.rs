@@ -1770,16 +1770,24 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_copied_here_stays_though_a_large_offer_was_being_taken_in() {
-        let fake = FakeClipboard::default();
-        let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
-        link.connect(|_| true);
-        let large = vec![(MIME_TEXT.to_owned(), vec![b'x'; 15 << 20])];
-        link.offer(1, large);
-        thread::sleep(Duration::from_millis(5));
-        assert!(lock(&fake.sets).is_empty(), "taken in at once");
-        fake.change(text("here"));
-        link.offer(2, text("last"));
-        assert_eq!(fake.wait_sets(1), vec![text("last")]);
+        // Twice as large each time, until the copy here comes in time.
+        for size in (18..=26).map(|n| 1 << n) {
+            let fake = FakeClipboard::default();
+            let link = ClipLink::start(Box::new(Boxed(fake.clone()))).unwrap();
+            link.connect(|_| true);
+            link.offer(1, vec![(MIME_TEXT.to_owned(), vec![b'x'; size])]);
+            while !lock(&link.inner.incoming).jobs.is_empty() {
+                thread::yield_now();
+            }
+            fake.change(text("here"));
+            if !lock(&fake.sets).is_empty() {
+                continue;
+            }
+            link.offer(2, text("last"));
+            assert_eq!(fake.wait_sets(1), vec![text("last")]);
+            return;
+        }
+        panic!("taken in at once");
     }
 
     #[test]

@@ -1519,6 +1519,19 @@ mod tests {
             self.out.msg(&m, &self.files)
         }
 
+        /// [`Rig::msg`], and then what it has the sources do: they start and
+        /// stop apart, and on a busy machine later than they are waited for.
+        fn settled(&mut self, m: Msg) -> bool {
+            let own = self.msg(m);
+            until(self, |r| {
+                let made = lock(&r.made);
+                let on = |calls: &&Vec<Call>| calls.last() != Some(&Call::Stop);
+                r.out.starting.is_none()
+                    && made.calls.iter().filter(on).count() == r.out.sources.len()
+            });
+            own
+        }
+
         /// Source number `n` reports `paths`, as from its thread.
         fn report(&self, n: usize, paths: &[&str]) {
             let on = lock(&self.made).on_files[n].clone().expect("started");
@@ -1602,7 +1615,7 @@ mod tests {
             let drag = Drag::new(sink.sink().clone(), host, Box::new(|_| {})).apart(&sink);
             let ctl = DragCtl::start(drag).unwrap();
             let mut w = Way { r, ctl, cmds, got };
-            w.msg(exits(0b0010));
+            w.r.settled(exits(0b0010));
             w.msg(Msg::Enter { x: 5, y: 5 });
             w.msg(LEFT_DOWN);
             w.msg(KEY_DOWN);
@@ -1762,7 +1775,7 @@ mod tests {
     fn a_source_hears_of_the_cursor_coming_until_it_is_stopped() {
         use std::sync::atomic::AtomicUsize;
         let mut r = rig();
-        r.msg(exits(0b0010));
+        r.settled(exits(0b0010));
         let stirs = Arc::new(AtomicUsize::new(0));
         let on = |r: &Rig| {
             let stirs = stirs.clone();
@@ -1781,7 +1794,7 @@ mod tests {
         assert_eq!(heard(&mut r, Msg::Helper(HelperNote::Here)), 1);
         assert_eq!(heard(&mut r, Msg::Helper(HelperNote::Away)), 0);
         // Stopped, though it goes on, and asks too late.
-        r.msg(exits(0));
+        r.settled(exits(0));
         on(&r);
         assert_eq!(heard(&mut r, Msg::Enter { x: 1, y: 1 }), 0);
     }
@@ -1790,15 +1803,12 @@ mod tests {
     fn a_source_slow_to_stop_holds_nothing_up_and_is_not_heard_any_more() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(exits(0b0010));
+        r.settled(exits(0b0010));
         r.report(0, &["/home/u/old.txt"]);
         let (go, stuck) = mpsc::channel();
         lock(&r.made).stuck = Some(stuck);
         r.to_server();
-        let started = Instant::now();
-        r.msg(exits(0b0011));
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(1), "held up {took:?}");
+        r.settled(exits(0b0011));
         assert_eq!(r.calls(0).last(), Some(&Call::Stop));
         assert_eq!(r.to_server(), [over(1, &[])], "its drag is gone");
         assert_eq!(r.sources(), 3);
@@ -1812,13 +1822,13 @@ mod tests {
         let old = lock(&r.made).on_files[0].clone().unwrap();
         old.caught_up(u64::MAX);
         assert_eq!(lock(&r.out.shared.seen).caught[1], Some(0));
-        go.send(()).unwrap();
+        go.send(()).expect("nothing waited for it to stop");
     }
 
     #[test]
     fn drag_exits_start_a_source_for_each_side_and_again_only_on_a_change() {
         let mut r = rig();
-        assert!(r.msg(exits(0b0101)));
+        assert!(r.settled(exits(0b0101)));
         assert_eq!(r.sources(), 2);
         assert_eq!(
             r.calls(0),
@@ -1829,10 +1839,10 @@ mod tests {
             vec![Call::Start(vec![edge(Side::Top, Some(0))])]
         );
 
-        assert!(r.msg(exits(0b0101)));
+        assert!(r.settled(exits(0b0101)));
         assert_eq!(r.sources(), 2, "the same sides: kept");
 
-        assert!(r.msg(exits(0b0010)));
+        assert!(r.settled(exits(0b0010)));
         assert_eq!(r.calls(0).last(), Some(&Call::Stop));
         assert_eq!(r.calls(1).last(), Some(&Call::Stop));
         assert_eq!(
@@ -1840,7 +1850,7 @@ mod tests {
             vec![Call::Start(vec![edge(Side::Right, Some(0))])]
         );
 
-        assert!(r.msg(exits(0)));
+        assert!(r.settled(exits(0)));
         assert_eq!(r.calls(2).last(), Some(&Call::Stop));
         assert_eq!(r.sources(), 3);
         assert!(r.to_server().is_empty());
@@ -1851,7 +1861,7 @@ mod tests {
     #[test]
     fn a_drag_over_a_border_goes_to_the_server_with_its_side() {
         let mut r = rig();
-        r.msg(exits(0b1010));
+        r.settled(exits(0b1010));
         r.report(0, &["/home/u/a.txt", "/home/u/Dir", "/tmp/A.TXT"]);
         assert_eq!(r.to_server(), vec![over(1, &["a.txt", "Dir", "A (2).TXT"])]);
 
@@ -1866,14 +1876,14 @@ mod tests {
         r.report(1, &["/x/b"]);
         assert_eq!(r.to_server(), vec![over(3, &["b"])]);
         // The borders change under the drag: it is gone with them.
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         assert_eq!(r.to_server(), vec![over(3, &[])]);
     }
 
     #[test]
     fn drag_send_sends_the_files_as_that_copy_and_ends_the_drag_here() {
         let mut r = rig();
-        r.msg(exits(0b0011));
+        r.settled(exits(0b0011));
         r.report(1, &["/d/a", "/d/b"]);
         r.to_server();
         assert!(r.msg(Msg::DragSend { transfer_id: 7 }));
@@ -1903,7 +1913,7 @@ mod tests {
     fn files_that_cannot_go_call_the_copy_off_and_still_end_the_drag() {
         let mut r = rig();
         r.files.refuse = true;
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         r.report(0, &["/d/a"]);
         r.to_server();
         r.msg(Msg::DragSend { transfer_id: 9 });
@@ -1914,7 +1924,7 @@ mod tests {
     #[test]
     fn the_drag_the_sink_started_is_not_reported() {
         let mut r = rig();
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let names = vec!["a".to_string()];
         assert!(
             !r.msg(Msg::DragFiles {
@@ -1943,7 +1953,7 @@ mod tests {
     #[test]
     fn a_crossing_just_after_the_drag_left_still_ends_it_here() {
         let mut r = rig();
-        r.msg(exits(0b0011));
+        r.settled(exits(0b0011));
         r.report(1, &["/d/a"]);
         r.report(1, &[]);
         r.to_server();
@@ -1959,7 +1969,7 @@ mod tests {
     #[test]
     fn a_call_off_from_the_server_stops_sending_that_copy_only() {
         let mut r = rig();
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         r.report(0, &["/d/a"]);
         r.msg(Msg::DragSend { transfer_id: 7 });
         assert!(
@@ -2028,7 +2038,7 @@ mod tests {
     #[test]
     fn the_sources_learn_when_the_cursor_leaves_this_screen() {
         let mut r = rig();
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         assert_eq!(r.away(), (true, 0), "not entered yet");
         r.msg(Msg::Enter { x: 5, y: 5 });
         assert_eq!(r.away(), (false, 0));
@@ -2115,7 +2125,7 @@ mod tests {
         let mut r = rig_with(true, source, desk.clone());
         r.out.set_screen(4072, 1440, desk);
         let (left, right) = (0, 1);
-        r.msg(Msg::DragExits {
+        r.settled(Msg::DragExits {
             exits: vec![exit(1, left), exit(0, right)],
         });
         let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
@@ -2139,7 +2149,7 @@ mod tests {
     fn a_cursor_the_helper_moves_is_watched_where_the_system_has_it() {
         let mut r = rig();
         r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
-        r.msg(exits(0b0011));
+        r.settled(exits(0b0011));
         let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
         let (left, right) = (on(0), on(1));
         let here = r.here.clone();
@@ -2168,7 +2178,7 @@ mod tests {
     #[test]
     fn a_drag_the_helper_let_go_of_before_its_crossing_is_told_still_goes() {
         let mut r = rig();
-        r.msg(exits(0b0011));
+        r.settled(exits(0b0011));
         r.msg(Msg::Helper(HelperNote::Here));
         r.report(1, &["/d/a"]);
         r.report(1, &[]);
@@ -2192,7 +2202,7 @@ mod tests {
     fn a_held_button_near_a_border_says_a_drag_may_come_there() {
         let mut r = rig();
         r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
-        r.msg(exits(0b0011));
+        r.settled(exits(0b0011));
         let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
         let (left, right) = (on(0), on(1));
         let pointer = r.out.pointer();
@@ -2256,7 +2266,7 @@ mod tests {
     #[test]
     fn without_a_source_drags_out_are_off_and_a_crossing_is_called_off() {
         let mut r = rig_with(false, Vec::new(), Vec::new());
-        assert!(r.msg(exits(0b1111)));
+        assert!(r.settled(exits(0b1111)));
         assert_eq!(r.sources(), 0);
         assert!(r.msg(Msg::DragSend { transfer_id: 3 }));
         assert_eq!(r.to_server(), vec![Msg::DragCancel { transfer_id: 3 }]);
@@ -2266,7 +2276,7 @@ mod tests {
     #[test]
     fn dropping_it_stops_the_sources() {
         let mut r = rig();
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let made = r.made.clone();
         drop(r.out);
         assert_eq!(lock(&made).calls[0].last(), Some(&Call::Stop));
@@ -2276,7 +2286,7 @@ mod tests {
     fn quick_drags_of_the_sink_a_source_sees_late_are_never_reported() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let own = r.out.own_drags();
         let ids = [0x11, 0x12, 0x13, 0x14, 0x15];
         let mut dirs = Vec::new();
@@ -2309,7 +2319,7 @@ mod tests {
     fn a_source_that_saw_the_sink_s_drag_has_to_see_it_go() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(exits(0b0011));
+        r.settled(exits(0b0011));
         let own = r.out.own_drags();
         let dir = r.drag_files(0x21, &["a"]);
         let lease = own.lease(0x21);
@@ -2329,7 +2339,7 @@ mod tests {
     #[test]
     fn a_source_that_reports_only_while_the_drag_runs_lets_go_with_the_leases() {
         let mut r = rig();
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let own = r.out.own_drags();
         r.drag_files(0x31, &["a"]);
         let lease = own.lease(0x31);
@@ -2342,7 +2352,7 @@ mod tests {
     fn the_user_s_drag_is_reported_while_the_sink_s_go_on_and_after() {
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let own = r.out.own_drags();
         let dir = r.drag_files(0x41, &["a"]);
         let lease = own.lease(0x41);
@@ -2380,7 +2390,7 @@ mod tests {
         let mut r = rig();
         r.files.root = Some(t.0.clone());
         lock(&r.made).catches_up = true;
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let own = r.out.own_drags();
         let mut names: Vec<String> = (0..3).map(|i| format!("Folder {i}")).collect();
         names.extend((0..50).map(|i| format!("file {i}.txt")));
@@ -2444,7 +2454,7 @@ mod tests {
 
         let mut r = rig();
         lock(&r.made).catches_up = true;
-        r.msg(exits(0b0001));
+        r.settled(exits(0b0001));
         let sink = LongSink::default();
         let (tx, _injected) = std::sync::mpsc::channel::<Cmd>();
         let count: Arc<crate::drag::DragCount> = Arc::default();
