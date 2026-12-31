@@ -25,6 +25,7 @@
 //! own mouse moves it.
 
 use std::mem::zeroed;
+use std::ops::Range;
 use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
@@ -65,6 +66,8 @@ use crate::inject::{
     State, Steps, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
 use crate::pass::pass;
+use crate::press::{Kind, Presses, Ways, Went};
+use crate::press_win::{self, InputInjector};
 use crate::session::{Event, InjectorHandle};
 use crate::turn::{self, Sent};
 use crate::winmap::{self, Input, Repeating, Taken};
@@ -114,7 +117,7 @@ const _: () = {
     assert!(winmap::VK_NUMLOCK == km::VK_NUMLOCK);
 };
 
-fn log(msg: impl AsRef<str>) {
+pub(crate) fn log(msg: impl AsRef<str>) {
     proto::logln!("{} client: {}", crate::APP, msg.as_ref());
 }
 
@@ -176,6 +179,7 @@ pub(crate) fn start(
             cover,
             tally: agent.then(Tally::default),
             last_put: None,
+            quick: Quick::new(agent),
         },
         &rx,
     ));
@@ -380,6 +384,103 @@ struct Injector {
     tally: Option<Tally>,
     /// Where the last absolute move put the cursor, in physical pixels.
     last_put: Option<(i32, i32)>,
+    /// Puts the presses in that take `SendInput` long.
+    quick: Option<Quick>,
+}
+
+/// See [`crate::press`].
+struct Quick {
+    presses: Presses,
+    injector: InputInjector,
+    /// The input helper leaves it be where a window is raised (for tests).
+    unraised_only: bool,
+}
+
+impl Quick {
+    fn new(agent: bool) -> Option<Quick> {
+        Some(Quick {
+            injector: InputInjector::new(agent)?,
+            presses: press_win::presses(),
+            unraised_only: press_win::unraised_only(),
+        })
+    }
+
+    /// See [`Presses::handed_over`].
+    fn handed_over(&mut self) {
+        self.presses.handed_over();
+        press_win::keep(self.presses);
+    }
+}
+
+/// The records of one [`Injector::send`] on their way in.
+struct OnTheWay<'a> {
+    inj: &'a mut Injector,
+    quick: &'a mut InputInjector,
+    unraised_only: bool,
+    records: &'a [INPUT],
+}
+
+impl Ways for OnTheWay<'_> {
+    fn send(&mut self, range: Range<usize>) -> usize {
+        self.inj.put_in(&self.records[range])
+    }
+
+    /// Not on another desktop than the user's, nor for the user's client in
+    /// the way of a window that drops its input.
+    fn reaches(&mut self) -> bool {
+        use crate::windesk::{follow_at_user, input_desktop, input_raised, thread_desktop};
+        if self.inj.agent {
+            return follow_at_user() && !(self.unraised_only && input_raised());
+        }
+        !input_raised() && input_desktop().is_some_and(|d| thread_desktop() == Some(d))
+    }
+
+    fn tells(&mut self, button: u8) -> bool {
+        press_win::tells(button)
+    }
+
+    fn inject(&mut self, button: u8, down: bool, blind: bool) -> Went {
+        let went = self.quick.put(button, down, blind);
+        // One more step, for whoever looks whether the injector gets on.
+        self.inj.steps.put(1, self.inj.cost, |_| 1);
+        went
+    }
+}
+
+fn kind_of(record: &INPUT) -> Kind {
+    if record.r#type != INPUT_MOUSE {
+        return Kind::Other;
+    }
+    // SAFETY: a mouse record, as its type says.
+    let m = unsafe { record.Anonymous.mi };
+    let (button, down) = match m.dwFlags {
+        km::MOUSEEVENTF_LEFTDOWN => (0, true),
+        km::MOUSEEVENTF_LEFTUP => (0, false),
+        km::MOUSEEVENTF_RIGHTDOWN => (1, true),
+        km::MOUSEEVENTF_RIGHTUP => (1, false),
+        km::MOUSEEVENTF_MIDDLEDOWN => (2, true),
+        km::MOUSEEVENTF_MIDDLEUP => (2, false),
+        f @ (km::MOUSEEVENTF_XDOWN | km::MOUSEEVENTF_XUP) => {
+            let button = if m.mouseData == u32::from(XBUTTON1) {
+                3
+            } else {
+                4
+            };
+            (button, f == km::MOUSEEVENTF_XDOWN)
+        }
+        f if f & km::MOUSEEVENTF_MOVE != 0 => return Kind::Move(m.dx, m.dy),
+        _ => return Kind::Other,
+    };
+    Kind::Button { button, down }
+}
+
+/// Whether the input goes to another side with `c`, comes from it, or ends
+/// (see [`Presses::handed_over`]).
+fn hands_over(c: &Cmd) -> bool {
+    matches!(
+        c,
+        Cmd::Disconnected | Cmd::Helped(_) | Cmd::Beside { .. } | Cmd::Kept
+    )
 }
 
 /// The `inject` thread: runs until the connection side goes away; returns
@@ -554,6 +655,9 @@ impl Injector {
         });
         self.paused = paused;
         self.taking |= !paused;
+        if let Some(q) = &mut self.quick {
+            q.handed_over();
+        }
     }
 
     /// The input helper that takes all of the client's input: moves the
@@ -568,8 +672,11 @@ impl Injector {
     }
 
     /// The input goes to another desktop now: the cursor is not taken to be
-    /// where it was put.
+    /// where it was put, and what is held is let go of there.
     fn on_another_desktop(&mut self) {
+        if let Some(q) = &mut self.quick {
+            q.handed_over();
+        }
         self.state.state.forget_position();
         self.first_in = Some((
             crate::windesk::switched_at().unwrap_or_else(Instant::now),
@@ -672,8 +779,13 @@ impl Injector {
         let held = self.state.state.held().count_ones();
         let was = self.state.state.entered();
         let was_away = self.state.state.away();
+        // How many of the ops come before the input was handed over.
+        let mut handed = None;
         for c in batch.iter() {
             self.note(*c);
+            if self.quick.is_some() && handed.is_none() && hands_over(c) {
+                handed = Some(ops.len());
+            }
             if self.paused {
                 self.state.handle_paused(*c, &mut ops);
             } else {
@@ -701,8 +813,12 @@ impl Injector {
         self.turns
             .among(&ops, held, self.last_put, Instant::now(), &mut apart);
         let mut inputs = Vec::with_capacity(ops.len());
+        let mut before = None;
         for (i, op) in ops.iter().enumerate() {
             let first = inputs.len();
+            if handed == Some(i) {
+                before = Some(first);
+            }
             if let Op::MoveTo { x, y } = *op {
                 self.moves += 1;
                 self.status.count_motion();
@@ -728,26 +844,62 @@ impl Injector {
                 }
             }
         }
-        if inputs.is_empty() {
+        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        let mut rest = &records[..];
+        if handed.is_some() {
+            let (first, then) = records.split_at(before.unwrap_or(records.len()));
+            if !first.is_empty() {
+                self.send(first);
+            }
+            if let Some(q) = &mut self.quick {
+                q.handed_over();
+            }
+            rest = then;
+        }
+        if !rest.is_empty() {
+            self.send(rest);
+        }
+        if records.is_empty() {
             return;
         }
-        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
-        self.send(&records);
         self.state.state.went_in(batch, since);
     }
 
-    /// `SendInput`, logging when it starts and stops failing. For the input
-    /// helper that takes all of the client's input, what the system did not
-    /// take as the input desktop switched goes in on the one it switched to.
-    fn send(&mut self, records: &[INPUT]) {
-        let switches = crate::windesk::switches();
+    /// [`Steps::put`] with `SendInput`: how many went in.
+    fn put_in(&mut self, records: &[INPUT]) -> usize {
         let cost = &mut self.cost;
-        let mut sent = self.steps.put(records.len(), *cost, |piece| {
+        self.steps.put(records.len(), *cost, |piece| {
             let started = Instant::now();
             let sent = send_input(&records[piece.clone()]);
             cost.measured_call(started.elapsed(), piece.len());
             sent
-        });
+        })
+    }
+
+    /// `SendInput`, or for the presses it takes long over the
+    /// `InputInjector`, logging when it starts and stops failing. For the input
+    /// helper that takes all of the client's input, what the system did not
+    /// take as the input desktop switched goes in on the one it switched to.
+    fn send(&mut self, records: &[INPUT]) {
+        let switches = crate::windesk::switches();
+        let mut sent = if let Some(mut quick) = self.quick.take() {
+            let was = quick.presses;
+            let mut ways = OnTheWay {
+                inj: self,
+                quick: &mut quick.injector,
+                unraised_only: quick.unraised_only,
+                records,
+            };
+            let kind = |i: usize| kind_of(&records[i]);
+            let sent = quick.presses.put(records.len(), kind, &mut ways);
+            if quick.presses.again() != was.again() {
+                press_win::keep(quick.presses);
+            }
+            self.quick = Some(quick);
+            sent
+        } else {
+            self.put_in(records)
+        };
         if self.agent && self.whole {
             match turn::sent(switches, crate::windesk::switches(), sent, records.len()) {
                 Sent::In => {}
@@ -1128,5 +1280,53 @@ unsafe extern "system" fn cover_proc(
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT};
+
+    #[test]
+    fn a_record_is_told_as_the_button_it_is_of() {
+        let desk = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let kinds = |op| {
+            let mut out = Vec::new();
+            assert!(winmap::inputs_of(&op, &desk, &mut out));
+            out.iter().map(|i| kind_of(&to_win(i))).collect::<Vec<_>>()
+        };
+        let buttons = [
+            BUTTON_LEFT,
+            BUTTON_RIGHT,
+            BUTTON_MIDDLE,
+            BUTTON_BACK,
+            BUTTON_FORWARD,
+        ];
+        for (b, button) in (0..).zip(buttons) {
+            let code = evdev_button(button).unwrap();
+            for down in [true, false] {
+                let want = [Kind::Button { button: b, down }];
+                assert_eq!(kinds(Op::Button { code, down }), want);
+            }
+        }
+        let moves = kinds(Op::MoveTo { x: 0.0, y: 50.0 });
+        assert!(
+            matches!(moves[..], [Kind::Move(x, y)] if x < y),
+            "{moves:?}"
+        );
+        assert_eq!(kinds(Op::Scroll { dx: 1, dy: 1 }), [Kind::Other; 2]);
+        assert_eq!(
+            kinds(Op::Key {
+                code: 30,
+                down: true
+            }),
+            [Kind::Other]
+        );
     }
 }
