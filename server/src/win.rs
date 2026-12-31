@@ -122,8 +122,8 @@ const BUTTON_DOWNS: [(u8, u32, u32); 5] = [
     (BUTTON_FORWARD, MOUSEEVENTF_XDOWN, XBUTTON2 as u32),
 ];
 const STATS_TIMER: usize = 1;
-/// While a window above this process's integrity level is in front and
-/// the cursor is here, how often the cursor is looked for at a client's
+/// While a window above this process's integrity level is in front, or may be
+/// ([`helper::Ahead`]), and the cursor is here, how often the cursor is looked for at a client's
 /// border (see [`Link`]).
 const POLL_TIMER: usize = 2;
 const POLL_EVERY_MS: u32 = 16;
@@ -285,6 +285,8 @@ struct Link {
     /// It last said a window above this process's integrity level is in
     /// front.
     raised: bool,
+    /// Such a window may be in front already, which it is yet to say.
+    ahead: helper::Ahead,
     /// It was asked to hand on the input. It may have stopped by itself
     /// since: asked again each second (see [`helper::relay_post`]).
     relay: Relay,
@@ -309,6 +311,7 @@ impl Link {
             answered: false,
             token: 0,
             raised: false,
+            ahead: helper::Ahead::default(),
             relay: Relay::Nothing,
             combos: 0,
             polling: false,
@@ -320,6 +323,12 @@ impl Link {
 
     fn linked(&self) -> bool {
         !self.agent.is_null() && self.answered
+    }
+
+    /// Whether a window above this process's integrity level is in front, or
+    /// may be ([`helper::Ahead`]).
+    fn may_be_raised(&self) -> bool {
+        self.raised || self.ahead.lasts(Instant::now())
     }
 }
 
@@ -366,7 +375,7 @@ fn follow_helper(remote: bool, held: impl FnOnce() -> bool, again: bool) {
         return;
     }
     let mut lines = Vec::new();
-    let (linked, raised) = LINK.with(|l| (l.borrow().linked(), l.borrow().raised));
+    let (linked, raised) = LINK.with(|l| (l.borrow().linked(), l.borrow().may_be_raised()));
     // Not with LINK borrowed: `held` looks at it too ([`key_state`]).
     let relay = helper::relay_wanted(linked, raised, remote, held);
     LINK.with(|l| {
@@ -385,7 +394,9 @@ fn follow_helper(remote: bool, held: impl FnOnce() -> bool, again: bool) {
             let was_all = l.relay == Relay::All;
             l.relay = relay;
             if was_all || relay == Relay::All {
-                lines.push(if relay == Relay::All {
+                lines.push(if relay == Relay::All && !l.raised {
+                "the input helper is asked for the input while the cursor is on the client: the mouse hook did not see it go over".to_string()
+            } else if relay == Relay::All {
                 "a window above this process's integrity level is in front: the input helper hands on the input while the cursor is on the client".to_string()
             } else {
                 "the input helper no longer hands on the input".to_string()
@@ -675,11 +686,25 @@ impl Ctx {
     /// the hooks see nothing: the cursor taken where Windows put it, as a
     /// hooked move would be, so it goes over at a client's border. Returns
     /// where to put the cursor, as [`Ctx::flush`].
+    ///
+    /// Before the helper said that there is such a window, only a cursor the
+    /// hook did not see get there.
     fn poll_border(&mut self) -> Option<(i32, i32)> {
         if self.engine.is_remote() {
             return None;
         }
-        self.got_to(cursor_pos()?)
+        let (said, may_be) = LINK.with(|l| (l.borrow().raised, l.borrow().may_be_raised()));
+        if !may_be {
+            // The looks end.
+            self.follow_helper(false);
+            return None;
+        }
+        let at = cursor_pos()?;
+        if !said && self.local_pt.map(on_monitor) == Some(at) {
+            LINK.with(|l| l.borrow_mut().poll_last = Some(at));
+            return None;
+        }
+        self.got_to(at)
     }
 
     /// The helper says that the cursor got to `at`, an edge, at `sent`
@@ -716,9 +741,19 @@ impl Ctx {
         let hits = probe(&self.roots, POINT { x: at.0, y: at.1 }, &mut self.monitors);
         self.engine.on_local_move(&hits, &mut self.out);
         if self.engine.is_remote() {
+            let said = LINK.with(|l| {
+                let mut l = l.borrow_mut();
+                if !l.raised {
+                    // The helper is asked for the input now, and may be late.
+                    l.ahead.begin(Instant::now());
+                }
+                l.raised
+            });
             self.log(format!(
-                "enter: seen at ({}, {}) with a window above this process's integrity level in front",
-                at.0, at.1
+                "enter: seen at ({}, {}) with a window above this process's integrity level in front{}",
+                at.0,
+                at.1,
+                if said { "" } else { ", before the input helper said so" }
             ));
         }
         self.flush()
@@ -1416,6 +1451,13 @@ fn key_event_of(info: &KBDLLHOOKSTRUCT) -> helper::Event {
 /// whether it is swallowed; `None` without the capture state. `hooked` from
 /// the hook: Windows moves the cursor only after it.
 fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT, hooked: bool) -> Option<bool> {
+    if hooked {
+        LINK.with(|l| {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                l.ahead.hooked();
+            }
+        });
+    }
     let (swallow, to) = with_ctx(|c| {
         let s = c.on_mouse(msg, info, hooked);
         if c.engine.take_waiting_click() {
@@ -1474,7 +1516,7 @@ fn key_state(code: u32) -> Option<bool> {
         126 => 0x5C, // VK_RWIN
         _ => return None,
     };
-    if LINK.with(|l| l.try_borrow().is_ok_and(|l| l.raised)) {
+    if LINK.with(|l| l.try_borrow().is_ok_and(|l| l.may_be_raised())) {
         return None;
     }
     // SAFETY: a plain call.
@@ -1781,6 +1823,10 @@ unsafe extern "system" fn wnd_proc(
                 let mut l = l.borrow_mut();
                 l.answered = true;
                 l.token = lparam as usize;
+                if raised && !l.raised {
+                    // Also a cursor that rests at the border goes over.
+                    l.poll_last = None;
+                }
                 std::mem::replace(&mut l.raised, raised)
             });
             if was != raised {
@@ -1920,6 +1966,31 @@ unsafe extern "system" fn foreground_changed(
     if with_ctx(|c| c.engine.is_remote()) == Some(true) {
         rehook_keyboard();
         look_for_unheld();
+    } else {
+        look_ahead();
+    }
+}
+
+/// Looks for the cursor at a client's border from now on, with an input helper
+/// that is yet to say whether the window that came in front is above this
+/// process's integrity level (see [`helper::Ahead`]). A cursor that stays
+/// where it is does not go over by that.
+fn look_ahead() {
+    // None while the input is on another desktop.
+    let Some(at) = cursor_pos() else {
+        return;
+    };
+    let began = LINK.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.linked() {
+            return false;
+        }
+        l.ahead.begin(Instant::now());
+        !l.polling
+    });
+    if began {
+        with_ctx(|c| c.follow_helper(false));
+        LINK.with(|l| l.borrow_mut().poll_last = Some(at));
     }
 }
 
@@ -1983,6 +2054,9 @@ unsafe extern "system" fn desktop_switched(
     _time: u32,
 ) {
     follow_desktop(true);
+    if with_ctx(|c| c.engine.is_remote()) == Some(false) {
+        look_ahead();
+    }
 }
 
 /// The desktop that gets the input. Asked for from the message loop only, not
@@ -2875,6 +2949,36 @@ mod tests {
             println!("quick {quick}: went over {went}");
             assert!(went, "quick: {quick}");
         }
+    }
+
+    /// The helper of a busy computer said that the task manager is in front
+    /// 1.1 s after it was: the cursor stood at the border for that long.
+    /// Needs a desktop.
+    #[test]
+    #[ignore = "moves the cursor"]
+    fn the_cursor_goes_over_before_a_late_helper_says_what_is_in_front() {
+        use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
+        let h = Helped::start(false);
+        h.connect();
+        let another_in_front = || unsafe { NotifyWinEvent(EVENT_SYSTEM_FOREGROUND, h.agent, 0, 0) };
+        put(border());
+        assert!(!over_within(SOME), "a program put it there");
+        another_in_front();
+        assert!(!over_within(SOME), "it was there before the window");
+        put(inside());
+        over_within(Duration::from_millis(3500));
+        put(border());
+        assert!(!over_within(SOME), "the helper had its time");
+        another_in_front();
+        assert!(!over_within(SOME), "it was there before this one, too");
+        // Back where the hook last saw it, and there again.
+        put(inside());
+        assert!(!over_within(SOME), "it is not at the border");
+        let at = Instant::now();
+        put(border());
+        let went = over_within(SOME);
+        println!("over: {went}, after {:?}", at.elapsed());
+        assert!(went);
     }
 
     #[test]

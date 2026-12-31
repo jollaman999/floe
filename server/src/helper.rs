@@ -282,6 +282,37 @@ pub fn polls(linked: bool, raised: bool, remote: bool) -> bool {
     linked && raised && !remote
 }
 
+/// How long after another window came in front the server goes by what it
+/// sees itself, ahead of the helper's word ([`RAISED`]): on a computer whose
+/// processors are all busy that came 1.1 s late.
+const AHEAD_FOR: Duration = Duration::from_secs(3);
+
+/// Whether a window above the user's integrity level may be in front that the
+/// helper has not told of yet: from when another window came in front, until
+/// the server's own hook sees the mouse, which it does not behind such a
+/// window, or [`AHEAD_FOR`] is over. Whose window it is nobody asks: that may
+/// take long, and the server's thread has every move of the mouse wait.
+#[derive(Debug, Default)]
+pub struct Ahead(Option<Instant>);
+
+impl Ahead {
+    /// Another window came in front, or the cursor got to a client unseen by
+    /// the hook.
+    pub fn begin(&mut self, now: Instant) {
+        self.0 = Some(now);
+    }
+
+    /// The server's hook saw the mouse.
+    pub fn hooked(&mut self) {
+        self.0 = None;
+    }
+
+    pub fn lasts(&self, now: Instant) -> bool {
+        self.0
+            .is_some_and(|since| now.saturating_duration_since(since) < AHEAD_FOR)
+    }
+}
+
 /// Whether the helper looks for the cursor at the edges of the monitors
 /// ([`EDGE`]): while the server, once there is one, asks for nothing
 /// (`wants`), which it does with the cursor on a client or the keys to cross
@@ -587,6 +618,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_server_goes_ahead_of_the_helper_until_its_hook_sees_the_mouse() {
+        let now = Instant::now();
+        let mut ahead = Ahead::default();
+        assert!(!ahead.lasts(now), "no window came in front");
+        ahead.begin(now);
+        assert!(ahead.lasts(now));
+        assert!(ahead.lasts(now + Duration::from_millis(1500)));
+        assert!(!ahead.lasts(now + AHEAD_FOR), "the helper's word alone");
+        ahead.begin(now + AHEAD_FOR);
+        assert!(ahead.lasts(now + AHEAD_FOR), "the next window");
+        ahead.hooked();
+        assert!(
+            !ahead.lasts(now + AHEAD_FOR),
+            "nothing keeps the mouse away"
+        );
     }
 
     const MONITORS: [Rect; 2] = [
