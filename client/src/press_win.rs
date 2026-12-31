@@ -17,7 +17,7 @@
 //! reads which library has it from the part of the registry only
 //! administrators write to, and loads that from System32 alone.
 
-use std::ffi::c_void;
+use std::ffi::{OsStr, c_void};
 use std::ptr::{NonNull, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -38,9 +38,15 @@ use windows_sys::core::{GUID, HRESULT};
 
 use crate::press::{Presses, Went};
 
-/// For tests. `off`: every press goes in with `SendInput`. `unraised`: those
-/// of the input helper do where a window above the user's integrity level is
-/// in front or under the cursor.
+/// For tests: every press goes in with `SendInput` unless this is `on` or
+/// `unraised`. With `unraised`, those of the input helper still do where a
+/// window above the user's integrity level is in front or under the cursor.
+///
+/// Off, as it loses presses. Measured: one put in up to 24 ms after the window
+/// under the cursor came up, moved there or grew often came to no window,
+/// though the system had the button down. `SendInput`'s all came once the
+/// window was seen to be up. A look at the window first does not help: it may
+/// come up between that and the press.
 const SWITCH: &str = "FLOE_INPUT_INJECTOR";
 /// How long it may take to make one, while the client starts.
 const MADE_WITHIN: Duration = Duration::from_secs(2);
@@ -91,13 +97,14 @@ fn swapped() -> bool {
     unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
 }
 
-fn switched_to(what: &str) -> bool {
-    std::env::var_os(SWITCH).is_some_and(|v| v == what)
+/// See [`SWITCH`], here `to`.
+fn switched_on(to: Option<&OsStr>) -> bool {
+    to.is_some_and(|v| v == "on" || v == "unraised")
 }
 
 /// See [`SWITCH`].
 pub fn unraised_only() -> bool {
-    switched_to("unraised")
+    std::env::var_os(SWITCH).is_some_and(|v| v == "unraised")
 }
 
 fn is_down(button: u8) -> bool {
@@ -420,22 +427,21 @@ pub struct InputInjector {
 unsafe impl Send for InputInjector {}
 
 impl InputInjector {
-    /// `None`, logged, where there is none or it is switched off. With
-    /// `system`, for the input helper.
+    /// `None` unless it is switched on (see [`SWITCH`]) or, logged, where
+    /// there is none. With `system`, for the input helper.
     pub fn new(system: bool) -> Option<InputInjector> {
-        let made = if switched_to("off") {
-            Err(format!("switched off with {SWITCH}"))
-        } else {
-            within(MADE_WITHIN, move || {
-                // Where a thread starts out; the helper's others may be on
-                // another desktop.
-                let desktop = crate::windesk::thread_desktop();
-                if !desktop.is_some_and(|d| d.eq_ignore_ascii_case(crate::turn::USER_DESKTOP)) {
-                    return Err("not on the user's desktop".into());
-                }
-                InputInjector::make(system)
-            })
-        };
+        if !switched_on(std::env::var_os(SWITCH).as_deref()) {
+            return None;
+        }
+        let made = within(MADE_WITHIN, move || {
+            // Where a thread starts out; the helper's others may be on
+            // another desktop.
+            let desktop = crate::windesk::thread_desktop();
+            if !desktop.is_some_and(|d| d.eq_ignore_ascii_case(crate::turn::USER_DESKTOP)) {
+                return Err("not on the user's desktop".into());
+            }
+            InputInjector::make(system)
+        });
         match made {
             Ok(i) => {
                 crate::win::log("a press after a move goes in with InputInjector");
@@ -809,6 +815,16 @@ mod tests {
         };
         static TABLE: &Base = &ALONE;
         Com(NonNull::from(&TABLE).cast())
+    }
+
+    #[test]
+    fn it_is_off_unless_switched_on() {
+        for to in [None, Some(""), Some("off"), Some("1")] {
+            assert!(!switched_on(to.map(OsStr::new)), "{to:?}");
+        }
+        for to in ["on", "unraised"] {
+            assert!(switched_on(Some(OsStr::new(to))), "{to}");
+        }
     }
 
     /// Whatever this Windows has: made, or said why not.

@@ -1,7 +1,10 @@
 //! Which way a mouse button goes in on Windows.
 //!
+//! Every one with `SendInput`, unless a test switches the `InputInjector` on
+//! (see `press_win`, which has the reason).
+//!
 //! Measured: `SendInput` takes 17 to 29 ms over the first press after the
-//! cursor moved, `InputInjector` (see `press_win`) about one. It is taken for
+//! cursor moved, `InputInjector` about one. Switched on, it is taken for
 //! those presses and for the release of each, and for nothing else, as it
 //!
 //! - returns before the input is in: the next one waits until the system
