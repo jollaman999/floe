@@ -1407,6 +1407,18 @@ impl Engine {
         }
     }
 
+    /// Whether the key of `vk` went down on the client and not up yet. `None`
+    /// for one neither the client nor the server's own system has down, its
+    /// press having been swallowed: that of the hotkey.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn key_on_client(&self, vk: u32, scan: u32, extended: bool) -> Option<bool> {
+        let bit = keymap::to_evdev(vk, scan, extended).map_or(0, key_bit);
+        match self.held_keys.iter().any(|h| h.vk == vk) {
+            true => Some(true),
+            false => (self.kept & bit == 0).then_some(false),
+        }
+    }
+
     /// Relative motion from Raw Input.
     ///
     /// With a button held on the client the cursor stays there (moving a
@@ -2053,12 +2065,12 @@ pub(crate) mod tests {
         right: 1920,
         bottom: 1080,
     };
-    const CLIENT: Size = Size { w: 2560, h: 1440 };
+    pub(crate) const CLIENT: Size = Size { w: 2560, h: 1440 };
     const ON_MON: Border = Border {
         monitor: MON,
         desk: MON,
     };
-    const RIGHT: Layout = Layout {
+    pub(crate) const RIGHT: Layout = Layout {
         side: Side::Right,
         align: Align::Proportional,
         offset: 0,
@@ -2076,7 +2088,7 @@ pub(crate) mod tests {
     }
 
     /// One unnamed client placed by `layout`, connected as session 1.
-    fn single(layout: Layout, client: Size) -> Engine {
+    pub(crate) fn single(layout: Layout, client: Size) -> Engine {
         let s = shared(vec![Placement {
             align: layout.align,
             offset: layout.offset,
@@ -2095,7 +2107,7 @@ pub(crate) mod tests {
     }
 
     /// The local cursor at (x, y) on the right border of `MON`, next to slot 0.
-    fn hit(x: i32, y: i32) -> [Entry; 1] {
+    pub(crate) fn hit(x: i32, y: i32) -> [Entry; 1] {
         [Entry {
             slot: 0,
             side: Side::Right,
@@ -3766,7 +3778,7 @@ pub(crate) mod tests {
 
     /// A drag state whose transfers get ids 100, 101, ...; `None` sends
     /// nothing (no file channel).
-    fn drag_state(send: bool) -> Arc<DragState> {
+    pub(crate) fn drag_state(send: bool) -> Arc<DragState> {
         let d = DragState::new();
         let next = std::sync::atomic::AtomicU64::new(100);
         d.set_starter(Some(Box::new(move |_| {

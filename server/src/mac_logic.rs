@@ -14,7 +14,7 @@ use proto::{
 };
 
 use crate::edge::Rect;
-use crate::engine::{Out, key_bit};
+use crate::engine::{Engine, Out, key_bit};
 use crate::keymap;
 use crate::sink::ServerSink;
 
@@ -168,6 +168,164 @@ impl LetBy {
             self.0 |= bit;
         }
         swallow && (down || !seen || number == 0)
+    }
+}
+
+/// A mouse button by its macOS number, or a key by its macOS code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Input {
+    Button(i64),
+    Key(u16),
+}
+
+/// What an event tells of the buttons and keys held, whether macOS was let to
+/// see them go down or not (measured on macOS 26, for the events of a mouse
+/// and a keyboard).
+#[derive(Debug, Clone, Copy)]
+pub struct Seen {
+    /// The process that posted it, 0 for the mouse and the keyboard. Each
+    /// tells only of its own.
+    pub from: i64,
+    /// Of a move: the button it is a drag with, the left one before the right
+    /// one before the others, or that it is with none.
+    pub drag: Option<Option<i64>>,
+    /// Its CGEventFlags.
+    pub flags: u64,
+    /// The button or key it is of, and whether that goes down anew.
+    pub of: Option<(Input, bool)>,
+}
+
+#[derive(Debug)]
+struct Held {
+    input: Input,
+    from: i64,
+    /// The tap was off since: it may have gone up.
+    doubt: bool,
+}
+
+/// What the tap saw go down and not up yet. macOS turns a tap off that does
+/// not answer in time, and what goes up until it is on again is not seen. What
+/// macOS keeps of the buttons and keys (`CGEventSourceButtonState`) has a
+/// press the tap swallowed as up all along, so the events that come next tell.
+#[derive(Debug, Default)]
+pub struct Holds {
+    held: Vec<Held>,
+    /// Whether any of them is in doubt.
+    doubt: bool,
+    /// Whether the next move is to be asked: once after the tap was off, and
+    /// after each button-up while a button is still in doubt.
+    ask_move: bool,
+}
+
+impl Holds {
+    /// The tap was off. Returns the keys other than modifiers that are up for
+    /// `up`, the last one pressed first: no other event tells of those.
+    pub fn tap_was_off(&mut self, up: impl Fn(u16) -> bool) -> Vec<Input> {
+        for h in &mut self.held {
+            h.doubt = true;
+        }
+        let gone = self.take(|h| match h.input {
+            Input::Key(k) if modifier_down(k, 0).is_none() => Some(up(k)).filter(|up| *up),
+            _ => None,
+        });
+        self.ask_move = self.doubt;
+        gone
+    }
+
+    /// Whether something may have gone up unseen, and an event (a `moved` one
+    /// or another) is to be asked for it ([`Holds::gone`]).
+    pub fn in_doubt(&self, moved: bool) -> bool {
+        if moved { self.ask_move } else { self.doubt }
+    }
+
+    /// `input` goes `down` or up, in an event posted by `from`.
+    pub fn goes(&mut self, input: Input, down: bool, from: i64) {
+        let at = self.held.iter().position(|h| h.input == input);
+        match (at, down) {
+            (Some(i), true) => self.held[i].doubt = false,
+            (Some(i), false) => {
+                self.held.remove(i);
+            }
+            (None, true) => self.held.push(Held {
+                input,
+                from,
+                doubt: false,
+            }),
+            (None, false) => return,
+        }
+        self.look_again();
+        if !down && matches!(input, Input::Button(_)) {
+            self.ask_move = self.doubt;
+        }
+    }
+
+    /// What went up while the tap was off, as the event `seen` tells, which
+    /// comes after that: the buttons in the order they went down, then the
+    /// keys, the last one first. What it does not tell of counts as held.
+    pub fn gone(&mut self, seen: &Seen) -> Vec<Input> {
+        if seen.drag.is_some() && self.held.iter().any(|h| h.doubt && h.from == seen.from) {
+            self.ask_move = false;
+        }
+        self.take(|h| {
+            if let Some((_, anew)) = seen.of.filter(|(input, _)| *input == h.input) {
+                return Some(anew);
+            }
+            if h.from != seen.from {
+                return None;
+            }
+            match (h.input, seen.drag) {
+                (Input::Key(k), _) => modifier_down(k, seen.flags).map(|down| !down),
+                (Input::Button(_), Some(None)) => Some(true),
+                (Input::Button(b), Some(Some(with))) if b == with => Some(false),
+                // Which of the others a drag names is not known.
+                (Input::Button(b), Some(Some(with))) => (b < with && b < 2).then_some(true),
+                (Input::Button(_), None) => None,
+            }
+        })
+    }
+
+    /// Takes out those in doubt that are up for `up`, which returns `None` for
+    /// one it cannot tell of.
+    fn take(&mut self, up: impl Fn(&Held) -> Option<bool>) -> Vec<Input> {
+        let mut gone = Vec::new();
+        self.held.retain_mut(|h| {
+            let up = if h.doubt { up(h) } else { None };
+            h.doubt &= up.is_none();
+            if up == Some(true) {
+                gone.push(h.input);
+            }
+            up != Some(true)
+        });
+        self.look_again();
+        let (mut gone, keys): (Vec<_>, Vec<_>) = gone
+            .into_iter()
+            .partition(|i| matches!(i, Input::Button(_)));
+        gone.extend(keys.into_iter().rev());
+        gone
+    }
+
+    fn look_again(&mut self) {
+        self.doubt = self.held.iter().any(|h| h.doubt);
+        self.ask_move &= self.doubt;
+    }
+}
+
+/// Tells the engine of the button-ups and key releases `up`, which the tap did
+/// not see. macOS got them.
+pub fn let_go(up: Vec<Input>, engine: &mut Engine, let_by: &mut LetBy, out: &mut Vec<Out>) {
+    for input in up {
+        match input {
+            Input::Button(number) => {
+                if let Some(b) = button_of(number) {
+                    let swallow = engine.on_button(b, false, out);
+                    let_by.swallows(number, false, swallow);
+                }
+            }
+            Input::Key(key) => {
+                let (vk, scan, ext) = engine_key(key);
+                engine.on_key(vk, scan, ext, false, out);
+            }
+        }
     }
 }
 
@@ -477,7 +635,8 @@ pub fn source_size(monitors: &[Rect], at: (i32, i32)) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, LeaveReason};
+    use crate::engine::LeaveReason;
+    use crate::engine::tests::{self as engine, drag_state, hit, single};
     use proto::Msg;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -498,6 +657,274 @@ mod tests {
         assert!(!l.swallows(1, true, false));
         assert!(l.swallows(1, true, true) && l.swallows(1, false, true));
         assert!(l.swallows(40, true, true) && l.swallows(-1, false, true));
+    }
+
+    /// The capture as far as the buttons and keys go, with the engine.
+    struct Tap {
+        holds: Holds,
+        let_by: LetBy,
+        e: Engine,
+        out: Vec<Out>,
+    }
+
+    /// A move of the mouse, dragging with `drag`.
+    fn moved(drag: Option<i64>) -> Seen {
+        Seen {
+            from: 0,
+            drag: Some(drag),
+            flags: 0,
+            of: None,
+        }
+    }
+
+    impl Tap {
+        fn new((e, out): (Engine, Vec<Out>)) -> Tap {
+            Tap {
+                holds: Holds::default(),
+                let_by: LetBy::default(),
+                e,
+                out,
+            }
+        }
+
+        fn off(&mut self) {
+            let e = &self.e;
+            let up = self.holds.tap_was_off(|k| {
+                let (vk, scan, ext) = engine_key(k);
+                e.key_on_client(vk, scan, ext) == Some(true)
+            });
+            let_go(up, &mut self.e, &mut self.let_by, &mut self.out);
+        }
+
+        fn sees(&mut self, seen: Seen) {
+            if self.holds.in_doubt(seen.of.is_none()) {
+                let up = self.holds.gone(&seen);
+                let_go(up, &mut self.e, &mut self.let_by, &mut self.out);
+            }
+        }
+
+        /// An event of `input`, with `flags`; `repeats`: of a key held.
+        fn event(&mut self, input: Input, down: bool, repeats: bool, flags: u64) {
+            self.sees(Seen {
+                of: Some((input, down && !repeats)),
+                drag: None,
+                from: 0,
+                flags,
+            });
+            self.holds.goes(input, down, 0);
+            match input {
+                Input::Button(n) => {
+                    let b = button_of(n).unwrap();
+                    let swallow = self.e.on_button(b, down, &mut self.out);
+                    self.let_by.swallows(n, down, swallow);
+                }
+                Input::Key(k) => {
+                    press(&mut self.e, k, down, &mut self.out);
+                }
+            }
+        }
+
+        fn goes(&mut self, input: Input, down: bool) {
+            self.event(input, down, false, 0);
+        }
+
+        /// The buttons (as codes from 1000 on) and keys sent since the last
+        /// call.
+        fn sent(&mut self) -> Vec<(u32, bool)> {
+            let sent = self.out.drain(..).filter_map(|o| match o {
+                Out::Send(Msg::Button { button, down }) => Some((1000 + u32::from(button), down)),
+                Out::Send(Msg::Key { code, down }) => Some((code, down)),
+                _ => None,
+            });
+            sent.collect()
+        }
+    }
+
+    const LEFT_ONE: Input = Input::Button(0);
+    const RIGHT_ONE: Input = Input::Button(1);
+    const SENT_LEFT: u32 = 1000 + BUTTON_LEFT as u32;
+    const SENT_RIGHT: u32 = 1000 + BUTTON_RIGHT as u32;
+    const KEY_A: Input = Input::Key(0x00);
+    const KEY_S: Input = Input::Key(0x01);
+    const SHIFT: Input = Input::Key(0x38);
+    const SHIFT_DOWN: u64 = FLAG_SHIFT | FLAG_LEFT_SHIFT;
+
+    #[test]
+    fn a_button_up_while_the_tap_was_off_reaches_the_client_with_the_next_move() {
+        let mut t = Tap::new(entered());
+        t.goes(LEFT_ONE, true);
+        assert_eq!(t.sent(), [(SENT_LEFT, true)]);
+        // No event is asked while the tap is on.
+        assert!(!t.holds.in_doubt(true) && !t.holds.in_doubt(false));
+        t.off();
+        assert_eq!(t.sent(), []);
+        t.sees(moved(None));
+        assert_eq!(t.sent(), [(SENT_LEFT, false)]);
+        assert!(!t.holds.in_doubt(true) && !t.holds.in_doubt(false));
+        // The next click is one of its own.
+        t.goes(LEFT_ONE, true);
+        t.goes(LEFT_ONE, false);
+        assert_eq!(t.sent(), [(SENT_LEFT, true), (SENT_LEFT, false)]);
+        // One that comes before a move told: the first has to end.
+        t.goes(LEFT_ONE, true);
+        t.off();
+        t.goes(LEFT_ONE, true);
+        t.goes(LEFT_ONE, false);
+        let twice = [(SENT_LEFT, true), (SENT_LEFT, false)].repeat(2);
+        assert_eq!(t.sent(), twice);
+    }
+
+    #[test]
+    fn a_button_still_held_once_the_tap_is_on_again_goes_up_once() {
+        let mut t = Tap::new(entered());
+        t.goes(LEFT_ONE, true);
+        t.off();
+        t.sees(moved(Some(0)));
+        assert!(!t.holds.in_doubt(true) && !t.holds.in_doubt(false));
+        assert_eq!(t.sent(), [(SENT_LEFT, true)]);
+        t.goes(LEFT_ONE, false);
+        t.sees(moved(None));
+        assert_eq!(t.sent(), [(SENT_LEFT, false)]);
+    }
+
+    #[test]
+    fn a_button_the_move_does_not_name_counts_as_held() {
+        let mut t = Tap::new(entered());
+        t.goes(LEFT_ONE, true);
+        t.goes(RIGHT_ONE, true);
+        t.sent();
+        // The right one went up; the move names the left one alone.
+        t.off();
+        t.sees(moved(Some(0)));
+        assert_eq!(t.sent(), []);
+        // Asked once, and again when the left one is up.
+        assert!(!t.holds.in_doubt(true));
+        t.goes(LEFT_ONE, false);
+        assert!(t.holds.in_doubt(true));
+        t.sees(moved(None));
+        assert_eq!(t.sent(), [(SENT_LEFT, false), (SENT_RIGHT, false)]);
+        // The left one went up: the move names the right one.
+        t.goes(LEFT_ONE, true);
+        t.goes(RIGHT_ONE, true);
+        t.sent();
+        t.off();
+        t.sees(moved(Some(1)));
+        assert_eq!(t.sent(), [(SENT_LEFT, false)]);
+        assert!(!t.holds.in_doubt(false));
+    }
+
+    #[test]
+    fn keys_held_on_the_client_go_up_when_the_tap_was_off_and_repeat_down_again() {
+        let mut t = Tap::new(entered());
+        t.goes(SHIFT, true);
+        t.event(KEY_S, true, false, SHIFT_DOWN);
+        t.event(KEY_A, true, false, SHIFT_DOWN);
+        t.event(KEY_A, true, true, SHIFT_DOWN);
+        assert_eq!(t.sent(), [(42, true), (31, true), (30, true), (30, true)]);
+        t.off();
+        assert_eq!(t.sent(), [(30, false), (31, false)]);
+        // Still held, the last one repeats. The flags tell of the modifier.
+        t.event(KEY_A, true, true, SHIFT_DOWN);
+        t.event(KEY_A, false, false, SHIFT_DOWN);
+        assert_eq!(t.sent(), [(30, true), (30, false)]);
+        assert!(!t.holds.in_doubt(false));
+        t.off();
+        t.sees(moved(None));
+        assert_eq!(t.sent(), [(42, false)]);
+        // It went up and down again meanwhile.
+        t.goes(SHIFT, true);
+        t.off();
+        t.event(SHIFT, true, false, SHIFT_DOWN);
+        t.goes(SHIFT, false);
+        assert_eq!(t.sent(), [(42, true), (42, false)].repeat(2));
+        // Its release the tap was too late for is handled first, and is the
+        // only one.
+        t.event(KEY_S, true, false, 0);
+        t.event(KEY_S, false, false, 0);
+        t.off();
+        assert_eq!(t.sent(), [(31, true), (31, false)]);
+    }
+
+    #[test]
+    fn keys_the_server_has_go_up_as_it_says() {
+        let mut h = Holds::default();
+        for k in [SHIFT, KEY_A, KEY_S] {
+            h.goes(k, true, 0);
+        }
+        assert_eq!(h.tap_was_off(|k| k == 0x01), [KEY_S]);
+        let held = Seen {
+            flags: SHIFT_DOWN,
+            ..moved(None)
+        };
+        assert_eq!(h.gone(&held), []);
+        assert_eq!(h.tap_was_off(|k| k == 0x00), [KEY_A]);
+        assert_eq!(h.gone(&moved(None)), [SHIFT]);
+    }
+
+    #[test]
+    fn an_event_tells_only_of_what_its_own_source_holds() {
+        let mut h = Holds::default();
+        h.goes(Input::Button(2), true, 0);
+        h.goes(Input::Button(3), true, 0);
+        h.goes(RIGHT_ONE, true, 77);
+        h.tap_was_off(|_| false);
+        assert_eq!(h.gone(&moved(Some(3))), []);
+        h.goes(Input::Button(3), false, 0);
+        assert_eq!(h.gone(&moved(None)), [Input::Button(2)]);
+        let posted = Seen {
+            from: 77,
+            ..moved(None)
+        };
+        assert_eq!(h.gone(&posted), [RIGHT_ONE]);
+    }
+
+    /// A move Floe puts in during a drag is one with no button, held or not.
+    #[test]
+    fn a_move_a_program_puts_in_during_a_drag_leaves_the_button_held() {
+        let mut t = Tap::new(entered());
+        t.goes(LEFT_ONE, true);
+        t.off();
+        t.sees(Seen {
+            from: 77,
+            ..moved(None)
+        });
+        assert_eq!(t.sent(), [(SENT_LEFT, true)]);
+        // The next move of the mouse is still asked.
+        assert!(t.holds.in_doubt(true));
+        t.sees(moved(Some(0)));
+        assert_eq!(t.sent(), []);
+        t.goes(LEFT_ONE, false);
+        assert_eq!(t.sent(), [(SENT_LEFT, false)]);
+    }
+
+    #[test]
+    fn a_button_up_on_the_server_while_the_tap_was_off_lets_the_cursor_over() {
+        let mut t = Tap::new((single(engine::RIGHT, engine::CLIENT), Vec::new()));
+        t.goes(LEFT_ONE, true);
+        t.off();
+        t.sees(moved(Some(0)));
+        assert!(!t.e.on_local_move(&hit(1919, 540), &mut t.out), "held");
+        t.off();
+        t.sees(moved(None));
+        assert!(t.e.on_local_move(&hit(1919, 540), &mut t.out));
+    }
+
+    #[test]
+    fn a_carried_drag_drops_with_the_move_that_tells_of_its_button_up() {
+        let d = drag_state(true);
+        let e = single(engine::RIGHT, engine::CLIENT).with_drag(d.clone());
+        let mut t = Tap::new((e, Vec::new()));
+        t.goes(LEFT_ONE, true);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(t.e.on_local_move(&hit(1919, 540), &mut t.out));
+        assert_eq!(t.sent(), [(SENT_LEFT, true)]);
+        t.off();
+        t.sees(moved(Some(0)));
+        assert_eq!((t.sent(), t.e.drag_buttons()), (vec![], 1 << BUTTON_LEFT));
+        t.off();
+        t.sees(moved(None));
+        assert_eq!(t.sent(), [(SENT_LEFT, false)]);
+        assert_eq!(t.e.drag_buttons(), 0);
     }
 
     #[test]

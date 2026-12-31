@@ -38,8 +38,9 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Entry, Root};
 use crate::mac_logic::{
-    Accum, Aside, Jump, KEY_CAPS_LOCK, LetBy, Put, SinkCall, Stamp, WheelUnits, button_number,
-    button_of, desktop, engine_key, modifier_down, modifiers_down, monitor_at, source_size,
+    Accum, Aside, Holds, Input, Jump, KEY_CAPS_LOCK, LetBy, Put, Seen, SinkCall, Stamp, WheelUnits,
+    button_number, button_of, desktop, engine_key, let_go, modifier_down, modifiers_down,
+    monitor_at, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -99,6 +100,7 @@ unsafe extern "C" {
     fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     fn CGEventGetTimestamp(event: CGEventRef) -> u64;
     fn CGEventSourceCreate(state: i32) -> *mut c_void;
+    fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventCreateMouseEvent(
@@ -169,6 +171,7 @@ unsafe extern "C" {
 
 /// CGEventSourceStateID.
 const COMBINED_SESSION_STATE: i32 = 0;
+const HID_SYSTEM_STATE: i32 = 1;
 /// clockid_t.
 const CLOCK_UPTIME_RAW: u32 = 8;
 
@@ -206,6 +209,8 @@ const MOUSE_DELTA_Y: u32 = 5;
 const KEYBOARD_KEYCODE: u32 = 9;
 const SCROLL_FIXED_DELTA_AXIS_1: u32 = 93;
 const SCROLL_FIXED_DELTA_AXIS_2: u32 = 94;
+const KEYBOARD_AUTOREPEAT: u32 = 8;
+const SOURCE_PROCESS: u32 = 41;
 const SOURCE_USER_DATA: u32 = 42;
 
 const EVENTS: [u32; 14] = [
@@ -509,6 +514,8 @@ struct Ctx {
     pressed: Pressed,
     /// The buttons macOS saw go down.
     let_by: LetBy,
+    /// The buttons and keys held, for when the tap was off.
+    holds: Holds,
     /// The clients next to the server.
     roots: Vec<Root>,
     engine: Engine,
@@ -531,6 +538,64 @@ struct Ctx {
 }
 
 impl Ctx {
+    /// Keeps what is held. Lets go first of what went up while the tap was
+    /// off, once the event tells.
+    ///
+    /// # Safety
+    /// `event` is the event the tap was called with.
+    unsafe fn follow_holds(&mut self, ty: u32, event: CGEventRef) {
+        let int = |field| unsafe { CGEventGetIntegerValueField(event, field) };
+        let of = match ty {
+            KEY_DOWN | KEY_UP => {
+                let key = Input::Key(int(KEYBOARD_KEYCODE) as u16);
+                Some((key, ty == KEY_DOWN))
+            }
+            FLAGS_CHANGED => {
+                let key = int(KEYBOARD_KEYCODE) as u16;
+                modifier_down(key, unsafe { CGEventGetFlags(event) })
+                    .map(|down| (Input::Key(key), down))
+            }
+            _ => button_goes(ty).map(|down| (Input::Button(int(MOUSE_BUTTON_NUMBER)), down)),
+        };
+        if self.holds.in_doubt(of.is_none() && ty != SCROLL_WHEEL) {
+            let seen = Seen {
+                from: int(SOURCE_PROCESS),
+                drag: match ty {
+                    MOUSE_MOVED => Some(None),
+                    LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
+                        Some(Some(int(MOUSE_BUTTON_NUMBER)))
+                    }
+                    _ => None,
+                },
+                flags: unsafe { CGEventGetFlags(event) },
+                of: of.map(|(input, down)| {
+                    let again = ty == KEY_DOWN && int(KEYBOARD_AUTOREPEAT) != 0;
+                    (input, down && !again)
+                }),
+            };
+            let up = self.holds.gone(&seen);
+            self.went_up(up);
+        }
+        if let Some((input, down)) = of {
+            self.holds.goes(input, down, int(SOURCE_PROCESS));
+        }
+    }
+
+    /// The button-ups and key releases `up`, which the tap did not see.
+    fn went_up(&mut self, up: Vec<Input>) {
+        if up.is_empty() {
+            return;
+        }
+        log!(
+            "let go of {} held while the event tap was off",
+            match up.len() {
+                1 => "a button or key".to_string(),
+                n => format!("{n} buttons or keys"),
+            }
+        );
+        let_go(up, &mut self.engine, &mut self.let_by, &mut self.out);
+    }
+
     /// Handles one tapped event. Returns true to swallow it.
     ///
     /// # Safety
@@ -945,6 +1010,31 @@ fn log_screens(monitors: &[Rect]) {
     }
 }
 
+/// The tap was off, and is on again: lets go of the keys that may have gone up
+/// meanwhile. The buttons and modifiers wait for the next event, which tells
+/// (see [`Holds`]).
+///
+/// A key held on the client is let go of whether it is up or not, since
+/// nothing tells: the auto repeat of the last one pressed has it down again.
+fn tap_was_off() {
+    let done = with_ctx(|c| {
+        let up = c.holds.tap_was_off(|key| {
+            let (vk, scan, ext) = engine_key(key);
+            match c.engine.key_on_client(vk, scan, ext) {
+                Some(true) => true,
+                // SAFETY: a plain query. macOS saw this one go down.
+                Some(false) => unsafe { !CGEventSourceKeyState(HID_SYSTEM_STATE, key) },
+                None => false,
+            }
+        });
+        c.went_up(up);
+        (c.flush(), std::mem::take(&mut c.sink_out), c.sink.clone())
+    });
+    if let Some((action, calls, sink)) = done {
+        have_done(action, calls, &sink);
+    }
+}
+
 unsafe extern "C" fn tap_callback(
     proxy: CGEventTapProxy,
     ty: u32,
@@ -953,9 +1043,11 @@ unsafe extern "C" fn tap_callback(
 ) -> CGEventRef {
     if ty == TAP_DISABLED_BY_TIMEOUT || ty == TAP_DISABLED_BY_USER_INPUT {
         let tap = TAP.with(|t| t.get());
-        if !tap.is_null() {
-            // SAFETY: the tap of this thread, still installed.
+        // SAFETY: the tap of this thread, still installed. It may have been
+        // found off, and on since, before this came.
+        if !tap.is_null() && unsafe { !CGEventTapIsEnabled(tap) } {
             unsafe { CGEventTapEnable(tap, true) };
+            tap_was_off();
         }
         log!("macOS turned the event tap off, turned it on again");
         return event;
@@ -970,6 +1062,7 @@ unsafe extern "C" fn tap_callback(
     }
     // SAFETY: as above.
     let done = with_ctx(|c| {
+        unsafe { c.follow_holds(ty, event) };
         let mut swallow = unsafe { c.on_event(ty, event) };
         if let Some(down) = button_goes(ty) {
             let number = unsafe { CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER) };
@@ -1022,6 +1115,7 @@ fn capture_thread(
         *c.borrow_mut() = Some(Ctx {
             pressed: Pressed::default(),
             let_by: LetBy::default(),
+            holds: Holds::default(),
             roots,
             engine,
             motion: p.motion,
@@ -1138,7 +1232,19 @@ fn capture_thread(
             unsafe {
                 let off = !CGEventTapIsEnabled(tap);
                 if off {
+                    // The event the tap was too late for still waits here, and
+                    // is older than what went up since. Handled after that, a
+                    // key it repeats would be down for good.
+                    for _ in 0..EVENTS_FIRST {
+                        if !matches!(run(0.0, true), RUN_HANDLED_SOURCE | RUN_STOPPED) {
+                            break;
+                        }
+                    }
+                }
+                // The callback may have turned it on by now.
+                if off && !CGEventTapIsEnabled(tap) {
                     CGEventTapEnable(tap, true);
+                    tap_was_off();
                     if !said_off {
                         log!("the event tap was found off, turned it on again");
                     }
