@@ -16,6 +16,8 @@
 //! nothing, but for the modifier keys and the keys of the combinations set
 //! to cross with or for the next screen, when there are any ([`COMBOS`]),
 //! and the mouse while the keys to cross with are held ([`Relay::Mouse`]).
+//! It sees the mouse move there too, for one thing: where it gets to the
+//! edge of a monitor, which it tells the server ([`EDGE`]), and nothing else.
 //! It reads nothing on another desktop than the user's (the UAC prompt,
 //! the lock and logon screens), where the server's own input reaches
 //! Windows as it is.
@@ -26,6 +28,8 @@
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+use crate::edge::{self, Rect};
 
 /// The class of the helper's hidden window.
 pub const AGENT_CLASS: &str = "FloeServerHelper";
@@ -66,6 +70,14 @@ pub const RELAY_OFF: u32 = WM_APP + 0x46;
 /// hands on ([`KEY`]) while the cursor is on the server too; 0 for none.
 /// Asked again as [`RELAY`] is.
 pub const COMBOS: u32 = WM_APP + 0x47;
+
+/// Helper to server (posted): while a window above the user's integrity
+/// level is in front and the server asks for no input, the cursor got to the
+/// edge of a monitor. wparam the server's token ([`RAISED`]), lparam the place
+/// there ([`pack_xy`], see [`Touch`]). Nothing waits for it: a server that
+/// does not know it, or misses one, sees the cursor there at its own next look
+/// ([`polls`]).
+pub const EDGE: u32 = WM_APP + 0x48;
 
 /// How long the helper waits for the server's answer to an event.
 pub const ANSWER_WAIT: Duration = Duration::from_millis(100);
@@ -268,6 +280,56 @@ impl Stops {
 /// not see the cursor get there.
 pub fn polls(linked: bool, raised: bool, remote: bool) -> bool {
     linked && raised && !remote
+}
+
+/// Whether the helper looks for the cursor at the edges of the monitors
+/// ([`EDGE`]): while the server, once there is one, asks for nothing
+/// (`wants`), which it does with the cursor on a client or the keys to cross
+/// with held, and gets the moves anyway.
+pub fn watches_edges(server: bool, raised: bool, wants: Relay) -> bool {
+    server && raised && wants == Relay::Nothing
+}
+
+/// Whether `(x, y)` is on an edge of the monitor `area`.
+pub fn at_edge((x, y): (i32, i32), area: Rect) -> bool {
+    use crate::Side::*;
+    [Left, Right, Top, Bottom]
+        .into_iter()
+        .any(|side| edge::at_edge(side, x, y, area))
+}
+
+/// The place at an edge the server was told of last ([`EDGE`]).
+#[derive(Debug, Default)]
+pub struct Touch(Option<(i32, i32)>);
+
+impl Touch {
+    /// The mouse moves to `pt`, past the edge perhaps, on the monitor `area`
+    /// or nearest to it: the place there to tell the server of, if any. Once,
+    /// however long the mouse pushes against it.
+    pub fn moved(&mut self, pt: (i32, i32), area: Rect) -> Option<(i32, i32)> {
+        let at = Some(area.clamp(pt.0, pt.1)).filter(|&at| at_edge(at, area));
+        let new = at != self.0;
+        self.0 = at;
+        at.filter(|_| new)
+    }
+}
+
+/// Whether an [`EDGE`] sent at `sent` is from before the cursor came back to
+/// the server at `back`, both in the milliseconds of Windows' clock: it may
+/// have waited behind the very moves that took the cursor over and back, and
+/// would take it over once more. One of the same millisecond counts as such.
+pub fn before_back(sent: u32, back: Option<u32>) -> bool {
+    // Long after, the clock of 49 days may be past half its way round.
+    const LONG: i32 = 10_000;
+    back.is_some_and(|back| (-LONG..=0).contains(&(sent.wrapping_sub(back) as i32)))
+}
+
+/// Where the first move after the cursor went over at `at`, as an [`EDGE`]
+/// told, is measured from: `now`, where the cursor is, once it got to an edge
+/// (`there`). Else Windows has yet to put it at `at`, the helper having told
+/// of the move before it is made.
+pub fn measured_from(at: (i32, i32), now: Option<(i32, i32)>, there: bool) -> (i32, i32) {
+    now.filter(|_| there).unwrap_or(at)
 }
 
 /// An event the helper handed on, as both hooks see it.
@@ -525,6 +587,107 @@ mod tests {
                 }
             }
         }
+    }
+
+    const MONITORS: [Rect; 2] = [
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        },
+        Rect {
+            left: -1280,
+            top: 200,
+            right: 0,
+            bottom: 924,
+        },
+    ];
+
+    /// The monitor `pt` is on, else the nearest one.
+    fn monitor(pt: (i32, i32)) -> Rect {
+        let off = |r: &Rect| {
+            let (x, y) = r.clamp(pt.0, pt.1);
+            (x - pt.0).pow(2) + (y - pt.1).pow(2)
+        };
+        *MONITORS.iter().min_by_key(|r| off(r)).unwrap()
+    }
+
+    #[test]
+    fn the_helper_tells_of_each_place_the_cursor_goes_over_at() {
+        use crate::Side::*;
+        let desk = Rect {
+            left: -1280,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mut found = 0;
+        for x in (-1300..1960).step_by(1) {
+            for y in [-30, 0, 1, 199, 200, 540, 923, 924, 1079, 1080, 1100] {
+                for side in [Left, Right, Top, Bottom] {
+                    for target in [None, Some(MONITORS[0]), Some(MONITORS[1])] {
+                        let hit = edge::probe(side, (x, y), desk, target, || Some(monitor((x, y))));
+                        if hit.2.is_some() {
+                            found += 1;
+                            let told = Touch::default().moved((x, y), monitor((x, y)));
+                            assert!(told.is_some(), "({x}, {y}) {side:?} {target:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 1000, "{found}");
+    }
+
+    #[test]
+    fn the_helper_tells_the_server_of_nothing_but_edges_and_once() {
+        let m = MONITORS[0];
+        let mut t = Touch::default();
+        for pt in [(1, 1), (960, 540), (1918, 1078)] {
+            assert_eq!(t.moved(pt, m), None, "{pt:?}");
+        }
+        // Flung past the edge, then pushing on.
+        assert_eq!(t.moved((2300, 500), m), Some((1919, 500)));
+        assert_eq!(t.moved((1930, 500), m), None);
+        assert_eq!(t.moved((1930, 501), m), Some((1919, 501)));
+        // Away and back at the same place.
+        assert_eq!(t.moved((1900, 501), m), None);
+        assert_eq!(t.moved((1919, 501), m), Some((1919, 501)));
+    }
+
+    #[test]
+    fn the_helper_watches_the_edges_while_the_server_hears_of_no_moves() {
+        assert!(watches_edges(true, true, Relay::Nothing));
+        assert!(!watches_edges(true, true, Relay::All), "on a client");
+        assert!(!watches_edges(true, true, Relay::Mouse), "handed on");
+        assert!(!watches_edges(true, false, Relay::Nothing), "its own hook");
+        assert!(!watches_edges(false, true, Relay::Nothing), "no server");
+        // The server goes on looking itself, for a helper that tells nothing.
+        assert!(polls(true, true, false));
+    }
+
+    #[test]
+    fn a_touch_from_before_the_cursor_came_back_takes_it_over_no_more() {
+        assert!(!before_back(1000, None));
+        assert!(before_back(1000, Some(1000)));
+        assert!(before_back(985, Some(1000)));
+        assert!(!before_back(1001, Some(1000)));
+        // Around the end of the clock.
+        assert!(before_back(u32::MAX - 5, Some(3)));
+        assert!(!before_back(3, Some(u32::MAX - 5)));
+        // Back 30 days ago.
+        assert!(!before_back(2_592_000_000, Some(0)));
+    }
+
+    #[test]
+    fn a_touch_told_before_the_move_is_made_adds_nothing_to_the_next() {
+        let at = (1919, 500);
+        // A move of 300 px, which the cursor is yet to make: measured from
+        // where it is, the client's cursor would jump as far.
+        assert_eq!(measured_from(at, Some((1619, 500)), false), at);
+        assert_eq!(measured_from(at, Some((1919, 503)), true), (1919, 503));
+        assert_eq!(measured_from(at, None, false), at);
     }
 
     #[test]

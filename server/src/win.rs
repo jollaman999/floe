@@ -43,19 +43,19 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_FOREGROUND, FindWindowExW, GetClassNameW,
-    GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-    HWND_MESSAGE, HWND_TOPMOST, IsWindow, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP,
-    LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos, SetLayeredWindowAttributes,
-    SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow, UnhookWindowsHookEx, UnregisterClassW,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_APP, WM_INPUT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WM_WTSSESSION_CHANGE,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, WindowFromPoint, XBUTTON1,
-    XBUTTON2,
+    GetCursorPos, GetMessageTime, GetMessageW, GetSystemMetrics, GetWindowThreadProcessId,
+    HC_ACTION, HHOOK, HWND_MESSAGE, HWND_TOPMOST, IsWindow, KBDLLHOOKSTRUCT, KillTimer,
+    LLKHF_EXTENDED, LLKHF_UP, LWA_ALPHA, MA_NOACTIVATE, MONITORINFOF_PRIMARY, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PM_QS_SENDMESSAGE, PeekMessageW, PostMessageW, PostThreadMessageW,
+    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetCursorPos,
+    SetLayeredWindowAttributes, SetTimer, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    UnhookWindowsHookEx, UnregisterClassW, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_TIMER, WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK, WindowFromPoint, XBUTTON1, XBUTTON2,
 };
 
 use crate::crossing;
@@ -515,6 +515,8 @@ struct Ctx {
     /// the veil got `WM_SETCURSOR`. Moves meanwhile are measured from where
     /// it went over.
     hold_pending: Option<Instant>,
+    /// When the cursor last came back ([`tick`]).
+    back: Option<u32>,
     /// Drops here the files of a drag from a client, if this server can.
     sink: SinkSlot,
     /// Calls for the sink, handed on at [`WM_SINK`] in the order queued.
@@ -641,6 +643,7 @@ impl Ctx {
                     }
                 }
                 Out::Left { reason, warp: to } => {
+                    self.back = Some(tick());
                     self.last_pt = None;
                     self.hold_pending = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
@@ -676,7 +679,35 @@ impl Ctx {
         if self.engine.is_remote() {
             return None;
         }
-        let at = cursor_pos()?;
+        self.got_to(cursor_pos()?)
+    }
+
+    /// The helper says that the cursor got to `at`, an edge, at `sent`
+    /// ([`helper::EDGE`] with `token`): [`Ctx::poll_border`], without waiting
+    /// for the next look.
+    fn touched(&mut self, token: usize, at: (i32, i32), sent: u32) -> Option<(i32, i32)> {
+        let ours = LINK.with(|l| {
+            let l = l.borrow();
+            l.linked() && l.raised && helper::from_server(l.token, token)
+        });
+        if !ours || self.engine.is_remote() || helper::before_back(sent, self.back) {
+            return None;
+        }
+        let at = on_monitor(at);
+        // It moved there, though the last look may have seen it there, too.
+        LINK.with(|l| l.borrow_mut().poll_last = None);
+        let warp = self.got_to(at);
+        if self.engine.is_remote() && warp.is_none() {
+            let now = cursor_pos();
+            let there = now
+                .is_some_and(|now| monitor_at(now).is_some_and(|area| helper::at_edge(now, area)));
+            self.last_pt = Some(helper::measured_from(at, now, there));
+        }
+        warp
+    }
+
+    /// The cursor is at `at` on the server, unseen by the hook.
+    fn got_to(&mut self, at: (i32, i32)) -> Option<(i32, i32)> {
         let moved = LINK.with(|l| l.borrow_mut().poll_last.replace(at) != Some(at));
         if !moved {
             return None;
@@ -991,6 +1022,16 @@ impl Ctx {
     fn log(&self, line: String) {
         log!("{line}");
     }
+}
+
+/// The milliseconds of the clock that dates messages (`GetMessageTime`).
+fn tick() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetTickCount() -> u32;
+    }
+    // SAFETY: a plain call.
+    unsafe { GetTickCount() }
 }
 
 /// Where the server's cursor is, if Windows tells.
@@ -1752,6 +1793,13 @@ unsafe extern "system" fn wnd_proc(
             with_ctx(|c| c.follow_helper(false));
             return 0;
         }
+        helper::EDGE => {
+            let at = helper::unpack_xy(lparam);
+            // SAFETY: a plain call, of the message handled here.
+            let sent = unsafe { GetMessageTime() } as u32;
+            warp(with_ctx(|c| c.touched(wparam, at, sent)).flatten());
+            return 0;
+        }
         helper::MOUSE => {
             let (msg, data) = helper::unpack_mouse(wparam);
             let (x, y) = helper::unpack_xy(lparam);
@@ -2407,6 +2455,7 @@ fn capture_thread(
             unheld_looks: 0,
             unheld_moves: 0,
             hold_pending: None,
+            back: None,
             sink: p.sink,
             sink_out: Vec::new(),
             local_pt: cursor_pos(),
@@ -2529,6 +2578,10 @@ fn capture_thread(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE;
+
     use super::*;
 
     #[test]
@@ -2632,6 +2685,196 @@ mod tests {
         DONE.store(true, Ordering::SeqCst);
         hooks.join().unwrap();
         assert_eq!(SEEN.load(Ordering::SeqCst), KEYS);
+    }
+
+    /// The input helper of a test: tells the server [`SAYS`] and notes whether
+    /// it was asked for all of the input.
+    static SAYS: AtomicBool = AtomicBool::new(false);
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    /// The window of the server that said hello.
+    static SERVER: AtomicUsize = AtomicUsize::new(0);
+    const TOKEN: usize = 77;
+
+    unsafe extern "system" fn helper_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            helper::HELLO => {
+                let says = SAYS.load(Ordering::SeqCst) as WPARAM;
+                unsafe { PostMessageW(wparam as HWND, helper::RAISED, says, TOKEN as LPARAM) };
+                SERVER.store(wparam, Ordering::SeqCst);
+            }
+            // Kept: a hook that sees the mouse takes it back at once.
+            helper::RELAY if lparam == Relay::All as isize => ASKED.store(true, Ordering::SeqCst),
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+        0
+    }
+
+    /// Runs the messages of this thread for `most`, or until the cursor went
+    /// over; whether it did.
+    fn over_within(most: Duration) -> bool {
+        let until = Instant::now() + most;
+        while Instant::now() < until && !ASKED.load(Ordering::SeqCst) {
+            let mut msg: MSG = unsafe { zeroed() };
+            while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                unsafe { DispatchMessageW(&msg) };
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        ASKED.load(Ordering::SeqCst)
+    }
+
+    /// Longer than the server takes for a look.
+    const SOME: Duration = Duration::from_millis(500);
+
+    /// A capture that has a [`helper_proc`]. The cursor of its tests is put,
+    /// which no hook sees, as when Windows moves it with a window above this
+    /// process's integrity level in front.
+    struct Helped {
+        agent: HWND,
+        capture: Option<Box<dyn Capture>>,
+        live: Arc<layout::Live>,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Helped {
+        /// `says`: whether the helper says that there is such a window. The
+        /// cursor is [`inside`], and no client is there yet.
+        fn start(says: bool) -> Helped {
+            static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+            init_process();
+            SAYS.store(says, Ordering::SeqCst);
+            ASKED.store(false, Ordering::SeqCst);
+            SERVER.store(0, Ordering::SeqCst);
+            let class = wide(helper::AGENT_CLASS);
+            let module = unsafe { GetModuleHandleW(null()) };
+            let wc = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(helper_proc),
+                hInstance: module,
+                lpszClassName: class.as_ptr(),
+                ..unsafe { zeroed() }
+            };
+            let agent = unsafe {
+                RegisterClassExW(&wc);
+                CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    null_mut(),
+                    module,
+                    null(),
+                )
+            };
+            assert!(!agent.is_null());
+            put(inside());
+            let right = crate::Placement::unnamed(crate::Side::Right);
+            let plan = Arc::new(layout::Plan::new(vec![right]).unwrap());
+            let live = Arc::new(layout::Live::new(plan.len()));
+            let (events, _) = mpsc::channel();
+            let capture = start_capture(CaptureParams {
+                engine: Engine::new(layout::Shared {
+                    plan,
+                    live: live.clone(),
+                }),
+                motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+                events: events.clone(),
+                sink: SinkSlot::default(),
+                end: crate::CaptureEnd {
+                    run: 3,
+                    events,
+                    why: None,
+                },
+                may_ask: false,
+                drag: crate::drag::DragState::new(),
+            })
+            .unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while SERVER.load(Ordering::SeqCst) == 0 {
+                assert!(Instant::now() < until, "no hello");
+                over_within(Duration::from_millis(10));
+            }
+            assert!(!over_within(SOME), "no client is there");
+            Helped {
+                agent,
+                capture: Some(capture),
+                live,
+                _alone: alone,
+            }
+        }
+
+        fn connect(&self) {
+            self.live.set(
+                0,
+                Some(layout::Present {
+                    id: 7,
+                    size: crate::edge::Size { w: 800, h: 600 },
+                    scale_pct: 100,
+                    monitors: layout::Monitors::default(),
+                }),
+            );
+        }
+    }
+
+    impl Drop for Helped {
+        fn drop(&mut self) {
+            if let Some(c) = self.capture.take() {
+                c.stop();
+            }
+            unsafe { DestroyWindow(self.agent) };
+        }
+    }
+
+    fn inside() -> (i32, i32) {
+        let desk = virtual_screen();
+        (desk.right - 200, desk.top + 300)
+    }
+
+    fn border() -> (i32, i32) {
+        (virtual_screen().right - 1, inside().1)
+    }
+
+    fn put((x, y): (i32, i32)) {
+        assert_ne!(unsafe { SetCursorPos(x, y) }, 0);
+    }
+
+    /// Needs a desktop.
+    #[test]
+    #[ignore = "moves the cursor"]
+    fn a_cursor_that_rested_at_the_border_goes_over_once_back_there() {
+        // Seen away from it by the server's own looks, or gone and back
+        // between two of them, when only the helper sees it.
+        for quick in [false, true] {
+            let h = Helped::start(true);
+            put(border());
+            assert!(!over_within(SOME), "no client is there");
+            h.connect();
+            assert!(!over_within(SOME), "it rests");
+            put(inside());
+            if !quick {
+                assert!(!over_within(SOME), "it is not at the border");
+            }
+            put(border());
+            if quick {
+                let (x, y) = border();
+                let server = SERVER.load(Ordering::SeqCst) as HWND;
+                unsafe { PostMessageW(server, helper::EDGE, TOKEN, helper::pack_xy(x, y)) };
+            }
+            let went = over_within(SOME);
+            println!("quick {quick}: went over {went}");
+            assert!(went, "quick: {quick}");
+        }
     }
 
     #[test]

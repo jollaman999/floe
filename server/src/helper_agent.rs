@@ -48,6 +48,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::helper::{self, Answer, Refused, Relay, Stop, Stops};
 use crate::{crossing, keymap};
+use edges::{Edges, To};
+
+mod edges;
 
 /// How often the window in front and the server's window are looked at, in
 /// case Windows did not tell of a change (see [`front_changed`]).
@@ -88,6 +91,7 @@ struct State {
     unanswered: u32,
     /// The times it stopped handing on the input by itself, for the log.
     stops: Stops,
+    edges: Edges,
 }
 
 thread_local! {
@@ -183,6 +187,13 @@ fn trusted(pid: u32, path: Option<PathBuf>) -> Result<(), String> {
 /// The keyboard alone while it asks for some keys only.
 fn apply(s: &mut State) {
     apply_input(s);
+    // After the hook that hands on every move is in, before it is out.
+    s.edges.watch(
+        helper::watches_edges(!s.server.is_null(), s.raised, s.wants).then_some(To {
+            server: s.server,
+            token: s.token,
+        }),
+    );
     let want = !s.server.is_null() && s.raised && (s.wants != Relay::Nothing || s.combos != 0);
     if want == !s.keys.is_null() {
         return;
@@ -579,6 +590,7 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             keys: null_mut(),
             unanswered: 0,
             stops: Stops::default(),
+            edges: Edges::start(),
         })
     });
     let events = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_DESKTOPSWITCH].map(|event| {
@@ -615,6 +627,7 @@ pub fn run(raised_now: impl Fn() -> bool + 'static) -> Result<(), String> {
             }
         }
     }
+    STATE.with(|s| *s.borrow_mut() = None);
     Ok(())
 }
 
@@ -634,6 +647,30 @@ mod tests {
 
     fn awareness() -> DPI_AWARENESS {
         unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) }
+    }
+
+    /// Started only when a window above the user's level came to the front,
+    /// the thread that watches the edges had the helper's own wait for it: on
+    /// a busy computer the hooks went in two seconds late.
+    #[test]
+    fn the_edges_thread_runs_before_a_window_is_raised() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            super::run(|| false)
+        });
+        let thread = rx.recv().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let runs = || super::edges::RUNS.load(std::sync::atomic::Ordering::SeqCst);
+        while runs() == 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let seen = runs();
+        while unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) } == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        helper.join().unwrap().unwrap();
+        assert_eq!(seen, 1);
     }
 
     /// Where the server asks for the cursor in physical pixels and the

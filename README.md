@@ -617,7 +617,9 @@ in the process list, where other users of the computer may see it.
   client. With `cross = held` or `next_screen_hotkey` set, it also reads the
   modifier keys and the keys of those combinations, and no others, while the
   cursor is on the server and such a window is in front, and the mouse while
-  the `cross_keys` are held. It hands them only to a window of the same
+  the `cross_keys` are held. Otherwise it tells the server only where the
+  cursor reaches the edge of a monitor while such a window is in front, so
+  that it can go over there. It hands all this only to a window of the same
   program and version, in the console session. A program running under your
   account can still start Floe, put its own code in it, and so read what is
   typed into such windows. A released Floe installs or updates the helper only
