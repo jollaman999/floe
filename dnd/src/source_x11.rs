@@ -39,13 +39,15 @@
 //! nothing there:
 //! - A client puts its strips up while the server says a button is held
 //!   near the border ([`OnFiles::near`]) and for `LINGER` after, as the
-//!   Wayland source does. GNOME tells them of a drag that starts with the
-//!   cursor at rest on them (`XdndEnter`), and where it is (`XdndPosition`)
-//!   only as the mouse moves: the file list is asked for at the first.
+//!   Wayland source does.
 //! - A server sees no button. GNOME takes the `XdndSelection` when any drag
 //!   starts, so the strips come up then, `SERVER_STRIP` thick. They go down
 //!   when the plain pointer (no drag) comes onto one, which it does right
 //!   after a drop on them, or `IDLE` after the drag started.
+//! - The file list is asked for as a drag comes onto a strip (`XdndEnter`):
+//!   GNOME tells where it is (`XdndPosition`) only as the mouse moves, and
+//!   the drag may have started at rest there, or the cursor have gone over
+//!   to a client at once, which has the moves from then on.
 //!
 //! As with the Wayland source on GNOME, the server's capture cannot see the
 //! held button: when the cursor crosses with a file drag seen on the strips
@@ -1328,8 +1330,9 @@ impl Xdnd {
                             reported: false,
                             carried: false,
                         });
-                        if self.hold
-                            && self.wayland.is_some()
+                        // GNOME may tell of no move after this (see the module
+                        // comment).
+                        if self.wayland.is_some()
                             && !declining
                             && let Some(o) = &mut over
                         {
@@ -2300,7 +2303,7 @@ mod tests {
     /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
     #[test]
     #[ignore]
-    fn a_drag_that_starts_at_rest_on_a_clients_strip_is_seen() {
+    fn a_drag_at_rest_on_a_strip_on_xwayland_is_seen() {
         struct Held;
         impl crate::source::CursorState for Held {
             fn away(&self) -> bool {
@@ -2315,45 +2318,50 @@ mod tests {
             server_monitor: None,
         };
         let log: Log = |a| eprintln!("{a}");
-        let mut source = X11Source::on_xwayland(log, true, Duration::ZERO, &[edge]).unwrap();
-        let (tx, reports) = mpsc::channel();
-        let tx = std::sync::Mutex::new(tx);
-        let report = Box::new(move |paths| {
-            let _ = tx.lock().unwrap().send(paths);
-        });
-        source
-            .start(vec![edge], OnFiles::new(report, Arc::new(Held)))
-            .unwrap();
-        let d = Dragger::open();
-        let strip = d.strip(Duration::from_secs(2)).expect("no strip came");
-        let a = &d.atoms;
-        d.c.set_selection_owner(d.win, a.selection, x11rb::CURRENT_TIME)
-            .unwrap();
-        // GNOME tells where the drag is only as the mouse moves.
-        d.tell(
-            strip,
-            a.enter,
-            [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
-        );
-        let asked = |d: &Dragger| {
-            d.next(|e| match e {
-                XEvent::SelectionRequest(r) => Some(r),
-                _ => None,
-            })
-        };
-        let entered = Instant::now();
-        let req = asked(&d).expect("the list was not asked for");
-        let after = entered.elapsed();
-        // Not only as the strips are raised again: the button may be up then.
-        assert!(after < RAISE_EVERY / 3, "asked for after {after:?}");
-        d.put(&req, b"file:///tmp/a\r\n");
-        d.notify(&req);
-        let wait = Duration::from_secs(3);
-        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
-        // Once is enough.
-        let at = (d.at.0 as u32) << 16 | d.at.1 as u32;
-        d.tell(strip, a.position, [d.win, 0, at, 0, a.copy]);
-        assert!(asked(&d).is_none(), "asked for twice");
-        source.stop();
+        // On a client, on a server.
+        for hold in [true, false] {
+            let mut source = X11Source::on_xwayland(log, hold, Duration::ZERO, &[edge]).unwrap();
+            let (tx, reports) = mpsc::channel();
+            let tx = std::sync::Mutex::new(tx);
+            let report = Box::new(move |paths| {
+                let _ = tx.lock().unwrap().send(paths);
+            });
+            source
+                .start(vec![edge], OnFiles::new(report, Arc::new(Held)))
+                .unwrap();
+            let d = Dragger::open();
+            let a = &d.atoms;
+            // As GNOME does for any drag; a server's strips come up then.
+            d.c.set_selection_owner(d.win, a.selection, x11rb::CURRENT_TIME)
+                .unwrap();
+            let strip = d.strip(Duration::from_secs(2)).expect("no strip came");
+            // GNOME tells where the drag is only as the mouse moves, and no more
+            // once a server's cursor went over to a client.
+            d.tell(
+                strip,
+                a.enter,
+                [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+            );
+            let asked = |d: &Dragger| {
+                d.next(|e| match e {
+                    XEvent::SelectionRequest(r) => Some(r),
+                    _ => None,
+                })
+            };
+            let entered = Instant::now();
+            let req = asked(&d).expect("the list was not asked for");
+            let after = entered.elapsed();
+            // Not only as the strips are raised again: the button may be up then.
+            assert!(after < RAISE_EVERY / 3, "asked for after {after:?}");
+            d.put(&req, b"file:///tmp/a\r\n");
+            d.notify(&req);
+            let wait = Duration::from_secs(3);
+            assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+            // Once is enough.
+            let at = (d.at.0 as u32) << 16 | d.at.1 as u32;
+            d.tell(strip, a.position, [d.win, 0, at, 0, a.copy]);
+            assert!(asked(&d).is_none(), "asked for twice");
+            source.stop();
+        }
     }
 }
