@@ -73,21 +73,29 @@ pub(crate) fn keep_queue_short(socket: impl AsFd) {
 /// many looks tell whether the compositor stays behind.
 const LOOK_EVERY: Duration = Duration::from_millis(4);
 const LOOKS: u32 = 25;
+/// Right after moves were apart, so many looks that find it behind tell that
+/// it still is, one that does not making up for two: one that reads once a
+/// frame does not come to as many. The socket is not to fill up first, with
+/// all it holds late and nothing drawn.
+const LOOKS_AGAIN: u32 = 8;
 /// Most looks one time the socket was full counts for. Only where it had room
-/// for no longer than this before: a compositor that did not get to read for a
-/// while goes through what waits at once when it does. Moves at 8000 a second
-/// fill it again in some 3 to 5 ms.
+/// for no longer than this before, or was found behind in between: a
+/// compositor that did not get to read for a while goes through what waits at
+/// once when it does. Moves at 8000 a second fill it again in some 3 to 5 ms,
+/// at 1000 a second in 30.
 const LOOKS_FULL: u32 = 10;
 const REFILLED: Duration = Duration::from_millis(16);
 /// What a compositor that is behind gets on top of the time it takes for the
 /// moves it is sent, before the next: the time for this many more, to draw.
 const REST: u32 = 2;
 /// The bounds of the time it is taken to need for a move. With the longest,
-/// single moves are 8 ms apart: two in a frame at 60 Hz.
+/// single moves are 8 ms apart: two in a frame at 60 Hz. That is too little
+/// for one that takes longer, so it is [`EACH_LAST`] where it is behind still.
 const EACH_MIN: Duration = Duration::from_micros(333);
 const EACH_MAX: Duration = Duration::from_micros(2667);
+const EACH_LAST: Duration = Duration::from_millis(8);
 /// How long moves stay apart before they all go out again: doubled each time
-/// the compositor was behind again within [`AGAIN`], up to the longest.
+/// the compositor is behind still within [`AGAIN`], up to the longest.
 const APART: Duration = Duration::from_millis(250);
 const APART_MAX: Duration = Duration::from_secs(4);
 const AGAIN: Duration = Duration::from_secs(1);
@@ -112,17 +120,20 @@ pub(crate) struct Pace {
     full_since: Option<Instant>,
     /// When it had room again last.
     room_at: Option<Instant>,
+    /// Looks since then, and how many of them found moves waiting.
+    looked: (u32, u32),
     watch: Option<Watch>,
     /// Moves go apart until then.
     apart: Option<Instant>,
     /// The time a move takes, by how fast they went in before.
     each: Duration,
+    /// That time bounded by [`EACH_LAST`] alone.
+    whole: Duration,
     /// The next may go then.
     next: Option<Instant>,
     /// The thread that sends the waiting move knows of it.
     asked: bool,
     length: Duration,
-    ended: Option<Instant>,
     /// The buttons held, one bit each.
     held: u32,
     /// Where the last move that went out put the cursor.
@@ -140,6 +151,39 @@ struct Watch {
     since: Instant,
     /// Moves that went out since then.
     sent: u32,
+    /// Where moves were apart right before: see [`LOOKS_AGAIN`].
+    still: Option<u32>,
+}
+
+impl Watch {
+    fn new(now: Instant, still: Option<u32>) -> Watch {
+        Watch {
+            at: now,
+            looks: 0,
+            behind: 0,
+            since: now,
+            sent: 0,
+            still,
+        }
+    }
+
+    /// So many looks found it behind, or not.
+    fn looked(&mut self, looks: u32, behind: bool) {
+        self.looks += looks;
+        self.behind += if behind { looks } else { 0 };
+        if let Some(n) = &mut self.still {
+            *n = if behind {
+                *n + looks
+            } else {
+                n.saturating_sub(2)
+            };
+        }
+    }
+}
+
+/// Whether so many of `looks` stand for all.
+fn mostly(behind: u32, looks: u32) -> bool {
+    looks > 0 && behind * 10 >= looks * 7
 }
 
 /// What to do with the moves that wait.
@@ -156,13 +200,7 @@ impl Pace {
     pub(crate) fn full(&mut self, now: Instant) {
         self.full_since.get_or_insert(now);
         if self.apart.is_none() {
-            self.watch.get_or_insert(Watch {
-                at: now,
-                looks: 0,
-                behind: 0,
-                since: now,
-                sent: 0,
-            });
+            self.watch.get_or_insert_with(|| Watch::new(now, None));
         }
     }
 
@@ -172,61 +210,70 @@ impl Pace {
             return;
         };
         let had_room = self.room_at.replace(now);
-        let refilled = had_room.is_some_and(|at| since - at < REFILLED);
+        let (looks, behind) = std::mem::take(&mut self.looked);
+        let refilled = had_room.is_some_and(|at| since - at < REFILLED) || mostly(behind, looks);
         if let Some(w) = &mut self.watch {
             let looks = (now - since).as_micros() / LOOK_EVERY.as_micros();
-            let most = if refilled { LOOKS_FULL } else { 0 };
+            let counts = refilled || w.still.is_some();
+            let most = if counts { LOOKS_FULL } else { 0 };
             let looks = looks.min(most.into()) as u32;
             w.at = now;
-            w.looks += looks;
-            w.behind += looks;
+            w.looked(looks, true);
             self.judge(now);
         }
     }
 
     /// A move went out. `read` tells whether the compositor read most of what
     /// it was sent.
-    pub(crate) fn moved(&mut self, read: impl FnOnce() -> bool) {
+    pub(crate) fn moved(&mut self, now: Instant, read: impl FnOnce() -> bool) {
         let Some(w) = &mut self.watch else {
             return;
         };
-        let now = Instant::now();
         let since = now - w.at;
         if self.full_since.is_some() || since < LOOK_EVERY {
             return;
         }
-        if since > LOOK_EVERY * LOOKS {
+        if since > LOOK_EVERY * LOOKS && w.still.is_none() {
             self.watch = None;
             return;
         }
         w.at = now;
-        w.looks += 1;
-        w.behind += u32::from(!read());
+        let behind = !read();
+        w.looked(1, behind);
+        self.looked.0 += 1;
+        self.looked.1 += u32::from(behind);
         self.judge(now);
     }
 
     fn judge(&mut self, now: Instant) {
-        let Some(w) = self.watch.take_if(|w| w.looks >= LOOKS) else {
+        let Some(w) = self.watch.take_if(|w| match w.still {
+            Some(n) => n >= LOOKS_AGAIN || now - w.since > AGAIN,
+            None => w.looks >= LOOKS,
+        }) else {
             return;
         };
-        if w.behind * 10 >= w.looks * 7 {
-            let again = self.ended.is_some_and(|at| now - at < AGAIN);
-            self.length = if again { self.length * 2 } else { APART }.min(APART_MAX);
-            self.apart = Some(now + self.length);
+        if w.still.is_some_and(|n| n >= LOOKS_AGAIN) {
+            self.length = (self.length * 2).min(APART_MAX);
+            self.each = self.whole;
+        } else if w.still.is_none() && mostly(w.behind, w.looks) {
+            self.length = APART;
             let each = (now - w.since) / w.sent.max(1);
-            self.each = each.clamp(EACH_MIN, EACH_MAX);
+            self.whole = each.clamp(EACH_MIN, EACH_LAST);
+            self.each = self.whole.min(EACH_MAX);
+        } else {
+            return;
         }
+        self.apart = Some(now + self.length);
     }
 
     /// Whether moves go apart.
-    pub(crate) fn apart(&mut self) -> bool {
+    pub(crate) fn apart(&mut self, now: Instant) -> bool {
         let Some(until) = self.apart else {
             return false;
         };
-        let now = Instant::now();
         if now >= until {
             self.apart = None;
-            self.ended = Some(now);
+            self.watch = Some(Watch::new(now, Some(0)));
         }
         now < until
     }
@@ -237,9 +284,8 @@ impl Pace {
     }
 
     /// Asked with moves alone waiting; [`Turn::Send`] is for all of them.
-    pub(crate) fn turn(&mut self, room: impl FnOnce() -> bool) -> Turn {
-        if self.apart() {
-            let now = Instant::now();
+    pub(crate) fn turn(&mut self, now: Instant, room: impl FnOnce() -> bool) -> Turn {
+        if self.apart(now) {
             if let Some(next) = self.next.filter(|&next| now < next) {
                 return Turn::After(next - now);
             }
@@ -280,12 +326,12 @@ impl Pace {
 
     /// Whether a move that waits is kept though another comes right after it:
     /// a button is held.
-    pub(crate) fn keeps(&mut self) -> bool {
+    pub(crate) fn keeps(&mut self, now: Instant) -> bool {
         if self.held == 0 {
             return false;
         }
         self.raw += 1;
-        self.waits.get_or_insert_with(Instant::now);
+        self.waits.get_or_insert(now);
         true
     }
 
@@ -296,11 +342,15 @@ impl Pace {
 
     /// Which of the operations that wait go in, `None` for all of them: of
     /// moves in a row the newest and some more (see [`STROKE_EVERY`]).
-    pub(crate) fn picked<'a>(&mut self, ops: impl Iterator<Item = &'a Op>) -> Option<Vec<bool>> {
+    pub(crate) fn picked<'a>(
+        &mut self,
+        now: Instant,
+        ops: impl Iterator<Item = &'a Op>,
+    ) -> Option<Vec<bool>> {
         if std::mem::take(&mut self.raw) == 0 {
             return None;
         }
-        let waited = self.waits.map_or(Duration::ZERO, |at| at.elapsed());
+        let waited = self.waits.map_or(Duration::ZERO, |at| now - at);
         let most = waited.as_micros() / STROKE_EVERY.as_micros();
         let least = if self.apart.is_some() { 3 } else { 1 };
         let most = (most.min(STROKE_MOST.into()) as usize).max(least);
@@ -650,7 +700,7 @@ struct Injector {
 fn queue_op(waiting: &mut Vec<Op>, pace: &mut Pace, op: Op) -> bool {
     if matches!(op, Op::MoveTo { .. })
         && let Some(last @ Op::MoveTo { .. }) = waiting.last_mut()
-        && !pace.keeps()
+        && !pace.keeps(Instant::now())
     {
         *last = op;
         return true;
@@ -818,7 +868,7 @@ impl Reader {
             return Turn::Send;
         }
         if only_moves(&core.waiting) {
-            let turn = core.pace.turn(|| writable(&self.ctx));
+            let turn = core.pace.turn(Instant::now(), || writable(&self.ctx));
             if turn != Turn::Send {
                 return turn;
             }
@@ -1011,7 +1061,7 @@ impl Injector {
     /// socket is full, and moves while they go apart.
     fn send_ops(&mut self, core: &mut Core) {
         let full = self.out.full.load(Ordering::Acquire);
-        let apart = core.pace.apart();
+        let apart = core.pace.apart(Instant::now());
         self.ops.iter().for_each(|op| core.pace.came(op));
         if full || apart || !core.waiting.is_empty() {
             for &op in &self.ops {
@@ -1042,14 +1092,14 @@ impl Injector {
         if self.out.full.load(Ordering::Acquire) {
             core.pace.full(Instant::now());
         }
-        core.pace.moved(|| writable(&self.out.ctx));
+        core.pace.moved(Instant::now(), || writable(&self.out.ctx));
     }
 }
 
 impl Core {
     /// Leaves out the moves of a stroke its shape does not take.
     fn pick_waiting(&mut self) {
-        if let Some(goes) = self.pace.picked(self.waiting.iter()) {
+        if let Some(goes) = self.pace.picked(Instant::now(), self.waiting.iter()) {
             let mut goes = goes.into_iter();
             self.waiting.retain(|_| goes.next() == Some(true));
         }
@@ -1240,7 +1290,7 @@ impl Injector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU32, AtomicUsize};
 
     use reis::eis;
     use reis::handshake::EisHandshaker;
@@ -1676,69 +1726,77 @@ mod tests {
         r.end();
     }
 
-    /// How long the compositor of the next tests takes for a move, twice as
-    /// long as they are apart.
-    const SLOW: Duration = Duration::from_millis(2);
-
-    /// Moves at 1000 a second, with a button now and then, for `during`, to
-    /// a compositor that draws only once it has handled all the input there
-    /// is, each move taking `each`, and that does nothing for the first
-    /// `stall`. Returns how often it could draw (at 60 Hz at most), the moves
-    /// sent, and how late each button came.
-    fn draws(
-        r: &mut Running,
-        during: Duration,
-        each: Duration,
-        stall: Duration,
-    ) -> (u32, Vec<Op>, Vec<Duration>) {
+    /// Moves at 1000 a second, with a button now and then, to a compositor
+    /// that takes 2 ms or more for each and draws, at 60 Hz at most, only
+    /// once it has handled all the input there is. Goes on for a second and
+    /// until it drew `least` times and has two buttons, but no longer than
+    /// `most`. Returns how
+    /// often it did, the operations sent, and for how many moves each button
+    /// waited.
+    fn draws(r: &mut Running, least: u32, most: Duration) -> (u32, Vec<Op>, Vec<usize>) {
         let (inj, comp) = (&mut r.inj, &mut r.comp);
-        let done = AtomicBool::new(false);
+        let (done, drawn) = (AtomicBool::new(false), AtomicU32::new(0));
+        let (handled, buttons) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let start = Instant::now();
+        let on = || {
+            let t = start.elapsed();
+            let few = drawn.load(Ordering::Relaxed) < least || buttons.load(Ordering::Relaxed) < 2;
+            t < Duration::from_secs(1) || (few && t < most)
+        };
         thread::scope(|s| {
             let sending = s.spawn(|| {
-                let start = Instant::now();
                 let (mut sent, mut pressed) = (Vec::new(), Vec::new());
-                while start.elapsed() < during {
-                    let i = sent.len();
-                    let at = Op::MoveTo {
-                        x: (i % 1920) as f32,
-                        y: (i / 1920) as f32,
-                    };
+                let mut moves = 0;
+                while on() {
+                    let at = nth_move(moves);
                     sent.push(at);
                     inj.ops = vec![at];
-                    if i % 200 == 150 {
+                    if moves % 200 == 150 {
                         let down = pressed.len() % 2 == 0;
-                        inj.ops.push(Op::Button { code: 0x110, down });
-                        pressed.push(Instant::now());
+                        let button = Op::Button { code: 0x110, down };
+                        sent.push(button);
+                        inj.ops.push(button);
+                        pressed.push(handled.load(Ordering::Relaxed));
                     }
                     let core = inj.core.clone();
                     inj.send_ops(&mut lock(&core));
-                    let next = Duration::from_millis(sent.len() as u64);
+                    moves += 1;
+                    let next = Duration::from_millis(moves as u64);
                     thread::sleep(next.saturating_sub(start.elapsed()));
                 }
                 done.store(true, Ordering::Release);
                 (sent, pressed)
             });
-            thread::sleep(stall);
-            let (mut drawn, mut last) = (0, Instant::now());
+            let mut last = Instant::now();
             let mut came = Vec::new();
             while !done.load(Ordering::Acquire) {
                 let had = comp.seen.len();
                 comp.read(Duration::from_millis(1));
                 for op in &comp.seen[had..] {
-                    match op {
-                        Op::Button { .. } => came.push(Instant::now()),
-                        _ => thread::sleep(each),
+                    if only_moves([op]) {
+                        thread::sleep(Duration::from_millis(2));
+                        handled.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        came.push(handled.load(Ordering::Relaxed));
+                        buttons.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if comp.seen.len() == had && last.elapsed() >= Duration::from_millis(16) {
-                    drawn += 1;
+                    drawn.fetch_add(1, Ordering::Relaxed);
                     last = Instant::now();
                 }
             }
             let (sent, pressed) = sending.join().unwrap();
-            let late = came.iter().zip(&pressed).map(|(c, p)| *c - *p).collect();
-            (drawn, sent, late)
+            let waited = came.iter().zip(&pressed).map(|(c, p)| c - p).collect();
+            (drawn.load(Ordering::Relaxed), sent, waited)
         })
+    }
+
+    fn nth_move(i: usize) -> Op {
+        Op::MoveTo {
+            x: (i % 1920) as f32,
+            y: (i / 1920) as f32,
+        }
     }
 
     /// A compositor that takes longer for each move than they come draws all
@@ -1747,29 +1805,23 @@ mod tests {
     #[test]
     fn a_compositor_that_stays_behind_gets_time_to_draw() {
         let mut r = Running::new();
-        let during = Duration::from_millis(2000);
-        let (drawn, sent, late) = draws(&mut r, during, SLOW, Duration::ZERO);
+        let most = Duration::from_secs(20);
+        let (drawn, sent, waited) = draws(&mut r, 5, most);
         let end = Instant::now() + Duration::from_secs(10);
         while r.comp.seen.last() != sent.last() && Instant::now() < end {
             r.comp.read(Duration::from_millis(20));
         }
         assert_eq!(r.comp.seen.last(), sent.last());
-        let at = |i: usize| Op::MoveTo {
-            x: (i % 1920) as f32,
-            y: (i / 1920) as f32,
-        };
         let before: Vec<Op> = (r.comp.seen.windows(2))
             .filter(|w| !only_moves([&w[1]]))
             .map(|w| w[0])
             .collect();
-        let want: Vec<Op> = (0..before.len()).map(|i| at(i * 200 + 150)).collect();
+        let want: Vec<Op> = (0..before.len()).map(|i| nth_move(i * 200 + 150)).collect();
         assert_eq!(before, want);
-        assert!(drawn >= 5, "drew {drawn} times in {during:?}");
-        let late = late.iter().max().unwrap();
-        assert!(
-            *late < Duration::from_millis(400),
-            "a button came {late:?} late"
-        );
+        assert!(drawn >= 5, "drew {drawn} times in {most:?}");
+        // What the socket holds, twice, and what is kept of a stroke.
+        let waited = waited.iter().max().unwrap();
+        assert!(*waited <= 110, "a button came {waited} moves late");
         r.end();
     }
 
@@ -1812,6 +1864,132 @@ mod tests {
         r.end();
     }
 
+    /// What became of moves at an even rate for 3 s, on a clock of its own:
+    /// how busy the machine is makes no difference.
+    struct Simulated {
+        /// How often the compositor drew.
+        drawn: u32,
+        /// How late each move or a later one was handled.
+        late: Vec<Duration>,
+        /// Moves handled.
+        handled: usize,
+    }
+
+    /// Moves at `rate` a second to a compositor that takes `each` for one,
+    /// reads all there is at once and draws, at 60 Hz at most, only when it
+    /// finds nothing to read. In every second it does nothing for the first
+    /// `stops`.
+    fn simulate(rate: u32, each: Duration, stops: Duration) -> Simulated {
+        // The moves [`SEND_BUFFER`] takes, and how many of them leave it
+        // writable.
+        const FULL: usize = 38;
+        const ROOM: usize = 9;
+        let start = Instant::now();
+        let end = start + Duration::from_secs(3);
+        let came = |i: usize| start + Duration::from_secs(1) * i as u32 / rate;
+        let (mut pace, mut waiting) = (Pace::default(), Vec::new());
+        let (mut socket, mut full) = (Vec::new(), false);
+        let (mut reading, mut busy): (Vec<Op>, _) = (Vec::new(), start);
+        let (mut drew, mut moved) = (start, false);
+        let mut out = Simulated {
+            drawn: 0,
+            late: Vec::new(),
+            handled: 0,
+        };
+        let (mut now, mut i) = (start, 0);
+        while now < end {
+            // The `inject` thread.
+            if came(i) <= now {
+                let op = Op::MoveTo {
+                    x: i as f32,
+                    y: 0.0,
+                };
+                i += 1;
+                let apart = pace.apart(now);
+                queue_op(&mut waiting, &mut pace, op);
+                if !full && !apart {
+                    waiting.iter().for_each(|op| pace.goes(op));
+                    socket.append(&mut waiting);
+                    if socket.len() > FULL {
+                        full = true;
+                        pace.full(now);
+                    }
+                    pace.moved(now, || socket.len() <= ROOM);
+                }
+            }
+            // The `libei` thread.
+            if full && socket.len() <= ROOM {
+                full = false;
+                pace.room(now);
+            }
+            let room = || socket.len() <= ROOM;
+            if !full && !waiting.is_empty() && pace.turn(now, room) == Turn::Send {
+                waiting.iter().for_each(|op| pace.goes(op));
+                socket.append(&mut waiting);
+            }
+            // The compositor.
+            let second = (now - start).as_micros() % 1_000_000;
+            if now >= busy && second >= stops.as_micros() {
+                if let Some(Op::MoveTo { x, .. }) = reading.pop() {
+                    out.late
+                        .extend((out.late.len()..=x as usize).map(|i| now - came(i)));
+                    out.handled += 1;
+                    moved = true;
+                }
+                if reading.is_empty() {
+                    reading.append(&mut socket);
+                    reading.reverse();
+                }
+                if !reading.is_empty() {
+                    busy = now + each;
+                } else if moved && now - drew >= Duration::from_micros(16_600) {
+                    out.drawn += 1;
+                    (drew, moved) = (now, false);
+                }
+            }
+            now += Duration::from_micros(50);
+        }
+        out.late.sort();
+        out
+    }
+
+    /// The slower a compositor is the sooner it gets time to draw, and
+    /// enough of it: not only one that takes up to so long for a move.
+    #[test]
+    fn a_compositor_draws_however_long_it_takes_for_a_move() {
+        let us = Duration::from_micros;
+        for (rate, each, least) in [
+            (1000, us(1500), 105),
+            (1000, us(3000), 85),
+            (1000, us(6000), 30),
+            (2000, us(3000), 90),
+            (8000, us(1500), 124),
+            (8000, us(6000), 30),
+        ] {
+            let drawn = simulate(rate, each, Duration::ZERO).drawn;
+            assert!(drawn >= least, "{drawn} times at {rate} Hz, {each:?} each");
+        }
+    }
+
+    /// One that keeps up gets every move, and so does one that stops for a
+    /// moment now and then, but for those of the time it stopped.
+    #[test]
+    fn a_compositor_that_keeps_up_gets_every_move() {
+        let us = Duration::from_micros;
+        for (rate, each, stops) in [
+            (1000, us(900), us(0)),
+            (8000, us(100), us(0)),
+            (1000, us(100), us(200_000)),
+            (8000, us(50), us(200_000)),
+        ] {
+            let s = simulate(rate, each, stops);
+            let least = rate as f64 * 3.0 * (1.0 - stops.as_secs_f64()) - 1.0;
+            let case = format!("{rate} Hz, {each:?} each, stops for {stops:?}");
+            assert!(s.handled as f64 >= least, "{} at {case}", s.handled);
+            assert!(s.late[s.late.len() / 2] <= each * 2, "late at {case}");
+        }
+    }
+
     /// Stopping for a moment now and then is not staying behind.
     #[test]
     fn only_a_socket_that_fills_again_at_once_is_behind() {
@@ -1825,6 +2003,29 @@ mod tests {
                 now += gap;
             }
             assert_eq!(pace.apart.is_some(), behind, "room for {gap:?}");
+        }
+    }
+
+    /// Right after moves were apart, one that reads once a frame is not
+    /// behind, and one that has read all for a moment now and then is.
+    #[test]
+    fn a_compositor_is_behind_still_where_moves_mostly_wait() {
+        let ms = Duration::from_millis;
+        for (waits, looks, behind) in [(2, 4, false), (7, 8, true)] {
+            let (mut pace, mut now) = (Pace::default(), Instant::now());
+            while !pace.apart(now) {
+                pace.full(now);
+                now += ms(100);
+                pace.room(now);
+            }
+            now += APART;
+            assert!(!pace.apart(now));
+            for n in 0..200 {
+                now += LOOK_EVERY;
+                pace.moved(now, || n % looks >= waits);
+            }
+            let case = format!("{waits} of {looks} looks");
+            assert_eq!(pace.apart.is_some(), behind, "{case}");
         }
     }
 
@@ -1844,24 +2045,11 @@ mod tests {
             let far = pace.each.abs_diff(each);
             assert!(far < each / 2, "{:?} for {moves} moves in 24 ms", pace.each);
             // More at once, more time after them.
-            pace.turn(|| true);
+            pace.turn(now, || true);
             let next = pace.next.unwrap();
             (0..5).for_each(|_| pace.goes(&Op::MoveTo { x: 0.0, y: 0.0 }));
             assert_eq!(pace.next.unwrap() - next, pace.each * 5);
         }
-    }
-
-    /// One that only stopped for a moment gets every move again.
-    #[test]
-    fn a_compositor_that_stopped_for_a_moment_gets_every_move_after_it() {
-        let mut r = Running::new();
-        let stall = Duration::from_millis(200);
-        let (_, sent, _) = draws(&mut r, Duration::from_millis(1000), Duration::ZERO, stall);
-        let moves = |ops: &[Op]| ops.iter().filter(|op| only_moves([*op])).count();
-        // Not those of the stall.
-        let (sent, came) = (moves(&sent) * 7 / 10, moves(&r.comp.seen));
-        assert!(came >= sent, "{came} came, not {sent}");
-        r.end();
     }
 
     /// Input that fits does not wake the `libei` thread.

@@ -1147,7 +1147,7 @@ impl Injector {
         self.check_outputs()?;
         self.check_keymap()?;
         if !self.full && !self.pending.is_empty() && self.moves_wait() {
-            let turn = self.pace.turn(|| writable(&self.conn));
+            let turn = self.pace.turn(Instant::now(), || writable(&self.conn));
             if turn != Turn::Send {
                 return Ok(turn);
             }
@@ -1196,10 +1196,10 @@ impl Injector {
     /// stroke (see [`Pace::picked`]).
     fn queue_op(&mut self, t: u32, op: Op) {
         self.pace.came(&op);
-        if (self.full || self.pace.apart())
+        if (self.full || self.pace.apart(Instant::now()))
             && matches!(op, Op::MoveTo { .. })
             && let Some(last @ (_, Op::MoveTo { .. })) = self.pending.back_mut()
-            && !self.pace.keeps()
+            && !self.pace.keeps(Instant::now())
         {
             *last = (t, op);
             return;
@@ -1212,7 +1212,10 @@ impl Injector {
 
     /// Leaves out the moves of a stroke its shape does not take.
     fn pick_pending(&mut self) {
-        if let Some(goes) = self.pace.picked(self.pending.iter().map(|(_, op)| op)) {
+        if let Some(goes) = self
+            .pace
+            .picked(Instant::now(), self.pending.iter().map(|(_, op)| op))
+        {
             let mut goes = goes.into_iter();
             self.pending.retain(|_| goes.next() == Some(true));
         }
@@ -1233,14 +1236,14 @@ impl Injector {
     /// [`Injector::send_pending`] for what was just queued, but moves alone
     /// are left to the `wayland` thread while they go apart.
     fn send_queued(&mut self) -> Result<(), String> {
-        if !self.full && self.pace.apart() && self.moves_wait() {
+        if !self.full && self.pace.apart(Instant::now()) && self.moves_wait() {
             if self.pace.ask() {
                 self.wake.wake();
             }
             return Ok(());
         }
         self.send_pending()?;
-        self.pace.moved(|| writable(&self.conn));
+        self.pace.moved(Instant::now(), || writable(&self.conn));
         Ok(())
     }
 
