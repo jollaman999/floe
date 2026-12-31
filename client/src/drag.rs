@@ -93,6 +93,7 @@ impl Command for Cmd {
             | Cmd::Wheel { .. }
             | Cmd::Turn
             | Cmd::Helped(_)
+            | Cmd::LookAgain
             | Cmd::Beside { .. }
             | Cmd::HoldsKey { .. }
             | Cmd::HoldsButton { .. } => Input::Other,

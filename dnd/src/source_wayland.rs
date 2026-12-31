@@ -19,6 +19,11 @@
 //! coming onto a strip meanwhile ends that. With the button still held after
 //! Escape it does not come (KWin 6.6, mutter 50), and the grace runs out.
 //!
+//! KWin looks at what is under a drag only as the pointer moves: one that
+//! starts when the cursor already rests on a strip, or that reached the edge
+//! before the strip took input, is not told of. On a client the pointer is
+//! moved to where it is already then, for a while ([`Rest`]).
+//!
 //! A layer surface goes with its monitor. When the monitors change, or the
 //! compositor closed a strip, the layer strips are placed again, numbered as
 //! the monitors are then.
@@ -125,7 +130,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles};
+use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles, Rest};
 use crate::source_mac::edge_screens;
 use crate::source_x11::{STRIP, X11Source, parse_uri_list};
 use crate::{Log, Rect as Monitor, Side};
@@ -547,6 +552,8 @@ struct St {
     active: bool,
     /// On a client: when a drag was last said to be on its way.
     wanted: Option<Instant>,
+    /// On a client: the cursor at rest on a strip that was told of no drag.
+    rest: Rest<(i32, i32)>,
     /// The number of the reading going on, and since when.
     reading: Option<(u64, Instant)>,
     /// The last catch-up asked for, and the newest whose sync came back.
@@ -601,6 +608,7 @@ impl St {
             sides: Vec::new(),
             active: false,
             wanted: None,
+            rest: Rest::default(),
             reading: None,
             asked: 0,
             synced: None,
@@ -780,6 +788,16 @@ impl St {
             if self.strips[i].configured {
                 self.set_input(i, qh);
             }
+        }
+    }
+
+    /// On a client: has the compositor look again at what is under a cursor
+    /// that came to rest on a layer strip (see the module comment).
+    fn look_again(&mut self, now: Instant) {
+        let unseen = self.active && !self.toplevel && self.over.is_none();
+        let at = self.on_files.at_border().filter(|_| unseen);
+        if self.rest.asks(at, now) {
+            self.on_files.look_again();
         }
     }
 
@@ -1647,6 +1665,7 @@ fn run(
         }
         if st.hold {
             st.arm(&qh);
+            st.look_again(Instant::now());
             st.catch_up(&conn, &qh);
         } else if st.toplevel {
             st.watch_crossings(&qh);
@@ -2136,6 +2155,7 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::sync::Mutex;
+    use std::sync::atomic::AtomicU32;
 
     const SIZE: (i32, i32) = (1213, 688);
 
@@ -2409,6 +2429,10 @@ mod tests {
         files: Mutex<Vec<Vec<PathBuf>>>,
         caught: Mutex<Vec<u64>>,
         away: AtomicBool,
+        /// Where the cursor is at the border, and how often the system was to
+        /// look again there.
+        at: Mutex<Option<(i32, i32)>>,
+        looks: AtomicU32,
     }
 
     impl crate::source::CursorState for Told {
@@ -2423,6 +2447,12 @@ mod tests {
         }
         fn near(&self) -> bool {
             false
+        }
+        fn at_border(&self) -> Option<(i32, i32)> {
+            *self.at.lock().unwrap()
+        }
+        fn look_again(&self) {
+            self.looks.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -2513,6 +2543,36 @@ mod tests {
             st.place_in().is_some_and(|t| t > SETTLE),
             "not over and over"
         );
+    }
+
+    #[test]
+    fn a_layer_strip_with_an_untold_drag_at_rest_has_the_compositor_look_again() {
+        let Some((_to, _conn, _queue, mut st, told)) = wired(true) else {
+            return;
+        };
+        let start = Instant::now();
+        let mut t = 0;
+        // Looks for 2 s, as the drag thread does; how often the compositor
+        // was to look again.
+        let mut looks = |st: &mut St| {
+            told.looks.store(0, Ordering::Relaxed);
+            for _ in 0..100 {
+                t += 20;
+                st.look_again(start + Duration::from_millis(t));
+            }
+            told.looks.load(Ordering::Relaxed)
+        };
+        *told.at.lock().unwrap() = Some((0, 540));
+        assert_eq!(looks(&mut st), 0, "the strips are not up");
+        st.active = true;
+        assert_eq!(looks(&mut st), 12);
+        assert_eq!(looks(&mut st), 0, "enough");
+        *told.at.lock().unwrap() = None;
+        assert_eq!(looks(&mut st), 0);
+        // GNOME tells the toplevel of a drag that starts.
+        *told.at.lock().unwrap() = Some((0, 540));
+        st.toplevel = true;
+        assert_eq!(looks(&mut st), 0);
     }
 
     #[test]

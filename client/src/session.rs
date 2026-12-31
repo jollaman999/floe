@@ -1109,6 +1109,12 @@ impl Connection {
             )
         };
         drag_out.set_screen(b.w, b.h, screen.monitors());
+        {
+            let cmds = inj.cmds.clone();
+            drag_out.look_again_by(Box::new(move || {
+                let _ = cmds.send(Cmd::LookAgain);
+            }));
+        }
         let count: Arc<DragCount> = Arc::default();
         let helped: Arc<Helped> = Arc::default();
         let _ = helped.events.set(events_tx.clone());

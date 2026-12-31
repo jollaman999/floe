@@ -561,6 +561,9 @@ pub enum Cmd {
         dx: i32,
         dy: i32,
     },
+    /// The system is to look again at what is under the cursor, a button held:
+    /// a move to where it is already (see `dnd::source::CursorState`).
+    LookAgain,
     /// The connection to the server ended.
     Disconnected,
     /// This side's turn changed (see `session::Turn`), ahead of the input
@@ -1760,6 +1763,7 @@ impl Tally {
             | Cmd::Disconnected
             | Cmd::Turn
             | Cmd::Helped(_)
+            | Cmd::LookAgain
             | Cmd::Beside { .. }
             | Cmd::Kept
             | Cmd::HoldsKey { .. }
@@ -2047,6 +2051,10 @@ impl State {
             }
             _ if !self.entered => self.ignored.outside += 1,
             Cmd::Motion(p) => self.move_to(p, out),
+            Cmd::LookAgain => {
+                let at = self.at.filter(|_| !self.buttons.is_empty());
+                out.extend(at.map(Pos::move_to));
+            }
             Cmd::Key { code, down } => {
                 if Self::press(&mut self.keys, &mut self.ignored, code, down) {
                     out.push(Op::Key { code, down });
@@ -3081,6 +3089,38 @@ mod tests {
         assert!(!none.move_now(Pos::new(1, 1)));
         let mut some = Some(Moves(Vec::new()));
         assert!(some.move_now(Pos::new(1, 1)));
+    }
+
+    #[test]
+    fn looking_again_moves_to_where_the_cursor_is_and_only_with_a_button_held() {
+        let mut st = State::new(one());
+        let mut out = Vec::new();
+        let again = |st: &mut State| {
+            let mut out = Vec::new();
+            st.handle(Cmd::LookAgain, &mut out);
+            out
+        };
+        let press = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        assert_eq!(again(&mut st), [], "not here");
+        st.handle(Cmd::Enter { x: 9, y: 9 }, &mut out);
+        assert_eq!(again(&mut st), [], "no button");
+        st.handle(press(true), &mut out);
+        st.handle(Cmd::Motion(Pos::new(0, 40)), &mut out);
+        let at = |x, y| [Pos::new(x, y).move_to()];
+        assert_eq!(again(&mut st), at(0, 40));
+        // The user's moves went on meanwhile, one of them past the queue: it
+        // takes none of them back.
+        assert_eq!(st.motion(Pos::new(3, 41)), Some(Pos::new(3, 41)));
+        assert_eq!(again(&mut st), at(3, 41));
+        assert_eq!(st.motion(Pos::new(3, 41)), None, "it is there still");
+        st.handle(press(false), &mut out);
+        assert_eq!(again(&mut st), [], "let go of");
+        st.handle(press(true), &mut out);
+        st.handle(Cmd::Leave, &mut out);
+        assert_eq!(again(&mut st), [], "gone over");
     }
 
     #[test]

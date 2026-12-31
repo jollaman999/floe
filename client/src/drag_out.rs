@@ -205,7 +205,7 @@ fn path_key(path: &Path) -> String {
         .to_string()
 }
 
-/// Whether the cursor at `at` on a screen of `size` is within `NEAR` of its
+/// Whether the cursor at `at` on a screen of `size` is within `margin` of its
 /// `side` border: of the `side` border of one of `borders` (monitors as
 /// `Hello` listed them), on that monitor, or of the whole screen when
 /// `borders` is empty; true when `at` or `size` is not known.
@@ -214,11 +214,12 @@ fn near(
     at: Option<(i32, i32)>,
     size: Option<(u32, u32)>,
     borders: &[proto::Monitor],
+    margin: i32,
 ) -> bool {
     let (Some((x, y)), Some((w, h))) = (at, size) else {
         return true;
     };
-    let (x, y, near) = (i64::from(x), i64::from(y), i64::from(NEAR));
+    let (x, y, near) = (i64::from(x), i64::from(y), i64::from(margin));
     if borders.is_empty() {
         let (w, h) = (i64::from(w), i64::from(h));
         return match side {
@@ -518,7 +519,12 @@ struct Shared {
     local: Local,
     /// Of the drag core of this connection.
     holder: OnceLock<Holder>,
+    /// See [`DragOut::look_again_by`].
+    look_again: OnceLock<LookAgain>,
 }
+
+/// See [`DragOut::look_again_by`].
+type LookAgain = Box<dyn Fn() + Send + Sync>;
 
 /// What the source on one side reports into.
 struct Watch {
@@ -553,6 +559,24 @@ impl CursorState for Watch {
         seen.sweep();
     }
 
+    fn at_border(&self) -> Option<(i32, i32)> {
+        let at = unpack(self.shared.at.load(Ordering::Relaxed))?;
+        if !self.near() {
+            return None;
+        }
+        let seen = lock(&self.shared.seen);
+        // Moved by the input helper, it is not where the server says.
+        let size = seen.size.filter(|_| !seen.by_helper)?;
+        let borders = &seen.borders[usize::from(number(self.side))];
+        near(self.side, Some(at), Some(size), borders, 1).then_some(at)
+    }
+
+    fn look_again(&self) {
+        if let Some(look) = self.shared.look_again.get() {
+            look();
+        }
+    }
+
     fn near(&self) -> bool {
         let at = unpack(self.shared.at.load(Ordering::Relaxed));
         let seen = lock(&self.shared.seen);
@@ -565,7 +589,7 @@ impl CursorState for Watch {
             true => (self.shared.local)().map_or((None, false), |(at, held)| (Some(at), held)),
             false => (at, seen.buttons != 0),
         };
-        held && !sinking && near(self.side, at, seen.size, borders)
+        held && !sinking && near(self.side, at, seen.size, borders, NEAR)
     }
 
     fn on_stir(&self, stir: Stir) -> bool {
@@ -835,6 +859,7 @@ impl DragOut {
                 at: AtomicU64::new(NOWHERE),
                 local,
                 holder: OnceLock::new(),
+                look_again: OnceLock::new(),
             }),
             sources: Vec::new(),
             edges: Vec::new(),
@@ -843,6 +868,12 @@ impl DragOut {
             sending: None,
             no_source: false,
         }
+    }
+
+    /// `look` has the system look again at what is under the cursor
+    /// ([`CursorState::look_again`]); without one the sources ask for nothing.
+    pub fn look_again_by(&self, look: LookAgain) {
+        let _ = self.shared.look_again.set(look);
     }
 
     /// Where the motion channel tells the cursor's moves.
@@ -2050,19 +2081,19 @@ mod tests {
     fn near_is_within_near_of_that_border() {
         let size = Some((1920, 1080));
         let at = |x, y| Some((x, y));
-        assert!(near(Side::Left, at(0, 500), size, &[]));
-        assert!(near(Side::Left, at(NEAR - 1, 500), size, &[]));
-        assert!(!near(Side::Left, at(NEAR, 500), size, &[]));
-        assert!(near(Side::Right, at(1919, 0), size, &[]));
-        assert!(near(Side::Right, at(1920 - NEAR, 0), size, &[]));
-        assert!(!near(Side::Right, at(1920 - NEAR - 1, 0), size, &[]));
-        assert!(near(Side::Top, at(900, NEAR - 1), size, &[]));
-        assert!(!near(Side::Top, at(900, NEAR), size, &[]));
-        assert!(near(Side::Bottom, at(5, 1080 - NEAR), size, &[]));
-        assert!(!near(Side::Bottom, at(5, 1080 - NEAR - 1), size, &[]));
+        assert!(near(Side::Left, at(0, 500), size, &[], NEAR));
+        assert!(near(Side::Left, at(NEAR - 1, 500), size, &[], NEAR));
+        assert!(!near(Side::Left, at(NEAR, 500), size, &[], NEAR));
+        assert!(near(Side::Right, at(1919, 0), size, &[], NEAR));
+        assert!(near(Side::Right, at(1920 - NEAR, 0), size, &[], NEAR));
+        assert!(!near(Side::Right, at(1920 - NEAR - 1, 0), size, &[], NEAR));
+        assert!(near(Side::Top, at(900, NEAR - 1), size, &[], NEAR));
+        assert!(!near(Side::Top, at(900, NEAR), size, &[], NEAR));
+        assert!(near(Side::Bottom, at(5, 1080 - NEAR), size, &[], NEAR));
+        assert!(!near(Side::Bottom, at(5, 1080 - NEAR - 1), size, &[], NEAR));
         // Not known: near.
-        assert!(near(Side::Left, None, size, &[]));
-        assert!(near(Side::Left, at(1000, 500), None, &[]));
+        assert!(near(Side::Left, None, size, &[], NEAR));
+        assert!(near(Side::Left, at(1000, 500), None, &[], NEAR));
         // Positions off the screen, as a negative one, pack and unpack.
         for (x, y) in [(0, 0), (-5, 7), (i32::MAX, i32::MIN), (1919, -1)] {
             assert_eq!(unpack(pack(x, y)), Some((x, y)));
@@ -2078,27 +2109,39 @@ mod tests {
         let size = Some((4072, 1440));
         let at = |x, y| Some((x, y));
         let right = &desk[..1];
-        assert!(near(Side::Right, at(2559, 700), size, right));
-        assert!(near(Side::Right, at(2560 - NEAR, 0), size, right));
-        assert!(!near(Side::Right, at(2560 - NEAR - 1, 700), size, right));
-        assert!(!near(Side::Right, at(2560, 700), size, right), "the laptop");
+        assert!(near(Side::Right, at(2559, 700), size, right, NEAR));
+        assert!(near(Side::Right, at(2560 - NEAR, 0), size, right, NEAR));
+        assert!(!near(
+            Side::Right,
+            at(2560 - NEAR - 1, 700),
+            size,
+            right,
+            NEAR
+        ));
         assert!(
-            !near(Side::Right, at(4071, 700), size, right),
+            !near(Side::Right, at(2560, 700), size, right, NEAR),
+            "the laptop"
+        );
+        assert!(
+            !near(Side::Right, at(4071, 700), size, right, NEAR),
             "the right of the screen"
         );
         let left = &desk[1..];
-        assert!(near(Side::Left, at(2560, 900), size, left));
-        assert!(near(Side::Left, at(2560 + NEAR - 1, 458), size, left));
-        assert!(!near(Side::Left, at(2560 + NEAR, 900), size, left));
-        assert!(!near(Side::Left, at(2560, 457), size, left), "above it");
-        assert!(!near(Side::Left, at(0, 900), size, left));
+        assert!(near(Side::Left, at(2560, 900), size, left, NEAR));
+        assert!(near(Side::Left, at(2560 + NEAR - 1, 458), size, left, NEAR));
+        assert!(!near(Side::Left, at(2560 + NEAR, 900), size, left, NEAR));
+        assert!(
+            !near(Side::Left, at(2560, 457), size, left, NEAR),
+            "above it"
+        );
+        assert!(!near(Side::Left, at(0, 900), size, left, NEAR));
         // The laptop's top, lower than the screen's.
-        assert!(near(Side::Top, at(3000, 458), size, left));
-        assert!(!near(Side::Top, at(3000, 458 + NEAR), size, left));
-        assert!(!near(Side::Top, at(100, 0), size, left));
-        assert!(near(Side::Bottom, at(100, 1439), size, &desk));
-        assert!(near(Side::Bottom, at(3000, 1439), size, &desk));
-        assert!(near(Side::Left, None, size, left));
+        assert!(near(Side::Top, at(3000, 458), size, left, NEAR));
+        assert!(!near(Side::Top, at(3000, 458 + NEAR), size, left, NEAR));
+        assert!(!near(Side::Top, at(100, 0), size, left, NEAR));
+        assert!(near(Side::Bottom, at(100, 1439), size, &desk, NEAR));
+        assert!(near(Side::Bottom, at(3000, 1439), size, &desk, NEAR));
+        assert!(near(Side::Left, None, size, left, NEAR));
 
         let (l, r, t) = (0, 1, 2);
         let b = borders(&[exit(0, r), exit(1, l), exit(0, t), exit(1, t)], &desk);
@@ -2196,6 +2239,49 @@ mod tests {
         r.to_server();
         r.msg(Msg::DragSend { transfer_id: 9 });
         assert_eq!(r.to_server(), [Msg::DragCancel { transfer_id: 9 }]);
+    }
+
+    #[test]
+    fn a_drag_at_rest_is_on_the_last_pixel_of_the_border_with_its_button_held() {
+        let mut r = rig();
+        r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+        r.settled(exits(0b0011));
+        let on = |n: usize| lock(&r.made).on_files[n].clone().expect("started");
+        let (left, right) = (on(0), on(1));
+        let pointer = r.out.pointer();
+        let press = |down| Msg::Button { button: 1, down };
+        r.msg(Msg::Enter { x: 1919, y: 500 });
+        assert_eq!(right.at_border(), None, "no button");
+        r.msg(press(true));
+        assert_eq!(right.at_border(), Some((1919, 500)));
+        assert_eq!(left.at_border(), None);
+        pointer.moved(1918, 500);
+        assert_eq!(right.at_border(), None, "the server does not cross here");
+        pointer.moved(0, 7);
+        assert_eq!((left.at_border(), right.at_border()), (Some((0, 7)), None));
+        r.msg(press(false));
+        assert_eq!(left.at_border(), None, "let go of");
+        r.msg(press(true));
+        r.msg(Msg::Leave);
+        assert_eq!(left.at_border(), None, "gone over");
+        // A drag the server carries in: its button is the sink's.
+        r.msg(Msg::Enter { x: 0, y: 7 });
+        r.drag_files(0x81, &["a"]);
+        let lease = r.out.own_drags().lease(0x81);
+        r.msg(press(true));
+        assert_eq!(left.at_border(), None, "the sink's drag");
+        drop(lease);
+        assert_eq!(left.at_border(), Some((0, 7)));
+
+        let looks = Arc::new(AtomicU64::new(0));
+        left.look_again();
+        let n = looks.clone();
+        r.out.look_again_by(Box::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+        }));
+        left.look_again();
+        assert_eq!(looks.load(Ordering::Relaxed), 1);
+        assert!(r.to_server().is_empty());
     }
 
     #[test]

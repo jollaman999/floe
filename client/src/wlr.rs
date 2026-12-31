@@ -1353,7 +1353,8 @@ impl Injector {
         self.coalesced += coalesce(batch, &self.state, MOVE_COST.keep()) as u64;
         let mut ops = std::mem::take(&mut self.ops);
         let was = self.state.entered();
-        for c in batch.iter() {
+        // wlroots looks again itself once a drag starts.
+        for c in batch.iter().filter(|c| **c != Cmd::LookAgain) {
             self.state.handle(*c, &mut ops);
         }
         if was && !self.state.entered() {
@@ -1983,6 +1984,44 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         cmds.send(Cmd::Disconnected).unwrap();
         drop(cmds);
         read_until(&mut comp, |c| c.got.contains(&Got::Key(31, false)));
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn the_cursor_stays_put_where_the_compositor_looks_again_itself() {
+        let _threads = threads();
+        let Some((inj, mut comp, events)) = injector() else {
+            return;
+        };
+        let (cmds, direct, thread) = spawn(inj).unwrap();
+        stall(&direct, &cmds);
+        let press = |down| Cmd::Button {
+            button: proto::BUTTON_LEFT,
+            down,
+        };
+        for c in [
+            press(true),
+            Cmd::Motion(Pos::new(0, 40)),
+            Cmd::LookAgain,
+            press(false),
+        ] {
+            cmds.send(c).unwrap();
+        }
+        read_until(&mut comp, |c| {
+            c.got.last() == Some(&Got::Button(0x110, false))
+        });
+        still_running(&events);
+        let end = &comp.got[comp.got.len() - 3..];
+        assert_eq!(
+            end,
+            [
+                Got::Button(0x110, true),
+                Got::Move(0, 40),
+                Got::Button(0x110, false)
+            ]
+        );
+        cmds.send(Cmd::Disconnected).unwrap();
+        drop(cmds);
         thread.join().unwrap();
     }
 

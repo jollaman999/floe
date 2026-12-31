@@ -5,7 +5,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Side;
 
@@ -42,6 +42,17 @@ pub trait CursorState: Send + Sync {
     fn near(&self) -> bool {
         true
     }
+
+    /// Where the cursor is when it is at the border the source watches with a
+    /// button of a drag held: on the last pixel, where a drag comes to rest
+    /// that goes over. `None` elsewhere, and when not told, as by default.
+    fn at_border(&self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Has the system look again at what is under the cursor, with a move to
+    /// where it is already. Nothing, by default.
+    fn look_again(&self) {}
 
     /// Has `stir` called from now on, in place of the one before, whenever
     /// a drag may begin: a button went down here, or on a client, the cursor
@@ -107,10 +118,74 @@ impl OnFiles {
         self.state.near()
     }
 
+    /// Where the cursor is, at the border with a button of a drag held (see
+    /// [`CursorState::at_border`]).
+    pub fn at_border(&self) -> Option<(i32, i32)> {
+        self.state.at_border()
+    }
+
+    /// Has the system look again at what is under the cursor (see
+    /// [`CursorState::look_again`]).
+    pub fn look_again(&self) {
+        self.state.look_again();
+    }
+
     /// Has `stir` called whenever a drag may begin (see
     /// [`CursorState::on_stir`]).
     pub fn on_stir(&self, stir: Stir) -> bool {
         self.state.on_stir(stir)
+    }
+}
+
+/// How long a drag is at rest on a strip that was not told of it before the
+/// system is to look again, how long until it is once more, and how often at
+/// most: a program may take its time to start the drag, and macOS a second
+/// from then to be ready.
+#[cfg_attr(windows, allow(dead_code))]
+const ASK_EVERY: Duration = Duration::from_millis(100);
+#[cfg_attr(windows, allow(dead_code))]
+const ASKS: u32 = 12;
+
+/// The cursor at rest on a strip, a button down and no drag told of there.
+#[derive(Debug)]
+#[cfg_attr(windows, allow(dead_code))]
+pub(crate) struct Rest<P> {
+    /// Where, and when it came there or the system was last to look again;
+    /// `None` when it is not on one.
+    at: Option<(P, Instant)>,
+    /// How often the system was to look again there.
+    asked: u32,
+}
+
+impl<P> Default for Rest<P> {
+    fn default() -> Rest<P> {
+        Rest { at: None, asked: 0 }
+    }
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+impl<P: PartialEq> Rest<P> {
+    /// Whether the system is to look again now. `at`: where on a strip the
+    /// cursor is, if it is there with a button down and the strip was told of
+    /// no drag.
+    pub fn asks(&mut self, at: Option<P>, now: Instant) -> bool {
+        match (at, &mut self.at) {
+            (Some(at), Some((was, last))) if at == *was => {
+                let due = self.asked < ASKS && now - *last >= ASK_EVERY;
+                if due {
+                    *last = now;
+                    self.asked += 1;
+                }
+                due
+            }
+            (at, _) => {
+                *self = Rest {
+                    at: at.map(|at| (at, now)),
+                    asked: 0,
+                };
+                false
+            }
+        }
     }
 }
 
@@ -202,5 +277,35 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(names_of(&paths(&["c:d"])), ["c_d"]);
         assert!(names_of(&[PathBuf::from("/")]).is_empty());
+    }
+
+    #[test]
+    fn the_system_is_to_look_again_for_a_while_at_a_drag_at_rest_on_a_strip() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let at = |y| Some((1919, y));
+        let mut r = Rest::default();
+        // Not while it moves along the strip, nor elsewhere.
+        for t in 0..100 {
+            assert!(!r.asks(at(t), ms(10 * t)));
+            assert!(!Rest::<(i32, u64)>::default().asks(None, ms(10 * t)));
+        }
+        // At rest, looked at every 10 ms: so many times, and no more.
+        let asked = |r: &mut Rest<(i32, u64)>, from: u64| -> Vec<u64> {
+            (0..500)
+                .map(|t| 10 * t)
+                .filter(|t| r.asks(at(99), ms(from + t)))
+                .collect()
+        };
+        let all: Vec<u64> = (1..=12).map(|n| 100 * n).collect();
+        let mut r = Rest::default();
+        assert_eq!(asked(&mut r, 1000), all);
+        // Told of the drag, or the button up; then once more at rest there.
+        assert!(!r.asks(None, ms(6000)));
+        assert_eq!(asked(&mut r, 7000), all);
+        // A look that comes late asks once, and the next is no sooner for it.
+        let mut r = Rest::default();
+        assert!(!r.asks(at(1), ms(0)) && r.asks(at(1), ms(450)));
+        assert!(!r.asks(at(1), ms(540)) && r.asks(at(1), ms(550)));
     }
 }

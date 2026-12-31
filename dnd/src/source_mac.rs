@@ -18,7 +18,7 @@
 //! macOS tells no window of a drag in the first half second of it or so, and
 //! after that may do so only as the mouse moves: a drag that came to rest on a
 //! strip by then can be there unseen. The strips have macOS look again
-//! ([`Rest`]) with a move to where the cursor is already.
+//! ([`crate::source::Rest`]) with a move to where the cursor is already.
 //!
 //! A drag that crossed to a client stays alive here: its button-up went to
 //! the client. When it is over there ([`DragSource::end_drag`]) a small
@@ -67,12 +67,6 @@ const STIRRED: Duration = Duration::from_secs(1);
 /// How long at most the strips take the mouse after the button-up of a drag
 /// that is theirs to decline ([`Watch::declines`]).
 const DROP_WAIT: Duration = Duration::from_millis(500);
-
-/// How long a file drag is at rest on a strip that was not told of it before
-/// macOS is to look again, how long until it is once more, and how often at
-/// most: macOS may take a second from the start of the drag to be ready.
-const ASK_EVERY: Duration = Duration::from_millis(100);
-const ASKS: u32 = 12;
 
 /// A rectangle in Cocoa screen coordinates: points, origin at the bottom
 /// left of the main display, y growing upward.
@@ -254,40 +248,6 @@ impl Look {
     /// In how long the next look is, with a button `down` or not.
     fn next_in(&self, down: bool) -> Duration {
         if down || self.taking { POLL_DOWN } else { POLL }
-    }
-}
-
-/// The cursor at rest on a strip, a button down and no drag told of there.
-#[derive(Debug, Default)]
-struct Rest {
-    /// Where, and when it came there or macOS was last to look again; `None`
-    /// when it is not on one.
-    at: Option<((f64, f64), Instant)>,
-    /// How often macOS was to look again there.
-    asked: u32,
-}
-
-impl Rest {
-    /// Whether macOS is to look again now. `at`: where on a strip the cursor
-    /// is, if it is there with a button down and the strip was told of no drag.
-    fn asks(&mut self, at: Option<(f64, f64)>, now: Instant) -> bool {
-        match (at, &mut self.at) {
-            (Some(at), Some((was, last))) if at == *was => {
-                let due = self.asked < ASKS && now - *last >= ASK_EVERY;
-                if due {
-                    *last = now;
-                    self.asked += 1;
-                }
-                due
-            }
-            _ => {
-                *self = Rest {
-                    at: at.map(|at| (at, now)),
-                    asked: 0,
-                };
-                false
-            }
-        }
     }
 }
 
@@ -687,10 +647,10 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use super::{
-        CocoaRect, Cover, CoverStep, GOES_ON, Look, POLL, Passed, RELEASE_MARK, Rest, Sight, Step,
-        Watch, Windows, around, button_event, strips_on,
+        CocoaRect, Cover, CoverStep, GOES_ON, Look, POLL, Passed, RELEASE_MARK, Sight, Step, Watch,
+        Windows, around, button_event, strips_on,
     };
-    use crate::source::{DragSource, Edge, OnFiles};
+    use crate::source::{DragSource, Edge, OnFiles, Rest};
     use crate::{Log, Rect};
 
     /// Where the log lines go: set by the last source made.
@@ -1716,7 +1676,7 @@ mod imp {
         /// Where each is, and its window.
         windows: Windows<(CocoaRect, Window)>,
         look: Mutex<Look>,
-        rest: Mutex<Rest>,
+        rest: Mutex<Rest<(f64, f64)>>,
         /// The change count of the dragging pasteboard before the button went
         /// down: another one since then is that of a drag going on.
         dragged: AtomicIsize,
@@ -2322,36 +2282,6 @@ mod tests {
         assert!(!l.look(up(1919.0), at));
         assert!(!l.look(down(1919.0), ms(50)));
         assert!(l.look(down(1900.0), ms(60)));
-    }
-
-    #[test]
-    fn macos_is_to_look_again_for_a_while_at_a_drag_at_rest_on_a_strip() {
-        let start = Instant::now();
-        let ms = |n| start + Duration::from_millis(n);
-        let at = |y| Some((1919.0, y));
-        let mut r = Rest::default();
-        // Not while it moves along the strip, nor elsewhere.
-        for t in 0..100 {
-            assert!(!r.asks(at(t as f64), ms(10 * t)));
-            assert!(!Rest::default().asks(None, ms(10 * t)));
-        }
-        // At rest, looked at every 10 ms: so many times, and no more.
-        let asked = |r: &mut Rest, from: u64| -> Vec<u64> {
-            (0..500)
-                .map(|t| 10 * t)
-                .filter(|t| r.asks(at(99.0), ms(from + t)))
-                .collect()
-        };
-        let all: Vec<u64> = (1..=12).map(|n| 100 * n).collect();
-        let mut r = Rest::default();
-        assert_eq!(asked(&mut r, 1000), all);
-        // Told of the drag, or the button up; then once more at rest there.
-        assert!(!r.asks(None, ms(6000)));
-        assert_eq!(asked(&mut r, 7000), all);
-        // A look that comes late asks once, and the next is no sooner for it.
-        let mut r = Rest::default();
-        assert!(!r.asks(at(1.0), ms(0)) && r.asks(at(1.0), ms(450)));
-        assert!(!r.asks(at(1.0), ms(540)) && r.asks(at(1.0), ms(550)));
     }
 
     #[test]
