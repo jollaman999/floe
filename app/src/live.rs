@@ -1412,8 +1412,11 @@ mod tests {
                 })
             })
             .collect();
-        let until = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < until {
+        // At least a second, and longer where a slow computer needs it.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1)
+            || (taken.load(Ordering::SeqCst) <= 100 && start.elapsed() < Duration::from_secs(60))
+        {
             forget_locks(&dir, &[("x.lock", &[])]).unwrap();
             let _ = fs::remove_dir(&*dir);
         }

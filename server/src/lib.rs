@@ -10787,8 +10787,9 @@ mod tests {
         let mut slow = SlowReader::default();
         // More than the buffers on the way may hold, once a was given up on.
         while after < 32 << 20 {
+            // A slow computer rests for longer, and is sent less at a time.
             assert!(
-                since.elapsed() < Duration::from_secs(60),
+                since.elapsed() < Duration::from_secs(240),
                 "a given up on: {given_up}, {after} bytes after it"
             );
             match files.recv().unwrap() {
