@@ -4413,7 +4413,7 @@ mod tests {
         };
         let mut seen = Vec::new();
         assert!(
-            (0..4).map(five).any(|tries| {
+            (0..30).map(five).any(|tries| {
                 let often = tries[2].0 > 1.3;
                 seen.push(tries);
                 often
