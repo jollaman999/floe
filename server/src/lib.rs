@@ -3493,12 +3493,13 @@ mod motion_tests {
 
     #[test]
     fn a_new_address_is_logged_with_no_lock_held_that_motion_waits_for() {
+        // Without a read timeout: only one keepalive comes, and Windows may
+        // lose it as one ends (see `a_lost_last_position_is_made_up_for`).
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
-        udp.set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
         let to = udp.local_addr().unwrap();
+        // Not connected, as it sends: macOS refuses `send_to` on one that is.
         let sock = client_socket(Duration::from_millis(300));
-        let (_out, client) = motion_out(&sock);
+        let (_out, client) = motion_out_to(sock.local_addr().unwrap(), |_| true);
         let peer = Arc::new(PeerSlot {
             changed: AtomicBool::new(false),
             addr: Mutex::new(to),
@@ -3536,13 +3537,18 @@ mod motion_tests {
             })
         };
         let mut sender = client.motion_sender(sock.try_clone().unwrap(), to);
-        sender
-            .send(KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES, 0)
-            .unwrap();
+        let mut keepalive = || {
+            sender
+                .send(KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES, 0)
+                .unwrap();
+        };
+        keepalive();
         let free: Vec<bool> = (0..3)
             .map(|_| lines.recv_timeout(Duration::from_secs(5)).unwrap())
             .collect();
         stop.store(true, Ordering::Release);
+        // Ends its wait.
+        keepalive();
         thread.join().unwrap();
         assert_eq!(free, [true; 3]);
         assert_eq!(*lock(&peer.addr), sock.local_addr().unwrap());
