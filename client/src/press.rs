@@ -15,7 +15,9 @@
 //! - keeps in mind, for each process, which buttons it pressed: it drops the
 //!   release of one it did not press, and the press of one it takes to be
 //!   down still. A button pressed with it and let go of another way is
-//!   therefore not pressed with it again ([`Presses::handed_over`]).
+//!   therefore not pressed with it ([`Presses::handed_over`]) until it let
+//!   go of it too: of a later press, one of `SendInput`'s, as its release
+//!   without a press comes as one more to the programs.
 //!
 //! `SendInput` works for each of those, whatever went before.
 
@@ -76,7 +78,8 @@ pub struct Presses {
     /// Those of them whose press was not seen to come. Every press goes in
     /// with `SendInput` until it is, at its release at the latest.
     unseen: u8,
-    /// The buttons that go in with `SendInput` from now on.
+    /// Those of them let go of another way: their presses go in with
+    /// `SendInput` until the release of one goes in with it.
     spent: u8,
     /// It failed, or a button never was seen to come: every press goes in
     /// with `SendInput` from now on, and only what it still holds is let go
@@ -97,7 +100,7 @@ impl Presses {
 
     /// Puts `n` inputs in, in order, each given by `kind`: how many went in.
     /// Ends where `SendInput` did not take all it was given.
-    pub fn put(&mut self, n: usize, kind: impl Fn(usize) -> Kind, ways: &mut impl Ways) -> usize {
+    pub fn put<W: Ways>(&mut self, n: usize, kind: impl Fn(usize) -> Kind, ways: &mut W) -> usize {
         let mut from = 0;
         for i in 0..n {
             let (button, down) = match kind(i) {
@@ -118,7 +121,7 @@ impl Presses {
                 return from;
             }
             let bit = 1 << button;
-            let late = !down && self.unseen & bit != 0;
+            let late = !down && self.unseen & !self.spent & bit != 0;
             if late && ways.reaches() && ways.came(button) {
                 // Late only: no reason to do without it.
                 self.unseen &= !bit;
@@ -126,7 +129,14 @@ impl Presses {
             // Its release goes the way of the press, which it cannot pass
             // there, should that still come.
             let blind = late && self.unseen & bit != 0;
-            if !blind && !(ways.reaches() && (!down || ways.tells(button))) {
+            // Nor is a release seen to come of a button that is up, as the
+            // system may have it once another desktop had the input: what
+            // comes next would pass it.
+            let told = |ways: &mut W| match down {
+                true => ways.tells(button),
+                false => ways.came(button),
+            };
+            if !blind && !(ways.reaches() && told(ways)) {
                 self.give_up(bit);
                 continue;
             }
@@ -138,9 +148,13 @@ impl Presses {
             self.off |= !gone && (went == Went::Refused || (!down && went != Went::In));
             self.off |= blind;
             if went == Went::Refused {
-                // What it takes the button to be is not known.
-                self.down |= bit;
-                self.spent |= bit;
+                // Where the input goes elsewhere the call does nothing: it
+                // takes the button to be what it was before. Else that is
+                // not known, and it is off.
+                if !(down && gone) {
+                    self.down |= bit;
+                    self.spent |= bit;
+                }
                 continue;
             }
             if down {
@@ -149,6 +163,7 @@ impl Presses {
                 self.spent |= if gone { bit } else { 0 };
             } else {
                 self.down &= !bit;
+                self.spent &= !bit;
                 if went == Went::Unseen && !blind {
                     // It is down still: let go of with what comes next.
                     continue;
@@ -163,7 +178,7 @@ impl Presses {
     fn fits(&mut self, button: u8, down: bool) -> bool {
         let bit = 1 << button;
         if !down {
-            return self.down & !self.spent & bit != 0;
+            return self.down & bit != 0 && (self.spent & bit == 0 || !self.off);
         }
         // Pressed again without a release: that went another way.
         self.give_up(bit);
@@ -175,8 +190,8 @@ impl Presses {
         self.unseen & !self.spent != 0
     }
 
-    /// Those of `buttons` it holds go in with `SendInput` from now on. A
-    /// press of theirs that was not seen to come will not be any more.
+    /// Those of `buttons` it holds are let go of another way. A press of
+    /// theirs that was not seen to come will not be any more.
     fn give_up(&mut self, buttons: u8) {
         self.off |= self.unseen & !self.spent & buttons != 0;
         self.spent |= self.down & buttons;
@@ -319,6 +334,11 @@ mod tests {
             }
             self.minds[self.who] ^= bit;
             let k = Kind::Button { button, down };
+            if !down && !blind && self.down & bit == 0 {
+                // It is up already, so nothing says when this comes.
+                self.on_the_way = Some((k, 1));
+                return Went::In;
+            }
             if self.loses && !down && !blind && self.down & bit != 0 {
                 self.loses = false;
                 self.lost += 1;
@@ -383,32 +403,56 @@ mod tests {
     }
 
     #[test]
-    fn a_button_handed_over_is_let_go_of_with_sendinput_and_stays_with_it() {
-        let (mut p, mut f) = (Presses::NONE, Fake::default());
-        put(&mut p, &mut f, &[Kind::Move(1, 1), button(0, true)]);
-        p.handed_over();
-        assert_eq!(put(&mut p, &mut f, &[button(0, false)]), [false]);
-        let next = [
-            Kind::Move(2, 2),
-            button(0, true),
-            button(0, false),
-            Kind::Move(3, 3),
-            button(1, true),
-            button(1, false),
-        ];
-        let went = put(&mut p, &mut f, &next);
-        assert_eq!(went, [false, false, false, false, true, true]);
+    fn a_button_let_go_of_another_way_is_pressed_with_it_after_one_more_click() {
+        const CLICK: [Kind; 2] = [button(0, true), button(0, false)];
+        let click = |x| [Kind::Move(x, x), CLICK[0], CLICK[1]];
         // Let go of by the other process: this one hears nothing of it.
-        put(&mut p, &mut f, &[Kind::Move(4, 4), button(1, true)]);
-        p.handed_over();
-        f.down = 0;
-        let went = put(&mut p, &mut f, &[Kind::Move(5, 5), button(1, true)]);
-        assert_eq!(went, [false; 2]);
+        let left = || {
+            let (mut p, mut f) = (Presses::NONE, Fake::default());
+            put(&mut p, &mut f, &[Kind::Move(1, 1), CLICK[0]]);
+            p.handed_over();
+            f.down = 0;
+            (p, f)
+        };
+        let (mut p, mut f) = left();
+        // Another button is as ever.
+        let other = [Kind::Move(2, 2), button(1, true), button(1, false)];
+        assert_eq!(put(&mut p, &mut f, &other), [false, true, true]);
+        assert_eq!(put(&mut p, &mut f, &click(3)), [false, false, true]);
+        assert_eq!(put(&mut p, &mut f, &click(4)), [false, true, true]);
+        assert_eq!((f.down, f.minds, f.dropped), (0, [0; 2], 0));
+
         // As much for an injector made anew.
-        put(&mut p, &mut f, &[Kind::Move(6, 6), button(2, true)]);
+        let (p, mut f) = left();
         let mut p = p.again();
-        assert_eq!(put(&mut p, &mut f, &[button(2, false)]), [false]);
-        assert_eq!(f.dropped, 0);
+        assert_eq!(put(&mut p, &mut f, &click(3)), [false, false, true]);
+        assert_eq!(put(&mut p, &mut f, &click(4)), [false, true, true]);
+
+        // Where the press is not to be seen its release goes the same way:
+        // it waits for a click where it is.
+        let (mut p, mut f) = left();
+        f.away = true;
+        assert_eq!(put(&mut p, &mut f, &click(3)), [false; 3]);
+        f.away = false;
+        f.eaten = 1;
+        assert_eq!(put(&mut p, &mut f, &click(4)), [false; 3]);
+        f.eaten = 0;
+        assert_eq!(put(&mut p, &mut f, &click(5)), [false, false, true]);
+        assert_eq!((f.down, f.minds, f.dropped), (0, [0; 2], 0));
+
+        // Its release does not come: let go of with SendInput, as from then.
+        let (mut p, mut f) = left();
+        f.loses = true;
+        assert_eq!(put(&mut p, &mut f, &click(3)), [false; 3]);
+        assert_eq!((f.down, f.lost), (0, 1));
+        assert_eq!(put(&mut p, &mut f, &click(4)), [false; 3]);
+
+        // Handed over and still held here: its own release will do.
+        let (mut p, mut f) = (Presses::NONE, Fake::default());
+        put(&mut p, &mut f, &[Kind::Move(1, 1), CLICK[0]]);
+        p.handed_over();
+        assert_eq!(put(&mut p, &mut f, &[CLICK[1]]), [true]);
+        assert_eq!(put(&mut p, &mut f, &click(4)), [false, true, true]);
     }
 
     #[test]
@@ -562,6 +606,19 @@ mod tests {
         let click = [Kind::Move(2, 2), button(1, true), button(1, false)];
         assert_eq!(put(&mut p, &mut f, &click), [false, true, true]);
         assert_eq!((p.off, f.down, f.minds, f.dropped), (false, 0, [0; 2], 0));
+        // It did nothing: that button is as ever too.
+        let click = [Kind::Move(3, 3), button(0, true), button(0, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false, true, true]);
+        // Of a release that fails it holds the button still.
+        put(&mut p, &mut f, &[Kind::Move(4, 4), button(0, true)]);
+        f.leaves = true;
+        assert_eq!(put(&mut p, &mut f, &[button(0, false)]), [false]);
+        f.away = false;
+        let click = [Kind::Move(5, 5), button(0, true), button(0, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false, false, true]);
+        let click = [Kind::Move(6, 6), button(0, true), button(0, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false, true, true]);
+        assert_eq!((p.off, f.down, f.minds, f.dropped), (false, 0, [0; 2], 0));
     }
 
     #[test]
@@ -575,12 +632,16 @@ mod tests {
         f.away = true;
         assert_eq!(put(&mut p, &mut f, &[button(0, false)]), [false]);
         f.away = false;
-        assert_eq!(put(&mut p, &mut f, &click), [false; 3]);
-        // Let go of at the PC meanwhile: the release goes the press's way.
+        assert_eq!(put(&mut p, &mut f, &click), [false, false, true]);
+        // Up by the release, as after the lock screen: what comes next does
+        // not pass it.
         put(&mut p, &mut f, &[Kind::Move(3, 3), button(1, true)]);
         f.down = 0;
-        assert_eq!(put(&mut p, &mut f, &[button(1, false)]), [true]);
-        assert!(!p.off && f.dropped == 0);
+        let went = put(&mut p, &mut f, &[button(1, false), Kind::Other]);
+        assert_eq!(went, [false; 2]);
+        let click = [Kind::Move(4, 4), button(1, true), button(1, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false, false, true]);
+        assert_eq!((p.off, f.down, f.minds, f.dropped), (false, 0, [0; 2], 0));
     }
 
     #[test]
@@ -617,7 +678,7 @@ mod tests {
         };
         let (mut injected, mut unseen, mut eaten, mut late) = (0, 0, 0, 0);
         let (mut lost, mut twice, mut cut_short) = (0, 0, 0);
-        let (mut turns, mut switched, mut stale) = (0, 0, 0);
+        let (mut turns, mut switched, mut stale, mut back) = (0, 0, 0, 0);
         for round in 0..16000 {
             let mut f = Fake::default();
             // The user's client and the input helper.
@@ -641,6 +702,7 @@ mod tests {
                     f.late = 1 + next(4) as usize;
                 }
                 f.loses |= losses && next(8) == 0;
+                f.shut = two && next(2) == 0;
                 let mut inputs = Vec::new();
                 for _ in 0..next(6) {
                     inputs.push(match next(5) {
@@ -663,7 +725,9 @@ mod tests {
                 let switches = two && next(8) == 0;
                 f.takes = switches.then_some(next(4) as usize);
                 let p = &mut both[f.who];
+                let owed = p.spent;
                 let went = p.put(inputs.len(), |i| inputs[i], &mut f);
+                back += (owed & !p.spent).count_ones();
                 f.takes = None;
                 if went < inputs.len() {
                     // The rest goes in where the input goes now, as the
@@ -695,7 +759,11 @@ mod tests {
                         held = 0;
                     }
                     2 => *p = p.again(),
-                    3 => f.away = !f.away,
+                    3 => {
+                        f.away = !f.away;
+                        // The system may take all to be up after that.
+                        f.down &= [0, u8::MAX][next(2) as usize];
+                    }
                     4 => f.dead = true,
                     // The other one takes the input over, with what is held.
                     5..8 if two => {
@@ -764,7 +832,8 @@ mod tests {
         assert!(injected > 10_000, "{seen:?}");
         assert!(unseen > 500 && eaten > 500 && late > 500, "{seen:?}");
         assert!(lost > 500 && twice > 300 && cut_short > 0, "{seen:?}");
-        let seen = (turns, switched, stale);
-        assert!(turns > 500 && switched > 500 && stale > 500, "{seen:?}");
+        let seen = (turns, switched, stale, back);
+        assert!(turns > 500 && switched > 500, "{seen:?}");
+        assert!(stale > 500 && back > 500, "{seen:?}");
     }
 }
