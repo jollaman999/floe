@@ -313,6 +313,45 @@ impl Ahead {
     }
 }
 
+/// The server's looks for the cursor ([`polls`]), which tell a cursor the user
+/// moved from one a program put somewhere: `SetCursorPos` leaves the time of
+/// the last input as it is. All times are milliseconds of Windows' clock.
+#[derive(Debug, Default)]
+pub struct Looks {
+    /// Where the last look saw the cursor.
+    last: Option<(i32, i32)>,
+    /// When that look was.
+    looked: u32,
+    /// The time of the last input then.
+    input: Option<u32>,
+}
+
+impl Looks {
+    /// The looks go on from `now`, with the last input of `input` and the
+    /// cursor known to be at `at`, or anywhere.
+    pub fn begin(&mut self, at: Option<(i32, i32)>, now: u32, input: Option<u32>) {
+        *self = Looks {
+            last: at,
+            looked: now,
+            input,
+        };
+    }
+
+    /// A look, begun at `now`, sees the cursor at `at`, the last input being
+    /// of `input`, if Windows told, and the last key the hook saw of `key`.
+    /// Whether the user moved the cursor there since the look before.
+    pub fn see(&mut self, at: (i32, i32), now: u32, input: Option<u32>, key: Option<u32>) -> bool {
+        // The clock stands for up to 16 ms: input of the same time as the look
+        // before may have come after it. Dated before that look, it is new
+        // when it was not known then: the date is of when its hooks began.
+        let new =
+            input.is_none_or(|t| t.wrapping_sub(self.looked) as i32 >= 0) || input != self.input;
+        let moved = self.last != Some(at);
+        self.begin(Some(at), now, input);
+        moved && new && (input.is_none() || input != key)
+    }
+}
+
 /// Whether the helper looks for the cursor at the edges of the monitors
 /// ([`EDGE`]): while the server, once there is one, asks for nothing
 /// (`wants`), which it does with the cursor on a client or the keys to cross
@@ -636,6 +675,67 @@ mod tests {
             !ahead.lasts(now + AHEAD_FOR),
             "nothing keeps the mouse away"
         );
+    }
+
+    #[test]
+    fn only_a_cursor_the_user_moved_is_news_to_a_look() {
+        const IN: (i32, i32) = (1700, 300);
+        const BORDER: (i32, i32) = (1919, 300);
+        // Also as the clock starts over.
+        for t in [50_000, u32::MAX - 20] {
+            let at = |ms: u32| Some(t.wrapping_add(ms));
+            let look =
+                |l: &mut Looks, to, ms: u32, input, key| l.see(to, t.wrapping_add(ms), input, key);
+            // The last input was one 500 ms ago.
+            let long_ago = Some(t.wrapping_sub(500));
+            let looks = || {
+                let mut l = Looks::default();
+                l.begin(Some(IN), t, long_ago);
+                l
+            };
+            let mut l = looks();
+            assert!(!look(&mut l, IN, 16, at(10), None), "it stays");
+            assert!(look(&mut l, BORDER, 32, at(20), None), "the mouse");
+            assert!(!look(&mut l, BORDER, 48, at(40), None), "it rests");
+            assert!(look(&mut l, IN, 64, at(50), None), "and back");
+
+            let mut l = looks();
+            assert!(!look(&mut l, BORDER, 16, long_ago, None), "a program");
+            assert!(!look(&mut l, BORDER, 32, at(20), None), "it rests");
+            assert!(look(&mut l, IN, 48, at(40), None), "the mouse");
+
+            // A program, 50 ms after a key that brought a window in front.
+            let mut l = looks();
+            for ms in [16, 32, 48] {
+                assert!(!look(&mut l, IN, ms, at(0), None));
+            }
+            assert!(!look(&mut l, BORDER, 64, at(0), None));
+
+            // One of the same millisecond as the look before, twice.
+            let mut l = looks();
+            assert!(look(&mut l, BORDER, 16, at(0), None));
+            assert!(!look(&mut l, BORDER, 32, at(32), None));
+            assert!(look(&mut l, IN, 48, at(32), None));
+
+            // One that waited in the hooks through the look before.
+            let mut l = looks();
+            assert!(!look(&mut l, IN, 100, long_ago, None));
+            assert!(look(&mut l, BORDER, 116, at(50), None));
+
+            // Of a key, as far as the hook sees them.
+            let mut l = looks();
+            assert!(!look(&mut l, BORDER, 16, at(10), at(10)));
+            assert!(look(&mut l, IN, 32, at(20), at(10)));
+
+            // Nothing known of where it was.
+            l.begin(None, t.wrapping_add(100), at(20));
+            assert!(!look(&mut l, BORDER, 116, at(20), None), "at rest");
+            l.begin(None, t.wrapping_add(132), at(20));
+            assert!(look(&mut l, BORDER, 148, at(140), None), "pushed on");
+
+            // Windows does not tell.
+            assert!(look(&mut l, IN, 164, None, None));
+        }
     }
 
     const MONITORS: [Rect; 2] = [

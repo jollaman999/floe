@@ -30,10 +30,10 @@ use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
-    SendInput, VK_ESCAPE,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
@@ -232,6 +232,9 @@ thread_local! {
     /// low-level keyboard hook in front of it (see [`rehook_keyboard`]).
     static KBD_HOOK: std::cell::Cell<(HHOOK, *mut c_void)> =
         const { std::cell::Cell::new((null_mut(), null_mut())) };
+    /// When the last key the keyboard hook saw was pressed or let go, on
+    /// [`tick`]'s clock.
+    static KEY_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     /// The mouse hook, and the module it was installed for: put in again
     /// when Windows took it out (see [`Ctx::mouse_hook_lost`]).
     static MOUSE_HOOK: std::cell::Cell<(HHOOK, *mut c_void)> =
@@ -295,8 +298,8 @@ struct Link {
     combos: u64,
     /// [`POLL_TIMER`] runs.
     polling: bool,
-    /// Where [`POLL_TIMER`] last saw the cursor.
-    poll_last: Option<(i32, i32)>,
+    /// What [`POLL_TIMER`] saw of the cursor.
+    looks: helper::Looks,
     /// Events handed on and let through (see [`helper::Passed`]).
     passed: helper::Passed,
     /// While an event handed on is worked out: the answer so far, where
@@ -315,7 +318,7 @@ impl Link {
             relay: Relay::Nothing,
             combos: 0,
             polling: false,
-            poll_last: None,
+            looks: helper::Looks::default(),
             passed: helper::Passed::default(),
             answer: None,
         }
@@ -406,7 +409,7 @@ fn follow_helper(remote: bool, held: impl FnOnce() -> bool, again: bool) {
         let poll = helper::polls(linked, raised, remote);
         if poll != l.polling {
             l.polling = poll;
-            l.poll_last = None;
+            l.looks.begin(None, tick(), last_input());
             unsafe {
                 if poll {
                     SetTimer(window, POLL_TIMER, POLL_EVERY_MS, None);
@@ -685,8 +688,9 @@ impl Ctx {
 
     /// With a window above this process's integrity level in front, where
     /// the hooks see nothing: the cursor taken where Windows put it, as a
-    /// hooked move would be, so it goes over at a client's border. Returns
-    /// where to put the cursor, as [`Ctx::flush`].
+    /// hooked move would be, so it goes over at a client's border. As with the
+    /// hooks, not one a program put there. Returns where to put the cursor, as
+    /// [`Ctx::flush`].
     ///
     /// Before the helper said that there is such a window, only a cursor the
     /// hook did not see get there.
@@ -700,9 +704,15 @@ impl Ctx {
             self.follow_helper(false);
             return None;
         }
+        // Before the place: what moves it from here on is for the next look.
+        let now = tick();
         let at = cursor_pos()?;
-        if !said && self.local_pt.map(on_monitor) == Some(at) {
-            LINK.with(|l| l.borrow_mut().poll_last = Some(at));
+        let moved = LINK.with(|l| {
+            l.borrow_mut()
+                .looks
+                .see(at, now, last_input(), KEY_AT.get())
+        });
+        if !moved || (!said && self.local_pt.map(on_monitor) == Some(at)) {
             return None;
         }
         self.got_to(at)
@@ -720,8 +730,7 @@ impl Ctx {
             return None;
         }
         let at = on_monitor(at);
-        // It moved there, though the last look may have seen it there, too.
-        LINK.with(|l| l.borrow_mut().poll_last = None);
+        LINK.with(|l| l.borrow_mut().looks.begin(Some(at), tick(), last_input()));
         let warp = self.got_to(at);
         if self.engine.is_remote() && warp.is_none() {
             let now = cursor_pos();
@@ -732,12 +741,8 @@ impl Ctx {
         warp
     }
 
-    /// The cursor is at `at` on the server, unseen by the hook.
+    /// The user moved the cursor to `at` on the server, unseen by the hook.
     fn got_to(&mut self, at: (i32, i32)) -> Option<(i32, i32)> {
-        let moved = LINK.with(|l| l.borrow_mut().poll_last.replace(at) != Some(at));
-        if !moved {
-            return None;
-        }
         self.local_pt = Some(at);
         let hits = probe(&self.roots, POINT { x: at.0, y: at.1 }, &mut self.monitors);
         self.engine.on_local_move(&hits, &mut self.out);
@@ -1058,6 +1063,17 @@ impl Ctx {
     fn log(&self, line: String) {
         log!("{line}");
     }
+}
+
+/// When the user last moved the mouse or pressed anything, on [`tick`]'s
+/// clock, whatever window is in front. Not changed by `SetCursorPos`.
+fn last_input() -> Option<u32> {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: a plain call; `info` is of the size it says.
+    (unsafe { GetLastInputInfo(&mut info) } != 0).then_some(info.dwTime)
 }
 
 /// The milliseconds of the clock that dates messages (`GetMessageTime`).
@@ -1569,6 +1585,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         return unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) };
     }
     let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+    KEY_AT.set(Some(info.time));
     pass_key_once(
         info,
         || {
@@ -1825,8 +1842,8 @@ unsafe extern "system" fn wnd_proc(
                 l.answered = true;
                 l.token = lparam as usize;
                 if raised && !l.raised {
-                    // Also a cursor that rests at the border goes over.
-                    l.poll_last = None;
+                    // Also a mouse that is pushed on at the border goes over.
+                    l.looks.begin(None, tick(), last_input());
                 }
                 std::mem::replace(&mut l.raised, raised)
             });
@@ -1991,7 +2008,7 @@ fn look_ahead() {
     });
     if began {
         with_ctx(|c| c.follow_helper(false));
-        LINK.with(|l| l.borrow_mut().poll_last = Some(at));
+        LINK.with(|l| l.borrow_mut().looks.begin(Some(at), tick(), last_input()));
     }
 }
 
@@ -2655,6 +2672,9 @@ fn capture_thread(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE;
 
     use super::*;
@@ -2920,8 +2940,35 @@ mod tests {
         (virtual_screen().right - 1, inside().1)
     }
 
+    /// As a program puts the cursor somewhere.
     fn put((x, y): (i32, i32)) {
         assert_ne!(unsafe { SetCursorPos(x, y) }, 0);
+    }
+
+    /// As the user moves it there, with a mark by which the server's mouse
+    /// hook lets it by: as one it does not see.
+    fn bring((x, y): (i32, i32)) {
+        let desk = virtual_screen();
+        let whole = |at: i32, from: i32, to: i32| {
+            let last = to - from - 1;
+            ((at - from) * 65535 + last / 2) / last
+        };
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: whole(x, desk.left, desk.right),
+                    dy: whole(y, desk.top, desk.bottom),
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: INJECTED,
+                },
+            },
+        };
+        let put = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        assert_eq!(put, 1, "no desktop that takes input");
+        assert_eq!(cursor_pos(), Some((x, y)));
     }
 
     /// Needs a desktop.
@@ -2932,15 +2979,15 @@ mod tests {
         // between two of them, when only the helper sees it.
         for quick in [false, true] {
             let h = Helped::start(true);
-            put(border());
+            bring(border());
             assert!(!over_within(SOME), "no client is there");
             h.connect();
             assert!(!over_within(SOME), "it rests");
-            put(inside());
+            bring(inside());
             if !quick {
                 assert!(!over_within(SOME), "it is not at the border");
             }
-            put(border());
+            bring(border());
             if quick {
                 let (x, y) = border();
                 let server = SERVER.load(Ordering::SeqCst) as HWND;
@@ -2973,13 +3020,41 @@ mod tests {
         another_in_front();
         assert!(!over_within(SOME), "it was there before this one, too");
         // Back where the hook last saw it, and there again.
-        put(inside());
+        bring(inside());
         assert!(!over_within(SOME), "it is not at the border");
         let at = Instant::now();
-        put(border());
+        bring(border());
         let went = over_within(SOME);
         println!("over: {went}, after {:?}", at.elapsed());
         assert!(went);
+    }
+
+    /// Neither before nor after the helper says what is in front. Needs a
+    /// desktop.
+    #[test]
+    #[ignore = "moves the cursor"]
+    fn a_cursor_a_program_put_at_the_border_does_not_go_over() {
+        use windows_sys::Win32::UI::Accessibility::NotifyWinEvent;
+        for says in [false, true] {
+            let h = Helped::start(says);
+            h.connect();
+            for wait in [50, 500, 2500] {
+                put(inside());
+                assert!(!over_within(SOME), "it is not at the border");
+                unsafe { NotifyWinEvent(EVENT_SYSTEM_FOREGROUND, h.agent, 0, 0) };
+                over_within(Duration::from_millis(wait));
+                put(border());
+                assert!(
+                    !over_within(SOME),
+                    "says {says}, {wait} ms after the window"
+                );
+            }
+            unsafe { NotifyWinEvent(EVENT_SYSTEM_FOREGROUND, h.agent, 0, 0) };
+            bring(inside());
+            assert!(!over_within(SOME), "it is not at the border");
+            bring(border());
+            assert!(over_within(SOME), "says {says}: the user moved it");
+        }
     }
 
     #[test]
