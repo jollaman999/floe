@@ -3211,6 +3211,20 @@ mod tests {
         panic!("no loopback port free for both tcp and udp");
     }
 
+    /// The first datagram to `udp` under the key of `filter`, and where it
+    /// came from. The port may have been that of a test before, whose client
+    /// still sends there, under a key of its own.
+    fn first_to(udp: &UdpSocket, filter: &mut MotionFilter) -> (Motion, SocketAddr) {
+        let (since, mut buf) = (Instant::now(), [0u8; 64]);
+        loop {
+            let (n, from) = udp.recv_from(&mut buf).unwrap();
+            match filter.open(&buf[..n]) {
+                Ok(m) => return (m, from),
+                Err(e) => assert!(since.elapsed() < Duration::from_secs(10), "only {e:?}"),
+            }
+        }
+    }
+
     #[test]
     fn what_the_server_says_of_itself_stays_on_its_line_of_the_log() {
         let server = "192.0.2.1:24900";
@@ -4175,12 +4189,8 @@ mod tests {
             })
         };
         let mut conn = accept(&listener);
-        let mut buf = [0u8; 64];
         udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let (n, peer) = udp.recv_from(&mut buf).unwrap();
-        let m = MotionFilter::new(conn.udp_rx_key())
-            .open(&buf[..n])
-            .unwrap();
+        let (m, peer) = first_to(&udp, &mut MotionFilter::new(conn.udp_rx_key()));
         assert_eq!(m.x & proto::KEEPALIVE_STROKES, proto::KEEPALIVE_STROKES);
 
         // Position number i is at x = 10 i.
@@ -4796,10 +4806,8 @@ mod tests {
         reader.set_read_timeout(Some(Duration::from_secs(10)), Duration::ZERO);
         let acks = reader.acks();
         acks.send().unwrap();
-        let mut buf = [0; 64];
-        let n = udp.recv(&mut buf).unwrap();
-        let says = MotionFilter::new(server.input_rx_key()).open(&buf[..n]);
-        assert!(peer.heard(to, &says.unwrap()).0);
+        let (says, _) = first_to(&udp, &mut MotionFilter::new(server.input_rx_key()));
+        assert!(peer.heard(to, &says).0);
 
         let (cmd_tx, cmds) = mpsc::channel();
         let (holder_tx, holder) = mpsc::channel();
@@ -5684,9 +5692,7 @@ mod tests {
         let mut batch = Vec::new();
         // A motion that moves nothing: told of, and not put in.
         let mut filter = MotionFilter::new(conn.udp_rx_key());
-        let mut buf = [0u8; 64];
-        let (n, from) = udp.recv_from(&mut buf).unwrap();
-        filter.open(&buf[..n]).unwrap();
+        let (_, from) = first_to(&udp, &mut filter);
         let heard_on = udp.try_clone().unwrap();
         let mut motion = conn.motion_sender(udp, from);
         motion
