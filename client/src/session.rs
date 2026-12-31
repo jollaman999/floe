@@ -3118,9 +3118,11 @@ mod tests {
     }
 
     /// A fake server: checks Hello, learns the motion address from the
-    /// second keepalive, as if the first was lost, then plays Enter, motion, a key and Leave, answers Ping and
-    /// hangs up. Returns the Hello it got and the Pong.
-    fn fake_server(listener: TcpListener, udp: UdpSocket) -> (Msg, Msg) {
+    /// second keepalive, as if the first was lost, then plays Enter, motion,
+    /// a button, a key and Leave, and hangs up. `went_in` returns once the
+    /// client put in the Enter, and then the last motion, or late enough.
+    /// Returns the Hello it got and the Pong.
+    fn fake_server(listener: TcpListener, udp: UdpSocket, went_in: impl Fn(Cmd)) -> (Msg, Msg) {
         let (s, _) = listener.accept().unwrap();
         let mut conn = Conn::server(s, "pw", server_id()).unwrap();
         let hello = conn.recv().unwrap();
@@ -3152,11 +3154,11 @@ mod tests {
         };
         let mut motion = conn.motion_sender(udp, peer);
         conn.send(&Msg::Enter { x: 0, y: 400 }).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        went_in(Cmd::Enter { x: 0, y: 400 });
         for i in 1..=50 {
             motion.send(i * 10, 400).unwrap();
         }
-        thread::sleep(Duration::from_millis(200));
+        went_in(Cmd::Motion(Pos::new(500, 400)));
         conn.send(&Msg::Button {
             button: BUTTON_LEFT,
             down: true,
@@ -3172,6 +3174,11 @@ mod tests {
         conn.send(&Msg::Leave).unwrap();
         thread::sleep(Duration::from_millis(100));
         (hello, pong)
+    }
+
+    /// For [`fake_server`] where nothing tells what went in.
+    fn a_while(_: Cmd) {
+        thread::sleep(Duration::from_millis(200));
     }
 
     /// A loopback TCP listener and a UDP socket on the same port, as the
@@ -3600,7 +3607,7 @@ mod tests {
     fn serves_a_session_and_reports_disconnect() {
         let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || fake_server(listener, udp));
+        let server = thread::spawn(move || fake_server(listener, udp, a_while));
 
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -3769,7 +3776,7 @@ mod tests {
     fn a_lost_connection_lets_go_before_its_threads_end_and_again_after() {
         let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || fake_server(listener, udp));
+        let server = thread::spawn(move || fake_server(listener, udp, a_while));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let cmds = CmdSender::from(cmd_tx);
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -4351,11 +4358,16 @@ mod tests {
     }
 
     /// Nothing of 1.2 s of a stroke went in until all of it was read, or for
-    /// 50 ms, and a Mac took as long again for the moves then.
+    /// 50 ms, and a Mac took as long again for the moves then. Told by how
+    /// often some of it goes in while more comes, not by how soon: once in
+    /// every [`READ_ON`] then, however slow the computer, and after every
+    /// few moves now. Where that runs out between two moves, as nobody gets
+    /// to send any, what is read goes in too: so the median of five tries,
+    /// again if a computer busy with other things read too little in them.
     #[test]
     fn a_stroke_goes_in_while_more_of_it_is_read() {
         let each = Duration::from_millis(4);
-        let once = || {
+        let once = |_| {
             with_a_stroke(each, |conn, udp, peer, slow, _| {
                 let key = conn.udp_tx_key();
                 let trail: Vec<_> = (0..300).map(step_at).collect();
@@ -4363,6 +4375,7 @@ mod tests {
                 let packets: Vec<Vec<u8>> = (300..12_300).map(sealed).collect();
                 // From more threads than read them, so that they never end.
                 let start = Instant::now();
+                let before = slow.puts.lock().unwrap().len();
                 thread::scope(|s| {
                     for part in 0..4 {
                         let mine = packets.iter().skip(part).step_by(4);
@@ -4376,12 +4389,27 @@ mod tests {
                         });
                     }
                 });
-                let puts = slow.puts.lock().unwrap();
-                puts.first().map_or(Duration::MAX, |first| first.0 - start)
+                let took = start.elapsed();
+                let puts = slow.puts.lock().unwrap().len() - before;
+                // One more may have been read by then, and one begun.
+                let then = took.as_millis() / READ_ON.as_millis() + 2;
+                (puts as f64 / then as f64, puts, took)
             })
         };
-        let first = usually(once);
-        assert!(first < READ_ON / 2, "the first after {first:?}");
+        let five = |_| {
+            let mut tries: Vec<_> = (0..5).map(once).collect();
+            tries.sort_by(|a, b| a.0.total_cmp(&b.0));
+            tries
+        };
+        let mut seen = Vec::new();
+        assert!(
+            (0..4).map(five).any(|tries| {
+                let often = tries[2].0 > 1.3;
+                seen.push(tries);
+                often
+            }),
+            "{seen:?}"
+        );
     }
 
     /// The button waited for the cursor to get where it was put, though
@@ -4932,10 +4960,23 @@ mod tests {
         use crate::inject::{Shared, cmd_channel};
         let (listener, udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || fake_server(listener, udp));
 
         let (cmd_tx, cmd_rx) = cmd_channel();
         let shared = Arc::new(Shared::new(Log(Vec::new()), &cmd_rx));
+        let server = {
+            let shared = shared.clone();
+            // However long a busy computer takes: a motion that comes before
+            // the Enter is in, or a button before the motions are, tells
+            // nothing of the client.
+            let went_in = move |c: Cmd| {
+                let since = Instant::now();
+                while !shared.lock().0.contains(&c) {
+                    assert!(since.elapsed() < Duration::from_secs(10), "no {c:?}");
+                    thread::sleep(Duration::from_millis(5));
+                }
+            };
+            thread::spawn(move || fake_server(listener, udp, went_in))
+        };
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
             server: addr.into(),
@@ -4967,7 +5008,7 @@ mod tests {
             let shared = shared.clone();
             thread::spawn(move || {
                 let mut queued_motions = 0;
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while !shared.lock().0.contains(&Cmd::Disconnected) && Instant::now() < deadline {
                     if let Ok(c) = cmd_rx.recv_timeout(Duration::from_millis(100)) {
                         queued_motions += usize::from(matches!(c, Cmd::Motion { .. }));
