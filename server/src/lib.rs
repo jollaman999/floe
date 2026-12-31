@@ -3406,8 +3406,12 @@ mod motion_tests {
         let gone = [[192, 0, 2, 1], [198, 51, 100, 1], [203, 0, 113, 1]]
             .map(std::net::IpAddr::from)
             .into_iter()
-            .find(|ip| proto::sock::send_from(&tx, b"", *ip, sock.local_addr().unwrap()).is_err())
-            .unwrap();
+            .find(|ip| proto::sock::send_from(&tx, b"", *ip, sock.local_addr().unwrap()).is_err());
+        let Some(gone) = gone else {
+            // Wine sends from any address.
+            eprintln!("skipped: no address found that sending from fails");
+            return;
+        };
         lock(&out.targets.targets)
             .get_mut(&1)
             .unwrap()
