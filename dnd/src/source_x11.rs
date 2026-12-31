@@ -802,6 +802,8 @@ impl Xdnd {
         let _ = self
             .conn
             .convert_selection(strip, a.selection, a.uri_list, a.prop, time);
+        // Nothing else may go out for a while with the drag at rest.
+        let _ = self.conn.flush();
     }
 
     /// The type list of a drag that announced more than three.
@@ -2242,7 +2244,11 @@ mod tests {
                 _ => None,
             })
         };
+        let entered = Instant::now();
         let req = asked(&d).expect("the list was not asked for");
+        let after = entered.elapsed();
+        // Not only as the strips are raised again: the button may be up then.
+        assert!(after < RAISE_EVERY / 3, "asked for after {after:?}");
         d.put(&req, b"file:///tmp/a\r\n");
         d.notify(&req);
         let wait = Duration::from_secs(3);
