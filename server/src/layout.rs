@@ -751,10 +751,25 @@ impl Live {
     /// Whether session `to` took over from session `from`, directly or
     /// through sessions in between.
     pub fn succeeds(&self, from: u64, to: u64) -> bool {
+        self.follows(from, to, |_, _| true)
+    }
+
+    /// Whether session `to` took over from session `from` with what is held
+    /// down ([`Live::paired`]). An input helper that was killed and the next
+    /// one are no pair, but each is one with the user's Floe, which had the
+    /// input in between, if only for less than the capture takes to look.
+    pub fn takes_along(&self, from: u64, to: u64) -> bool {
+        self.paired(from, to) || self.follows(from, to, |a, b| self.paired(a, b))
+    }
+
+    /// Whether session `to` took over from session `from`, each in between
+    /// from the one before it as `step` says.
+    fn follows(&self, from: u64, to: u64, step: impl Fn(u64, u64) -> bool) -> bool {
         let s = lock(&self.successors);
         let mut at = from;
         for _ in 0..SUCCESSORS_KEPT {
             match s.iter().rev().find(|(old, _)| *old == at) {
+                Some((_, new)) if !step(at, *new) => return false,
                 Some((_, new)) if *new == to => return true,
                 Some((_, new)) => at = *new,
                 None => return false,

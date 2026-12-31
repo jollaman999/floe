@@ -1135,7 +1135,7 @@ impl Engine {
                 Some(_) if self.live.is_ahead(r.id) => {}
                 Some(p) if self.live.succeeds(r.id, p.id) => {
                     self.waits = self.held_buttons != 0
-                        && self.live.paired(r.id, p.id)
+                        && self.live.takes_along(r.id, p.id)
                         && self.live.can(r.id);
                     if !self.waits {
                         self.hand_over(r, p, out);
@@ -1159,7 +1159,7 @@ impl Engine {
     fn hand_over(&mut self, mut r: Remote, to: Present, out: &mut Vec<Out>) {
         self.late_drag = None;
         self.cancel_carried(out);
-        if self.live.paired(r.id, to.id) {
+        if self.live.takes_along(r.id, to.id) {
             self.let_go_of_drag(out);
             out.push(Out::Send(Msg::Helper(HelperNote::Kept)));
         } else {
@@ -4691,6 +4691,43 @@ pub(crate) mod tests {
             e.on_raw_motion(1, 0, &mut out);
             assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)], "gone: {gone}");
         }
+    }
+
+    #[test]
+    fn what_is_held_goes_along_to_a_helper_started_before_the_next_look() {
+        let mut e = single(RIGHT, CLIENT);
+        // Session 1 is the helper's, 2 the user's Floe's.
+        e.live.set_pair(both(1, 2));
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_key(0xA2, 0x1D, false, true, &mut out));
+        assert!(e.on_button(BUTTON_RIGHT, true, &mut out));
+        out.clear();
+        // It is killed, and the next one, 3, has the turn, all before the
+        // capture looks again.
+        e.live.gone(1);
+        e.live.hand_over(0, 1, session(2));
+        e.live.set_pair(both(3, 2));
+        e.live.hand_over(0, 2, session(3));
+        e.follow_held(&mut out);
+        assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(3)], "{out:?}");
+        // Let go of there, once the user does.
+        out.clear();
+        let up = Msg::Button {
+            button: BUTTON_RIGHT,
+            down: false,
+        };
+        assert!(e.on_button(BUTTON_RIGHT, false, &mut out));
+        assert_eq!(out, [Out::Send(up)]);
+
+        // Not to a new session of the user's Floe, which is no pair with
+        // the one before it.
+        e.live.hand_over(0, 3, session(2));
+        e.live.hand_over(0, 2, session(4));
+        out.clear();
+        e.on_raw_motion(1, 0, &mut out);
+        assert!(out.contains(&Out::Send(Msg::Turn { mine: false })));
+        assert!(!out.contains(&Out::Send(KEPT)), "{out:?}");
     }
 
     #[test]

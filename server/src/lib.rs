@@ -10608,6 +10608,40 @@ mod tests {
     }
 
     #[test]
+    fn what_a_killed_helper_held_stays_down_on_the_next_one_there_at_once() {
+        let (script, addr, watch) = placed_a();
+        let p = pair(addr, &watch, KEEPALIVE_HELPER, KEEPALIVE_HELPER);
+        helped(&p);
+        script.send(Input::Local(1919, 300)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        lock(&p.helper_say).shutdown().unwrap();
+        // The next one has the turn before the mouse moves again.
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _socket = punch_with(&h, addr, KEEPALIVE_HELPER);
+        let (helper, say) = answering(h);
+        lock(&say).send(&note(HelperNote::Hears)).unwrap();
+        wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&say, Msg::Turn { mine: true });
+        thread::sleep(PING_QUICK * 3);
+        script.send(Input::Raw(1, 0)).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        assert_eq!(
+            input_until(&helper, &key(30, false), 300),
+            [
+                Msg::Enter { x: 0, y: 300 },
+                holds(30, true),
+                holds_left(true),
+                left(false),
+                key(30, false)
+            ]
+        );
+    }
+
+    #[test]
     fn a_new_helper_hears_that_nobody_holds_anything_once_both_were_gone() {
         let (script, addr, watch) = placed_a();
         let connect = |held: bool| {
