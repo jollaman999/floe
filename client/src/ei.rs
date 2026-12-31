@@ -944,6 +944,8 @@ impl Reader {
                     }
                 }
                 EiEvent::Disconnected(d) => {
+                    // The devices may have gone right before.
+                    core.devices_changed();
                     return Err(format!(
                         "libei disconnected: {:?}{}",
                         d.reason,
@@ -2068,6 +2070,25 @@ mod tests {
         assert_eq!(r.comp.keys, [(30, true), (30, false)]);
         assert_eq!(r.turns.load(Ordering::Relaxed), before);
         r.end();
+    }
+
+    /// GNOME takes the devices back and ends the session at once when the
+    /// screen locks. A move sent right after that went to a device that was
+    /// not there any more, which ended the thread sending it.
+    #[test]
+    fn a_move_after_the_session_ended_goes_nowhere() {
+        let mut r = Running::new();
+        r.comp.device.take().unwrap().remove();
+        let handle = r.comp.conv.as_ref().unwrap().handle().clone();
+        handle.disconnected(eis::connection::DisconnectReason::Disconnected, None);
+        let _ = r.comp.ctx.flush();
+        let Running { inj, thread, .. } = &mut r;
+        while !thread.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(lock(&inj.core).devices.is_empty());
+        r.send(Op::MoveTo { x: 5.0, y: 5.0 });
+        assert!(r.thread.join().unwrap().is_some());
     }
 
     /// The desktop's end of `socket`: offers a seat with no device, as with
