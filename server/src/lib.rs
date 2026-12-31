@@ -7046,7 +7046,7 @@ mod tests {
     use super::*;
     use crate::engine::{Engine, Out};
     use crate::layout::{Cursor, Watch};
-    use proto::{BUTTON_LEFT, MotionReceiver};
+    use proto::{BUTTON_LEFT, InputReader, MotionReceiver};
     use std::sync::atomic::AtomicU32;
 
     #[test]
@@ -7608,17 +7608,14 @@ mod tests {
         let (mut reader, _writer) = client.split_with_input(socket, addr).unwrap();
         reader.set_read_timeout(Some(Duration::from_secs(5)), Duration::ZERO);
         let acks = reader.acks();
-        for _ in 0..3 {
-            acks.send().unwrap();
-        }
-        let mut next = || loop {
+        let next = |reader: &mut InputReader| loop {
             match reader.recv().unwrap() {
                 Msg::Ping { .. } | Msg::DragExits { .. } => {}
                 m => return m,
             }
         };
         script.send(Input::Local(1919, 76)).unwrap();
-        assert_eq!(next(), Msg::Enter { x: 0, y: 7 });
+        assert_eq!(next(&mut reader), Msg::Enter { x: 0, y: 7 });
         let key = |i: u32| Msg::Key {
             code: 30,
             down: i.is_multiple_of(2),
@@ -7628,8 +7625,20 @@ mod tests {
                 .send(Input::Key(0x41, 0x1E, i.is_multiple_of(2)))
                 .unwrap();
         };
-        // The server heard by now that the client takes the datagrams.
-        thread::sleep(Duration::from_millis(100));
+        // The server answers once it heard that the client takes the
+        // datagrams. Not before the Enter: until the session is taken up, it
+        // drops what says so, and a client says it again.
+        acks.ask(1);
+        acks.send().unwrap();
+        assert_eq!(next(&mut reader), Msg::Pong { t_us: 1 });
+        acks.ask(0);
+        // That comes in a datagram and over TCP.
+        let mut next = || loop {
+            match next(&mut reader) {
+                Msg::Pong { .. } => {}
+                m => return m,
+            }
+        };
         for round in 0..3 {
             held.store(true, Ordering::Release);
             for i in 0..20 {
@@ -8829,16 +8838,20 @@ mod tests {
         let (mut reader, mut writer) = client.split_with_input(socket, addr).unwrap();
         reader.set_read_timeout(Some(Duration::from_secs(5)), HELD_UP_TIMEOUT);
         let acks = reader.acks();
-        acks.send().unwrap();
-        thread::sleep(Duration::from_millis(100));
-        held.store(true, Ordering::Release);
-        let since = Instant::now();
         let mut next = |want: fn(&Msg) -> bool| loop {
             let m = reader.recv().unwrap();
             if want(&m) {
                 return m;
             }
         };
+        // The session is taken up once its first ping came: until then the
+        // server drops what the client says of the datagrams.
+        next(|m| matches!(m, Msg::Ping { .. }));
+        acks.ask(8);
+        acks.send().unwrap();
+        next(|m| *m == Msg::Pong { t_us: 8 });
+        held.store(true, Ordering::Release);
+        let since = Instant::now();
         acks.ask(9);
         acks.send().unwrap();
         next(|m| *m == Msg::Pong { t_us: 9 });
