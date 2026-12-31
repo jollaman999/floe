@@ -1341,7 +1341,8 @@ const ALL: Reach = Reach {
 /// The last ones are for a network gone for a moment (a wireless one that
 /// changes its channel or access point). Positions are absolute: one that
 /// arrives twice changes nothing. The first is later than the next move of a
-/// 500 Hz mouse, 2 ms on, which would else find the thread sending it.
+/// 500 Hz mouse, 2 ms on, which would else find the thread sending it; it
+/// goes sooner where no move comes meanwhile ([`first_again`]).
 const RESEND_AFTER: [Duration; 11] = [
     Duration::from_millis(3),
     Duration::from_millis(10),
@@ -1355,6 +1356,23 @@ const RESEND_AFTER: [Duration; 11] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
 ];
+
+/// The first of them goes this long after the last move at the earliest: a
+/// position that was lost is then less than a millisecond late.
+const RESEND_SOON: Duration = Duration::from_micros(800);
+
+/// How long after a move that came `gap` after the one before it goes out
+/// again first. That soon where the next one comes later than
+/// [`RESEND_AFTER`] says (a mouse of 125 Hz, a move after a pause): each goes
+/// out again anyway. Not where moves come closer: the thread would wake for
+/// them more often.
+fn first_again(gap: Duration) -> Duration {
+    if gap >= RESEND_AFTER[0] {
+        RESEND_SOON
+    } else {
+        RESEND_AFTER[0]
+    }
+}
 
 /// The re-sends this long after the last move or later may come a tick of
 /// the default timer late: the 1 ms one is not held for them.
@@ -1454,6 +1472,10 @@ struct Pending {
     /// The last position sent, when it went out first, and how many times it
     /// went out again.
     last: Option<(Queued, Instant, usize)>,
+    /// When the last one went out, also once `last` is over, and how long
+    /// after it goes out again first.
+    went: Option<Instant>,
+    first: Duration,
     /// The selected session, `None` when it is gone.
     line: Option<Line>,
     /// The buttons held on its client, bit `n`: button `n`.
@@ -1484,7 +1506,20 @@ impl Pending {
     /// Whether the thread has to be woken for the first re-send of a
     /// position sent at `sent`.
     fn sleeps_past(&self, sent: Instant) -> bool {
-        self.idle || self.until.is_some_and(|at| at > sent + RESEND_AFTER[0])
+        self.idle || self.until.is_some_and(|at| at > sent + self.first)
+    }
+
+    /// `q` went out at `at`.
+    fn went(&mut self, q: Queued, at: Instant) {
+        let before = self.went.replace(at);
+        let gap = before.map_or(RESEND_AFTER[0], |b| at.saturating_duration_since(b));
+        self.first = first_again(gap);
+        self.last = Some((q, at, 0));
+    }
+
+    /// How long after the last one its re-send `n` is due.
+    fn after(&self, n: usize) -> Duration {
+        if n == 0 { self.first } else { RESEND_AFTER[n] }
     }
 
     /// Numbers a position made at `made` for session `id` and, during a
@@ -1757,7 +1792,7 @@ impl MotionOut {
             && let Some(sent) = send_now(&self.targets, &q, &self.trail)
         {
             if sent.is_some() {
-                p.last = Some((q, made, 0));
+                p.went(q, made);
                 if p.sleeps_past(made) {
                     self.shared.ready.notify_one();
                 }
@@ -1846,7 +1881,7 @@ impl MotionOut {
         }
         let sent = Instant::now();
         if let Some(q) = last {
-            p.last = Some((q, sent, 0));
+            p.went(q, sent);
         }
         if queued || last.is_some() && p.sleeps_past(sent) {
             self.shared.ready.notify_one();
@@ -2121,7 +2156,7 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             let due = p
                 .last
                 .filter(|(q, _, n)| q.selection == p.selection && *n < RESEND_AFTER.len())
-                .map(|(q, at, n)| (q, at, RESEND_AFTER[n]));
+                .map(|(q, at, n)| (q, at, p.after(n)));
             let soon = due.is_some_and(|(_, _, after)| after < RESEND_COARSE);
             if soon != fine.wanted {
                 // With `pending` let go: the hook's next position does not
@@ -2140,7 +2175,7 @@ fn motion_loop<F: FnMut(bool) -> bool>(
                     }
                     p.until = Some(due);
                     #[cfg(test)]
-                    if after == RESEND_AFTER[0] {
+                    if after == p.first {
                         p.waited = Some(q.at);
                     }
                     p = match shared.ready.wait_timeout(p, due - now) {
@@ -2171,7 +2206,7 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             continue;
         };
         if !again {
-            p.last = Some((q, Instant::now(), 0));
+            p.went(q, Instant::now());
         } else if sent.is_none() {
             p.last = None;
         } else if let Some((_, _, n)) = &mut p.last {
@@ -2350,6 +2385,40 @@ mod motion_tests {
             // Not a yield: on a busy machine that took up to 29 ms, and the
             // thread looked at had no processor meanwhile.
             thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    #[test]
+    fn a_position_no_other_follows_soon_goes_out_again_within_a_millisecond() {
+        let us = Duration::from_micros;
+        // A mouse of 8000, 1000 and 500 Hz: not before the next move is due.
+        assert_eq!(first_again(us(125)), RESEND_AFTER[0]);
+        assert_eq!(first_again(us(1000)), RESEND_AFTER[0]);
+        assert_eq!(first_again(us(2000)), RESEND_AFTER[0]);
+        // One of 125 Hz, or a move on its own: each goes out again anyway.
+        assert_eq!(first_again(us(8000)), RESEND_SOON);
+
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        for direct in [false, true] {
+            if direct {
+                out.set_direct();
+            }
+            let mut q = Vec::new();
+            for x in 0..3 {
+                thread::sleep(Duration::from_millis(5));
+                out.send(x, 7, (0, 0));
+                out.flush();
+                q.push(loop {
+                    let p = lock(&out.shared.pending);
+                    if p.last.is_some_and(|(q, ..)| q.at.0 == x) {
+                        break p.first;
+                    }
+                    drop(p);
+                    thread::sleep(us(200));
+                });
+            }
+            assert_eq!(q[1..], [RESEND_SOON; 2], "direct {direct}");
         }
     }
 
@@ -2574,6 +2643,14 @@ mod motion_tests {
         assert_eq!(out.sent(), 4);
     }
 
+    /// When the last position goes out again, counted from when it went out:
+    /// the first time sooner after a test thread slept past 3 ms.
+    fn re_sends(out: &MotionOut) -> [Duration; RESEND_AFTER.len()] {
+        let mut after = RESEND_AFTER;
+        after[0] = lock(&out.shared.pending).first;
+        after
+    }
+
     #[test]
     fn a_resting_cursor_goes_out_again_a_few_times_then_nothing() {
         let sock = client_socket(Duration::from_millis(300));
@@ -2588,7 +2665,7 @@ mod motion_tests {
             "{got:?}"
         );
         // Each at least its delay after the first, by the sender's clock.
-        for (m, after) in last[1..].iter().zip(RESEND_AFTER) {
+        for (m, after) in last[1..].iter().zip(re_sends(&out)) {
             let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
             assert!(gap + STAMP_LATE >= after, "{gap:?} < {after:?}");
         }
@@ -2837,7 +2914,7 @@ mod motion_tests {
         assert!(got.windows(2).all(|w| w[0].x <= w[1].x), "{got:?}");
         let last: Vec<_> = got.iter().filter(|m| (m.x, m.y) == (49, 7)).collect();
         assert_eq!(last.len(), 1 + RESEND_AFTER.len(), "{got:?}");
-        for (m, after) in last[1..].iter().zip(RESEND_AFTER) {
+        for (m, after) in last[1..].iter().zip(re_sends(&out)) {
             let gap = Duration::from_micros(u64::from(m.t_us.wrapping_sub(last[0].t_us)));
             assert!(gap + STAMP_LATE >= after, "{gap:?} < {after:?}");
         }
