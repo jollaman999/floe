@@ -4227,7 +4227,8 @@ struct Overdue {
     presses: Vec<Press>,
 }
 
-/// The drag of files from here a user's Floe has the input for.
+/// The drag of files from here a user's Floe has the input for, or whose
+/// files it still waits for.
 struct Dragging {
     /// Counted from 1, the `DragFiles` that went to it.
     n: u32,
@@ -4239,6 +4240,10 @@ struct Dragging {
     since: Option<Instant>,
     /// How far its files are, and since when, with its buttons up.
     still: Option<(Moved, Instant)>,
+    /// The input went from there to the input helper, as it did not answer
+    /// or its desktop was not the one in front, and stays there. Its files
+    /// may still be on their way for the drop.
+    passed: bool,
 }
 
 /// How far the files of a drag are on their way to the client it went to, as
@@ -5352,6 +5357,14 @@ where
         if let (Msg::DragFiles { transfer_id, .. }, Some(id)) = (&msg, target) {
             self.drag_starts(id, *transfer_id);
         }
+        // Called off where the input does not stay: nothing to wait for.
+        if let Msg::DragCancel { transfer_id } = &msg {
+            for m in self.members.iter_mut().filter(|m| Some(m.id) == target) {
+                if m.hangs || !m.claims {
+                    m.dragging.take_if(|d| d.transfer == *transfer_id);
+                }
+            }
+        }
         if let Some(t) = target {
             self.note_pressed(t, &msg);
         }
@@ -5369,6 +5382,7 @@ where
             (Msg::Leave, Some(t)) => self.user_of(t).map(|u| (u, HelperNote::Away)),
             (Msg::Turn { mine: false } | Msg::Helper(HelperNote::Kept), _) => {
                 self.passed = target;
+                self.drag_passed(target);
                 None
             }
             _ => None,
@@ -5949,7 +5963,7 @@ where
         }
     }
 
-    /// Calls the drag off that session `id` has the input for, once its
+    /// Calls the drag of files off that went to session `id`, once its
     /// files are there and its buttons up for [`DRAG_END_WAIT`] and it is
     /// not over all the same, or once its files did not get on for
     /// [`DRAG_STILL`] ([`DRAG_TAIL`]) with its buttons up; whether it did.
@@ -5975,6 +5989,11 @@ where
         }
         let (transfer_id, ended) = (d.transfer, d.ended);
         if ended {
+            // One that hangs cannot say that it is over.
+            if m.hangs {
+                d.since = None;
+                return false;
+            }
             if d.since.get_or_insert_with(Instant::now).elapsed() < DRAG_END_WAIT {
                 return false;
             }
@@ -6104,9 +6123,24 @@ where
             ended: false,
             since: None,
             still: None,
+            passed: false,
         });
         self.seat_of(id);
         self.shared.live.caught_up(id);
+    }
+
+    /// The input went from session `id` to the client's other connection:
+    /// a drag of files there does not get it back, but is watched on until
+    /// it is over (see [`Hub::drag_held_up`]).
+    fn drag_passed(&mut self, id: Option<u64>) {
+        let Some(m) = self.members.iter_mut().find(|m| Some(m.id) == id) else {
+            return;
+        };
+        if let Some(d) = &mut m.dragging {
+            d.passed = true;
+            let id = m.id;
+            self.seat_of(id);
+        }
     }
 
     /// Tells the connections of the client in `slot` whether its input
@@ -6248,12 +6282,6 @@ where
     fn seat(&mut self, slot: usize) -> bool {
         self.agree(slot);
         self.quicken();
-        for m in &mut self.members {
-            // The drag cannot go on there: another desktop gets the input.
-            if m.slot == Some(slot) && m.helped && (!m.claims || m.hangs) {
-                m.dragging = None;
-            }
-        }
         let legs: Vec<&Member> = self
             .members
             .iter()
@@ -6269,7 +6297,9 @@ where
             })
             .collect();
         let helped = legs.iter().filter(|m| m.helped).count() == 2;
-        let dragging = legs.iter().any(|m| m.dragging.is_some());
+        let dragging = legs
+            .iter()
+            .any(|m| m.dragging.as_ref().is_some_and(|d| !d.passed));
         let want = match helped {
             true => helped_holder(&states, dragging),
             false => turn_holder(&states),
@@ -10095,13 +10125,67 @@ mod tests {
         assert!(!input_of(&two.b, 0).contains(&cancel));
     }
 
-    #[test]
-    fn a_relayed_drop_is_called_off_only_once_its_files_stop_coming_in() {
-        // Dragged off b onto a, which has the helper.
-        let two = two_clients("helped-relay-crawls", false, true);
+    /// A drag off b onto a, which has a helper, relayed through here, its
+    /// button still down there.
+    struct Relayed {
+        two: Two,
+        /// b's file channel.
+        files: Conn,
+        helper: Got,
+        id: u64,
+        _of_helper: (Arc<Mutex<ConnWriter>>, UdpSocket),
+    }
+
+    impl Relayed {
+        /// The `n`th 1000 bytes of the 1 MiB it is of.
+        fn chunk(&mut self, n: u64) {
+            self.files
+                .send(&Msg::FileChunk {
+                    transfer_id: self.id,
+                    index: 0,
+                    offset: n * 1000,
+                    data: vec![7; 1000],
+                })
+                .unwrap();
+        }
+
+        fn cancel(&self) -> Msg {
+            Msg::DragCancel {
+                transfer_id: self.id,
+            }
+        }
+
+        fn lets_go(&self) {
+            let up = Input::Button(BUTTON_LEFT, false);
+            self.two.script.send(up).unwrap();
+        }
+
+        /// The mouse moves, away from the edge to b the cursor is at.
+        fn moves(&self) {
+            self.two.script.send(Input::Raw(-1, 0)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        /// The user's Floe of a answers nothing for `ms`, while the mouse
+        /// moves if `moving`.
+        fn hangs(&self, ms: u64, moving: bool) {
+            let held = lock(&self.two.a_say);
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                match moving {
+                    true => self.moves(),
+                    false => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            drop(held);
+        }
+    }
+
+    fn relayed_onto_a(tag: &str) -> Relayed {
+        let two = two_clients(tag, false, true);
         let mut files = raw_file_channel(two.addr, two.b_id);
         thread::sleep(Duration::from_millis(500));
-        let (_helper, _say, _socket) = helper_of_a(&two);
+        let (helper, say, socket) = helper_of_a(&two);
         two.script.send(Input::Local(1919, 300)).unwrap();
         two.script.send(Input::Raw(3000, 0)).unwrap();
         wait_got(&two.b, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
@@ -10120,7 +10204,6 @@ mod tests {
         wait_got(&two.a, 5, |m| {
             matches!(m, Msg::DragFiles { transfer_id, .. } if transfer_id == id).then_some(())
         });
-        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
         files
             .send(&Msg::FileOffer {
                 transfer_id: id,
@@ -10129,24 +10212,139 @@ mod tests {
                 files: vec![("big.bin".into(), 1 << 20)],
             })
             .unwrap();
-        let cancel = Msg::DragCancel { transfer_id: id };
-        for n in 0..22u64 {
-            files
-                .send(&Msg::FileChunk {
-                    transfer_id: id,
-                    index: 0,
-                    offset: n * 1000,
-                    data: vec![7; 1000],
-                })
-                .unwrap();
+        Relayed {
+            two,
+            files,
+            helper,
+            id,
+            _of_helper: (say, socket),
+        }
+    }
+
+    #[test]
+    fn a_relayed_drop_is_called_off_only_once_its_files_stop_coming_in() {
+        let mut r = relayed_onto_a("helped-relay-crawls");
+        r.lets_go();
+        let cancel = r.cancel();
+        for n in 0..22 {
+            r.chunk(n);
             thread::sleep(Duration::from_millis(500));
         }
-        assert!(!input_of(&two.a, 0).contains(&cancel));
+        assert!(!input_of(&r.two.a, 0).contains(&cancel));
         let stopped = Instant::now();
-        let (at, ()) = wait_got(&two.a, 20, |m| (m == cancel).then_some(()));
+        let (at, ()) = wait_got(&r.two.a, 20, |m| (m == cancel).then_some(()));
         assert!(at - stopped > Duration::from_secs(4), "{:?}", at - stopped);
         // So does its source.
-        wait_got(&two.b, 5, |m| (m == cancel).then_some(()));
+        wait_got(&r.two.b, 5, |m| (m == cancel).then_some(()));
+    }
+
+    #[test]
+    fn a_drop_is_watched_on_after_its_side_did_not_answer_for_a_moment() {
+        // Its desktop is another for a moment, it hangs with the mouse at
+        // rest, and with the mouse moving.
+        for (case, moving) in [("desktop", true), ("rest", false), ("moving", true)] {
+            let mut r = relayed_onto_a("helped-relay-hangs");
+            r.lets_go();
+            let cancel = r.cancel();
+            r.chunk(0);
+            input_of(&r.two.a, 200);
+            if case == "desktop" {
+                r.two.say_a(Msg::Turn { mine: false });
+                for _ in 0..60 {
+                    r.moves();
+                }
+                r.two.say_a(Msg::Turn { mine: true });
+            } else {
+                r.hangs(900, moving);
+            }
+            thread::sleep(Duration::from_millis(300));
+            // The side the input went to keeps it; with none meanwhile, the
+            // drop still has it.
+            let kept = input_of(&r.two.a, 0).contains(&note(HelperNote::Kept));
+            assert_eq!(kept, moving, "{case}");
+            input_of(&r.helper, 0);
+            r.two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            let (to, not) = match moving {
+                true => (&r.helper, &r.two.a),
+                false => (&r.two.a, &r.helper),
+            };
+            wait_got(to, 5, |m| (m == key(30, true)).then_some(()));
+            assert!(!input_of(not, 100).contains(&key(30, true)), "{case}");
+            r.two.script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+
+            // The files still come, then no more of them.
+            for n in 1..4 {
+                r.chunk(n);
+                assert!(!input_of(&r.two.a, 500).contains(&cancel), "{case}");
+            }
+            wait_got(&r.two.a, 20, |m| (m == cancel).then_some(()));
+            wait_got(&r.two.b, 5, |m| (m == cancel).then_some(()));
+            assert!(!input_of(&r.two.a, 1500).contains(&cancel), "{case}: again");
+            assert!(!input_of(&r.two.b, 0).contains(&cancel), "{case}: again");
+        }
+    }
+
+    #[test]
+    fn a_drop_that_ends_well_after_its_side_hung_is_not_called_off() {
+        for moving in [false, true] {
+            let r = relayed_onto_a("helped-relay-hung-well");
+            r.lets_go();
+            let cancel = r.cancel();
+            // All in there as it hangs, for longer than a drop whose files
+            // are there may take: it says so only after.
+            r.two.say_a(note(HelperNote::FilesIn(r.id)));
+            r.hangs(DRAG_END_WAIT.as_millis() as u64 + 900, moving);
+            thread::sleep(Duration::from_millis(100));
+            r.two.say_a(note(HelperNote::DragDone(1)));
+            let more = (DRAG_STILL + Duration::from_secs(1)).as_millis() as u64;
+            assert!(!input_of(&r.two.a, more).contains(&cancel), "{moving}");
+            assert!(!input_of(&r.two.b, 0).contains(&cancel), "{moving}");
+        }
+    }
+
+    #[test]
+    fn a_drag_held_as_its_side_hangs_is_called_off_on_both_once() {
+        let r = relayed_onto_a("helped-relay-held-hangs");
+        let cancel = r.cancel();
+        input_of(&r.two.a, 200);
+        r.hangs(900, true);
+        let count = |got: &[Msg]| got.iter().filter(|m| **m == cancel).count();
+        let at_a = input_of(&r.two.a, 500);
+        assert_eq!(count(&at_a), 1, "{at_a:?}");
+        assert!(at_a.contains(&left(false)), "{at_a:?}");
+        let more = (DRAG_STILL + Duration::from_secs(1)).as_millis() as u64;
+        assert_eq!(count(&input_of(&r.two.b, more)), 1);
+        assert_eq!(count(&input_of(&r.two.a, 0)), 0);
+    }
+
+    #[test]
+    fn a_drop_whose_side_hangs_and_goes_is_called_off_at_its_source_once() {
+        let mut r = relayed_onto_a("helped-relay-hangs-gone");
+        r.lets_go();
+        r.chunk(0);
+        input_of(&r.two.a, 200);
+        r.hangs(900, true);
+        lock(&r.two.a_say).shutdown().unwrap();
+        let cancel = r.cancel();
+        wait_got(&r.two.b, 5, |m| (m == cancel).then_some(()));
+        let more = (DRAG_STILL + Duration::from_secs(1)).as_millis() as u64;
+        assert!(!input_of(&r.two.b, more).contains(&cancel));
+    }
+
+    #[test]
+    fn a_drop_from_here_is_watched_on_after_its_side_hung() {
+        let two = two_clients("helped-drag-hung", false, true);
+        let (_helper, _say, _socket) = helper_of_a(&two);
+        let id = two.drag_onto_a("one.txt");
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        input_of(&two.a, 200);
+        let held = lock(&two.a_say);
+        thread::sleep(Duration::from_millis(900));
+        drop(held);
+        // Its files are in, and it does not say that the drag is over.
+        two.say_a(note(HelperNote::FilesIn(id)));
+        let cancel = Msg::DragCancel { transfer_id: id };
+        wait_got(&two.a, 10, |m| (m == cancel).then_some(()));
     }
 
     #[test]

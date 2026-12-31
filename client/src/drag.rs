@@ -87,7 +87,8 @@ impl Command for Cmd {
             Cmd::Button { button, down } => Input::Button { button, down },
             Cmd::Key { code, down } => Input::Key { code, down },
             Cmd::Leave => Input::Leave,
-            Cmd::Disconnected | Cmd::Kept => Input::Disconnected,
+            Cmd::Kept => Input::Passed,
+            Cmd::Disconnected => Input::Disconnected,
             Cmd::Motion { .. }
             | Cmd::Wheel { .. }
             | Cmd::Turn
@@ -269,6 +270,7 @@ mod tests {
                 },
             ),
             (Cmd::Wheel { dx: 0, dy: 120 }, Input::Other),
+            (Cmd::Kept, Input::Passed),
             (Cmd::Disconnected, Input::Disconnected),
         ];
         for (cmd, input) in cases {

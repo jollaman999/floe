@@ -902,6 +902,8 @@ pub enum Input {
     },
     /// The cursor left this screen.
     Leave,
+    /// The input goes to this client's other connection.
+    Passed,
     /// The connection to the server ended.
     Disconnected,
     /// Anything else (motion, wheel): passed on.
@@ -1851,7 +1853,7 @@ impl Drag {
                 self.after_enter = after_enter.filter(|_| down);
                 return None;
             }
-            Input::Enter | Input::Leave | Input::Disconnected => self.end_over(),
+            Input::Enter | Input::Leave | Input::Passed | Input::Disconnected => self.end_over(),
             // The left one itself, while a drag's button is in as it: let
             // go of, it would drop. Not the press a new drag waits for.
             Input::Button {
@@ -1897,7 +1899,7 @@ impl Drag {
                 (Refused::Up(b), Input::Button { button, down: true }) if button == b => {
                     self.refused = None;
                 }
-                (_, Input::Leave | Input::Disconnected) => self.refused = None,
+                (_, Input::Leave | Input::Passed | Input::Disconnected) => self.refused = None,
                 _ => {}
             }
         }
@@ -1997,6 +1999,18 @@ impl Drag {
             }
             Input::Leave => {
                 self.call_off(Why::Here, "the cursor left");
+                self.put_begun();
+                self.forget_refused();
+                Some(cmd)
+            }
+            // A drop still waiting for its files would land wherever the
+            // cursor is by then. The server is told: it may still have them
+            // sent.
+            Input::Passed => {
+                self.call_off(
+                    Why::Here,
+                    "the input went to this client's other connection",
+                );
                 self.put_begun();
                 self.forget_refused();
                 Some(cmd)
@@ -2487,7 +2501,7 @@ impl DragCtl {
             Input::Leave if self.shared.with(Drag::leaves_later) => None,
             // Each lets go of the buttons held down: a drop, were it to
             // overtake a drag being called off.
-            Input::Enter | Input::Leave | Input::Disconnected => {
+            Input::Enter | Input::Leave | Input::Passed | Input::Disconnected => {
                 self.shared.with_refused(|d| d.cmd(cmd, now()))
             }
             _ => self.shared.with(|d| d.cmd(cmd, now())),
@@ -3212,6 +3226,37 @@ pub(crate) mod tests {
             assert!(!r.drag.active());
             // The files coming later go to the clipboard as a copy.
             assert!(!r.drag.finished(&received(42)));
+        }
+    }
+
+    #[test]
+    fn a_drop_that_waits_as_the_input_goes_to_the_other_connection_is_told_off() {
+        for held in [false, true] {
+            let mut r = rig();
+            let now = Instant::now();
+            r.begin();
+            if held {
+                assert_eq!(r.drag.cmd(UP, now), None);
+            }
+            assert_eq!(r.drag.cmd(Cmd::Passed, now), Some(Cmd::Passed));
+            assert_eq!(r.calls().last(), Some(&Call::Cancel));
+            assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
+            assert!(!r.drag.active());
+        }
+        // One dropped, or called off by the server, is not told again.
+        for dropped in [false, true] {
+            let mut r = rig();
+            let now = Instant::now();
+            r.begin();
+            if dropped {
+                assert!(r.drag.finished(&received(42)));
+                assert_eq!(r.drag.cmd(UP, now), None);
+                assert_eq!(r.injected(), [UP]);
+            } else {
+                r.drag.server_cancel(42);
+            }
+            assert_eq!(r.drag.cmd(Cmd::Passed, now), Some(Cmd::Passed));
+            assert_eq!(r.replies(), []);
         }
     }
 
