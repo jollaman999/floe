@@ -7616,12 +7616,9 @@ mod tests {
 
     #[test]
     fn a_key_does_not_wait_for_a_picture_before_it_to_be_taken_in() {
-        use crate::cliplink::tests::{Boxed, FakeClipboard};
-        // Little to send, much to unpack.
-        let formats = vec![(clip::MIME_PNG.to_owned(), picture(3840, 2160, 0))];
-        let started = Instant::now();
-        clip::fingerprint(&formats).unwrap();
-        let unpacking = started.elapsed();
+        use crate::cliplink::tests::{Boxed, FakeClipboard, hold_taking_in};
+        let formats = vec![(clip::MIME_PNG.to_owned(), picture(640, 480, 3))];
+        let hold = hold_taking_in(formats[0].1.len());
         let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
         let fake = FakeClipboard::default();
@@ -7652,27 +7649,22 @@ mod tests {
         while let Some(m) = offer.next() {
             server.send(&m).unwrap();
         }
-        let sent = Instant::now();
         let key = Msg::Key {
             code: 30,
             down: true,
         };
         server.send(&key).unwrap();
-        while !matches!(
-            cmds.recv_timeout(Duration::from_secs(60)).unwrap(),
-            Cmd::Key { .. }
-        ) {}
-        let took = sent.elapsed();
-        assert!(
-            took < unpacking / 4,
-            "{took:?}, of {unpacking:?} to unpack it"
-        );
-        let deadline = Instant::now() + unpacking * 20;
-        while fake.sets.lock().unwrap().is_empty() {
-            assert!(Instant::now() < deadline, "not put");
-            thread::sleep(Duration::from_millis(5));
+        // The picture is not taken in until the key is here.
+        loop {
+            match cmds.recv_timeout(Duration::from_secs(10)) {
+                Ok(Cmd::Key { .. }) => break,
+                Ok(_) => {}
+                Err(e) => panic!("the key waits for the picture: {e}"),
+            }
         }
-        assert_eq!(*fake.sets.lock().unwrap(), vec![formats]);
+        assert!(fake.sets.lock().unwrap().is_empty());
+        drop(hold);
+        assert_eq!(fake.wait_sets(1), vec![formats]);
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }

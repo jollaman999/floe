@@ -122,6 +122,8 @@ impl Offered {
 
     /// Takes as long as it is large.
     fn into_formats(self) -> Formats {
+        #[cfg(test)]
+        tests::wait_to_take_in(&self);
         match self {
             Offered::Formats(f) => f,
             Offered::Whole(w) => w.into_formats(),
@@ -1002,6 +1004,26 @@ pub(crate) mod tests {
     use clip::{ClipError, MIME_PNG, MIME_TEXT, OnChange};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    /// The size of an offer of one format that a test holds up as it is to
+    /// be taken in, and what ends with the hold.
+    static HELD: Mutex<Option<(usize, mpsc::Receiver<()>)>> = Mutex::new(None);
+
+    /// Holds up whoever is to take in the offer of one format of `size`
+    /// bytes, a size of no other test's, until what this returns is dropped.
+    pub(crate) fn hold_taking_in(size: usize) -> mpsc::Sender<()> {
+        let (hold, held) = mpsc::channel();
+        *lock(&HELD) = Some((size, held));
+        hold
+    }
+
+    pub(super) fn wait_to_take_in(offered: &Offered) {
+        let its = |held: &mut (usize, _)| matches!(offered.sizes()[..], [(_, n)] if n == held.0);
+        let held = lock(&HELD).take_if(its);
+        if let Some((_, held)) = held {
+            let _ = held.recv();
+        }
+    }
 
     /// A clipboard whose changes the test makes and whose sets it reads.
     #[derive(Clone, Default)]
