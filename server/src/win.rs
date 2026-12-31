@@ -1819,6 +1819,13 @@ unsafe extern "system" fn wnd_proc(
                 c.log_stats();
                 c.engine.is_remote()
             });
+            warp(
+                with_ctx(|c| {
+                    c.engine.follow_held(&mut c.out);
+                    c.flush()
+                })
+                .flatten(),
+            );
             if remote == Some(true) {
                 rehook_keyboard();
             }

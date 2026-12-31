@@ -2015,6 +2015,16 @@ impl Engine {
         held
     }
 
+    /// Goes where the client the cursor is on has its input now, as each
+    /// event does first: a button held still brings none, and the side that
+    /// hangs, or is gone, may let go of it unless the other one has it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn follow_held(&mut self, out: &mut Vec<Out>) {
+        if self.is_remote() && self.held_buttons != 0 {
+            self.check_live(out);
+        }
+    }
+
     /// Comes back to the server, if remote, while the server's session is
     /// locked or not at the console. Each event does this first; the
     /// capture calls it too when it learns of the lock.
@@ -4632,6 +4642,33 @@ pub(crate) mod tests {
             }
             e.on_raw_motion(1, 0, &mut out);
             assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)], "gone: {gone}");
+        }
+    }
+
+    #[test]
+    fn a_button_held_still_goes_over_with_no_event() {
+        for button in [true, false] {
+            let mut e = single(RIGHT, CLIENT);
+            e.live.set_pair(both(1, 2));
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            if button {
+                assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+            }
+            // The helper hangs: the user's Floe has the input.
+            e.live.hand_over(0, 1, session(2));
+            e.live.set_pair(layout::Pair {
+                helper_can: false,
+                ..both(1, 2)
+            });
+            out.clear();
+            e.follow_held(&mut out);
+            if button {
+                assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)]);
+                out.clear();
+                e.follow_held(&mut out);
+            }
+            assert_eq!(out, [], "button: {button}");
         }
     }
 
