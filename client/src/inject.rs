@@ -946,6 +946,19 @@ pub trait DirectMotion: Send + Sync {
         queue_commands(order, cmds, now, decide)
     }
 
+    /// Whether what [`DirectMotion::motions`] put in goes on by itself after
+    /// it returned, and all of it is done: what came of a stroke meanwhile
+    /// goes in at once then, rather than after all that waits is read.
+    fn idle(&self) -> bool {
+        false
+    }
+
+    /// Waits until what [`DirectMotion::motions`] put in is done, where that
+    /// goes on after it returned, or until `hurry`; whether it is done.
+    fn settle(&self, _hurry: &dyn Fn() -> bool) -> bool {
+        true
+    }
+
     /// While the injector is at work, which piece of work that is, counted
     /// up: the same one later on is one that hangs.
     fn working(&self) -> Option<u64> {

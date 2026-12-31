@@ -2280,6 +2280,14 @@ impl Reading {
         }
     }
 
+    /// Whether a button waits for what is still to be read: that goes in
+    /// then without a wait for what is in already. A Mac that took 0.1 s for
+    /// each move had the button go in after [`CATCH_UP`], and a circle of its
+    /// stroke was missing.
+    fn awaited(&self) -> bool {
+        self.awaited.load(Ordering::SeqCst)
+    }
+
     /// Waits, if the stroke lacks positions a button does not bring along
     /// (see [`Order::lacks`]), for as long as the motion thread may still
     /// have them, up to [`CATCH_UP`]. Lost ones are not waited for.
@@ -2349,6 +2357,14 @@ fn motion_loop(
     let mut waiting = Waiting::default();
     // Motions wait for a button (see [`Order::waits`]).
     let mut waits = false;
+    // More waits to be read, and what went in was not waited for (see
+    // [`DirectMotion::settle`]).
+    let (mut more, mut unsettled) = (false, false);
+    let settle = || {
+        direct
+            .as_ref()
+            .is_none_or(|d| d.settle(&|| reading.awaited()))
+    };
     // The newest position put in, and the newest read, to tell the server's
     // repeats apart.
     let (mut last_pos, mut last_read) = (None, None);
@@ -2401,8 +2417,16 @@ fn motion_loop(
                 let came = Instant::now();
                 acks.heard();
                 took(&rx, m, &mut read);
-                let until = came + READ_ON;
-                let superseded = drain_waiting(&mut rx, &mut waiting, &mut read, until);
+                let mut superseded = 0;
+                loop {
+                    let until = Instant::now() + READ_STEP;
+                    superseded += drain_waiting(&mut rx, &mut waiting, &mut read, until);
+                    more = Instant::now() >= until && proto::sock::has_waiting(rx.socket());
+                    let idle = || cmds.button_held() && direct.as_ref().is_some_and(|d| d.idle());
+                    if !more || came.elapsed() >= READ_ON || idle() {
+                        break;
+                    }
+                }
                 stats.accepted += read.len() as u64;
                 stats.superseded += superseded;
                 stats.made_up += read.len() as u64 - 1 - superseded;
@@ -2422,6 +2446,9 @@ fn motion_loop(
             }
         }
         if !read.is_empty() || waits {
+            if more && unsettled {
+                settle();
+            }
             let put = put_in(direct.as_deref(), &cmds, order, &mut path, |o, path| {
                 o.moved(&read, path);
                 waits = o.waits();
@@ -2435,8 +2462,13 @@ fn motion_loop(
                 return;
             }
             read.clear();
+            unsettled |= !path.is_empty();
         }
         reading.at_it(false);
+        // With more to read, that is done meanwhile.
+        if unsettled && !std::mem::take(&mut more) {
+            unsettled = !settle();
+        }
         if want == MOTION_POLL_MOVING {
             stats.brief_wakes += 1;
             stats.brief += now.elapsed();
@@ -2506,6 +2538,13 @@ fn took(rx: &MotionReceiver, m: Motion, read: &mut Vec<Motion>) {
 /// never end, and the cursor stood still for as long (1.5 s seen on macOS at
 /// 8000 Hz). All that waits after a second held up takes less.
 const READ_ON: Duration = Duration::from_millis(50);
+
+/// How often the motion thread, reading on, looks whether what it put in of a
+/// stroke is done (see [`DirectMotion::idle`]) and more may go in. The window
+/// server of macOS took 0.2 to 0.4 ms for each move, so a button behind 1.2 s
+/// of a stroke that waited went in after both 50 ms of reading and 50 ms of
+/// that.
+const READ_STEP: Duration = Duration::from_millis(1);
 
 /// Reads whatever accepted datagrams are already waiting, their positions
 /// into `read` behind those there (see [`took`]), and returns how many; with
@@ -4203,6 +4242,210 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
         let log = shared.lock().0.clone();
         log
+    }
+
+    /// An injector that is done with a motion only `each` after it returned,
+    /// as the window server of macOS; what went in, and when.
+    struct Slow {
+        each: Duration,
+        busy: Mutex<Instant>,
+        puts: Mutex<Vec<(Instant, usize)>>,
+    }
+
+    impl DirectMotion for Slow {
+        fn motions(
+            &self,
+            order: &Mutex<Order>,
+            _: &CmdSender,
+            path: &mut Vec<Pos>,
+            decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+        ) -> bool {
+            decide(&mut lock_order(order), path);
+            let now = Instant::now();
+            *self.busy.lock().unwrap() = now + self.each;
+            self.puts.lock().unwrap().push((now, path.len()));
+            true
+        }
+
+        fn idle(&self) -> bool {
+            Instant::now() >= *self.busy.lock().unwrap()
+        }
+
+        fn settle(&self, hurry: &dyn Fn() -> bool) -> bool {
+            while !self.idle() && !hurry() {
+                thread::sleep(Duration::from_micros(50));
+            }
+            self.idle()
+        }
+    }
+
+    /// Runs `test` with a client that has the left button down (count 1,
+    /// before position 0) and an injector that takes `each` for a motion.
+    fn with_a_stroke<T>(
+        each: Duration,
+        test: impl FnOnce(&mut Conn, &UdpSocket, SocketAddr, &Slow, &mpsc::Receiver<Cmd>) -> T,
+    ) -> T {
+        let (listener, udp) = loopback_ports();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap().into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let slow = Arc::new(Slow {
+            each,
+            busy: Mutex::new(Instant::now()),
+            puts: Mutex::default(),
+        });
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let client = {
+            let (ev_tx, slow) = (ev_tx.clone(), slow.clone());
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: Some(slow),
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut conn = accept(&listener);
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (_, peer) = udp.recv_from(&mut [0; 64]).unwrap();
+        conn.send(&Msg::Enter { x: 0, y: 5 }).unwrap();
+        conn.send(&left_at(1, 0, Vec::new())).unwrap();
+        conn.send(&Msg::Ping { t_us: 9 }).unwrap();
+        while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        let got = test(&mut conn, &udp, peer, &slow, &cmd_rx);
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+        got
+    }
+
+    /// The median of what `once` takes in five tries: a computer that is busy
+    /// with other things makes one of them longer or shorter.
+    fn usually(once: impl Fn() -> Duration) -> Duration {
+        let mut took: Vec<Duration> = (0..5).map(|_| once()).collect();
+        took.sort();
+        took[2]
+    }
+
+    fn step_at(i: u64) -> proto::Spot {
+        proto::Spot {
+            x: (i % 800) as i32,
+            y: 5,
+            frac: (0, 0),
+        }
+    }
+
+    fn left_at(count: u8, before: u64, trail: Vec<proto::Spot>) -> Msg {
+        Msg::ButtonAt {
+            button: BUTTON_LEFT,
+            down: count % 2 == 1,
+            count,
+            at: step_at(before),
+            before,
+            trail,
+        }
+    }
+
+    /// Nothing of 1.2 s of a stroke went in until all of it was read, or for
+    /// 50 ms, and a Mac took as long again for the moves then.
+    #[test]
+    fn a_stroke_goes_in_while_more_of_it_is_read() {
+        let each = Duration::from_millis(4);
+        let once = || {
+            with_a_stroke(each, |conn, udp, peer, slow, _| {
+                let key = conn.udp_tx_key();
+                let trail: Vec<_> = (0..300).map(step_at).collect();
+                let sealed = |i| key.seal_stroke(i, 0, step_at(i), 1, &trail);
+                let packets: Vec<Vec<u8>> = (300..12_300).map(sealed).collect();
+                // From more threads than read them, so that they never end.
+                let start = Instant::now();
+                thread::scope(|s| {
+                    for part in 0..4 {
+                        let mine = packets.iter().skip(part).step_by(4);
+                        s.spawn(move || {
+                            for p in mine {
+                                let _ = udp.send_to(p, peer);
+                                if start.elapsed() > READ_ON * 2 {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+                let puts = slow.puts.lock().unwrap();
+                puts.first().map_or(Duration::MAX, |first| first.0 - start)
+            })
+        };
+        let first = usually(once);
+        assert!(first < READ_ON / 2, "the first after {first:?}");
+    }
+
+    /// The button waited for the cursor to get where it was put, though
+    /// nothing else of the stroke was to come.
+    #[test]
+    fn a_button_does_not_wait_for_what_is_put_in_to_be_done() {
+        let once = || {
+            with_a_stroke(CATCH_UP * 4, |conn, udp, peer, slow, cmds| {
+                let key = conn.udp_tx_key();
+                let first = key.seal_stroke(0, 0, step_at(0), 1, &[]);
+                udp.send_to(&first, peer).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while slow.puts.lock().unwrap().is_empty() {
+                    assert!(Instant::now() < deadline, "the first does not go in");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // Those numbered 1 to 97 are lost.
+                let end = (98..100).map(step_at).collect();
+                let sent = Instant::now();
+                conn.send(&left_at(2, 100, end)).unwrap();
+                let up = Cmd::Button {
+                    button: BUTTON_LEFT,
+                    down: false,
+                };
+                while cmds.recv_timeout(Duration::from_secs(5)).unwrap() != up {}
+                sent.elapsed()
+            })
+        };
+        let waited = usually(once);
+        assert!(waited < CATCH_UP / 2, "{waited:?}");
+    }
+
+    /// It went in after [`CATCH_UP`], and the end of the stroke not at all.
+    #[test]
+    fn a_stroke_goes_in_before_its_button_though_the_injector_is_slow() {
+        let once = || {
+            with_a_stroke(CATCH_UP * 4, |conn, udp, peer, slow, cmds| {
+                let key = conn.udp_tx_key();
+                let put = || -> usize { slow.puts.lock().unwrap().iter().map(|p| p.1).sum() };
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let first = key.seal_stroke(0, 0, step_at(0), 1, &[]);
+                udp.send_to(&first, peer).unwrap();
+                while put() < 1 {
+                    assert!(Instant::now() < deadline, "the first does not go in");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // These come while that is not done, and are not lost.
+                for i in 1..60 {
+                    let step = key.seal_stroke(i, 0, step_at(i), 1, &[]);
+                    udp.send_to(&step, peer).unwrap();
+                }
+                let end = (58..60).map(step_at).collect();
+                conn.send(&left_at(2, 60, end)).unwrap();
+                let up = Cmd::Button {
+                    button: BUTTON_LEFT,
+                    down: false,
+                };
+                while cmds.recv_timeout(Duration::from_secs(5)).unwrap() != up {}
+                // Those the button brings along may be in twice.
+                put()
+            })
+        };
+        let most = (0..5).map(|_| once()).find(|&n| n >= 58);
+        assert!(most.is_some(), "the stroke is not in before the button");
     }
 
     #[test]

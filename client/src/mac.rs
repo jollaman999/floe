@@ -312,21 +312,42 @@ pub(crate) fn start(
 /// window server took it (see [`Landing`]).
 struct Direct(Arc<Shared<Injector>>);
 
-impl Direct {
-    /// Waits until the moves just posted are taken. The injector is free
+impl DirectMotion for Direct {
+    fn motions(
+        &self,
+        order: &Mutex<Order>,
+        cmds: &CmdSender,
+        path: &mut Vec<Pos>,
+        decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
+    ) -> bool {
+        self.0.motions(order, cmds, path, decide)
+    }
+
+    /// Whether the moves posted are taken, or not awaited.
+    fn idle(&self) -> bool {
+        let awaited = self.0.lock().landing.awaited(Instant::now());
+        awaited.is_none_or(|(ty, all)| !rises_to(taken(ty), all))
+    }
+
+    /// Waits until the moves posted are taken. The injector is free
     /// meanwhile: a button does not wait.
-    fn land(&self) {
+    fn settle(&self, hurry: &dyn Fn() -> bool) -> bool {
         let started = Instant::now();
         let (awaited, patience) = {
             let mut inj = self.0.lock();
             (inj.landing.awaited(started), inj.landing.patience())
         };
-        let Some((ty, all)) = awaited else { return };
+        let Some((ty, all)) = awaited else {
+            return true;
+        };
         let was = taken(ty);
         let moves = all.wrapping_sub(was) as i32;
         let mut wait = LandWait::new(all, was, patience);
         let mut looked = started;
         while rises_to(taken(ty), all) {
+            if hurry() {
+                return false;
+            }
             thread::sleep(LOOK_EVERY);
             let now = Instant::now();
             match wait.look(taken(ty), now - looked) {
@@ -342,7 +363,7 @@ impl Direct {
                             off.as_secs()
                         ));
                     }
-                    return;
+                    return true;
                 }
             }
         }
@@ -351,22 +372,7 @@ impl Direct {
         if moves > 0 {
             inj.landed.measured(started.elapsed(), moves as usize);
         }
-    }
-}
-
-impl DirectMotion for Direct {
-    fn motions(
-        &self,
-        order: &Mutex<Order>,
-        cmds: &CmdSender,
-        path: &mut Vec<Pos>,
-        decide: &mut dyn FnMut(&mut Order, &mut Vec<Pos>),
-    ) -> bool {
-        let put = self.0.motions(order, cmds, path, decide);
-        if put && !path.is_empty() {
-            self.land();
-        }
-        put
+        true
     }
 
     fn commands(
