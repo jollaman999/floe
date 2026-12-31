@@ -872,6 +872,7 @@ impl Capturer {
                     }
                 }
             }
+            self.files_told();
             self.look_at_waits();
             if let Err(why) = self.follow_crossing() {
                 return self.fail(why);
@@ -904,8 +905,11 @@ impl Capturer {
                 wake.wake();
             }));
         }
+        let mut engine = p.engine;
+        let wake = self.portal.waker();
+        engine.wake_with(move || wake.wake());
         let mut a = Active {
-            engine: p.engine,
+            engine,
             motion,
             events: p.events,
             end: p.end,
@@ -1345,6 +1349,18 @@ impl Capturer {
             }
         }
         self.flush();
+    }
+
+    /// Carries a file drag over that was reported just after the cursor went
+    /// to a client, with no input since (see [`Engine::files_told`]). No
+    /// button is seen here before that, so none stops the cursor at an edge.
+    fn files_told(&mut self) {
+        if let Some(a) = &mut self.active {
+            a.engine.files_told(&mut self.out);
+            if !self.out.is_empty() {
+                self.flush();
+            }
+        }
     }
 
     /// Carries out queued outputs.

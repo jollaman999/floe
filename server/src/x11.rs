@@ -808,7 +808,8 @@ fn border_room((x, y): (i32, i32), monitors: &[Rect]) -> Option<(i32, i32)> {
     Some((room_x, room_y))
 }
 
-/// Ends the capture thread: the flag, and what wakes it to look at it.
+/// Ends the capture thread: the flag, and what wakes it to look at it, or
+/// at a file drag reported (see [`Ctx::files_told`]).
 struct Stop {
     flag: AtomicBool,
     wake: Wake,
@@ -1294,6 +1295,19 @@ impl Ctx {
         Ok(true)
     }
 
+    /// Lets a file drag that rests on an edge go over once it is reported
+    /// (see [`Engine::files_told`]), the pointer still being there and its
+    /// button down, whose release may not be read yet. True if it asked the
+    /// X server for that.
+    fn files_told(&mut self) -> Result<bool, String> {
+        let looks = self.engine.files_told(&mut self.out);
+        if looks && self.x.buttons() != 0 {
+            self.local_move()?;
+        }
+        self.flush_all();
+        Ok(looks)
+    }
+
     /// How long until [`Ctx::local_recheck`] has something to do; not before
     /// the edges are looked at again after a failed grab.
     fn recheck_in(&self) -> Option<Duration> {
@@ -1588,7 +1602,6 @@ fn wait_ready(
     let mut fds = [
         PollFd::from_borrowed_fd(fds[0], PollFlags::IN),
         PollFd::from_borrowed_fd(fds[1], PollFlags::IN),
-        // Left readable: it is woken only to stop.
         PollFd::from_borrowed_fd(stop.wake.as_fd(), PollFlags::IN),
     ];
     let t = timeout.map(|d| Timespec {
@@ -1596,9 +1609,13 @@ fn wait_ready(
         tv_nsec: d.subsec_nanos() as _,
     });
     match rustix::event::poll(&mut fds, t.as_ref()) {
-        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
-        Err(e) => Err(e.into()),
+        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        Err(e) => return Err(e.into()),
     }
+    if !fds[2].revents().is_empty() {
+        stop.wake.clear();
+    }
+    Ok(())
 }
 
 fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Result<(), String>>) {
@@ -1647,6 +1664,10 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
         stats: Stats::default(),
     };
     c.engine.set_monitors(&c.monitors);
+    {
+        let stop = stop.clone();
+        c.engine.wake_with(move || stop.wake.wake());
+    }
     c.follow_hotkey();
     c.sync_keys();
     let _ = ready.send(Ok(()));
@@ -1664,7 +1685,12 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
             c.refresh_monitors();
             c.log_stats();
         }
-        if let Err(e) = c.drain() {
+        let read = c.drain().and_then(|()| match c.files_told()? {
+            // Its replies may have brought events along.
+            true => c.drain(),
+            false => Ok(()),
+        });
+        if let Err(e) = read {
             broken = Some(e);
             break;
         }
@@ -2372,6 +2398,99 @@ mod tests {
             stats: Stats::default(),
         };
         (c, rx)
+    }
+
+    /// Starts an X server of its own, as the test above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_a_file_drag_at_rest_on_the_edge_goes_over() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (mut server, _alone) = x_server();
+        let mut failed = Vec::new();
+        for (case, goes) in [
+            ("at rest", true),
+            ("back from the edge", false),
+            ("let go", false),
+        ] {
+            let plan =
+                layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
+            let live = Arc::new(layout::Live::new(plan.len()));
+            live.set(
+                0,
+                Some(layout::Present {
+                    id: 7,
+                    size: crate::edge::Size { w: 800, h: 600 },
+                    scale_pct: 100,
+                    monitors: layout::Monitors::default(),
+                }),
+            );
+            let drag = crate::drag::DragState::new();
+            drag.set_starter(Some(Box::new(|_| Some(100))));
+            let (events, rx) = mpsc::channel();
+            let capture = start_capture(CaptureParams {
+                engine: Engine::new(layout::Shared {
+                    plan: Arc::new(plan),
+                    live,
+                })
+                .with_drag(drag.clone()),
+                motion: MotionOut::start(Arc::default(), Arc::default()).unwrap(),
+                events: events.clone(),
+                sink: SinkSlot::default(),
+                end: crate::CaptureEnd {
+                    run: 3,
+                    events,
+                    why: None,
+                },
+                may_ask: true,
+                drag: drag.clone(),
+            })
+            .unwrap();
+            let (user, screen) = RustConnection::connect(None).unwrap();
+            let root = user.setup().roots[screen].root;
+            let put = |ty: u8, detail: u8, x: i16| {
+                user.xtest_fake_input(ty, detail, 0, root, x, 0, 0).unwrap();
+                user.flush().unwrap();
+            };
+            thread::sleep(Duration::from_millis(100));
+            put(xproto::MOTION_NOTIFY_EVENT, 1, -300);
+            thread::sleep(Duration::from_millis(50));
+            put(xproto::BUTTON_PRESS_EVENT, 1, 0);
+            thread::sleep(Duration::from_millis(50));
+            put(xproto::MOTION_NOTIFY_EVENT, 1, 2000);
+            // As long as a strip takes to know of the files.
+            thread::sleep(Duration::from_millis(200));
+            match case {
+                "back from the edge" => put(xproto::MOTION_NOTIFY_EVENT, 1, -20),
+                "let go" => put(xproto::BUTTON_RELEASE_EVENT, 1, 0),
+                _ => {}
+            }
+            // At once: the capture may not have read that yet.
+            user.get_input_focus().unwrap().reply().unwrap();
+            drag.set_files(vec!["/tmp/a".into()]);
+            thread::sleep(Duration::from_millis(300));
+            let before = sleeps("capture");
+            thread::sleep(Duration::from_millis(500));
+            let idle = sleeps("capture") - before;
+            put(xproto::BUTTON_RELEASE_EVENT, 1, 0);
+            thread::sleep(Duration::from_millis(100));
+            let mut told = [0; 4];
+            for e in rx.try_iter() {
+                match e {
+                    Event::Send(Msg::Enter { .. }) => told[0] += 1,
+                    Event::Send(Msg::DragFiles { .. }) => told[1] += 1,
+                    Event::Send(Msg::Button { down, .. }) => told[if down { 2 } else { 3 }] += 1,
+                    Event::Send(Msg::ButtonAt { down, .. }) => told[if down { 2 } else { 3 }] += 1,
+                    _ => {}
+                }
+            }
+            capture.stop();
+            if told != [i32::from(goes); 4] || idle > 2 {
+                failed.push(format!("{case}: {told:?}, woke {idle} times at rest"));
+            }
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
     }
 
     /// Starts an X server of its own, as the test above.

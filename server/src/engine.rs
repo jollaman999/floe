@@ -11,7 +11,7 @@ use proto::{
 
 use crate::Side;
 use crate::crossing;
-use crate::drag::{DragState, RemoteDrag};
+use crate::drag::{DragState, RemoteDrag, Waker};
 use crate::edge::{self, Border, Rect, Size, Step};
 use crate::keymap;
 use crate::layout::{self, Entry, Hop, Live, Piece, Plan, Present, Root};
@@ -135,6 +135,11 @@ pub struct Engine {
     local_buttons: u32,
     /// What the drag source reports; `None` without one.
     drag: Option<Arc<DragState>>,
+    /// Has the capture call [`Engine::files_told`].
+    waking: Option<Waking>,
+    /// The last local move was at a border it did not go over at for the
+    /// button held: it does once that turns out to hold a file drag.
+    held_at_edge: bool,
     /// Bit `n` set: button `n` holds a file drag carried to the client.
     drag_buttons: u32,
     /// The copy and top-level names of the carried drag when it came from
@@ -208,6 +213,15 @@ pub struct Engine {
     monitors: Vec<Rect>,
     /// See [`Engine::take_lone_modifier`].
     lone_modifier: bool,
+}
+
+/// The waker of an engine in its [`DragState`], for as long as the engine is.
+struct Waking(Arc<DragState>, Waker);
+
+impl Drop for Waking {
+    fn drop(&mut self) {
+        self.0.wake_no_more(&self.1);
+    }
 }
 
 /// The evdev codes of the modifier keys, left and right, by kind.
@@ -424,6 +438,8 @@ impl Engine {
             held_buttons: 0,
             local_buttons: 0,
             drag: None,
+            waking: None,
+            held_at_edge: false,
             drag_buttons: 0,
             relayed: None,
             own: None,
@@ -457,6 +473,34 @@ impl Engine {
     pub(crate) fn with_drag(mut self, drag: Arc<DragState>) -> Self {
         self.drag = Some(drag);
         self
+    }
+
+    /// Has `wake` called, on another thread, for the capture's thread to call
+    /// [`Engine::files_told`]. It must not wait.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub(crate) fn wake_with(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.waking = self.drag.as_ref().map(|d| {
+            let wake: Waker = Arc::new(wake);
+            d.wake_with(wake.clone());
+            Waking(d.clone(), wake)
+        });
+    }
+
+    /// The drag source may have reported a file drag since the last event:
+    /// it learns of one a little after the drag reached the border, and the
+    /// mouse may be at rest by then. One that just went over as a plain
+    /// cursor is carried (see [`LATE_DRAG`]). True when the cursor was
+    /// stopped at a border for the button held: the capture then looks where
+    /// it is now, as after a move ([`Engine::on_local_move`]). Costs next to
+    /// nothing when nothing was reported.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn files_told(&mut self, out: &mut Vec<Out>) -> bool {
+        if !self.drag.as_ref().is_some_and(|d| d.take_told()) {
+            return false;
+        }
+        self.check_live(out);
+        self.carry_late_drag(out);
+        self.held_at_edge && !self.is_remote() && self.drag.as_ref().is_some_and(|d| d.file_drag())
     }
 
     /// Lets the cursor leave a client with a button held while `remote`
@@ -895,6 +939,7 @@ impl Engine {
         log_cuts(&self.plan, &self.seen.1, &now, &cuts);
         self.seen = (generation, now);
         self.cuts = cuts;
+        self.held_at_edge = false;
     }
 
     /// Where the local cursor at the border of `hit` enters its client, if
@@ -1016,7 +1061,8 @@ impl Engine {
     ///
     /// With a button held the cursor stays on the server (moving a window or
     /// selecting text there), except while the drag source reports a file
-    /// drag over the edge: then the drag goes over to the client too. The
+    /// drag over the edge: then the drag goes over to the client too, also
+    /// one reported only after this move ([`Engine::files_told`]). The
     /// button of a drag that came over from a client and is not let go yet
     /// does not hold the cursor either: that drag goes on to the client,
     /// relayed as one from a client to another, and its button-up there is
@@ -1028,12 +1074,14 @@ impl Engine {
         if was_remote {
             return true;
         }
+        self.held_at_edge = false;
         if hits.is_empty() || self.locked() {
             return false;
         }
         let file_drag = self.drag.as_ref().is_some_and(|d| d.file_drag());
         let sinking = self.sink_buttons & self.local_buttons;
         if self.local_buttons & !sinking != 0 && !file_drag {
+            self.held_at_edge = true;
             return false;
         }
         if !self.may_cross() {
@@ -1629,6 +1677,7 @@ impl Engine {
                 }
             } else {
                 self.local_buttons &= !b;
+                self.held_at_edge = false;
                 if self.local_buttons == 0
                     && let Some(d) = &self.drag
                 {
@@ -1758,6 +1807,7 @@ impl Engine {
         self.muted = 0;
         self.kept = 0;
         self.hot = None;
+        self.held_at_edge = false;
         if !self.is_remote() {
             return false;
         }
@@ -1775,6 +1825,7 @@ impl Engine {
     /// capture calls it too when it learns of the lock.
     pub fn check_lock(&mut self, out: &mut Vec<Out>) {
         if self.locked() {
+            self.held_at_edge = false;
             self.leave(LeaveReason::Locked, out);
         }
     }
@@ -3586,6 +3637,179 @@ pub(crate) mod tests {
             send.then(|| next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
         })));
         d
+    }
+
+    /// What a capture does as it is woken, the local cursor at (`x`, 540).
+    fn woken(e: &mut Engine, x: i32, out: &mut Vec<Out>) {
+        if e.files_told(out) {
+            let at = hit(x, 540);
+            e.on_local_move(if x == 1919 { &at } else { &[] }, out);
+        }
+    }
+
+    /// The cursor at rest on the edge with the left button held, the source
+    /// yet to report what that drags; and how often the capture was woken.
+    fn at_rest(d: &Arc<DragState>) -> (Engine, Vec<Out>, Arc<AtomicU64>) {
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        let woke = Arc::new(AtomicU64::new(0));
+        let w = woke.clone();
+        e.wake_with(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(!e.on_local_move(&hit(1919, 540), &mut out));
+        woken(&mut e, 1919, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        (e, out, woke)
+    }
+
+    #[test]
+    fn a_file_drag_at_rest_on_the_edge_goes_over_as_it_is_reported() {
+        let d = drag_state(true);
+        let (mut e, mut out, woke) = at_rest(&d);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert_eq!(woke.load(Ordering::Relaxed), 1);
+        woken(&mut e, 1919, &mut out);
+        let sent = |out: &[Out]| {
+            let button = |down| {
+                move |o: &&Out| {
+                    **o == Out::Send(Msg::Button {
+                        button: BUTTON_LEFT,
+                        down,
+                    })
+                }
+            };
+            let files = |o: &&Out| matches!(o, Out::Send(Msg::DragFiles { .. }));
+            (
+                out.iter()
+                    .filter(|o| matches!(o, Out::Entered { .. }))
+                    .count(),
+                out.iter().filter(files).count(),
+                out.iter().filter(button(true)).count(),
+                out.iter().filter(button(false)).count(),
+            )
+        };
+        assert_eq!(sent(&out), (1, 1, 1, 0), "{out:?}");
+        // Once: neither told of again nor woken again.
+        woken(&mut e, 1919, &mut out);
+        d.set_files(vec!["/src/a.txt".into()]);
+        woken(&mut e, 1919, &mut out);
+        assert_eq!(sent(&out), (1, 1, 1, 0), "{out:?}");
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(sent(&out), (1, 1, 1, 1), "{out:?}");
+        // The capture is over: nothing is woken any more.
+        d.set_files(Vec::new());
+        let n = woke.load(Ordering::Relaxed);
+        drop(e);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert_eq!(woke.load(Ordering::Relaxed), n);
+    }
+
+    #[test]
+    fn a_capture_that_ends_late_leaves_the_waker_of_the_next_one() {
+        let d = drag_state(true);
+        let (old, ..) = at_rest(&d);
+        let (_new, _, woke) = at_rest(&d);
+        drop(old);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert_eq!(woke.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_file_drag_reported_late_stays_once_the_edge_was_left_or_the_button_up() {
+        static LOCK: AtomicBool = AtomicBool::new(false);
+        type Then = fn(&mut Engine, &mut Vec<Out>, &DragState);
+        let cases: [(&str, i32, Then); 9] = [
+            ("the edge left", 1919, |e, out, _| {
+                e.on_local_move(&[], out);
+            }),
+            ("the edge left unseen", 1900, |_, _, _| {}),
+            ("the button up", 1919, |e, out, _| {
+                e.on_button(BUTTON_LEFT, false, out);
+            }),
+            ("up, and pressed again", 1919, |e, out, _| {
+                e.on_button(BUTTON_LEFT, false, out);
+                e.on_button(BUTTON_LEFT, true, out);
+            }),
+            ("another session", 1919, |e, _, _| {
+                e.live.set(0, Some(session(9)));
+            }),
+            ("the client gone", 1919, |e, _, _| e.live.set(0, None)),
+            ("locked", 1919, |e, _, _| {
+                e.lock = &LOCK;
+                LOCK.store(true, Ordering::Relaxed);
+            }),
+            ("another desktop", 1919, |e, out, _| {
+                e.let_go_unseen(out);
+            }),
+            ("a drag from a client dropped here", 1919, |_, _, d| {
+                d.set_sinking(true);
+            }),
+        ];
+        for (case, x, then) in cases {
+            let d = drag_state(true);
+            let (mut e, mut out, _) = at_rest(&d);
+            then(&mut e, &mut out, &d);
+            d.set_files(vec!["/src/a.txt".into()]);
+            woken(&mut e, x, &mut out);
+            assert!(!e.is_remote() && out.is_empty(), "{case}: {out:?}");
+        }
+        // Called off before the capture gets to it.
+        let d = drag_state(true);
+        let (mut e, mut out, _) = at_rest(&d);
+        d.set_files(vec!["/src/a.txt".into()]);
+        d.set_files(Vec::new());
+        woken(&mut e, 1919, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+        // The files cannot go.
+        let d = drag_state(false);
+        let (mut e, mut out, _) = at_rest(&d);
+        d.set_files(vec!["/src/a.txt".into()]);
+        woken(&mut e, 1919, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_file_drag_reported_at_rest_goes_over_only_as_the_cursor_may() {
+        static CROSSING: AtomicU64 = AtomicU64::new(0);
+        CROSSING.store(
+            crate::crossing::pack(Crossing {
+                cross: Cross::HotkeyOnly,
+                next_screen: None,
+            }),
+            Ordering::Relaxed,
+        );
+        let d = drag_state(true);
+        let (mut e, mut out, _) = at_rest(&d);
+        e.crossing = &CROSSING;
+        d.set_files(vec!["/src/a.txt".into()]);
+        woken(&mut e, 1919, &mut out);
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn a_file_drag_reported_just_after_a_plain_crossing_is_carried_with_no_input_since() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(!e.files_told(&mut out));
+        assert!(
+            matches!(
+                out[..],
+                [
+                    Out::Send(Msg::DragFiles { .. }),
+                    Out::Send(Msg::Button {
+                        button: BUTTON_LEFT,
+                        down: true
+                    })
+                ]
+            ),
+            "{out:?}"
+        );
     }
 
     #[test]

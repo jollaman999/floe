@@ -48,10 +48,16 @@ impl Wake {
         }
         let (ready, woken) = (!fds[0].revents().is_empty(), !fds[1].revents().is_empty());
         if woken {
-            let mut count = [0u8; 8];
-            let _ = rustix::io::read(&self.fd, &mut count);
+            self.clear();
         }
         Ok(ready)
+    }
+
+    /// Uses up the wakes so far, for a thread that polls it along with
+    /// others itself. Look at what was queued after it.
+    pub fn clear(&self) {
+        let mut count = [0u8; 8];
+        let _ = rustix::io::read(&self.fd, &mut count);
     }
 }
 

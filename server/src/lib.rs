@@ -7151,8 +7151,18 @@ mod tests {
         fake(stopped, move |p, stop| {
             let (drag, sink) = (p.drag.clone(), p.sink.clone());
             let (mut e, mut motion, mut out) = (p.engine, p.motion, Vec::new());
+            let mut at = None;
             while !stop.load(Ordering::Acquire) {
+                if e.files_told(&mut out)
+                    && let Some((x, y)) = at
+                {
+                    apply(&mut e, Input::Local(x, y), &mut out);
+                }
+                deliver(&mut out, &mut motion, &p.events);
                 let input = lock(&script).recv_timeout(Duration::from_millis(10));
+                if let Ok(Input::Local(x, y)) = &input {
+                    at = Some((*x, *y));
+                }
                 match input {
                     Ok(Input::Drag(paths)) => drag.set_files(paths),
                     Ok(Input::Sink(f)) => *lock(&sink) = Some(f),
@@ -12720,6 +12730,32 @@ mod tests {
                 .is_err(),
             "b got the dragged files"
         );
+    }
+
+    #[test]
+    fn a_file_drag_thrown_at_the_edge_goes_over_with_the_mouse_at_rest() {
+        let two = two_clients("drag-rest", false, true);
+        let path = two.src.join("thrown.txt");
+        std::fs::write(&path, b"thrown").unwrap();
+        two.script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        two.script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(input_of(&two.a, 200), [], "not known to be files yet");
+        // The strip at the edge hears of the drag. No move comes any more.
+        two.script.send(Input::Drag(vec![path])).unwrap();
+        wait_got(&two.a, 5, |m| {
+            matches!(m, Msg::DragFiles { .. }).then_some(())
+        });
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        let button = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let buttons: Vec<Msg> = input_of(&two.a, 300)
+            .into_iter()
+            .filter(|m| matches!(m, Msg::Button { .. } | Msg::ButtonAt { .. }))
+            .collect();
+        assert_eq!(buttons.len(), 2, "{buttons:?}");
+        assert_eq!(buttons[0], button(true));
     }
 
     #[test]

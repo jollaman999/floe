@@ -98,6 +98,8 @@ const WM_SESSION: u32 = WM_APP + 7;
 /// Asks the capture thread to put in [`VK_NOTHING`] (see
 /// [`Engine::take_lone_modifier`]).
 const WM_LONE_MODIFIER: u32 = WM_APP + 8;
+/// Posted as the drag source reports files: see [`Ctx::files_told`].
+const WM_FILES: u32 = WM_APP + 9;
 /// A virtual key that means nothing, to any program: with it in between,
 /// Alt or the Windows key going down and up opens no menu.
 const VK_NOTHING: u16 = 0xE8;
@@ -687,6 +689,20 @@ impl Ctx {
                 "enter: seen at ({}, {}) with a window above this process's integrity level in front",
                 at.0, at.1
             ));
+        }
+        self.flush()
+    }
+
+    /// Lets a file drag that rests on an edge go over once it is reported
+    /// (see [`Engine::files_told`]), the cursor still being there. From the
+    /// message loop: the hooks took each button before it. Returns where to
+    /// put the cursor, as [`Ctx::flush`].
+    fn files_told(&mut self) -> Option<(i32, i32)> {
+        if self.engine.files_told(&mut self.out)
+            && let Some((x, y)) = cursor_pos()
+        {
+            let hits = probe(&self.roots, POINT { x, y }, &mut self.monitors);
+            self.engine.on_local_move(&hits, &mut self.out);
         }
         self.flush()
     }
@@ -2389,7 +2405,14 @@ fn capture_thread(
         let _ = ready.send(Err(e));
         return;
     }
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let id = unsafe { GetCurrentThreadId() };
+    with_ctx(|c| {
+        c.engine.wake_with(move || {
+            // SAFETY: a plain call; it fails once the thread ended.
+            unsafe { PostThreadMessageW(id, WM_FILES, 0, 0) };
+        });
+    });
+    let _ = ready.send(Ok(id));
     log!("input capture started");
     let (session_wake, session_rx) = mpsc::channel::<()>();
     let capture_id = unsafe { GetCurrentThreadId() };
@@ -2420,6 +2443,10 @@ fn capture_thread(
         }
         if msg.hwnd.is_null() && msg.message == WM_DRAG_UP {
             let_go_of_carried_drag(msg.wParam as u32);
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_FILES {
+            warp(with_ctx(Ctx::files_told).flatten());
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_LONE_MODIFIER {

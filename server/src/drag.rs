@@ -95,11 +95,18 @@ struct Inner {
 /// Told the transfer id of a crossed drag that is over on the client side.
 pub(crate) type Ender = Box<dyn Fn(u64) + Send + Sync>;
 
+/// Called as the source reports a file drag over an edge, on the source's
+/// thread; see [`DragState::wake_with`]. Must not wait.
+pub(crate) type Waker = Arc<dyn Fn() + Send + Sync>;
+
 /// What the source reported, shared by the source, the engine and the hub.
 #[derive(Default)]
 pub(crate) struct DragState {
     /// `inner.paths` is `Some`: lets the engine look without the lock.
     over: AtomicBool,
+    /// `over` came on since [`DragState::take_told`].
+    told: AtomicBool,
+    waker: Mutex<Option<Waker>>,
     /// The cursor is on a client.
     away: AtomicBool,
     /// How many times the cursor went over to a client.
@@ -124,7 +131,32 @@ impl DragState {
         let mut inner = lock(&self.inner);
         let over = !paths.is_empty() && !self.sinking.load(Ordering::Acquire);
         inner.paths = over.then_some(paths);
-        self.over.store(over, Ordering::Release);
+        let was = self.over.swap(over, Ordering::AcqRel);
+        drop(inner);
+        if over && !was {
+            self.told.store(true, Ordering::Release);
+            let waker = lock(&self.waker).clone();
+            if let Some(wake) = waker {
+                wake();
+            }
+        }
+    }
+
+    /// Calls `waker` from now on as a file drag comes over an edge, for the
+    /// capture to look at it with the mouse at rest: the source may know of
+    /// the files only after the last move of the drag.
+    pub fn wake_with(&self, waker: Waker) {
+        *lock(&self.waker) = Some(waker);
+    }
+
+    /// `waker` is not called any more, unless another one took its place.
+    pub fn wake_no_more(&self, waker: &Waker) {
+        lock(&self.waker).take_if(|w| Arc::ptr_eq(w, waker));
+    }
+
+    /// Whether a file drag came over an edge since the last call.
+    pub fn take_told(&self) -> bool {
+        self.told.load(Ordering::Relaxed) && self.told.swap(false, Ordering::AcqRel)
     }
 
     /// A drag that came over from a client starts being dropped on the
