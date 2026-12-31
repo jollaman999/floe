@@ -55,6 +55,8 @@ pub trait Ways {
     fn reaches(&mut self) -> bool;
     /// Whether it can be told that `button` went down: it is up.
     fn tells(&mut self, button: u8) -> bool;
+    /// Whether the system says that `button` is down.
+    fn came(&mut self, button: u8) -> bool;
     /// Has the `InputInjector` put `button` in. Returns once it is in, or no
     /// longer is expected to be. With `blind` its state says nothing: it is
     /// given all of that time.
@@ -71,13 +73,14 @@ pub struct Presses {
     moved: bool,
     /// The buttons it takes to be down, a bit each.
     down: u8,
-    /// Those of them whose press was not seen to come.
+    /// Those of them whose press was not seen to come. Every press goes in
+    /// with `SendInput` until it is, at its release at the latest.
     unseen: u8,
     /// The buttons that go in with `SendInput` from now on.
     spent: u8,
-    /// It failed, or a button was not seen to come: every press goes in with
-    /// `SendInput` from now on, and only what it still holds is let go of
-    /// with it. Where that release is what comes late, the next press may
+    /// It failed, or a button never was seen to come: every press goes in
+    /// with `SendInput` from now on, and only what it still holds is let go
+    /// of with it. Where a release is what comes late, the next press may
     /// pass it, and is let go of by it.
     off: bool,
 }
@@ -115,19 +118,25 @@ impl Presses {
                 return from;
             }
             let bit = 1 << button;
+            let late = !down && self.unseen & bit != 0;
+            if late && ways.reaches() && ways.came(button) {
+                // Late only: no reason to do without it.
+                self.unseen &= !bit;
+            }
             // Its release goes the way of the press, which it cannot pass
             // there, should that still come.
-            let blind = !down && self.unseen & bit != 0;
+            let blind = late && self.unseen & bit != 0;
             if !blind && !(ways.reaches() && (!down || ways.tells(button))) {
-                self.spent |= self.down & bit;
+                self.give_up(bit);
                 continue;
             }
             let went = ways.inject(button, down, blind);
             self.unseen &= !bit;
-            // Not seen as the input goes elsewhere since, it says nothing of
-            // the ones to come.
-            let gone = went == Went::Unseen && !ways.reaches();
-            self.off |= went != Went::In && !gone;
+            // Not in, or not seen to be, as the input goes elsewhere since, it
+            // says nothing of the ones to come.
+            let gone = went != Went::In && !ways.reaches();
+            self.off |= !gone && (went == Went::Refused || (!down && went != Went::In));
+            self.off |= blind;
             if went == Went::Refused {
                 // What it takes the button to be is not known.
                 self.down |= bit;
@@ -157,23 +166,35 @@ impl Presses {
             return self.down & !self.spent & bit != 0;
         }
         // Pressed again without a release: that went another way.
-        self.spent |= self.down & bit;
-        std::mem::take(&mut self.moved) && !self.off && self.spent & bit == 0
+        self.give_up(bit);
+        std::mem::take(&mut self.moved) && !self.off && !self.doubts() && self.spent & bit == 0
+    }
+
+    /// Whether a press is still to be seen to come.
+    fn doubts(&self) -> bool {
+        self.unseen & !self.spent != 0
+    }
+
+    /// Those of `buttons` it holds go in with `SendInput` from now on. A
+    /// press of theirs that was not seen to come will not be any more.
+    fn give_up(&mut self, buttons: u8) {
+        self.off |= self.unseen & !self.spent & buttons != 0;
+        self.spent |= self.down & buttons;
     }
 
     /// The input goes to another process, comes from it, or ends: what is
     /// held is let go of with `SendInput`, here or there. A press that comes
     /// only after that stays down, which nothing here can tell.
     pub fn handed_over(&mut self) {
-        self.spent |= self.down;
+        self.give_up(u8::MAX);
     }
 
     /// As a new `InputInjector` of this process finds them.
-    pub fn again(self) -> Presses {
+    pub fn again(mut self) -> Presses {
+        self.give_up(u8::MAX);
         Presses {
             at: None,
             moved: true,
-            spent: self.spent | self.down,
             ..self
         }
     }
@@ -200,6 +221,8 @@ mod tests {
         /// is not seen to come then.
         away: bool,
         leaves: bool,
+        /// Its calls fail while input goes elsewhere.
+        shut: bool,
         /// A hook takes these buttons for itself: they never are down.
         eaten: u8,
         /// The next button it takes comes only this many inputs later, or as
@@ -276,10 +299,17 @@ mod tests {
             self.down >> button & 1 == 0
         }
 
+        fn came(&mut self, button: u8) -> bool {
+            self.down >> button & 1 == 1
+        }
+
         fn inject(&mut self, button: u8, down: bool, blind: bool) -> Went {
             // One after the other, whatever each takes.
             self.late_one_comes();
-            if self.dead {
+            if self.shut {
+                self.away |= std::mem::take(&mut self.leaves);
+            }
+            if self.dead || (self.shut && self.away) {
                 return Went::Refused;
             }
             let bit = 1 << button;
@@ -451,6 +481,44 @@ mod tests {
     }
 
     #[test]
+    fn a_press_that_came_late_is_no_reason_to_do_without() {
+        let (mut p, mut f) = (Presses::NONE, Fake::default());
+        f.late = 1;
+        f.inputs = vec![
+            Kind::Move(1, 1),
+            button(0, true),
+            // Meanwhile another one goes in with SendInput.
+            Kind::Move(2, 1),
+            button(1, true),
+            button(1, false),
+            button(0, false),
+        ];
+        let inputs = f.inputs.clone();
+        assert_eq!(p.put(inputs.len(), |i| inputs[i], &mut f), inputs.len());
+        let of = |b: u8| -> Vec<(bool, bool)> {
+            let its = f.came.iter().filter_map(|&(k, how)| match k {
+                Kind::Button { button, down } if button == b => Some((down, how)),
+                _ => None,
+            });
+            its.collect()
+        };
+        assert_eq!(of(0), [(true, true), (false, true)]);
+        assert_eq!(of(1), [(true, false), (false, false)]);
+        let click = [Kind::Move(3, 3), button(0, true), button(0, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false, true, true]);
+        assert_eq!((f.down, f.minds, f.dropped), (0, [0; 2], 0));
+
+        // Handed over before it was seen: it stays off.
+        let (mut p, mut f) = (Presses::NONE, Fake::default());
+        f.eaten = 1;
+        put(&mut p, &mut f, &[Kind::Move(1, 1), button(0, true)]);
+        p.handed_over();
+        put(&mut p, &mut f, &[button(0, false)]);
+        let click = [Kind::Move(3, 3), button(1, true), button(1, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false; 3]);
+    }
+
+    #[test]
     fn a_release_that_does_not_come_goes_in_with_sendinput_too() {
         let (mut p, mut f) = (Presses::NONE, Fake::default());
         put(&mut p, &mut f, &[Kind::Move(1, 1), button(0, true)]);
@@ -484,6 +552,16 @@ mod tests {
         let click = [Kind::Move(2, 2), button(1, true), button(1, false)];
         assert_eq!(put(&mut p, &mut f, &click), [false, true, true]);
         assert!(!p.off && f.dropped == 0);
+
+        // The call fails then.
+        let (mut p, mut f) = (Presses::NONE, Fake::default());
+        (f.leaves, f.shut) = (true, true);
+        let click = [Kind::Move(1, 1), button(0, true), button(0, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false; 3]);
+        f.away = false;
+        let click = [Kind::Move(2, 2), button(1, true), button(1, false)];
+        assert_eq!(put(&mut p, &mut f, &click), [false, true, true]);
+        assert_eq!((p.off, f.down, f.minds, f.dropped), (false, 0, [0; 2], 0));
     }
 
     #[test]

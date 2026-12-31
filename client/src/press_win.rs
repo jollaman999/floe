@@ -6,9 +6,11 @@
 //! metadata. Everything is made once, ahead of the first press; whatever is
 //! missing leaves the presses to `SendInput`.
 //!
-//! All of it is called on one thread, that does nothing else: the threads of
-//! the input helper that inject go from desktop to desktop, which one with a
-//! window or a hook on it, whoever made that, could not.
+//! It is called on the thread that puts the rest of the input in. One of its
+//! own would have to be waited for, and with every processor taken gets its
+//! turn hundreds of milliseconds late, while those that inject go first (see
+//! [`proto::prio`]). The calls leave no window on the thread: those of the
+//! input helper that inject still go from desktop to desktop.
 //!
 //! The input helper runs as SYSTEM, and is not to load what a user names.
 //! The runtime looks a class up where a user may have a say, too; the helper
@@ -19,7 +21,7 @@ use std::ffi::c_void;
 use std::ptr::{NonNull, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -42,7 +44,8 @@ use crate::press::{Presses, Went};
 const SWITCH: &str = "FLOE_INPUT_INJECTOR";
 /// How long it may take to make one, while the client starts.
 const MADE_WITHIN: Duration = Duration::from_secs(2);
-/// How long a button is waited for: many times the longest measured.
+/// How long a button is waited for once the call for it returned: many times
+/// the longest measured.
 const COMES_WITHIN: Duration = Duration::from_millis(100);
 /// Between two looks whether it did, at first and after [`SOON`].
 const LOOK: Duration = Duration::from_micros(200);
@@ -75,9 +78,17 @@ pub fn keep(presses: Presses) {
 /// tells of the physical buttons; which one a press is with the two swapped
 /// is not known here, so then it does not.
 pub fn tells(button: u8) -> bool {
+    !swapped() && !is_down(button)
+}
+
+/// Whether the system says that `button` is down.
+pub fn came(button: u8) -> bool {
+    !swapped() && is_down(button)
+}
+
+fn swapped() -> bool {
     // SAFETY: a plain call.
-    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-    !swapped && !is_down(button)
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
 }
 
 fn switched_to(what: &str) -> bool {
@@ -172,7 +183,6 @@ const MOUSE_INFO_CLASS: &str = "Windows.UI.Input.Preview.Injection.InjectedInput
 
 const S_OK: HRESULT = 0;
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
-const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 const E_POINTER: HRESULT = 0x8000_4003_u32 as i32;
 const E_BOUNDS: HRESULT = 0x8000_000B_u32 as i32;
 
@@ -398,54 +408,16 @@ impl Runtime {
     }
 }
 
-/// The objects, on their thread: the `InputInjector` with a list of one for
-/// each button, up and down.
-struct Made {
+/// The `InputInjector` with a list of one for each button, up and down.
+pub struct InputInjector {
     injector: Com,
     buttons: Vec<[Com; 2]>,
 }
 
-impl Made {
-    fn new(system: bool) -> Result<Made, String> {
-        let runtime = Runtime::load(system)?;
-        let mut kept = null_mut();
-        // SAFETY: the cookie, written into a local, is not given back: this
-        // thread is in the multithreaded apartment from now on.
-        let hr = unsafe { (runtime.increment_mta_usage)(&mut kept) };
-        if hr < 0 {
-            return Err(format!("CoIncrementMTAUsage: {hr:#010x}"));
-        }
-        let injector = runtime.injector()?;
-        let buttons = BUTTONS
-            .iter()
-            .map(|&(_, press, release, data)| {
-                Ok([
-                    list_of(runtime.mouse_info(release, data)?),
-                    list_of(runtime.mouse_info(press, data)?),
-                ])
-            })
-            .collect::<Result<_, String>>()?;
-        Ok(Made { injector, buttons })
-    }
-
-    fn put(&self, button: u8, down: bool) -> HRESULT {
-        let list = &self.buttons[usize::from(button)][usize::from(down)];
-        // SAFETY: `IInputInjector`'s, with a list of the type it takes.
-        unsafe {
-            let f = self.injector.table::<Injector>().inject_mouse_input;
-            f(self.injector.as_ptr(), list.as_ptr())
-        }
-    }
-}
-
-/// The way to the thread with the `InputInjector`, which ends with this.
-pub struct InputInjector {
-    /// A button, up or down, by number.
-    ask: Sender<(u64, u8, bool)>,
-    /// What the call returned for which.
-    answers: Receiver<(u64, HRESULT)>,
-    asked: u64,
-}
+// SAFETY: made in the multithreaded apartment, which stays. The threads that
+// inject are in it, too, as every one is that asked for no other, and those of
+// it may call its objects as they are.
+unsafe impl Send for InputInjector {}
 
 impl InputInjector {
     /// `None`, logged, where there is none or it is switched off. With
@@ -454,15 +426,14 @@ impl InputInjector {
         let made = if switched_to("off") {
             Err(format!("switched off with {SWITCH}"))
         } else {
-            InputInjector::start(move || {
+            within(MADE_WITHIN, move || {
                 // Where a thread starts out; the helper's others may be on
-                // another desktop, and this one stays.
+                // another desktop.
                 let desktop = crate::windesk::thread_desktop();
                 if !desktop.is_some_and(|d| d.eq_ignore_ascii_case(crate::turn::USER_DESKTOP)) {
                     return Err("not on the user's desktop".into());
                 }
-                let made = Made::new(system)?;
-                Ok(move |button, down| made.put(button, down))
+                InputInjector::make(system)
             })
         };
         match made {
@@ -477,60 +448,34 @@ impl InputInjector {
         }
     }
 
-    /// Starts the thread, which calls what `make` makes there.
-    fn start<F: Fn(u8, bool) -> HRESULT>(
-        make: impl FnOnce() -> Result<F, String> + Send + 'static,
-    ) -> Result<InputInjector, String> {
-        let (ask, asks) = mpsc::channel();
-        let (answer, answers) = mpsc::channel();
-        let (ready, made) = mpsc::channel();
-        thread::Builder::new()
-            .name("injector".into())
-            .spawn(move || {
-                let put = match make() {
-                    Ok(put) => put,
-                    Err(e) => {
-                        let _ = ready.send(Err(e));
-                        return;
-                    }
-                };
-                let _ = ready.send(Ok(()));
-                for (n, button, down) in asks {
-                    if answer.send((n, put(button, down))).is_err() {
-                        break;
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        match made.recv_timeout(MADE_WITHIN) {
-            Ok(made) => made.map(|()| InputInjector {
-                ask,
-                answers,
-                asked: 0,
-            }),
-            Err(RecvTimeoutError::Timeout) => {
-                Err(format!("not made within {} s", MADE_WITHIN.as_secs()))
-            }
-            Err(RecvTimeoutError::Disconnected) => Err("it panicked".into()),
+    fn make(system: bool) -> Result<InputInjector, String> {
+        let runtime = Runtime::load(system)?;
+        let mut kept = null_mut();
+        // SAFETY: the cookie, written into a local, is not given back: the
+        // process has a multithreaded apartment from now on.
+        let hr = unsafe { (runtime.increment_mta_usage)(&mut kept) };
+        if hr < 0 {
+            return Err(format!("CoIncrementMTAUsage: {hr:#010x}"));
         }
+        let injector = runtime.injector()?;
+        let buttons = BUTTONS
+            .iter()
+            .map(|&(_, press, release, data)| {
+                Ok([
+                    list_of(runtime.mouse_info(release, data)?),
+                    list_of(runtime.mouse_info(press, data)?),
+                ])
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(InputInjector { injector, buttons })
     }
 
-    /// Has the thread put `button` in: what the call returned, `None` if it
-    /// does not by `until`. It does so in the order asked for, however late.
-    fn call(&mut self, button: u8, down: bool, until: Instant) -> Option<HRESULT> {
-        self.asked += 1;
-        if self.ask.send((self.asked, button, down)).is_err() {
-            return Some(E_FAIL);
-        }
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            match self.answers.recv_timeout(left) {
-                Ok((n, hr)) if n == self.asked => return Some(hr),
-                // For one given up on.
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => return None,
-                Err(RecvTimeoutError::Disconnected) => return Some(E_FAIL),
-            }
+    fn call(&mut self, button: u8, down: bool) -> HRESULT {
+        let list = &self.buttons[usize::from(button)][usize::from(down)];
+        // SAFETY: `IInputInjector`'s, with a list of the type it takes.
+        unsafe {
+            let f = self.injector.table::<Injector>().inject_mouse_input;
+            f(self.injector.as_ptr(), list.as_ptr())
         }
     }
 
@@ -541,32 +486,56 @@ impl InputInjector {
     /// it: at worst the one input after it goes in ahead of it.
     pub fn put(&mut self, button: u8, down: bool, blind: bool) -> Went {
         let what = if down { "press" } else { "release" };
-        let started = Instant::now();
-        let hr = self.call(button, down, started + COMES_WITHIN);
-        if let Some(hr) = hr.filter(|hr| *hr < 0) {
+        let hr = self.call(button, down);
+        if hr < 0 {
             crate::win::log(format!(
                 "InputInjector failed ({hr:#010x}): the {what} of button {button} goes in with \
-                 SendInput, as every press from now on"
+                 SendInput"
             ));
             return Went::Refused;
         }
-        while blind || is_down(button) != down {
-            let waited = started.elapsed();
-            if waited >= COMES_WITHIN {
-                crate::win::log(format!(
-                    "InputInjector: the {what} of button {button} was not seen to go in within \
-                     {} ms ({})",
-                    COMES_WITHIN.as_millis(),
-                    match hr {
-                        Some(_) => "late, lost, or taken by another program",
-                        None => "the call has not returned",
-                    }
-                ));
-                return Went::Unseen;
-            }
-            thread::sleep(if waited < SOON { LOOK } else { LOOK_LATER });
+        if seen(COMES_WITHIN, || !blind && is_down(button) == down) {
+            return Went::In;
         }
-        Went::In
+        crate::win::log(format!(
+            "InputInjector: the {what} of button {button} was not seen to go in within {} ms \
+             (late, lost, or taken by another program)",
+            COMES_WITHIN.as_millis()
+        ));
+        Went::Unseen
+    }
+}
+
+/// Whether `is_so` within `time` from now. It is looked at once more after
+/// that: the thread may have been kept off the processor meanwhile.
+fn seen(time: Duration, is_so: impl Fn() -> bool) -> bool {
+    let started = Instant::now();
+    loop {
+        let waited = started.elapsed();
+        if is_so() {
+            return true;
+        }
+        if waited >= time {
+            return false;
+        }
+        thread::sleep(if waited < SOON { LOOK } else { LOOK_LATER });
+    }
+}
+
+/// What `make` makes, on a thread of its own, if it does `within` that long.
+fn within<T: Send + 'static>(
+    within: Duration,
+    make: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (ready, made) = mpsc::channel();
+    thread::Builder::new()
+        .name("injector".into())
+        .spawn(move || ready.send(make()))
+        .map_err(|e| e.to_string())?;
+    match made.recv_timeout(within) {
+        Ok(made) => made,
+        Err(RecvTimeoutError::Timeout) => Err(format!("not made within {within:?}")),
+        Err(RecvTimeoutError::Disconnected) => Err("it panicked".into()),
     }
 }
 
@@ -846,7 +815,7 @@ mod tests {
     #[test]
     fn an_injector_is_made_or_the_reason_is_told() {
         for system in [false, true] {
-            match Made::new(system) {
+            match InputInjector::make(system) {
                 Ok(i) => assert_eq!(i.buttons.len(), BUTTONS.len()),
                 Err(e) => assert!(!e.is_empty()),
             }
@@ -875,31 +844,31 @@ mod tests {
     }
 
     #[test]
-    fn calls_are_made_in_order_and_each_has_its_own_answer() {
-        let (told, calls) = mpsc::channel();
-        let mut i = InputInjector::start(|| {
-            Ok(move |button: u8, down: bool| -> HRESULT {
-                told.send((button, down)).unwrap();
-                if button == 1 {
-                    thread::sleep(Duration::from_millis(300));
-                }
-                button.into()
-            })
-        })
-        .unwrap();
-        let soon = |ms| Instant::now() + Duration::from_millis(ms);
-        assert_eq!(i.call(0, true, soon(5000)), Some(0));
-        assert_eq!(i.call(1, true, soon(10)), None);
-        assert_eq!(i.call(2, false, soon(5000)), Some(2));
-        let want = [(0, true), (1, true), (2, false)];
-        assert_eq!(calls.try_iter().collect::<Vec<_>>(), want);
+    fn it_is_made_in_time_or_the_reason_is_told() {
+        let long = Duration::from_secs(5);
+        assert_eq!(within(long, || Ok(7)), Ok(7));
+        assert_eq!(within::<()>(long, || Err("why".into())), Err("why".into()));
+        assert!(within::<()>(long, || panic!("on purpose")).is_err());
+        let late = || {
+            thread::sleep(Duration::from_millis(300));
+            Ok(())
+        };
+        assert!(within(Duration::from_millis(10), late).is_err());
+    }
 
-        let refused = InputInjector::start::<fn(u8, bool) -> HRESULT>(|| Err("why".into()));
-        assert_eq!(refused.err().as_deref(), Some("why"));
-        let mut gone =
-            InputInjector::start(|| Ok(|_: u8, _: bool| -> HRESULT { panic!("on purpose") }))
-                .unwrap();
-        assert_eq!(gone.call(0, true, soon(5000)), Some(E_FAIL));
-        assert_eq!(gone.call(0, false, soon(5000)), Some(E_FAIL));
+    #[test]
+    fn what_came_while_the_thread_was_kept_off_the_processor_is_seen() {
+        let (ms, looks) = (Duration::from_millis, std::cell::Cell::new(0));
+        let look = |from: u32, takes: Duration| {
+            looks.set(looks.get() + 1);
+            thread::sleep(takes);
+            looks.get() >= from
+        };
+        assert!(seen(ms(20), || look(2, ms(60))));
+        looks.set(0);
+        assert!(seen(ms(0), || look(1, ms(0))));
+        looks.set(0);
+        assert!(!seen(ms(20), || look(u32::MAX, ms(1))));
+        assert!(looks.get() > 2);
     }
 }

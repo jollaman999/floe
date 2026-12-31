@@ -439,6 +439,10 @@ impl Ways for OnTheWay<'_> {
         press_win::tells(button)
     }
 
+    fn came(&mut self, button: u8) -> bool {
+        press_win::came(button)
+    }
+
     fn inject(&mut self, button: u8, down: bool, blind: bool) -> Went {
         let went = self.quick.put(button, down, blind);
         // One more step, for whoever looks whether the injector gets on.
