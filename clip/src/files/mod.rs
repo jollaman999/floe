@@ -1259,7 +1259,9 @@ impl Shared {
                 "copy {:016x} removed: no room for a newer one beside it",
                 k.id
             ));
-            transfer::remove_dir(&self.root.join(dir_name(k.id)));
+            let dir = self.root.join(dir_name(k.id));
+            again::let_go(&dir);
+            transfer::remove_dir(&dir);
         }
         fits(0)
     }
@@ -1614,10 +1616,7 @@ impl Files {
     /// does not come in.
     pub fn send_fed(&self, feed: Arc<Feed>) -> Option<u64> {
         let id = new_id();
-        let paths = list::top_level(feed.entries())
-            .into_iter()
-            .map(|n| feed.dir().join(n))
-            .collect();
+        let paths = again::top_paths(&feed);
         self.queue(id, paths, false, Some(feed), None).then_some(id)
     }
 
@@ -1648,10 +1647,10 @@ impl Files {
         let there = lock(&self.shared.chan).is_some();
         let hangs = self.shared.hangs_at(&paths);
         let stop = Arc::new(Told::default());
-        // What a feed holds goes with it.
-        let last = feed
-            .is_none()
-            .then(|| again::Last::new(id, paths.clone(), again.map_or(0, |(_, tries)| tries)));
+        let mut last = again::Last::new(id, paths.clone(), again.map_or(0, |(_, tries)| tries));
+        if let Some(f) = &feed {
+            last = last.from(f.clone());
+        }
         let (from, what) = match feed {
             Some(f) => (vec![f.dir().to_path_buf()], Source::Fed(f)),
             None => {
@@ -1702,7 +1701,7 @@ impl Files {
         };
         if !drag {
             out.clip = Some((id, crate::gate::files_fingerprint(&paths)));
-            out.last = last;
+            out.last = Some(last);
             // The copies for the clipboard before it not offered yet go
             // here; the peer never heard of them. Those offered go on: this
             // one's offer comes after theirs, and the peer calls them off

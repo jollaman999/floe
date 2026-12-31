@@ -6602,7 +6602,7 @@ where
     /// again after a client connected goes to it.
     fn clip_to_joined(&mut self, id: u64) {
         let Some(link) = &self.clip else {
-            return;
+            return self.kept_to_joined(id);
         };
         let held = link.joined();
         let link = Arc::downgrade(link);
@@ -6644,6 +6644,29 @@ where
             }),
             None => self.send_clip(out, to, formats, None),
         }
+    }
+
+    /// [`Hub::clip_to_joined`] with no clipboard here: what a client offered
+    /// last, unless that is client `id`.
+    fn kept_to_joined(&mut self, id: u64) {
+        let (Some((seq, formats)), Some((by, _))) = (self.unfinished.kept(), &self.clip_by) else {
+            return;
+        };
+        let by = *by;
+        let is_it = |m: &&mut Member| m.id == id && m.id != by && !m.helper;
+        let Some(m) = self.members.iter_mut().find(is_it) else {
+            return;
+        };
+        let out = self.clip_seq.fetch_add(1, Ordering::Relaxed);
+        log!(
+            "clipboard {seq} of another client to client {:?} as it connected, as {out}: {}",
+            m.name,
+            cliplink::describe(&formats)
+        );
+        m.clip_last = Some((Some(by), seq, out));
+        m.clip.expect(out);
+        let to = vec![(m.clip.clone(), m.tx.clone())];
+        self.send_clip(out, to, formats, None);
     }
 
     /// Has the slots of the clients other than `but` expect offer `out`,
@@ -6731,6 +6754,8 @@ where
         if let Some(f) = &self.files {
             f.cancel_relays();
         }
+        self.unfinished
+            .keep(here.is_none().then(|| (seq, formats.clone())));
         if here.is_some() {
             self.clip_local = Some((id, seq));
             self.clip_origin = Some((Some(id), seq));
@@ -6761,6 +6786,11 @@ where
     fn clear_members(&mut self, from: Option<u64>, seq: u32) {
         if self.clip_origin == Some((from, seq)) {
             self.clip_origin = None;
+        }
+        if self.unfinished.kept().is_some_and(|k| k.0 == seq)
+            && self.clip_by.as_ref().map(|by| by.0) == from
+        {
+            self.unfinished.keep(None);
         }
         for m in &mut self.members {
             let Some((f, s, sent)) = m.clip_last else {
@@ -11425,6 +11455,95 @@ mod tests {
         thread::sleep(Duration::from_millis(2200));
         assert_eq!(gated.change(text("x")), clip::Delivery::Sent);
         assert!(x_on_b(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn what_a_client_copied_goes_to_another_that_comes_back() {
+        use cliplink::tests::{Gated, text};
+        let picture = vec![(clip::MIME_PNG.to_owned(), vec![9; 3 << 20])];
+        for clipboard in [true, false] {
+            for what in [text("x"), picture.clone()] {
+                let case = format!("{}, clipboard: {clipboard}", what[0].0);
+                let t = Scratch::new("back-text");
+                let gated = Gated::default();
+                let (_script, inputs) = mpsc::channel();
+                let of = |name: &str, side| Placement {
+                    name: Some(name.into()),
+                    ..Placement::unnamed(side)
+                };
+                let (addr, watch) = start_in(
+                    Some(t.0.join("server")),
+                    config(vec![of("a", Side::Right), of("b", Side::Left)]),
+                    scripted(Arc::default(), inputs),
+                    move || {
+                        if !clipboard {
+                            return no_clipboard();
+                        }
+                        Ok(Box::new(gated.clone()) as Box<dyn Clipboard + Send>)
+                    },
+                );
+                let (a, a_id) = hello_session(addr, "a", 100, 100);
+                let (a, a_say) = answering(a);
+                let (a_files, _copies) = file_channel(addr, a_id, &t.0.join("a"));
+                let b = hello(addr, "b", 100, 100);
+                wait_for("both", || watch.get().clients.len() == 2);
+                wait_for("a's channel", || lock(&FILES_TAKEN).contains(&a_id));
+                let mut out = ClipSender::new();
+                let (seq, formats) = a_files.route(what.clone()).unwrap();
+                out.offer(seq, formats).unwrap();
+                while let Some(m) = out.next() {
+                    if let Msg::ClipPart { data, .. } = &m {
+                        out.acked(data.len() as u32);
+                    }
+                    lock(&a_say).send(&m).unwrap();
+                }
+                thread::sleep(Duration::from_millis(500));
+                drop(b);
+                wait_for("b to go", || watch.get().clients.len() == 1);
+                // What b is offered as it is back.
+                let offered = || {
+                    let (b, say) = answering(hello(addr, "b", 100, 100));
+                    let until = Instant::now() + Duration::from_secs(2);
+                    let left = || until.saturating_duration_since(Instant::now());
+                    let mut got = None;
+                    while let Ok((_, m)) = b.recv_timeout(left()) {
+                        if let Ok(Msg::ClipOffer { formats, .. }) = m {
+                            got = Some(formats);
+                            break;
+                        }
+                    }
+                    let _ = lock(&say).shutdown();
+                    got
+                };
+                assert!(offered() == Some(what), "{case}");
+                wait_for("b to go", || watch.get().clients.len() == 1);
+                assert!(
+                    !a.try_iter()
+                        .any(|(_, m)| matches!(m, Ok(Msg::ClipOffer { .. }))),
+                    "{case}: a's own came back"
+                );
+                if clipboard {
+                    // Its clipboard says what is newer there.
+                    continue;
+                }
+                // Files are newer, and what is offered after them again; not
+                // what was emptied there.
+                let path = t.0.join("f.txt");
+                std::fs::write(&path, b"f").unwrap();
+                a_files.send(vec![path]).unwrap();
+                thread::sleep(Duration::from_millis(500));
+                assert_eq!(offered(), None, "{case}");
+                wait_for("b to go", || watch.get().clients.len() == 1);
+                let (seq, formats) = a_files.route(text("y")).unwrap();
+                lock(&a_say).send(&Msg::ClipOffer { seq, formats }).unwrap();
+                thread::sleep(Duration::from_millis(300));
+                assert_eq!(offered(), Some(text("y")), "{case}");
+                wait_for("b to go", || watch.get().clients.len() == 1);
+                lock(&a_say).send(&Msg::ClipClear { seq }).unwrap();
+                thread::sleep(Duration::from_millis(300));
+                assert_eq!(offered(), None, "{case}");
+            }
+        }
     }
 
     #[test]
