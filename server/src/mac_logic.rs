@@ -2,6 +2,12 @@
 //! run on every platform: key codes for the engine, modifier state from event
 //! flags, buttons, wheel, screen geometry and the calls for the server sink.
 
+use std::io;
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
 use proto::mac_keys;
 use proto::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, SUBPIXELS, WHEEL_DELTA,
@@ -276,6 +282,146 @@ impl Jump {
     }
 }
 
+/// Jobs done one after the other on a thread of their own: what the event tap
+/// has done with the cursor. The calls for it wait for the window server,
+/// mostly for less than 1 ms, but for as long as 0.76 s when it is busy
+/// (measured in a virtual machine). All input waits for the tap to answer, and
+/// a button-up it does not answer in time goes to the local program under the
+/// cursor.
+pub(crate) struct Aside<J> {
+    jobs: Sender<J>,
+    left: Arc<(Mutex<Left>, Condvar)>,
+    thread: JoinHandle<()>,
+}
+
+/// How many jobs were given and done.
+#[derive(Default)]
+struct Left {
+    given: u64,
+    done: u64,
+    /// The job that puts the cursor back to the user, unless a later one takes
+    /// it again.
+    back: Option<Back>,
+}
+
+#[derive(Clone, Copy)]
+struct Back {
+    job: u64,
+    at: (i32, i32),
+    /// Since when the cursor is there.
+    there: Option<Stamp>,
+}
+
+impl Left {
+    /// Whether the cursor is still on its way back.
+    fn coming(&self) -> bool {
+        self.back.is_some_and(|b| b.there.is_none())
+    }
+}
+
+/// What a job for [`Aside`] does with the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Put {
+    /// It stays where it is.
+    Not,
+    /// Takes it from the user.
+    Held,
+    /// Puts it back to the user, here.
+    Back((i32, i32)),
+}
+
+/// A time on each of the two clocks the time of an event may be on:
+/// nanoseconds the system was up, and the ticks of `mach_absolute_time`, which
+/// are not nanoseconds on every Mac.
+pub(crate) type Stamp = [u64; 2];
+
+/// Whether an event made at `made` was made before `then`. A time far from
+/// both clocks says nothing.
+fn made_before(made: u64, then: Stamp) -> bool {
+    /// 10 s, in nanoseconds.
+    const FAR: u64 = 10_000_000_000;
+    then.iter()
+        .any(|t| t.checked_sub(made).is_some_and(|d| d > 0 && d < FAR))
+}
+
+impl<J: Send + 'static> Aside<J> {
+    /// `run` does a job, and `now` gives the time after it.
+    pub(crate) fn new(
+        name: &str,
+        mut run: impl FnMut(J) + Send + 'static,
+        now: impl Fn() -> Stamp + Send + 'static,
+    ) -> io::Result<Aside<J>> {
+        let (jobs, given) = channel();
+        let left = Arc::<(Mutex<Left>, Condvar)>::default();
+        let done = left.clone();
+        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+            for job in given {
+                run(job);
+                let at = now();
+                let mut left = crate::lock(&done.0);
+                left.done += 1;
+                let n = left.done;
+                if let Some(b) = left.back.as_mut().filter(|b| b.job == n) {
+                    b.there = Some(at);
+                }
+                drop(left);
+                done.1.notify_all();
+            }
+        })?;
+        Ok(Aside { jobs, left, thread })
+    }
+
+    /// Has `job`, which does `put` with the cursor, done after those before it.
+    pub(crate) fn give(&self, job: J, put: Put) {
+        let mut left = crate::lock(&self.left.0);
+        if self.jobs.send(job).is_ok() {
+            left.given += 1;
+            match put {
+                Put::Not => {}
+                Put::Held => left.back = None,
+                Put::Back(at) => {
+                    left.back = Some(Back {
+                        job: left.given,
+                        at,
+                        there: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Whether a job is not done yet.
+    pub(crate) fn busy(&self) -> bool {
+        let left = crate::lock(&self.left.0);
+        left.given > left.done
+    }
+
+    /// For an event made at `made` while the cursor was not back from a client
+    /// yet: where it is put back. Such an event still has the place the cursor
+    /// was held at, also when it comes a moment after the cursor is back.
+    pub(crate) fn late(&self, made: u64) -> Option<(i32, i32)> {
+        let back = crate::lock(&self.left.0).back?;
+        back.there
+            .is_none_or(|there| made_before(made, there))
+            .then_some(back.at)
+    }
+
+    /// Waits for the cursor to be back, for `most` at most.
+    pub(crate) fn wait_back(&self, most: Duration) {
+        let left = crate::lock(&self.left.0);
+        let _ = self
+            .left
+            .1
+            .wait_timeout_while(left, most, |left| left.coming());
+    }
+
+    /// Returns once every job is done.
+    pub(crate) fn finish(self) {
+        drop(self.jobs);
+        let _ = self.thread.join();
+    }
+}
+
 /// The bounding box of `monitors`.
 pub fn desktop(monitors: &[Rect]) -> Option<Rect> {
     let first = *monitors.first()?;
@@ -311,6 +457,68 @@ mod tests {
     use proto::Msg;
     use std::path::PathBuf;
     use std::sync::Mutex;
+    use std::time::Instant;
+
+    #[test]
+    fn the_tap_does_not_wait_for_the_cursor() {
+        let (go, wait) = channel::<()>();
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let put = done.clone();
+        let aside = Aside::new(
+            "aside-test",
+            move |job: u32| {
+                let _ = wait.recv();
+                put.lock().unwrap().push(job);
+            },
+            || [1000, 1000],
+        )
+        .unwrap();
+        assert!(!aside.busy() && aside.late(500).is_none());
+        // The window server does not answer: neither job is done.
+        aside.give(1, Put::Held);
+        assert!(aside.busy() && aside.late(500).is_none());
+        aside.give(2, Put::Back((1919, 300)));
+        aside.give(3, Put::Not);
+        assert_eq!(aside.late(500), Some((1919, 300)));
+        assert_eq!(aside.late(2000), Some((1919, 300)));
+        // A click waits for the cursor, but not without end.
+        let from = Instant::now();
+        aside.wait_back(Duration::from_millis(30));
+        assert!(from.elapsed() >= Duration::from_millis(30));
+        assert_eq!(aside.late(500), Some((1919, 300)));
+        assert!(done.lock().unwrap().is_empty());
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        // It is back, whatever comes after that.
+        aside.wait_back(Duration::from_secs(20));
+        assert_eq!(*done.lock().unwrap(), [1, 2]);
+        assert!(aside.busy());
+        // What was made before that comes late, what was made since does not.
+        assert_eq!(aside.late(999), Some((1919, 300)));
+        assert_eq!((aside.late(1000), aside.late(1001)), (None, None));
+        go.send(()).unwrap();
+        // On its way back and taken again: the later one counts.
+        aside.give(4, Put::Back((0, 0)));
+        aside.give(5, Put::Held);
+        assert!(aside.late(500).is_none() && aside.busy());
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        aside.finish();
+        assert_eq!(*done.lock().unwrap(), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn an_event_is_older_by_the_clock_it_is_on() {
+        // An hour up; a tick is 125/3 ns.
+        let ns = 3_600_000_000_000;
+        let ticks = ns / 125 * 3;
+        let then = [ns, ticks];
+        assert!(made_before(ns - 1_000_000, then) && !made_before(ns + 1_000_000, then));
+        assert!(made_before(ticks - 24_000, then) && !made_before(ticks + 24_000, then));
+        assert!(!made_before(ns, then) && !made_before(ticks, then));
+        // No time at all.
+        assert!(!made_before(0, then));
+    }
 
     #[test]
     fn event_flags_tell_which_modifier_keys_are_down() {

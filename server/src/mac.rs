@@ -7,7 +7,8 @@
 //! (`CGAssociateMouseAndMouseCursorPosition`), so it stays there while the
 //! mouse keeps reporting moves; each move is taken from the event's delta
 //! fields and swallowed, as are buttons, wheel and keys. Leaving attaches the
-//! cursor again at the edge it left from.
+//! cursor again at the edge it left from. A thread of its own does this with
+//! the cursor ([`Aside`]), so that the tap answers at once.
 //!
 //! A file drag that comes over from a client is dropped here by the server
 //! sink (`dnd::sink_mac`): the capture hands it `Out::SinkStart` and
@@ -36,8 +37,8 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::{
-    Accum, Jump, KEY_CAPS_LOCK, SinkCall, WheelUnits, button_number, button_of, desktop,
-    engine_key, modifier_down, modifiers_down, monitor_at, source_size,
+    Accum, Aside, Jump, KEY_CAPS_LOCK, Put, SinkCall, Stamp, WheelUnits, button_number, button_of,
+    desktop, engine_key, modifier_down, modifiers_down, monitor_at, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -94,6 +95,10 @@ unsafe extern "C" {
     fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
     fn CGEventTapIsEnabled(tap: CFMachPortRef) -> bool;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
+    fn CGEventGetTimestamp(event: CGEventRef) -> u64;
+    fn CGEventSourceCreate(state: i32) -> *mut c_void;
+    fn CGEventSourceSetLocalEventsSuppressionInterval(source: *mut c_void, seconds: f64);
     fn CGEventCreate(source: *mut c_void) -> CGEventRef;
     fn CGEventCreateMouseEvent(
         source: *mut c_void,
@@ -152,6 +157,16 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: CFTypeRef) -> u8;
 }
 
+unsafe extern "C" {
+    fn clock_gettime_nsec_np(clock: u32) -> u64;
+    fn mach_absolute_time() -> u64;
+}
+
+/// CGEventSourceStateID.
+const COMBINED_SESSION_STATE: i32 = 0;
+/// clockid_t.
+const CLOCK_UPTIME_RAW: u32 = 8;
+
 // CGEventTapLocation, CGEventTapPlacement, CGEventTapOptions.
 const HID_EVENT_TAP: u32 = 0;
 /// kCGSessionEventTap: after the capture's tap, so the events posted there
@@ -207,6 +222,9 @@ const EVENTS: [u32; 14] = [
 /// How long the run loop waits before the capture thread looks for a stop.
 const LOOP_SLICE: f64 = 0.1;
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
+/// How long at most a click or a turn of the wheel waits for the cursor to be
+/// back from a client.
+const BACK_WAIT: Duration = Duration::from_millis(300);
 
 /// What to do when the event tap cannot be made.
 const ACCESS_HINT: &str = "allow Floe (or the terminal it runs in) under System Settings > \
@@ -301,8 +319,88 @@ thread_local! {
     /// The tap of this capture thread, to turn it on again when macOS turns
     /// it off.
     static TAP: Cell<CFMachPortRef> = const { Cell::new(null_mut()) };
-    /// Whether this thread hid the cursor and has to show it again.
+    /// Whether this (the cursor's) thread hid the cursor and has to show it
+    /// again.
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
+    /// What this capture thread has done with the cursor.
+    static CURSOR: RefCell<Option<Aside<CursorJob>>> = const { RefCell::new(None) };
+}
+
+/// What the cursor's thread is given to do.
+enum CursorJob {
+    Put(CursorAction),
+    Show(bool),
+    Calls(Vec<SinkCall>),
+}
+
+/// Has the cursor's thread carry out `action`, and `calls` once the cursor is
+/// where that puts it. Neither is waited for.
+fn have_done(action: Option<CursorAction>, calls: Vec<SinkCall>, sink: &SinkSlot) {
+    CURSOR.with(|c| {
+        let c = c.borrow();
+        let Some(c) = c.as_ref() else {
+            hand_on(sink, calls);
+            return;
+        };
+        if let Some(action) = action {
+            let (put, show) = match action {
+                CursorAction::Hold(_) => (Put::Held, false),
+                CursorAction::Release(to) => (Put::Back(to), true),
+            };
+            c.give(CursorJob::Put(action), put);
+            c.give(CursorJob::Show(show), Put::Not);
+        }
+        if calls.is_empty() {
+        } else if c.busy() {
+            c.give(CursorJob::Calls(calls), Put::Not);
+        } else {
+            hand_on(sink, calls);
+        }
+    });
+}
+
+/// The time by both clocks that of an event may be on.
+fn stamp() -> Stamp {
+    // SAFETY: plain queries.
+    unsafe {
+        [
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+            mach_absolute_time(),
+        ]
+    }
+}
+
+/// What to do with an event made before the cursor was back from a client, so
+/// with the place in the middle of the monitor it was held at: true to swallow
+/// it. A move let by would take the cursor back there.
+///
+/// # Safety
+/// `event` is the event the tap was called with.
+unsafe fn before_back(ty: u32, event: CGEventRef) -> bool {
+    CURSOR.with(|c| {
+        let c = c.borrow();
+        let made = unsafe { CGEventGetTimestamp(event) };
+        let Some((c, to)) = c.as_ref().and_then(|c| Some((c, c.late(made)?))) else {
+            return false;
+        };
+        match ty {
+            // The mouse did not move the cursor yet.
+            MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
+                with_ctx(|x| {
+                    let p = unsafe { CGEventGetLocation(event) };
+                    x.jump.own((p.x, p.y), (0.0, 0.0));
+                });
+                true
+            }
+            LEFT_MOUSE_DOWN | LEFT_MOUSE_UP | RIGHT_MOUSE_DOWN | RIGHT_MOUSE_UP
+            | OTHER_MOUSE_DOWN | OTHER_MOUSE_UP | SCROLL_WHEEL => {
+                c.wait_back(BACK_WAIT);
+                unsafe { CGEventSetLocation(event, point(to)) };
+                false
+            }
+            _ => false,
+        }
+    })
 }
 
 /// Runs `f` on the capture state unless it is missing or already borrowed.
@@ -595,26 +693,62 @@ fn point((x, y): (i32, i32)) -> CGPoint {
     }
 }
 
-fn apply(action: Option<CursorAction>) {
+/// While this is there, the mouse moves the cursor at once after
+/// `CGWarpMouseCursorPosition`: macOS holds the cursor for 0.25 s after it
+/// otherwise, also when the mouse is attached to the cursor again. Only a
+/// source of the session's state does this, not one of the hardware's.
+struct NoPause(*mut c_void);
+
+impl NoPause {
+    fn new() -> NoPause {
+        // SAFETY: a source of our own, released when this is dropped.
+        unsafe {
+            let source = CGEventSourceCreate(COMBINED_SESSION_STATE);
+            if source.is_null() {
+                log!("the cursor will stand still for a moment when it comes back");
+            } else {
+                CGEventSourceSetLocalEventsSuppressionInterval(source, 0.0);
+            }
+            NoPause(source)
+        }
+    }
+}
+
+impl Drop for NoPause {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: created in `new` and used nowhere else.
+            unsafe { CFRelease(self.0) };
+        }
+    }
+}
+
+fn apply(action: CursorAction) {
     // SAFETY: plain calls with values.
     unsafe {
         match action {
-            Some(CursorAction::Hold(at)) => {
+            CursorAction::Hold(at) => {
                 CGWarpMouseCursorPosition(point(at));
                 CGAssociateMouseAndMouseCursorPosition(0);
-                if !HIDDEN.with(|h| h.replace(true)) {
-                    CGDisplayHideCursor(CGMainDisplayID());
-                }
             }
-            Some(CursorAction::Release(to)) => {
+            CursorAction::Release(to) => {
                 CGWarpMouseCursorPosition(point(to));
-                // Also ends the short pause in mouse input that follows a warp.
                 CGAssociateMouseAndMouseCursorPosition(1);
-                if HIDDEN.with(|h| h.replace(false)) {
-                    CGDisplayShowCursor(CGMainDisplayID());
-                }
             }
-            None => {}
+        }
+    }
+}
+
+/// Hides the cursor or shows it again.
+fn show_cursor(show: bool) {
+    if HIDDEN.with(|h| h.replace(!show)) == show {
+        // SAFETY: plain calls, one to show for each one to hide.
+        unsafe {
+            if show {
+                CGDisplayShowCursor(CGMainDisplayID());
+            } else {
+                CGDisplayHideCursor(CGMainDisplayID());
+            }
         }
     }
 }
@@ -686,6 +820,10 @@ unsafe extern "C" fn tap_callback(
         return event;
     }
     // SAFETY: the event the tap was called with.
+    if unsafe { before_back(ty, event) } {
+        return null_mut();
+    }
+    // SAFETY: as above.
     let done = with_ctx(|c| {
         let swallow = unsafe { c.on_event(ty, event) };
         let action = c.flush();
@@ -694,8 +832,7 @@ unsafe extern "C" fn tap_callback(
     });
     match done {
         Some((swallow, action, calls, sink)) => {
-            apply(action);
-            hand_on(&sink, calls);
+            have_done(action, calls, &sink);
             if swallow { null_mut() } else { event }
         }
         None => event,
@@ -770,6 +907,32 @@ fn capture_thread(
         let _ = ready.send(Err("CFMachPortCreateRunLoopSource failed".into()));
         return;
     }
+    let to = sink.clone();
+    let _no_pause = NoPause::new();
+    let run = move |job| {
+        // Once: a second call on the thread changes nothing.
+        proto::prio::raise_current_thread("cursor");
+        match job {
+            CursorJob::Put(action) => apply(action),
+            CursorJob::Show(show) => show_cursor(show),
+            CursorJob::Calls(calls) => hand_on(&to, calls),
+        }
+    };
+    let cursor = Aside::new("cursor", run, stamp);
+    match cursor {
+        Ok(cursor) => CURSOR.with(|c| *c.borrow_mut() = Some(cursor)),
+        Err(e) => {
+            // SAFETY: created above and not used elsewhere.
+            unsafe {
+                CFMachPortInvalidate(tap);
+                CFRelease(source);
+                CFRelease(tap);
+            }
+            CTX.with(|c| c.borrow_mut().take());
+            let _ = ready.send(Err(format!("cannot start the cursor's thread: {e}")));
+            return;
+        }
+    }
     TAP.with(|t| t.set(tap));
     // SAFETY: as above.
     unsafe { CGEventTapEnable(tap, true) };
@@ -777,6 +940,8 @@ fn capture_thread(
     log!("input capture started");
 
     let mut next = Instant::now() + HOUSEKEEPING_EVERY;
+    // Said once: without the permission the tap stays off.
+    let mut said_off = false;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: runs this thread's run loop, which calls the tap.
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, LOOP_SLICE, 0) };
@@ -788,9 +953,14 @@ fn capture_thread(
             });
             // SAFETY: the tap of this thread.
             unsafe {
-                if !CGEventTapIsEnabled(tap) {
+                let off = !CGEventTapIsEnabled(tap);
+                if off {
                     CGEventTapEnable(tap, true);
+                    if !said_off {
+                        log!("the event tap was found off, turned it on again");
+                    }
                 }
+                said_off = off;
             }
         }
     }
@@ -812,8 +982,10 @@ fn capture_thread(
     });
     CTX.with(|c| c.borrow_mut().take());
     let (was_remote, action, calls) = released.unwrap_or((false, None, Vec::new()));
-    apply(action);
-    hand_on(&sink, calls);
+    have_done(action, calls, &sink);
+    if let Some(cursor) = CURSOR.with(|c| c.borrow_mut().take()) {
+        cursor.finish();
+    }
     // The engine no longer swallows the release of the sink's drag button.
     if let Some(sink) = crate::lock(&sink).clone() {
         sink.stop();
