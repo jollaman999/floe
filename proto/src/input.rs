@@ -44,7 +44,7 @@ const ENTRY_LEN: usize = 2;
 /// The longest datagram, which fits in one packet on any network.
 const PACKET_MAX: usize = 1200;
 /// The longest message that goes in one.
-const MSG_MAX: usize = PACKET_MAX - INDEX_LEN - FIRST_LEN - ENTRY_LEN - TAG_LEN;
+pub(crate) const MSG_MAX: usize = PACKET_MAX - INDEX_LEN - FIRST_LEN - ENTRY_LEN - TAG_LEN;
 
 /// What the client did not say it has goes again this long after the last
 /// message, each time. The first is later than the answer on a wired network
@@ -751,6 +751,7 @@ mod tests {
     use crate::conn::{self, ConnWriter};
     use crate::crypto::Cipher;
     use crate::motion::MotionFilter;
+    use crate::msg::BUTTON_LEFT;
     use crate::trail::Spot;
 
     const MS: Duration = Duration::from_millis(1);
@@ -1226,6 +1227,41 @@ mod tests {
             }
             assert_eq!(came, [before, press(30, true)]);
         }
+    }
+
+    /// One of a fast stroke was longer than a datagram takes, and waited for
+    /// TCP. Both bring the same: the newest positions that fit.
+    #[test]
+    fn a_button_after_a_fast_stroke_goes_in_a_datagram() {
+        // 40 pixels each way and a fraction: three bytes each.
+        let at = |i: i32| Spot {
+            x: i * 40,
+            y: i % 2 * 40,
+            frac: (i as u8, 7),
+        };
+        let trail: Vec<Spot> = (0..256).map(at).collect();
+        let button = |trail| Msg::ButtonAt {
+            button: BUTTON_LEFT,
+            down: false,
+            count: 2,
+            at: at(256),
+            before: 256,
+            trail,
+        };
+        let mut b = between();
+        b.says();
+        b.send(&button(trail.clone()), Instant::now());
+        let packet = b.wait_for(1).remove(0);
+        assert!(packet.len() <= PACKET_MAX);
+        assert!(b.takes(&packet));
+        let came = b.came();
+        let [Msg::ButtonAt { trail: kept, .. }] = &came[..] else {
+            panic!("{came:?}");
+        };
+        assert!(kept.len() > 180, "only {} positions", kept.len());
+        assert_eq!(kept[..], trail[trail.len() - kept.len()..]);
+        let over_tcp = button(trail).encode().unwrap();
+        assert_eq!(Msg::decode(&over_tcp).unwrap(), came[0]);
     }
 
     #[test]

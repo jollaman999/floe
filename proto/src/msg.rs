@@ -1,4 +1,5 @@
 use crate::error::ProtoError;
+use crate::input::MSG_MAX;
 use crate::trail::{self, Spot};
 use crate::wire::{Dec, Enc};
 use crate::{CLIP_PART_MAX, FILE_CHUNK_MAX, MAX_FRAME_LEN};
@@ -350,8 +351,8 @@ pub enum Msg {
     /// be late or lost. The positions numbered below `before` (see
     /// [`crate::Motion::index`]) were sent before it; one that comes later
     /// is out of date. `trail` holds the last of those a button was held
-    /// at, oldest first, up to number `before - 1`: at most
-    /// [`MAX_TRAIL`] bytes of them, the newest. `count` counts these
+    /// at, oldest first, up to number `before - 1`: the newest that fit in a
+    /// datagram with it, at most [`MAX_TRAIL`] bytes. `count` counts these
     /// messages, this one too, up to [`crate::BUTTON_COUNTS`] and from 0
     /// again: the positions of a stroke say which of them they came after
     /// (see [`crate::Motion::count`]).
@@ -775,7 +776,10 @@ impl Msg {
                 e.u8(at.frac.1);
                 e.u64(*before);
                 let mut bytes = Vec::new();
-                trail::put(&mut bytes, *at, *count, trail, MAX_TRAIL);
+                // What does not fit in a datagram waits for TCP: the button
+                // goes without the oldest rather than later.
+                let room = MSG_MAX - e.0.len() - size_of::<u32>();
+                trail::put(&mut bytes, *at, *count, trail, room.min(MAX_TRAIL));
                 e.bytes(&bytes)?;
                 e
             }
