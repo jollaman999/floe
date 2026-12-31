@@ -175,9 +175,11 @@ is lowest at both the median and the 99th percentile.
    lists the checksums.
 
    On Linux, if a window does not open with `floe-linux-x86_64` (or
-   `floe-linux-aarch64`) on a minimal desktop, install the X11 and Wayland libraries, for example
-   `sudo apt install libxkbcommon-x11-0` on Ubuntu. The `.deb` and `.rpm`
-   bring them along.
+   `floe-linux-aarch64`) on a minimal desktop, install the X11 and OpenGL
+   libraries, for example
+   `sudo apt install libx11-xcb1 libxcursor1 libxi6 libgl1 libegl1` on Ubuntu.
+   libxkbcommon and libxkbcommon-x11 are not needed: Floe carries its own for
+   systems without them. The `.deb` and `.rpm` bring all of them along.
 
    Or install it with a package manager, then run `floe` in place of the file
    names below:
@@ -647,12 +649,19 @@ Floe is a Rust workspace (Rust 2024 edition).
 ```sh
 make                 # build for this system: target/release/floe
 make test            # run the tests
-make update          # update the dependencies
+make update          # update the dependencies, and the libxkbcommon Floe carries
 make release         # build, sign and publish the release (see below)
 ```
 
 On a Mac, install the Xcode command line tools first
 (`xcode-select --install`).
+
+On Linux, `make` also builds the libxkbcommon Floe carries for systems without
+it. That needs `python3`, `bison` and, the first time, the network; where it
+cannot be done, `make` says why and builds Floe without it. `make update`
+moves it to its newest version once that builds and runs in the Linux release
+container (Docker), and lists the crates with a new major version, which it
+leaves to you.
 
 The Windows program is built with the GNU toolchain, natively or from Linux:
 
@@ -675,7 +684,9 @@ checks its own signature before it installs the Windows input helper. Set `FLOE_
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0. See [LICENSE](LICENSE). The Linux programs carry
+libxkbcommon, under the licenses in [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES),
+which `floe licenses` prints too.
 
 ---
 

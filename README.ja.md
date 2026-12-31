@@ -175,8 +175,10 @@ Windows 11 のサーバーから、2.5 Gbit の有線 LAN にある Ubuntu 26.04
    `SHA256SUMS` にチェックサムがあります。
 
    Linux の最小構成のデスクトップで `floe-linux-x86_64` (または `floe-linux-aarch64`) のウィンドウが開かない
-   ときは、X11・Wayland のライブラリを入れてください。例: Ubuntu では
-   `sudo apt install libxkbcommon-x11-0`。`.deb` と `.rpm` は一緒に入れます。
+   ときは、X11・OpenGL のライブラリを入れてください。例: Ubuntu では
+   `sudo apt install libx11-xcb1 libxcursor1 libxi6 libgl1 libegl1`。
+   libxkbcommon と libxkbcommon-x11 は入れなくてもかまいません。システムにないときは、
+   Floe に入っているものを使います。`.deb` と `.rpm` はすべて一緒に入れます。
 
    パッケージマネージャーでも入れられます。その場合は、以下のファイル名の代わりに
    `floe` を実行します。
@@ -629,11 +631,17 @@ Floe は Rust のワークスペースです(Rust 2024 エディション)。
 ```sh
 make                 # build for this system: target/release/floe
 make test            # run the tests
-make update          # update the dependencies
+make update          # update the dependencies, and the libxkbcommon Floe carries
 make release         # build, sign and publish the release (see below)
 ```
 
 Mac では、先に Xcode コマンドラインツール(`xcode-select --install`)を入れます。
+
+Linux の `make` は、Floe に入れる libxkbcommon もビルドします。このライブラリがない
+システムで使うものです。`python3` と `bison` が必要で、初回だけはネットワークも必要です。
+ビルドできないときは、理由を表示し、入れずに Floe をビルドします。`make update` は、新しい
+バージョンが Linux のリリース用コンテナ(Docker)でビルドでき、動くことを確かめてから、その
+バージョンに上げます。新しいメジャーバージョンが出たクレートは、上げずに一覧だけ表示します。
 
 Windows のプログラムは GNU ツールチェーンでビルドします。Windows 上でも、Linux からの
 クロスビルドでもかまいません。
@@ -657,7 +665,9 @@ GitHub の latest release API と同じ形式の `file://` の JSON(ダウンロ
 
 ## ライセンス
 
-Apache License 2.0。[LICENSE](LICENSE) を参照してください。
+Apache License 2.0。[LICENSE](LICENSE) を参照してください。Linux のプログラムには
+libxkbcommon が入っています。そのライセンスは
+[THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES) にあり、`floe licenses` でも表示できます。
 
 ---
 

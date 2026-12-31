@@ -1,10 +1,20 @@
 # make          build Floe for this system (target/release/floe), as a
 #               development build: its updates do not check the release
-#               signature (the `dev` feature, see app/src/update.rs)
-# make update   update the dependencies within Cargo.toml's versions
+#               signature (the `dev` feature, see app/src/update.rs). On
+#               Linux it carries libxkbcommon for systems without it, built
+#               once into target/xkb (scripts/xkb/xkb.py; needs python3,
+#               bison and, the first time, the network). Where that cannot
+#               be done it says why and builds without.
+# make update   update the dependencies within Cargo.toml's versions, list
+#               the crates with a new major version (not taken), and move the
+#               libxkbcommon carried to its newest version
+#               (scripts/xkb/sources, THIRD-PARTY-LICENSES) once it proved to
+#               be the published one, and to build and run on glibc 2.31 (in
+#               the Linux release container, Docker)
 # make test     run the tests
 # make binaries build the Linux and Windows programs of a release, x86_64
-#               and ARM64, into dist/ as make release does, and nothing more
+#               and ARM64, into dist/ as make release does, and nothing more.
+#               It stops where the Linux ones cannot carry libxkbcommon.
 # make static   build a fully static Linux program (dist/floe-linux-x86_64-static,
 #               musl, in Docker). It runs on any Linux, but its settings
 #               window cannot open: the window needs the system's X11,
@@ -33,15 +43,41 @@ LINUX_IMAGE := floe-release-linux:$(shell sha256sum scripts/release/linux/Docker
 SIGN_IMAGE := floe-release-sign:$(shell sha256sum scripts/release/sign/Dockerfile | cut -c1-12)
 DIST := dist
 
-.PHONY: all build update test static binaries release release-check sign sign-macos sign-windows clean image packages
+.PHONY: all build update xkb-check test static binaries release release-check sign sign-macos sign-windows clean image linux-image packages
 
 all: build
 
+BUILD = FLOE_COMMIT=$(COMMIT) cargo build --release -p floe --features dev
+
+# The libraries go into a build for the systems the Linux release is for. An
+# archive that is not the one scripts/xkb/sources names stops it.
 build:
-	FLOE_COMMIT=$(COMMIT) cargo build --release -p floe --features dev
+	@host=$$(rustc -vV | sed -n 's/^host: //p'); \
+	case "$$host" in x86_64-*-linux-gnu|aarch64-*-linux-gnu) \
+		arch=$${host%%-*}; \
+		[ -e target/xkb/$$arch/made-from ] || echo "building the libxkbcommon Floe carries, into target/xkb"; \
+		why=$$(python3 -I scripts/xkb/xkb.py build target/xkb $$arch 2>&1); \
+		case $$? in \
+			0) export FLOE_XKB_LIBS="$(CURDIR)/target/xkb" ;; \
+			4) printf '%s\n' "$$why" >&2; exit 1 ;; \
+			*) echo "warning: this build does not carry libxkbcommon for systems without it:" \
+				"$$(printf '%s\n' "$$why" | tail -n1)" >&2 ;; \
+		esac ;; \
+	esac; \
+	echo '$(BUILD)'; \
+	$(BUILD)
 
 update:
 	cargo update
+	@python3 -I scripts/new-majors.py
+	@python3 -I scripts/xkb/xkb.py update target/xkb \
+		$(MAKE) --no-print-directory xkb-check XKB_SOURCES={}
+
+# Builds the libraries the file $(XKB_SOURCES) names, for both architectures
+# in the Linux release container, and checks that they run on its glibc.
+xkb-check: linux-image
+	$(IN_LINUX_DOCKER) python3 -I scripts/xkb/xkb.py build /out/xkb-check x86_64 aarch64 --sources=$(XKB_SOURCES)
+	$(IN_LINUX_DOCKER) python3 -I scripts/xkb/xkb.py check /out/xkb-check x86_64 aarch64
 
 test:
 	cargo test
@@ -66,17 +102,22 @@ IN_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-v "$(CURDIR)":/src:ro -v "$(CURDIR)/target/release-docker":/out -w /src $(IMAGE)
 # The same in the Linux release container, with its own target directory, as
 # its glibc is older than the other container's. The ARM64 program is linked
-# by Debian 11's cross compiler, against its arm64 glibc 2.31.
+# by Debian 11's cross compiler, against its arm64 glibc 2.31. FLOE_XKB_LIBS
+# is where `binaries` puts the libraries both programs carry; app/build.rs
+# ends the build where they are not there.
 IN_LINUX_DOCKER = docker run --rm -u $$(id -u):$$(id -g) -e HOME=/tmp \
 	-e CARGO_HOME=/out/cargo -e CARGO_TARGET_DIR=/out -e FLOE_COMMIT=$(COMMIT) \
-	-e FLOE_PACKAGE_METADATA=1 \
+	-e FLOE_PACKAGE_METADATA=1 -e FLOE_XKB_LIBS=/out/xkb \
 	-e CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
 	-v "$(CURDIR)":/src:ro -v "$(CURDIR)/target/release-docker-linux":/out -w /src $(LINUX_IMAGE)
 
-image:
+image: linux-image
 	docker image inspect $(IMAGE) >/dev/null 2>&1 || docker build -t $(IMAGE) scripts/release
+	mkdir -p $(DIST) target/release-docker
+
+linux-image:
 	docker image inspect $(LINUX_IMAGE) >/dev/null 2>&1 || docker build -t $(LINUX_IMAGE) scripts/release/linux
-	mkdir -p $(DIST) target/release-docker target/release-docker-linux
+	mkdir -p target/release-docker-linux
 
 static: image
 	$(IN_DOCKER) cargo build --release -p floe --target x86_64-unknown-linux-musl
@@ -290,6 +331,8 @@ sign-windows:
 # (app/src/system32.rs).
 binaries: image
 	rm -f $(addprefix $(DIST)/,$(BINARIES))
+	$(IN_LINUX_DOCKER) python3 -I scripts/xkb/xkb.py build /out/xkb x86_64 aarch64
+	$(IN_LINUX_DOCKER) python3 -I scripts/xkb/xkb.py check /out/xkb x86_64 aarch64
 	$(IN_LINUX_DOCKER) cargo build --release -p floe
 	$(IN_LINUX_DOCKER) cargo build --release -p floe --target aarch64-unknown-linux-gnu
 	$(IN_DOCKER) cargo build --release -p floe --target x86_64-pc-windows-gnu

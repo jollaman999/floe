@@ -154,8 +154,10 @@ Deskflow 的商业构建。
    每台电脑请使用相同版本。发布页的 `SHA256SUMS` 列出了校验和。
 
    在 Linux 最小化安装的桌面上，如果 `floe-linux-x86_64`（或 `floe-linux-aarch64`）的窗口打不开，请安装 X11、
-   Wayland 库，例如 Ubuntu 上 `sudo apt install libxkbcommon-x11-0`。`.deb` 和 `.rpm`
-   会一并安装。
+   OpenGL 库，例如 Ubuntu 上
+   `sudo apt install libx11-xcb1 libxcursor1 libxi6 libgl1 libegl1`。
+   无需安装 libxkbcommon 和 libxkbcommon-x11：系统中没有时，Floe 会使用自带的版本。
+   `.deb` 和 `.rpm` 会一并安装所有这些库。
 
    也可以用包管理器安装，之后把下文中的文件名换成 `floe`：
 
@@ -525,11 +527,16 @@ Floe 是一个 Rust 工作区（Rust 2024 edition）。
 ```sh
 make                 # build for this system: target/release/floe
 make test            # run the tests
-make update          # update the dependencies
+make update          # update the dependencies, and the libxkbcommon Floe carries
 make release         # build, sign and publish the release (see below)
 ```
 
 在 Mac 上，先安装 Xcode 命令行工具（`xcode-select --install`）。
+
+在 Linux 上，`make` 还会构建 Floe 自带的 libxkbcommon，供没有该库的系统使用。这需要
+`python3`、`bison`，首次构建还需要网络；无法构建时，`make` 会说明原因，并构建不带该库的
+Floe。`make update` 会在新版本能于 Linux 发布容器（Docker）中构建并运行后，将该库升级到
+新版本；对于有新主版本的 crate，只列出而不升级。
 
 Windows 程序使用 GNU 工具链构建，可以在 Windows 上原生构建，也可以从 Linux 交叉构建：
 
@@ -549,7 +556,8 @@ Debian 12 容器中构建，Linux 程序在 Debian 11 容器中构建，macOS �
 
 ## 许可证
 
-Apache License 2.0。见 [LICENSE](LICENSE)。
+Apache License 2.0。见 [LICENSE](LICENSE)。Linux 程序自带 libxkbcommon，其许可证见
+[THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES)，也可以用 `floe licenses` 查看。
 
 ---
 

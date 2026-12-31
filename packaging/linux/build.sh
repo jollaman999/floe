@@ -68,13 +68,15 @@ done
 # info windows through X11 (libX11, libX11-xcb, libXcursor, libXi,
 # libxkbcommon, libxkbcommon-x11) or Wayland (libwayland-client,
 # libwayland-egl, libxkbcommon), and the OpenGL they draw with through GLX
-# (libGL) or EGL (libEGL).
+# (libGL) or EGL (libEGL). The libxkbcommon the program carries itself is for
+# where it runs without a package; the licenses of that go along with it.
 
 # Debian and Ubuntu
 deb="$tmp/deb"
 mkdir -p "$deb/DEBIAN"
 cp -a "$stage/." "$deb/"
 install -Dm644 "$root/LICENSE" "$deb/usr/share/doc/floe/copyright"
+install -Dm644 "$root/THIRD-PARTY-LICENSES" "$deb/usr/share/doc/floe/THIRD-PARTY-LICENSES"
 size="$(du -sk --exclude=DEBIAN "$deb" | cut -f1)"
 cat > "$deb/DEBIAN/control" <<EOF
 Package: floe
@@ -98,7 +100,7 @@ Name: floe
 Version: $ver
 Release: 1
 Summary: $summary
-License: Apache-2.0
+License: Apache-2.0 AND MIT AND ISC AND HPND AND HPND-sell-variant AND MIT-open-group AND X11
 URL: https://github.com/jollaman999/floe
 Requires: glibc >= 2.31
 Requires: libX11.so.6()(64bit), libX11-xcb.so.1()(64bit), libXcursor.so.1()(64bit), libXi.so.6()(64bit)
@@ -115,6 +117,7 @@ $description
 %install
 cp -a "$stage/." %{buildroot}/
 install -Dm644 "$root/LICENSE" %{buildroot}/usr/share/licenses/floe/LICENSE
+install -Dm644 "$root/THIRD-PARTY-LICENSES" %{buildroot}/usr/share/licenses/floe/THIRD-PARTY-LICENSES
 
 %files
 /usr/bin/floe
@@ -123,6 +126,7 @@ install -Dm644 "$root/LICENSE" %{buildroot}/usr/share/licenses/floe/LICENSE
 /usr/share/icons/hicolor/*/apps/floe.png
 %dir /usr/share/licenses/floe
 %license /usr/share/licenses/floe/LICENSE
+%license /usr/share/licenses/floe/THIRD-PARTY-LICENSES
 EOF
 # The architecture is given as the target: rpmbuild refuses a BuildArch this
 # computer cannot build for, as an ARM64 package on x86_64.

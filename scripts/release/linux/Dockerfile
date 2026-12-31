@@ -9,8 +9,9 @@ RUN curl -sSf https://sh.rustup.rs | CARGO_HOME=/usr/local/cargo sh -s -- -y \
     && chmod -R a+w /usr/local/rustup /usr/local/cargo \
     && rustc --version && ldd --version | head -n1
 # The ARM64 program is cross-built with Debian 11's arm64 compiler and its
-# glibc 2.31.
-RUN apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+# glibc 2.31. bison is for the libxkbcommon both programs carry
+# (scripts/xkb/xkb.py).
+RUN apt-get update && apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross bison \
     && rm -rf /var/lib/apt/lists/* \
     && rustup target add aarch64-unknown-linux-gnu \
     && chmod -R a+w /usr/local/rustup

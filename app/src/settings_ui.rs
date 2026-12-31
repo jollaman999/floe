@@ -9363,6 +9363,9 @@ pub unsafe fn choose_display() -> Display {
         std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
         FAILED_BEFORE.get(),
     );
+    if let Some(way) = only_way(&display, set("WAYLAND_DISPLAY"), set("DISPLAY")) {
+        missing_library(way);
+    }
     let (display, why) = with_libraries(display, missing_library);
     if let Some(why) = why {
         eprintln!("floe: {why}");
@@ -9407,6 +9410,21 @@ fn display_for(
     }
 }
 
+/// The way the window opens through where [`with_libraries`] leaves it and
+/// so looks for no libraries: the one there is, or the one chosen after the
+/// other failed. [`missing_library`] has to be asked for it to load those
+/// this program carries.
+fn only_way(display: &Display, wayland: bool, x11: bool) -> Option<Backend> {
+    if display.other_next {
+        return None;
+    }
+    display.through.or(if wayland {
+        Some(Backend::Wayland)
+    } else {
+        x11.then_some(Backend::X11)
+    })
+}
+
 /// The libraries a window needs through `way`, as winit and glutin open
 /// them when it opens: winit panics, rather than fails, where
 /// libxkbcommon-x11 is missing through X11 and glutin where libwayland-egl
@@ -9431,9 +9449,52 @@ fn libraries_for(way: Backend) -> &'static [&'static std::ffi::CStr] {
 }
 
 /// The first of the libraries a window needs through `way`
-/// ([`libraries_for`]) that does not load here.
+/// ([`libraries_for`]) that neither the system nor this program has. Those
+/// this program carries ([`crate::own_xkb`]) are loaded where the system is
+/// missing one of them.
 #[cfg(target_os = "linux")]
 fn missing_library(way: Backend) -> Option<&'static std::ffi::CStr> {
+    missing_after(
+        way,
+        not_loading,
+        crate::own_xkb::carries,
+        crate::own_xkb::load,
+    )
+}
+
+/// [`missing_library`], with what the system is `missing`, what this program
+/// `carries` and how it is `load`ed. The libraries it carries come last in
+/// [`libraries_for`]: they are loaded only for a window that then has all.
+#[cfg(target_os = "linux")]
+fn missing_after(
+    way: Backend,
+    missing: impl Fn(Backend) -> Option<&'static std::ffi::CStr>,
+    carries: impl Fn(&std::ffi::CStr) -> bool,
+    load: impl Fn(&[&std::ffi::CStr]) -> Result<(), String>,
+) -> Option<&'static std::ffi::CStr> {
+    missing(way).filter(|lib| {
+        // Not one of its own: nothing to load, and it stays missing.
+        if !carries(lib) {
+            return true;
+        }
+        let lib = lib.to_string_lossy();
+        match load(libraries_for(way)) {
+            Ok(()) => {
+                eprintln!("floe: {lib} is not on this system; using the one in this program");
+                false
+            }
+            Err(e) => {
+                eprintln!("floe: {lib} does not load, nor does the one in this program: {e}");
+                true
+            }
+        }
+    })
+}
+
+/// The first of the libraries a window needs through `way` that the system
+/// does not have.
+#[cfg(target_os = "linux")]
+fn not_loading(way: Backend) -> Option<&'static std::ffi::CStr> {
     use std::ffi::{c_char, c_int, c_void};
     unsafe extern "C" {
         fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
@@ -12538,6 +12599,67 @@ mod tests {
             with_libraries(Display::default(), lacks(X11, c"libX11.so.6")),
             (Display::default(), None)
         );
+    }
+
+    #[test]
+    fn a_window_with_one_way_to_open_has_its_libraries_looked_for_too() {
+        use Backend::{Wayland, X11};
+        let one = |wayland, x11| only_way(&Display::default(), wayland, x11);
+        assert_eq!(one(false, true), Some(X11));
+        assert_eq!(one(true, false), Some(Wayland));
+        assert_eq!(one(false, false), None);
+        // Started again after Wayland failed, though it is still there.
+        let again = display_for(true, true, true, None, Some(&(Wayland, "gone".into())));
+        assert_eq!(only_way(&again, true, true), Some(X11));
+        // Both to choose from: with_libraries looks.
+        let both = display_for(true, true, true, Some("GNOME"), None);
+        assert_eq!(only_way(&both, true, true), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_libraries_carried_stand_in_only_for_those_the_system_is_missing() {
+        use Backend::{Wayland, X11};
+        use std::ffi::CStr;
+        const OWN: [&CStr; 2] = [c"libxkbcommon.so.0", c"libxkbcommon-x11.so.0"];
+        let with = |way, missing: Option<&'static CStr>, loads: Result<(), String>| {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let left = missing_after(
+                way,
+                |_| missing,
+                |lib| OWN.contains(&lib),
+                |needed| {
+                    asked
+                        .borrow_mut()
+                        .extend(OWN.iter().filter(|o| needed.contains(o)));
+                    loads.clone()
+                },
+            );
+            (left, asked.into_inner())
+        };
+        // All there: nothing of its own is loaded.
+        assert_eq!(with(X11, None, Ok(())), (None, vec![]));
+        // One missing: both, never one next to the system's other.
+        assert_eq!(with(X11, Some(OWN[1]), Ok(())), (None, OWN.to_vec()));
+        assert_eq!(with(X11, Some(OWN[0]), Ok(())), (None, OWN.to_vec()));
+        assert_eq!(
+            with(Wayland, Some(OWN[0]), Ok(())),
+            (None, vec![c"libxkbcommon.so.0"])
+        );
+        // One it does not carry, or its own do not load: missing as before.
+        assert_eq!(
+            with(X11, Some(c"libXi.so.6"), Ok(())),
+            (Some(c"libXi.so.6"), vec![])
+        );
+        assert_eq!(
+            with(X11, Some(OWN[1]), Err("no memfd".into())),
+            (Some(OWN[1]), OWN.to_vec())
+        );
+        // Its own come last, so are loaded only once all else is there.
+        for way in [X11, Wayland] {
+            let own_at: Vec<bool> = libraries_for(way).iter().map(|l| OWN.contains(l)).collect();
+            assert!(own_at.is_sorted(), "{way:?}");
+        }
     }
 
     #[test]

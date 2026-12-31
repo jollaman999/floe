@@ -166,9 +166,11 @@ Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라
 
    모든 컴퓨터에서 같은 버전을 쓰세요. 릴리스의 `SHA256SUMS`에 체크섬이 있습니다.
 
-   Linux 최소 설치 데스크톱에서 `floe-linux-x86_64`(또는 `floe-linux-aarch64`)의 창이 열리지 않으면 X11·Wayland
-   라이브러리를 설치하세요. 예: Ubuntu에서 `sudo apt install libxkbcommon-x11-0`.
-   `.deb`와 `.rpm`은 함께 설치합니다.
+   Linux 최소 설치 데스크톱에서 `floe-linux-x86_64`(또는 `floe-linux-aarch64`)의 창이 열리지 않으면 X11·OpenGL
+   라이브러리를 설치하세요. 예: Ubuntu에서
+   `sudo apt install libx11-xcb1 libxcursor1 libxi6 libgl1 libegl1`.
+   libxkbcommon과 libxkbcommon-x11은 설치하지 않아도 됩니다. 시스템에 없으면 Floe에
+   들어 있는 것을 씁니다. `.deb`와 `.rpm`은 모두 함께 설치합니다.
 
    패키지 관리자로 설치해도 됩니다. 이때는 아래 파일 이름 대신 `floe`를 실행합니다.
 
@@ -597,11 +599,17 @@ Floe는 Rust 워크스페이스입니다(Rust 2024 에디션).
 ```sh
 make                 # build for this system: target/release/floe
 make test            # run the tests
-make update          # update the dependencies
+make update          # update the dependencies, and the libxkbcommon Floe carries
 make release         # build, sign and publish the release (see below)
 ```
 
 Mac에서는 Xcode 명령줄 도구(`xcode-select --install`)를 먼저 설치합니다.
+
+Linux에서 `make`는 Floe에 넣을 libxkbcommon도 빌드합니다. 이 라이브러리가 없는
+시스템에서 쓰는 것입니다. `python3`와 `bison`이 필요하고, 처음 한 번은 네트워크도
+필요합니다. 빌드할 수 없으면 이유를 알리고 넣지 않은 채 Floe를 빌드합니다.
+`make update`는 새 버전이 Linux 릴리스 컨테이너(Docker)에서 빌드되고 실행되면 그
+버전으로 올립니다. 새 메이저 버전이 나온 크레이트는 올리지 않고 목록만 보여 줍니다.
 
 Windows 프로그램은 GNU 툴체인으로 빌드합니다. Windows에서 직접 해도 되고 Linux에서
 크로스 빌드해도 됩니다.
@@ -625,7 +633,9 @@ latest release API 형식의 `file://` JSON(내려받기 URL도 `file://`)을 �
 
 ## 라이선스
 
-Apache License 2.0. [LICENSE](LICENSE)를 보세요.
+Apache License 2.0. [LICENSE](LICENSE)를 보세요. Linux 프로그램에는 libxkbcommon이 들어
+있으며, 그 라이선스는 [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES)에 있습니다.
+`floe licenses`로도 볼 수 있습니다.
 
 ---
 

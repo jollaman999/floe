@@ -55,7 +55,9 @@ rather than links, so the settings and info windows open on a minimal desktop
 too: libX11, libX11-xcb, libXcursor, libXi, libxkbcommon and libxkbcommon-x11
 for X11, libwayland-client and libwayland-egl for Wayland, and libGL and libEGL
 for OpenGL. The `.rpm` names them by library file (`libX11.so.6()(64bit)`),
-which Fedora, RHEL and openSUSE all resolve, as their package names differ.
+which Fedora, RHEL and openSUSE all resolve, as their package names differ. The
+libxkbcommon the program carries itself (`scripts/xkb`) is for where it runs
+without a package; both packages have its licenses, `THIRD-PARTY-LICENSES`.
 
 ## Bumping to a new version
 

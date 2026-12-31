@@ -1,0 +1,6 @@
+# The sources scripts/xkb/xkb.py builds libxkbcommon and libxkbcommon-x11
+# from: name, version and SHA-256 of the archive. `make update` moves all of
+# them to their newest versions, together with THIRD-PARTY-LICENSES.
+libxkbcommon 1.13.3 b50339154ec5351fe985cfa874cd3367e1e656b2688a1f23f3ed856fbb94d6f2
+libxcb 1.17.0 599ebf9996710fea71622e6e184f3a8ad5b43d0e5fa8c4e407123c88a59a6d55
+xcb-proto 1.17.0 2c1bacd2110f4799f74de6ebb714b94cf6f80fb112316b1219480fd22562148c

@@ -29,6 +29,8 @@ mod live;
 #[cfg(any(windows, unix))]
 mod logfile;
 mod notify;
+#[cfg(target_os = "linux")]
+mod own_xkb;
 mod peer_version;
 mod service;
 mod settings_ui;
@@ -145,6 +147,13 @@ fn main() -> ExitCode {
         }
         Command::Help => {
             println!("{USAGE}");
+            #[cfg(floe_xkb)]
+            println!("{}", own_xkb::USAGE);
+            ExitCode::SUCCESS
+        }
+        #[cfg(floe_xkb)]
+        Command::Licenses => {
+            print!("{}", own_xkb::LICENSES);
             ExitCode::SUCCESS
         }
         Command::Start => start(),
@@ -227,6 +236,9 @@ fn attach_parent_console() {
 enum Command {
     Version,
     Help,
+    /// See [`own_xkb::LICENSES`].
+    #[cfg(floe_xkb)]
+    Licenses,
     /// No arguments: see [`start`].
     Start,
     /// See [`run_set_up`].
@@ -259,6 +271,8 @@ fn command(first: Option<&str>) -> Command {
         Some("settings") => Command::Settings,
         Some("--version") => Command::Version,
         Some("--help" | "-h") => Command::Help,
+        #[cfg(floe_xkb)]
+        Some("licenses") => Command::Licenses,
         Some("info") => Command::Info,
         Some("install") => Command::Install,
         Some("uninstall") => Command::Uninstall,

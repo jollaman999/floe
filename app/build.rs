@@ -7,7 +7,9 @@
 //! outside a bundle carries one; the same file and the Floe icon as an .icns
 //! are left in OUT_DIR, where `floe install` takes them to make Floe.app
 //! (app/src/install.rs) and the release takes them for its Floe.app. A Linux
-//! release build gets a .note.package naming its package and version.
+//! release build gets a .note.package naming its package and version, and a
+//! Linux build given FLOE_XKB_LIBS carries the libraries there
+//! (src/own_xkb.rs).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -44,6 +46,15 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("set by cargo"));
     println!("cargo:rerun-if-env-changed=FLOE_PACKAGE_METADATA");
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    println!("cargo:rustc-check-cfg=cfg(floe_xkb)");
+    println!("cargo:rerun-if-env-changed=FLOE_XKB_LIBS");
+    // A static program (musl) can load no library.
+    if os == "linux"
+        && env == "gnu"
+        && let Some(libs) = std::env::var_os("FLOE_XKB_LIBS").filter(|d| !d.is_empty())
+    {
+        carry_xkb(&Path::new(&libs).join(&arch));
+    }
     if os == "linux" {
         // The ARM64 release program is linked by the cross GNU ld of Debian 11
         // (2.35, scripts/release/linux/Dockerfile), which refuses the option;
@@ -64,6 +75,23 @@ fn main() {
         // LOAD_LIBRARY_SEARCH_SYSTEM32, as src/system32.rs has it.
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
+}
+
+/// Has src/own_xkb.rs carry the libraries scripts/xkb/xkb.py left in `libs`.
+/// Asked for and not there, they end the build: a release does not go out
+/// without them.
+fn carry_xkb(libs: &Path) {
+    for lib in ["libxkbcommon.so.0", "libxkbcommon-x11.so.0"] {
+        let lib = libs.join(lib);
+        println!("cargo:rerun-if-changed={}", lib.display());
+        assert!(
+            lib.is_absolute() && lib.is_file(),
+            "FLOE_XKB_LIBS: no {} (an absolute path to what scripts/xkb/xkb.py build made)",
+            lib.display()
+        );
+    }
+    println!("cargo:rustc-cfg=floe_xkb");
+    println!("cargo:rustc-env=FLOE_XKB_DIR={}", libs.display());
 }
 
 /// What the program says it is, from Cargo.toml.
