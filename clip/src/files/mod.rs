@@ -4990,7 +4990,9 @@ pub(crate) mod tests {
         b.send(vec![src.join("back.txt")]).unwrap();
         comes(&c_rx, "back.txt");
         let took = started.elapsed();
-        assert!(took < CLOSE_WAIT + Duration::from_secs(3), "{took:?}");
+        // Twelve times as long, had each waited for the one before; a computer
+        // busy with other tests took 4 s more than one wait.
+        assert!(took < CLOSE_WAIT * 4, "{took:?}");
         // The one held, and the two of the last channel.
         assert!(Arc::strong_count(&b.shared) <= holding + 2);
         assert_eq!(lock(&b.shared.left).len(), 1);
