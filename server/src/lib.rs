@@ -2643,6 +2643,10 @@ mod motion_tests {
 
     #[test]
     fn a_position_goes_out_again_at_once() {
+        // As the server does as it starts: seconds after this process did,
+        // Windows 11 has the re-sends wait for its default tick else.
+        #[cfg(windows)]
+        proto::prio::keep_fine_timer();
         let sock = client_socket(Duration::from_secs(5));
         let (mut out, client) = motion_out_with(&sock, timer_period);
         let mut rx = client.motion_receiver(sock);
