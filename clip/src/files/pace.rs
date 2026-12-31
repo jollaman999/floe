@@ -86,6 +86,9 @@ const BURST_MIN: f64 = 16.0 * 1024.0;
 /// How long a paced piece takes the link: what a datagram that comes behind
 /// it waits for.
 const PIECE: Duration = Duration::from_micros(500);
+/// The same on a way shorter than [`LONG`] where waits end on time, with
+/// less let on it too: a datagram then waits half as long on a 1 Gbit/s link.
+const PIECE_NEAR: Duration = Duration::from_micros(250);
 /// What the length of a paced piece is a multiple of, and the least of it.
 const PIECE_STEP: usize = 4096;
 /// The most bytes let on a way past what it holds and [`SLACK`] is worth.
@@ -94,6 +97,9 @@ pub const AHEAD: f64 = 64.0 * 1024.0;
 const AHEAD_MIN: f64 = 8.0 * 1024.0;
 /// How long they take the link otherwise.
 const AHEAD_FOR: Duration = Duration::from_millis(1);
+/// The same where a piece is [`PIECE_NEAR`]. On a link of 2 Gbit/s and more
+/// [`AHEAD`] is no more than that, so it carries what it did.
+const AHEAD_NEAR: Duration = Duration::from_micros(300);
 /// A way as long as [`LONG`] starts with this many of them, a shorter one
 /// with its share, until what it takes is known: it takes a round trip to
 /// find that more fits.
@@ -102,7 +108,9 @@ const LONG: Duration = Duration::from_millis(10);
 /// How much longer than its round trip a way is kept busy for: a piece that
 /// waits sees late that those before it got through. Where a wait may end a
 /// timer's tick late, twice as long as on Linux.
-const SLACK: Duration = Duration::from_micros(if cfg!(target_os = "linux") { 500 } else { 1000 });
+const SLACK: Duration = Duration::from_micros(if ON_TIME { 500 } else { 1000 });
+/// Whether a wait ends when it should: elsewhere it may a timer's tick late.
+const ON_TIME: bool = cfg!(target_os = "linux");
 /// How long what a way takes is measured over, or its round trip when that
 /// is longer.
 const SAMPLE: Duration = Duration::from_millis(50);
@@ -122,8 +130,9 @@ const MORE_MAX: f64 = 0.5;
 const GREW: f64 = 1.05;
 /// Measures without that after which what a way takes is known.
 const FLAT: u32 = 3;
-/// How often a piece that waits for those before it looks again.
-pub const LOOK: Duration = Duration::from_micros(500);
+/// How often a piece that waits for those before it looks again: often
+/// enough that the way does not run empty meanwhile.
+pub const LOOK: Duration = Duration::from_micros(if ON_TIME { 250 } else { 500 });
 /// A paced window whose speed is under this share of the pace fell short.
 const SHORT: f64 = 0.9;
 /// Paced windows kept up with in a row before the speed is tried higher.
@@ -173,6 +182,8 @@ pub struct Way {
     known: bool,
     /// [`SLACK`].
     slack: Duration,
+    /// Waits end on time here ([`ON_TIME`]).
+    on_time: bool,
 }
 
 impl Way {
@@ -188,7 +199,13 @@ impl Way {
             flat: 0,
             known: false,
             slack: SLACK,
+            on_time: ON_TIME,
         }
+    }
+
+    /// Whether less on the way than elsewhere keeps the link busy.
+    fn near(&self) -> bool {
+        self.on_time && self.trip < LONG
     }
 
     /// `n` bytes more were written.
@@ -263,7 +280,8 @@ impl Way {
         } else {
             AHEAD_MIN
         };
-        let ahead = (self.best * AHEAD_FOR.as_secs_f64()).clamp(least, AHEAD);
+        let time = if self.near() { AHEAD_NEAR } else { AHEAD_FOR };
+        let ahead = (self.best * time.as_secs_f64()).clamp(least, AHEAD);
         ahead + self.best * self.slack.as_secs_f64()
     }
 }
@@ -363,12 +381,13 @@ impl Pacer {
 
     /// The most bytes for the next piece: unpaced all a `FileChunk` takes,
     /// paced what the link (what `way` takes, while its speed is not known)
-    /// carries in [`PIECE`].
+    /// carries in [`PIECE`] or [`PIECE_NEAR`].
     pub fn piece(&self, way: &Way) -> usize {
         if !self.paced {
             return FILE_CHUNK_MAX;
         }
-        let len = self.rate().unwrap_or(way.best) * PIECE.as_secs_f64();
+        let time = if way.near() { PIECE_NEAR } else { PIECE };
+        let len = self.rate().unwrap_or(way.best) * time.as_secs_f64();
         (len as usize / PIECE_STEP * PIECE_STEP).clamp(PIECE_STEP, FILE_CHUNK_MAX)
     }
 
@@ -1012,6 +1031,7 @@ mod tests {
             let t = Instant::now();
             let (mut p, mut way) = (Pacer::new(t), Way::new());
             way.slack = self.slack;
+            way.on_time = self.tick < Duration::from_micros(500);
             // When each piece on its way went and is acknowledged, and its
             // length.
             let mut out: VecDeque<(Instant, Instant, u64)> = VecDeque::new();
@@ -1089,6 +1109,29 @@ mod tests {
             let found = s.speed.unwrap() / MB;
             assert!((found - link).abs() < 0.05 * link, "{link} MB/s: {found}");
         }
+    }
+
+    #[test]
+    fn less_goes_on_a_near_way_where_waits_end_on_time() {
+        let t = Instant::now();
+        let mut p = Pacer::new(t);
+        let (_, t1) = run(&mut p, t, 2.0, 100.0 * MB, false);
+        p.wait(true, t1);
+        // What is let on it past what it holds, and the length of a piece.
+        let on = |trip_us: u64, on_time: bool, mb: f64| {
+            let mut way = Way::new();
+            way.trip = Duration::from_micros(trip_us);
+            (way.best, way.known, way.on_time) = (mb * MB, true, on_time);
+            let ahead = way.past() - way.best * SLACK.as_secs_f64();
+            (ahead.round(), p.piece(&way))
+        };
+        assert_eq!(on(300, true, 100.0), (30_000.0, 5 * PIECE_STEP));
+        // A long way, or a system whose timer is coarse: as much as before.
+        for far in [on(20_000, true, 100.0), on(300, false, 100.0)] {
+            assert_eq!(far, (AHEAD, 11 * PIECE_STEP));
+        }
+        // A fast link takes as much as before.
+        assert_eq!(on(300, true, 290.0).0, AHEAD);
     }
 
     #[test]
