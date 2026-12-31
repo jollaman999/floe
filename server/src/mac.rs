@@ -35,7 +35,7 @@ use proto::{BUTTON_LEFT, BUTTON_RIGHT, Msg};
 
 use crate::edge::Rect;
 use crate::engine::{Engine, Out};
-use crate::layout::{self, Root};
+use crate::layout::{self, Entry, Root};
 use crate::mac_logic::{
     Accum, Aside, Jump, KEY_CAPS_LOCK, Put, SinkCall, Stamp, WheelUnits, button_number, button_of,
     desktop, engine_key, modifier_down, modifiers_down, monitor_at, source_size,
@@ -137,6 +137,8 @@ unsafe extern "C" {
     fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source: u8) -> i32;
+    fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
         keys: *const CFTypeRef,
@@ -221,6 +223,13 @@ const EVENTS: [u32; 14] = [
 
 /// How long the run loop waits before the capture thread looks for a stop.
 const LOOP_SLICE: f64 = 0.1;
+/// What `CFRunLoopRunInMode` returns once stopped, and after it handled a
+/// source.
+const RUN_STOPPED: i32 = 2;
+const RUN_HANDLED_SOURCE: i32 = 4;
+/// How many events at most the capture takes before it looks at a file drag
+/// just reported.
+const EVENTS_FIRST: usize = 32;
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
 /// How long at most a click or a turn of the wheel waits for the cursor to be
 /// back from a client.
@@ -473,13 +482,7 @@ impl Ctx {
                     }
                     return true;
                 }
-                let at = (p.x.floor() as i32, p.y.floor() as i32);
-                let Some(desk) = desktop(&self.monitors) else {
-                    return false;
-                };
-                let monitors = &self.monitors;
-                let hits =
-                    layout::probe(&self.roots, at, desk, monitors, || monitor_at(monitors, at));
+                let hits = hits(&self.roots, &self.monitors, p);
                 if !hits.is_empty() {
                     let (down, all) = modifiers_down(unsafe { CGEventGetFlags(event) });
                     self.engine.sync_keys(all, down);
@@ -538,6 +541,22 @@ impl Ctx {
             }
             _ => self.engine.is_remote(),
         }
+    }
+
+    /// Lets a file drag that rests on an edge go over once it is reported
+    /// (see [`Engine::files_told`]), the cursor still being there.
+    fn files_told(&mut self) -> Option<CursorAction> {
+        if self.engine.files_told(&mut self.out)
+            && let Some(at) = cursor_at()
+        {
+            let hits = hits(&self.roots, &self.monitors, at);
+            self.engine.on_local_move(&hits, &mut self.out);
+        }
+        // Asked for every time the run loop comes back.
+        if self.out.is_empty() {
+            return None;
+        }
+        self.flush()
     }
 
     /// Carries out queued outputs; returns what to do with the cursor.
@@ -658,12 +677,7 @@ unsafe fn sink_button_event(button: u8, down: bool) -> Result<CGEventRef, String
         (_, false) => OTHER_MOUSE_UP,
     };
     unsafe {
-        let probe = CGEventCreate(null_mut());
-        if probe.is_null() {
-            return Err("cannot read where the cursor is".into());
-        }
-        let at = CGEventGetLocation(probe);
-        CFRelease(probe);
+        let at = cursor_at().ok_or("cannot read where the cursor is")?;
         let e = CGEventCreateMouseEvent(null_mut(), ty, at, number as u32);
         if e.is_null() {
             return Err("cannot make the mouse event".into());
@@ -684,6 +698,58 @@ pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
         CFRelease(e);
     }
     Ok(())
+}
+
+/// Where the cursor is; `None` when that cannot be read.
+fn cursor_at() -> Option<CGPoint> {
+    // SAFETY: the event is made and released here.
+    unsafe {
+        let probe = CGEventCreate(null_mut());
+        if probe.is_null() {
+            return None;
+        }
+        let at = CGEventGetLocation(probe);
+        CFRelease(probe);
+        Some(at)
+    }
+}
+
+/// The borders the cursor is at with `p`, the ones to clients.
+fn hits(roots: &[Root], monitors: &[Rect], p: CGPoint) -> Vec<Entry> {
+    let at = (p.x.floor() as i32, p.y.floor() as i32);
+    let Some(desk) = desktop(monitors) else {
+        return Vec::new();
+    };
+    layout::probe(roots, at, desk, monitors, || monitor_at(monitors, at))
+}
+
+/// The run loop of a thread, for another thread to end its run.
+struct RunLoop(CFRunLoopRef);
+
+// SAFETY: retained, and `CFRunLoopStop` may be called on any thread.
+unsafe impl Send for RunLoop {}
+// SAFETY: as above.
+unsafe impl Sync for RunLoop {}
+
+impl RunLoop {
+    /// That of the calling thread.
+    fn current() -> RunLoop {
+        // SAFETY: plain calls; let go of when this is dropped.
+        unsafe { RunLoop(CFRetain(CFRunLoopGetCurrent()).cast_mut()) }
+    }
+
+    /// Ends the run the thread is in, if it is in one.
+    fn stop(&self) {
+        // SAFETY: a run loop retained by this.
+        unsafe { CFRunLoopStop(self.0) };
+    }
+}
+
+impl Drop for RunLoop {
+    fn drop(&mut self) {
+        // SAFETY: retained in `current` and not used after.
+        unsafe { CFRelease(self.0) };
+    }
 }
 
 fn point((x, y): (i32, i32)) -> CGPoint {
@@ -855,6 +921,8 @@ fn capture_thread(
     let sink = p.sink.clone();
     let mut engine = p.engine;
     engine.set_monitors(&monitors);
+    let this = RunLoop::current();
+    engine.wake_with(move || this.stop());
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             roots,
@@ -944,7 +1012,25 @@ fn capture_thread(
     let mut said_off = false;
     while !stop.load(Ordering::Acquire) {
         // SAFETY: runs this thread's run loop, which calls the tap.
-        unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, LOOP_SLICE, 0) };
+        let run = |seconds, one| unsafe {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, u8::from(one))
+        };
+        if run(LOOP_SLICE, false) == RUN_STOPPED {
+            // Woken for a file drag the source reported. What came before it
+            // goes first: the button may be up already, or the edge left.
+            for _ in 0..EVENTS_FIRST {
+                if run(0.0, true) != RUN_HANDLED_SOURCE {
+                    break;
+                }
+            }
+        }
+        // Also when not woken: a stop between two runs ends neither.
+        if let Some((action, calls)) = with_ctx(|c| {
+            let action = c.files_told();
+            (action, std::mem::take(&mut c.sink_out))
+        }) {
+            have_done(action, calls, &sink);
+        }
         if Instant::now() >= next {
             next = Instant::now() + HOUSEKEEPING_EVERY;
             with_ctx(|c| {
@@ -1029,5 +1115,47 @@ mod tests {
         }
         // SAFETY: fails before making anything.
         assert!(unsafe { sink_button_event(0, true) }.is_err());
+    }
+
+    #[test]
+    fn another_thread_ends_the_run_of_the_capture_s_run_loop() {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            fn CFRunLoopSourceCreate(
+                allocator: CFTypeRef,
+                order: isize,
+                context: *const [usize; 10],
+            ) -> CFRunLoopSourceRef;
+        }
+        let (tx, rx) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            // SAFETY: a source that does nothing, without which there is
+            // nothing to run; all of it on this thread.
+            unsafe {
+                let source = CFRunLoopSourceCreate(null(), 0, &[0; 10]);
+                let this = CFRunLoopGetCurrent();
+                CFRunLoopAddSource(this, source, kCFRunLoopCommonModes);
+                // No one is there to end it.
+                let quiet = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
+                tx.send(RunLoop::current()).unwrap();
+                let since = Instant::now();
+                let ended = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 20.0, 0);
+                CFRunLoopRemoveSource(this, source, kCFRunLoopCommonModes);
+                CFRelease(source);
+                (quiet, ended, since.elapsed())
+            }
+        });
+        let other = rx.recv().unwrap();
+        // Until the run it is to end has begun.
+        while !thread.is_finished() {
+            other.stop();
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (quiet, ended, took) = thread.join().unwrap();
+        assert_ne!(quiet, RUN_STOPPED);
+        assert_eq!(ended, RUN_STOPPED);
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        // The thread is gone, its run loop is still there to be told.
+        other.stop();
     }
 }

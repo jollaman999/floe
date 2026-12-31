@@ -502,7 +502,6 @@ impl Engine {
 
     /// Has `wake` called, on another thread, for the capture's thread to call
     /// [`Engine::files_told`]. It must not wait.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub(crate) fn wake_with(&mut self, wake: impl Fn() + Send + Sync + 'static) {
         self.waking = self.drag.as_ref().map(|d| {
             let wake: Waker = Arc::new(wake);
@@ -518,7 +517,6 @@ impl Engine {
     /// stopped at a border for the button held: the capture then looks where
     /// it is now, as after a move ([`Engine::on_local_move`]). Costs next to
     /// nothing when nothing was reported.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn files_told(&mut self, out: &mut Vec<Out>) -> bool {
         if !self.drag.as_ref().is_some_and(|d| d.take_told()) {
             return false;
