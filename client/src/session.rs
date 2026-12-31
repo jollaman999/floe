@@ -5538,11 +5538,15 @@ mod tests {
                     conn.send(&Msg::Ping { t_us: i }).unwrap();
                 }
             }
-            if bye {
-                conn.send(&Msg::Bye).unwrap();
-            }
             while cmd_rx.try_recv().is_ok() {}
-            drop(conn);
+            let mut conn = Some(conn);
+            if bye {
+                // Closed only once that was read, as the server does: Windows
+                // drops what is not read yet.
+                conn.as_mut().unwrap().send(&Msg::Bye).unwrap();
+            } else {
+                conn = None;
+            }
             let since = Instant::now();
             let ended = loop {
                 match cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -5550,6 +5554,7 @@ mod tests {
                     _ => {}
                 }
             };
+            drop(conn);
             let lost = helper && !bye && !heard;
             let want = if lost { Cmd::Lost } else { Cmd::Disconnected };
             assert_eq!(ended, want, "helper {helper}, bye {bye}, heard {heard}");
