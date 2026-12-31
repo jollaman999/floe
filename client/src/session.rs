@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpS
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, Thread};
 use std::time::{Duration, Instant};
 
 use clip::Formats;
@@ -2242,39 +2242,71 @@ struct Reading {
     socket: UdpSocket,
     /// From taking a datagram off the socket until what came went in.
     at_it: AtomicBool,
+    /// Whether the control thread waits for that (see [`Reading::catch_up`]),
+    /// and that thread: the lock is taken only while one does.
+    awaited: AtomicBool,
+    waits: Mutex<Option<Thread>>,
+    /// How often that looks for itself: [`CATCH_UP_LOOK`].
+    look: Duration,
 }
 
 /// How long a button waits at most for the motions made before it.
 const CATCH_UP: Duration = Duration::from_millis(100);
+
+/// How often it looks for itself whether they went in, or are lost: the
+/// motion thread wakes it when they did.
+const CATCH_UP_LOOK: Duration = Duration::from_millis(1);
 
 impl Reading {
     fn new(socket: UdpSocket) -> Reading {
         Reading {
             socket,
             at_it: AtomicBool::new(false),
+            awaited: AtomicBool::new(false),
+            waits: Mutex::new(None),
+            look: CATCH_UP_LOOK,
         }
     }
 
     fn at_it(&self, on: bool) {
-        self.at_it.store(on, Ordering::Release);
+        // In one order with `awaited`: whoever waits either finds this off
+        // or is found here.
+        self.at_it.store(on, Ordering::SeqCst);
+        if !on
+            && self.awaited.load(Ordering::SeqCst)
+            && let Some(t) = &*self.waits.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            t.unpark();
+        }
     }
 
     /// Waits, if the stroke lacks positions a button does not bring along
     /// (see [`Order::lacks`]), for as long as the motion thread may still
     /// have them, up to [`CATCH_UP`]. Lost ones are not waited for.
     fn catch_up(&self, order: &Mutex<Order>, before: u64, trail: usize) {
+        let lacks = || lock_order(order).lacks(before, trail);
+        if !lacks() {
+            return;
+        }
+        let waits = |t| *self.waits.lock().unwrap_or_else(|e| e.into_inner()) = t;
+        waits(Some(thread::current()));
+        self.awaited.store(true, Ordering::SeqCst);
         let until = Instant::now() + CATCH_UP;
         let mut done = false;
-        while lock_order(order).lacks(before, trail) && Instant::now() < until {
-            // Twice, as the thread may just have taken the last one.
+        while lacks() && Instant::now() < until {
             let nothing =
-                !proto::sock::has_waiting(&self.socket) && !self.at_it.load(Ordering::Acquire);
+                !proto::sock::has_waiting(&self.socket) && !self.at_it.load(Ordering::SeqCst);
             if nothing && done {
                 break;
             }
-            done = nothing;
-            thread::sleep(Duration::from_millis(1));
+            let looked = Instant::now();
+            thread::park_timeout(self.look);
+            // Twice, a while apart, as the thread may just have taken the
+            // last one.
+            done = nothing && looked.elapsed() >= self.look;
         }
+        self.awaited.store(false, Ordering::SeqCst);
+        waits(None);
     }
 }
 
@@ -4829,6 +4861,59 @@ mod tests {
         tx.send_to(b"motion", to).unwrap();
         let long = waited(20, 2);
         assert!(long >= CATCH_UP && long < CATCH_UP * 3, "{long:?}");
+    }
+
+    /// It looked once a millisecond whether the stroke was in, and was not
+    /// woken: here it would look too late, on a busy computer too.
+    #[test]
+    fn a_button_goes_in_right_behind_the_stroke_it_waited_for() {
+        let mut reading = Reading::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        reading.look = CATCH_UP / 2;
+        let reading = reading;
+        let step = |index| Motion {
+            seq: index as u32,
+            index,
+            t_us: 0,
+            x: 1,
+            y: 0,
+            frac: (0, 0),
+            held: true,
+            count: 1,
+        };
+        let at = proto::Spot {
+            x: 0,
+            y: 0,
+            frac: (0, 0),
+        };
+        let mut late: Vec<Duration> = (0..20)
+            .map(|i| {
+                let order = Mutex::new(Order::default());
+                let press = (BUTTON_LEFT, true, 1);
+                lock_order(&order).before_button(press, at, 0, &[], &mut Vec::new());
+                lock_order(&order).after_button(&mut Vec::new());
+                reading.at_it(true);
+                thread::scope(|s| {
+                    let went = s.spawn(|| {
+                        let start = Instant::now();
+                        let after = Duration::from_micros(2000 + 47 * i);
+                        while start.elapsed() < after {
+                            std::hint::spin_loop();
+                        }
+                        lock_order(&order).moved(&[step(0), step(1)], &mut Vec::new());
+                        let went = Instant::now();
+                        reading.at_it(false);
+                        went
+                    });
+                    reading.catch_up(&order, 3, 1);
+                    let now = Instant::now();
+                    now.saturating_duration_since(went.join().unwrap())
+                })
+            })
+            .collect();
+        late.sort();
+        let median = late[late.len() / 2];
+        eprintln!("{median:?} behind it at the median, {:?} at most", late[19]);
+        assert!(median < CATCH_UP / 10, "{median:?}");
     }
 
     #[test]
