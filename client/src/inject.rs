@@ -1328,19 +1328,38 @@ pub enum Picked {
 /// on until that line passes within [`SHAPE_TOLERANCE`] of every position
 /// left out or `keep.most` are picked: where the stroke turns, not evenly
 /// spread, and past `keep.all` only as many as its shape takes, each one
-/// more holding the newest up. Up to `keep.all` go in all the same, those
-/// past what the shape takes evenly spread.
+/// more holding the newest up. Where that is more than [`MANY`] and
+/// [`fewest`] keeps the shape with fewer, as on a long curve, those go in.
+/// Up to `keep.all` go in all the same, those past what the shape takes
+/// evenly spread.
+///
+/// After [`LOOKS`] looks at each position it ends with those picked so far,
+/// and `keep.most` go in, the others evenly spread.
 pub fn pick<P: Copy + Into<(i32, i32)>>(
     from: Option<(i32, i32)>,
     points: &[P],
     keep: Keep,
     out: &mut Vec<usize>,
 ) -> Picked {
+    pick_looks(from, points, keep, out).0
+}
+
+/// How many looks at a position [`pick`] takes at most, for each it chooses
+/// from. A stroke that takes 256 of 10000 needs 13.
+const LOOKS: usize = 64;
+
+/// [`pick`], and how many looks at a position it took.
+fn pick_looks<P: Copy + Into<(i32, i32)>>(
+    from: Option<(i32, i32)>,
+    points: &[P],
+    keep: Keep,
+    out: &mut Vec<usize>,
+) -> (Picked, usize) {
     out.clear();
     let n = points.len();
     if n <= keep.all.max(1) {
         out.extend(0..n);
-        return Picked::Whole;
+        return (Picked::Whole, 0);
     }
     let most = keep.most.max(1);
     if from.is_none() && most > 1 {
@@ -1348,24 +1367,55 @@ pub fn pick<P: Copy + Into<(i32, i32)>>(
     }
     out.push(n - 1);
     let start = from.unwrap_or(points[0].into());
+    let mut looks = 0;
+    let mut outlines = None;
     // The farthest one left out between the pick before and pick `seg`, and
     // how far: only the two runs a new pick makes of one are looked at again.
-    let farthest = |out: &[usize], seg: usize| {
+    let mut farthest = |out: &[usize], seg: usize, looks: &mut usize| {
         let (a, lo) = match seg.checked_sub(1) {
             Some(before) => (points[out[before]].into(), out[before] + 1),
             None => (start, 0),
         };
-        let b = points[out[seg]].into();
-        let mut far = (0.0, 0);
-        for (i, &p) in points[lo..out[seg]].iter().enumerate() {
-            let d = off_segment(p.into(), a, b);
-            if d > far.0 {
-                far = (d, lo + i);
+        let hi = out[seg];
+        let b = points[hi].into();
+        let along = Along::new(a, b);
+        if *looks > PLAIN_LOOKS * n && outlines.is_none() {
+            outlines = Some(Outlines::new(points));
+        }
+        // Of some as far but for rounding, `off_segment` tells which it is.
+        // Among many that tremble in one place most are, and it takes the
+        // first.
+        let same = if outlines.is_some() { 1.0 } else { 1.0 - 1e-9 };
+        let (mut far, mut near) = ((0.0, 0), 0.0);
+        let mut look = |i: usize| {
+            let off = along.off(points[i].into());
+            if off > near {
+                let d = off_segment(points[i].into(), a, b);
+                if d > far.0 {
+                    (far, near) = ((d, i), off * same);
+                }
+            }
+        };
+        let blocks = lo.div_ceil(BLOCK)..hi / BLOCK;
+        match &outlines {
+            Some(o) if !blocks.is_empty() => {
+                let corners = o.of(blocks.clone());
+                (lo..blocks.start * BLOCK).for_each(&mut look);
+                corners.iter().copied().for_each(&mut look);
+                (blocks.end * BLOCK..hi).for_each(&mut look);
+                *looks += corners.len() + hi - lo - blocks.len() * BLOCK;
+            }
+            _ => {
+                (lo..hi).for_each(&mut look);
+                *looks += hi - lo;
             }
         }
         far
     };
-    let mut runs: Vec<(f64, usize)> = (0..out.len()).map(|seg| farthest(out, seg)).collect();
+    let mut runs: Vec<(f64, usize)> = Vec::with_capacity(out.len());
+    for seg in 0..out.len() {
+        runs.push(farthest(out, seg, &mut looks));
+    }
     loop {
         let mut most_off = (0.0, 0);
         for &run in &runs {
@@ -1374,14 +1424,203 @@ pub fn pick<P: Copy + Into<(i32, i32)>>(
             }
         }
         let shaped = most_off.0 <= SHAPE_TOLERANCE;
+        if !shaped && out.len() < most && looks >= LOOKS * n {
+            spread(out, most.min(n));
+            return (Picked::Shape { short: true }, looks);
+        }
         if out.len() >= most || (shaped && out.len() >= keep.all) {
-            return Picked::Shape { short: !shaped };
+            if out.len() > MANY
+                && let Some(along) = fewest(from, points, out.len() - usize::from(shaped))
+            {
+                *out = along;
+                spread(out, keep.all);
+                return (Picked::Shape { short: false }, looks);
+            }
+            return (Picked::Shape { short: !shaped }, looks);
         }
         let next = if shaped { widest_gap(out) } else { most_off.1 };
         let at = out.partition_point(|&i| i < next);
         out.insert(at, next);
-        runs.insert(at, farthest(out, at));
-        runs[at + 1] = farthest(out, at + 1);
+        runs.insert(at, farthest(out, at, &mut looks));
+        runs[at + 1] = farthest(out, at + 1, &mut looks);
+    }
+}
+
+/// The segment [`pick`] looks along.
+struct Along {
+    a: (f64, f64),
+    b: (f64, f64),
+    to: (f64, f64),
+    len2: f64,
+}
+
+impl Along {
+    fn new(a: (i32, i32), b: (i32, i32)) -> Along {
+        let f = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
+        let (a, b) = (f(a), f(b));
+        let to = (b.0 - a.0, b.1 - a.1);
+        let len2 = to.0 * to.0 + to.1 * to.1;
+        Along { a, b, to, len2 }
+    }
+
+    /// Grows with [`off_segment`], but for rounding, and takes a fraction of
+    /// the time.
+    #[inline]
+    fn off(&self, (x, y): (i32, i32)) -> f64 {
+        let (x, y) = (f64::from(x), f64::from(y));
+        let (ax, ay) = (x - self.a.0, y - self.a.1);
+        let (bx, by) = (x - self.b.0, y - self.b.1);
+        let along = ax * self.to.0 + ay * self.to.1;
+        let across = ax * self.to.1 - ay * self.to.0;
+        let scale = if self.len2 == 0.0 { 1.0 } else { self.len2 };
+        if along <= 0.0 {
+            (ax * ax + ay * ay) * scale
+        } else if along >= self.len2 {
+            (bx * bx + by * by) * scale
+        } else {
+            across * across
+        }
+    }
+}
+
+/// Of every [`BLOCK`] positions the corners of the outline round them, as
+/// indices: the one farthest from any segment is one of these. Where a stroke
+/// trembles in one place or goes to and fro, each pick of [`pick`] leaves
+/// nearly all the others to be looked at again, which took 37 ms for 10000
+/// of them, the newest waiting for that.
+struct Outlines {
+    corners: Vec<usize>,
+    /// Where those of each block end.
+    ends: Vec<usize>,
+}
+
+const BLOCK: usize = 64;
+/// More looks than this for each position, and the outlines are made.
+const PLAIN_LOOKS: usize = 4;
+
+impl Outlines {
+    fn new<P: Copy + Into<(i32, i32)>>(points: &[P]) -> Outlines {
+        let (mut corners, mut ends) = (Vec::new(), Vec::new());
+        let mut block: Vec<((i32, i32), usize)> = Vec::with_capacity(BLOCK);
+        for (k, some) in points.chunks_exact(BLOCK).enumerate() {
+            block.clear();
+            block.extend(some.iter().zip(k * BLOCK..).map(|(&p, i)| (p.into(), i)));
+            block.sort_unstable();
+            block.dedup_by_key(|b| b.0);
+            // Along the one side from left to right, and back along the
+            // other.
+            let first = corners.len();
+            let mut side = |way: &mut dyn Iterator<Item = &((i32, i32), usize)>| {
+                let start = corners.len();
+                let mut last: Vec<(i32, i32)> = Vec::with_capacity(BLOCK);
+                for &(p, i) in way {
+                    while let [.., a, b] = last[..]
+                        && !turns_left(a, b, p)
+                    {
+                        last.pop();
+                        corners.pop();
+                    }
+                    last.push(p);
+                    corners.push(i);
+                }
+                // The next side begins there.
+                if corners.len() > start + 1 {
+                    corners.pop();
+                }
+            };
+            side(&mut block.iter());
+            side(&mut block.iter().rev());
+            corners[first..].sort_unstable();
+            ends.push(corners.len());
+        }
+        Outlines { corners, ends }
+    }
+
+    /// Those of the blocks `blocks`.
+    fn of(&self, blocks: std::ops::Range<usize>) -> &[usize] {
+        let end = |k: usize| k.checked_sub(1).map_or(0, |k| self.ends[k]);
+        &self.corners[end(blocks.start)..end(blocks.end)]
+    }
+}
+
+/// Whether the way from `a` by `b` to `c` turns left there.
+fn turns_left(a: (i32, i32), b: (i32, i32), c: (i32, i32)) -> bool {
+    let d = |p: (i32, i32), q: (i32, i32)| (i128::from(q.0 - p.0), i128::from(q.1 - p.1));
+    let (u, v) = (d(a, b), d(b, c));
+    u.0 * v.1 > u.1 * v.0
+}
+
+/// So few picked, none are looked for that would be fewer: most of the
+/// strokes that come a few positions at a time are done with here.
+const MANY: usize = 32;
+
+/// `points` as [`pick`] has them: from each one that goes in the farthest on
+/// that the line to it passes within [`SHAPE_TOLERANCE`] of all between, as
+/// indices; `None` when that takes more than `most`, or more than three looks
+/// at each position to find (back and forth ever shorter). Halving the runs, as
+/// [`pick`] does, a curve takes up to twice as many: 480 against 347 for the
+/// 13 turns of a circle of 120 pixels a mouse made in 1.2 s at 8000 Hz.
+fn fewest<P: Copy + Into<(i32, i32)>>(
+    from: Option<(i32, i32)>,
+    points: &[P],
+    most: usize,
+) -> Option<Vec<usize>> {
+    use std::f64::consts::{PI, TAU};
+    // Rounding must not take a line past the tolerance.
+    const WITHIN: f64 = SHAPE_TOLERANCE - 1e-6;
+    let mut out = Vec::new();
+    let mut a = match from {
+        Some(from) => from,
+        None => {
+            out.push(0);
+            (*points.first()?).into()
+        }
+    };
+    let mut next = out.len();
+    let mut looks = 3 * points.len();
+    while next < points.len() {
+        if out.len() >= most {
+            return None;
+        }
+        // The next one, and any later one no nearer than those between, in a
+        // direction that passes all of them: from `turn.0` to `turn.1` of
+        // `ahead`, the direction of the first out of the tolerance.
+        let (mut best, mut far) = (next, 0.0);
+        let mut ahead = None;
+        let mut turn = (-PI, PI);
+        for (i, &p) in points.iter().enumerate().skip(next) {
+            looks = looks.checked_sub(1)?;
+            let p: (i32, i32) = p.into();
+            let (dx, dy) = (f64::from(p.0 - a.0), f64::from(p.1 - a.1));
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > WITHIN {
+                let to = dy.atan2(dx);
+                let off = (to - *ahead.get_or_insert(to) + PI).rem_euclid(TAU) - PI;
+                if d >= far && (turn.0..=turn.1).contains(&off) {
+                    best = i;
+                }
+                let wide = (WITHIN / d).asin();
+                turn = (turn.0.max(off - wide), turn.1.min(off + wide));
+                if turn.0 > turn.1 {
+                    break;
+                }
+                far = far.max(d);
+            } else if far == 0.0 {
+                best = i;
+            }
+        }
+        out.push(best);
+        a = points[best].into();
+        next = best + 1;
+    }
+    Some(out)
+}
+
+/// Adds to those picked, evenly spread, until they are `to`.
+fn spread(picked: &mut Vec<usize>, to: usize) {
+    while picked.len() < to {
+        let next = widest_gap(picked);
+        picked.insert(picked.partition_point(|&i| i < next), next);
     }
 }
 
@@ -3030,6 +3269,131 @@ mod tests {
             got(None, &l, keep(1, 1), &mut out),
             (Picked::Shape { short: true }, vec![39])
         );
+    }
+
+    /// How far the line through the positions picked passes from the rest.
+    fn off_line(from: (i32, i32), points: &[(i32, i32)], picked: &[usize]) -> f64 {
+        let (mut a, mut lo, mut off) = (from, 0, 0.0f64);
+        for &i in picked {
+            for &p in &points[lo..i] {
+                off = off.max(off_segment(p, a, points[i]));
+            }
+            (a, lo) = (points[i], i + 1);
+        }
+        assert_eq!(lo, points.len(), "the newest goes in");
+        off
+    }
+
+    fn random() -> impl FnMut(u32) -> i32 {
+        let mut seed = 7u32;
+        move |n| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 16) % n) as i32
+        }
+    }
+
+    /// Each pick looked at nearly all the others again where a stroke
+    /// trembles in one place or goes to and fro.
+    #[test]
+    fn a_pick_looks_at_no_position_too_often_whatever_the_stroke() {
+        const N: i32 = 9600;
+        let mut rnd = random();
+        let trembling = (0..N).map(|_| (rnd(3) - 1, rnd(3) - 1)).collect();
+        let closing_in = |i: i32| ((N - i) / 8 * (1 - i % 2 * 2), 0);
+        let zigzag = |i: i32| (i / 43, (i % 120).min(120 - i % 120));
+        let strokes: [Vec<(i32, i32)>; 3] = [
+            trembling,
+            (1..=N).map(closing_in).collect(),
+            (1..=N).map(zigzag).collect(),
+        ];
+        for (k, stroke) in strokes.iter().enumerate() {
+            let mut out = Vec::new();
+            let (_, looks) = pick_looks(Some((0, 0)), stroke, keep(1, 256), &mut out);
+            let each = looks as f64 / f64::from(N);
+            eprintln!("stroke {k}: {each:.1} looks at each, {} in", out.len());
+            assert!(each < 32.0, "{each} looks at each of stroke {k}");
+            assert!(out.is_sorted_by(|a, b| a < b));
+            assert_eq!(out.last(), Some(&(N as usize - 1)));
+        }
+        // Though it ends early, all that may go in do.
+        let mut some = vec![0, 99];
+        spread(&mut some, 10);
+        assert_eq!(some.len(), 10);
+        assert!(some.is_sorted_by(|a, b| a < b), "{some:?}");
+        assert!(some.windows(2).all(|w| w[1] - w[0] <= 25), "{some:?}");
+    }
+
+    #[test]
+    fn the_farthest_from_a_segment_is_a_corner_of_the_outline() {
+        let mut rnd = random();
+        for round in 0..400 {
+            // One place, a line, a small and a large patch.
+            let (w, h) = [(1, 1), (30, 1), (3, 3), (200, 90)][round % 4];
+            let points: Vec<(i32, i32)> = (0..2 * BLOCK + 5).map(|_| (rnd(w), rnd(h))).collect();
+            let outlines = Outlines::new(&points);
+            assert_eq!(outlines.ends.len(), 2);
+            for block in 0..2 {
+                let all = &points[block * BLOCK..(block + 1) * BLOCK];
+                let corners = outlines.of(block..block + 1);
+                let mut end = || (rnd(300) - 50, rnd(200) - 50);
+                let (a, b) = (end(), end());
+                let far = |d: f64, p: &(i32, i32)| d.max(off_segment(*p, a, b));
+                let of_all = all.iter().fold(0.0, far);
+                let of_corners = corners.iter().map(|&i| &points[i]).fold(0.0, far);
+                assert!(
+                    (of_all - of_corners).abs() < 1e-6,
+                    "{of_all} {of_corners} from {a:?} to {b:?} of {all:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_curve_takes_no_more_positions_than_its_shape_needs() {
+        // 1.2 s of a mouse at 8000 Hz.
+        let circle: Vec<(i32, i32)> = (1..=9600)
+            .map(|i| {
+                let (y, x) = (f64::from(i) / 120.0).sin_cos();
+                ((120.0 * x).round() as i32, (120.0 * y).round() as i32)
+            })
+            .collect();
+        let mut out = Vec::new();
+        let how = pick(Some((120, 0)), &circle, keep(1, 400), &mut out);
+        let off = off_line((120, 0), &circle, &out);
+        eprintln!("{} in, {off:.2} px off", out.len());
+        assert_eq!(how, Picked::Shape { short: false });
+        assert!(out.len() <= 360, "{} in", out.len());
+        assert!(off <= SHAPE_TOLERANCE, "{off} px off");
+
+        // Whatever the stroke: in order, the newest last, within the
+        // tolerance, back and forth on a line too.
+        let mut rnd = random();
+        let mut found = 0;
+        for round in 0..300 {
+            let wide = [3, 9, 40][round % 3];
+            let mut p = (0, 0);
+            let stroke: Vec<(i32, i32)> = (0..200)
+                .map(|_| {
+                    let half = wide as i32 / 2;
+                    p.0 += rnd(wide) - half;
+                    p.1 += if round % 2 == 0 { rnd(wide) - half } else { 0 };
+                    p
+                })
+                .collect();
+            let Some(along) = fewest(Some((0, 0)), &stroke, 200) else {
+                continue;
+            };
+            found += 1;
+            assert!(along.is_sorted_by(|a, b| a < b), "{along:?}");
+            let off = off_line((0, 0), &stroke, &along);
+            assert!(off <= SHAPE_TOLERANCE, "{off} px off in round {round}");
+            assert_eq!(fewest(Some((0, 0)), &stroke, along.len() - 1), None);
+            if let Some(first) = fewest(None, &stroke, 200) {
+                assert_eq!(first[0], 0);
+                assert!(off_line(stroke[0], &stroke, &first) <= SHAPE_TOLERANCE);
+            }
+        }
+        assert!(found > 200, "{found} of 300 strokes");
     }
 
     #[test]
