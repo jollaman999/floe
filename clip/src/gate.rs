@@ -731,13 +731,8 @@ impl Gate {
         }
         let along = Along::of(&formats);
         let files = files::files_of(&formats).is_some();
-        // Held across the call, so two reads cannot report out of order.
-        let mut on_change = lock(&self.on_change);
-        let Some(cb) = on_change.as_mut() else {
-            self.other(generation);
-            return Delivery::NoWatcher;
-        };
-        // Not asked under the lock: the desktop may take a while to answer.
+        // Asked under no lock: a desktop that hangs takes seconds not to
+        // answer, and what changes meanwhile is newer than this.
         let put_back = {
             let s = lock(&self.state);
             let since = s.put_back(fp);
@@ -745,6 +740,12 @@ impl Gate {
             let unused = s.unused.clone();
             drop(s);
             since.filter(|&at| away || unused.is_some_and(|u| u(at)))
+        };
+        // Held across the call, so two reads cannot report out of order.
+        let mut on_change = lock(&self.on_change);
+        let Some(cb) = on_change.as_mut() else {
+            self.other(generation);
+            return Delivery::NoWatcher;
         };
         // Taken for sent before the call: a copy of files that cannot go
         // is forgotten during it (`files_not_shared`).
@@ -946,6 +947,53 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, text("from here")), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    /// What changed while the desktop did not answer waited for it too, and
+    /// with it the thread that hands out the peer's copy.
+    #[test]
+    fn a_desktop_that_does_not_say_whether_it_is_used_holds_up_no_other_change() {
+        for (case, want) in [
+            ("nothing", Delivery::Sent),
+            ("emptied", Delivery::Stale),
+            ("copied", Delivery::Stale),
+            ("the peer's", Delivery::Stale),
+        ] {
+            let gate = Arc::new(Gate::new());
+            let got = counting(&gate);
+            let (asked, asks) = std::sync::mpsc::channel();
+            let (answer, answers) = std::sync::mpsc::channel::<()>();
+            let ends = Mutex::new((asked, answers));
+            gate.sharing().used_as(Arc::new(move |_| {
+                let ends = lock(&ends);
+                ends.0.send(()).unwrap();
+                let _ = ends.1.recv_timeout(Duration::from_secs(20));
+                false
+            }));
+            let late = Instant::now() + SAME_COPY * 3;
+            let copy = move |gate: &Gate, t: &str| {
+                gate.deliver_at(gate.begin_read(), text(t), Vec::new(), late)
+            };
+            assert_eq!(copy(&gate, "before"), Delivery::Sent);
+            gate.peer_set(&text("newer"));
+            let waits = {
+                let gate = gate.clone();
+                std::thread::spawn(move || copy(&gate, "before"))
+            };
+            asks.recv_timeout(Duration::from_secs(20)).unwrap();
+            let at = Instant::now();
+            match case {
+                "emptied" => assert_eq!(gate.emptied(gate.begin_read()), Delivery::Empty),
+                "copied" => assert_eq!(copy(&gate, "another"), Delivery::Sent),
+                "the peer's" => gate.peer_set(&text("newest")),
+                _ => {}
+            }
+            assert!(at.elapsed() < Duration::from_secs(10), "{case} waited");
+            answer.send(()).unwrap();
+            assert_eq!(waits.join().unwrap(), want, "{case}");
+            let sent = 1 + usize::from(matches!(case, "nothing" | "copied"));
+            assert_eq!(lock(&got).len(), sent, "{case}");
+        }
     }
 
     /// A clipboard manager put the copy before back seconds after the peer's

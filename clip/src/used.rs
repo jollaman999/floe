@@ -81,3 +81,51 @@ pub fn mac() -> Unused {
         Duration::try_from_secs_f64(s).ok()
     })
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    use proto::bus::{Connection, block_on};
+    use zbus::connection::Builder;
+
+    use super::*;
+
+    /// A GNOME that hangs does not answer. The connection's limit ends the
+    /// wait, and what was read counts as copied then.
+    #[test]
+    fn a_gnome_that_does_not_answer_is_not_waited_for_long() {
+        const LIMIT: Duration = Duration::from_secs(1);
+        let mut daemon = match Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+        {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("no dbus-daemon here ({e}): not looked at");
+                return;
+            }
+        };
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let open = || Connection::open(Builder::address(address.trim()).method_timeout(LIMIT));
+        let asks = open().unwrap();
+        // Nobody of that name: known at once.
+        let at = Instant::now();
+        assert_eq!(gnome_idle(&asks), None);
+        assert!(at.elapsed() < LIMIT, "{:?}", at.elapsed());
+
+        let hangs = open().unwrap();
+        block_on(hangs.inner().request_name("org.gnome.Mutter.IdleMonitor")).unwrap();
+        let at = Instant::now();
+        assert!(!by(move || gnome_idle(&asks))(at));
+        let took = at.elapsed();
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        assert!((LIMIT..LIMIT * 8).contains(&took), "{took:?}");
+    }
+}
