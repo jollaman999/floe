@@ -2025,26 +2025,54 @@ mod tests {
         assert_eq!(ordered(false, &[r(1), m()], &[]), "rm");
     }
 
+    /// An X server of a test's own, which ends when this is dropped.
+    struct XServer {
+        process: std::process::Child,
+        /// Keeps the server running: it ends by itself when the last
+        /// connection closes, as this one does when the test program dies.
+        open: Option<RustConnection>,
+        _alone: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl XServer {
+        fn end(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    impl Drop for XServer {
+        fn drop(&mut self) {
+            self.end();
+        }
+    }
+
     /// Starts an X server and makes it the one in `DISPLAY`, for as long as
-    /// the guard is kept: one test at a time.
-    fn x_server() -> (std::process::Child, std::sync::MutexGuard<'static, ()>) {
+    /// it is kept: one test at a time.
+    fn x_server() -> XServer {
         use std::io::{BufRead, BufReader};
         static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut server = std::process::Command::new("Xvfb")
+        let process = std::process::Command::new("Xvfb")
             .args(["-displayfd", "1", "-screen", "0", "1280x720x24"])
-            .args(["-nolisten", "tcp", "-noreset"])
+            .args(["-nolisten", "tcp", "-terminate"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
+        let mut server = XServer {
+            process,
+            open: None,
+            _alone: alone,
+        };
         let mut n = String::new();
-        BufReader::new(server.stdout.take().unwrap())
+        BufReader::new(server.process.stdout.take().unwrap())
             .read_line(&mut n)
             .unwrap();
         // SAFETY: run alone, no other thread reads the environment now.
         unsafe { std::env::set_var("DISPLAY", format!(":{}", n.trim())) };
-        (server, alone)
+        server.open = Some(RustConnection::connect(None).unwrap().0);
+        server
     }
 
     /// See [`on_a_real_x_server_an_idle_capture_sleeps_and_its_end_is_told`].
@@ -2059,7 +2087,7 @@ mod tests {
             return;
         }
         proto::log::start();
-        let (mut server, _alone) = x_server();
+        let mut server = x_server();
         let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
         let live = Arc::new(layout::Live::new(plan.len()));
         live.set(
@@ -2131,8 +2159,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let took = started.elapsed();
-        server.kill().unwrap();
-        server.wait().unwrap();
+        server.end();
         stuck_stderr::end(
             held && took < Duration::from_secs(1),
             &format!("held on the client: {held}; let go of after {took:?}"),
@@ -2145,7 +2172,7 @@ mod tests {
     #[ignore = "needs Xvfb"]
     fn on_a_real_x_server_an_idle_capture_sleeps_and_its_end_is_told() {
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let (mut server, _alone) = x_server();
+        let mut server = x_server();
 
         let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
         let live = Arc::new(layout::Live::new(plan.len()));
@@ -2224,8 +2251,7 @@ mod tests {
         // The X server goes while a key is held.
         put(xproto::KEY_PRESS_EVENT, 38, 0);
         assert!(matches!(next(), Event::Send(Msg::Key { down: true, .. })));
-        server.kill().unwrap();
-        server.wait().unwrap();
+        server.end();
         assert!(matches!(next(), Event::Send(Msg::Key { down: false, .. })));
         assert!(matches!(next(), Event::Send(Msg::Leave)));
         assert!(matches!(
@@ -2310,7 +2336,7 @@ mod tests {
     fn on_a_real_x_server_a_crossing_waits_for_the_sinks_own_drag_only() {
         use x11rb::protocol::xtest::ConnectionExt as _;
         for ours in [true, false] {
-            let (mut server, _alone) = x_server();
+            let _server = x_server();
             let holds = Holds::open(ours);
             let plan =
                 layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
@@ -2372,8 +2398,6 @@ mod tests {
             }
             assert_eq!(holds.left(), 1);
             capture.stop();
-            server.kill().unwrap();
-            server.wait().unwrap();
         }
     }
 
@@ -2432,7 +2456,7 @@ mod tests {
     #[ignore = "needs Xvfb"]
     fn on_a_real_x_server_a_file_drag_at_rest_on_the_edge_goes_over() {
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let (mut server, _alone) = x_server();
+        let mut server = x_server();
         let mut failed = Vec::new();
         for (case, goes) in [
             ("at rest", true),
@@ -2515,8 +2539,7 @@ mod tests {
                 failed.push(format!("{case}: {told:?}, woke {idle} times at rest"));
             }
         }
-        server.kill().unwrap();
-        server.wait().unwrap();
+        server.end();
         assert!(failed.is_empty(), "{failed:?}");
     }
 
@@ -2525,7 +2548,7 @@ mod tests {
     #[ignore = "needs Xvfb"]
     fn on_a_real_x_server_buttons_read_late_keep_their_place_among_the_moves() {
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let (mut server, _alone) = x_server();
+        let mut server = x_server();
         let targets: crate::Motions = Arc::default();
         crate::lock(&targets.lines).insert(
             7,
@@ -2574,8 +2597,7 @@ mod tests {
             })
             .collect();
         let end = c.engine.virtual_cursor().unwrap().0 - start;
-        server.kill().unwrap();
-        server.wait().unwrap();
+        server.end();
         assert_eq!(end, 48);
         assert_eq!(buttons, [(true, 6), (false, 26)]);
     }
@@ -2586,7 +2608,7 @@ mod tests {
     fn on_a_real_x_server_moves_go_out_while_more_are_still_read() {
         use crate::motion_tests::{client_socket, motion_out, take_strokes, taken};
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let (mut server, _alone) = x_server();
+        let mut server = x_server();
         let sock = client_socket(Duration::from_millis(300));
         let (motion, client) = motion_out(sock.local_addr().unwrap());
         take_strokes(&motion, false);
@@ -2698,8 +2720,7 @@ mod tests {
         stroke.sort();
         stroke.dedup();
         stroke.retain(|x| *x > from);
-        server.kill().unwrap();
-        server.wait().unwrap();
+        server.end();
         assert_eq!(buttons, [(true, 0), (false, 200)]);
         assert_eq!(stroke, Vec::from_iter(from + 1..=from + 200));
 
@@ -2714,7 +2735,7 @@ mod tests {
     fn on_a_real_x_server_moves_made_before_the_cursor_was_put_back_put_it_back_no_more() {
         use crate::motion_tests::{client_socket, motion_out};
         use x11rb::protocol::xtest::ConnectionExt as _;
-        let (mut server, _alone) = x_server();
+        let _server = x_server();
         let sock = client_socket(Duration::from_millis(300));
         let (motion, _client) = motion_out(sock.local_addr().unwrap());
         let (mut c, _rx) = remote_ctx(1, motion);
@@ -2859,8 +2880,6 @@ mod tests {
         puts(&mut c);
         assert!(off(held) <= DRIFT, "{} off", off(held));
         assert_eq!(c.engine.virtual_cursor().unwrap().0 - start, 7);
-        server.kill().unwrap();
-        server.wait().unwrap();
     }
 
     /// Starts an X server of its own, as the tests above, and changes how the
@@ -2874,7 +2893,7 @@ mod tests {
         const ALT: u8 = 64;
         const RIGHT: u8 = 114;
         const NUM_LOCK: u8 = 77;
-        let (mut server, _alone) = x_server();
+        let _server = x_server();
         let plan = layout::Plan::new(vec![crate::Placement::unnamed(crate::Side::Right)]).unwrap();
         let live = Arc::new(layout::Live::new(plan.len()));
         live.set(
@@ -3057,8 +3076,6 @@ mod tests {
         }
         assert_eq!(told(), Vec::<String>::new());
         capture.stop();
-        server.kill().unwrap();
-        server.wait().unwrap();
     }
 
     #[test]
