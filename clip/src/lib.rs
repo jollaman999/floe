@@ -46,6 +46,7 @@ pub mod convert;
 pub mod files;
 mod gate;
 pub mod mark;
+pub mod used;
 
 #[cfg(target_os = "macos")]
 pub mod mac;

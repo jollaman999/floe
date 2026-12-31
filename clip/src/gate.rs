@@ -6,7 +6,13 @@
 //! bytes are overwritten: a clipboard manager that puts the text back without
 //! the mark as the copying program quits (GNOME's does) is not sent either,
 //! until something else is copied.
+//!
+//! What a clipboard manager puts back late, after the peer put or emptied
+//! something newer here, is told from a copy by what the clipboard held
+//! before and by nobody having used this computer since (see
+//! [`State::put_back`]).
 
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
@@ -15,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES, Notice, TooLarge};
+use crate::used::Unused;
 use crate::{Formats, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, canonical_mime};
 
 /// How long [`Gate::peer_put`] waits for a read of the clipboard: longer than
@@ -28,6 +35,8 @@ const ASK_EVERY: Duration = Duration::from_millis(20);
 /// changed since, and the other side may hold something else since that it did
 /// not tell of (it emptied its clipboard, or a copy marked secret is there).
 pub(crate) const SAME_COPY: Duration = Duration::from_secs(2);
+/// How many of the copies the clipboard held last are known again.
+const KNOWN_MAX: usize = 16;
 
 /// Bytes `proto::Msg::ClipOffer` takes for `formats`: tag, seq, count, then
 /// per format a length-prefixed MIME type and a length-prefixed body.
@@ -157,6 +166,9 @@ pub enum Delivery {
     /// with the same HTML and image, or less of them. What it sent, and the
     /// whole of what was sent last, are that only right after ([`SAME_COPY`]).
     Echo,
+    /// A program put back what the clipboard held before, over something
+    /// newer of the peer's, with nobody using this computer.
+    PutBack,
     /// The clipboard was set, or read again, after this read began.
     Stale,
     /// Larger than one message may be, with nothing in it to send alone.
@@ -227,6 +239,16 @@ struct State {
     mine: Option<u64>,
     /// The change made here last, unless the peer put something since.
     here: Option<Here>,
+    /// The fingerprints of what the clipboard held last, newest last.
+    known: VecDeque<u64>,
+    /// When the peer put or emptied something here last, unless a change was
+    /// made here since.
+    by_peer: Option<Instant>,
+    /// Whether this computer is used, as the desktop tells.
+    unused: Option<Unused>,
+    /// Since when its keyboard and mouse go to another computer
+    /// ([`Sharing::away`]).
+    away: Option<Instant>,
     /// Bumped by every set and every read begun; a read delivers only while it
     /// is the latest.
     generation: u64,
@@ -270,6 +292,35 @@ impl State {
         } else {
             along.is_of(&self.along)
         }
+    }
+
+    /// The clipboard held something of fingerprint `fp`.
+    fn knows(&mut self, fp: u64) {
+        self.known.retain(|k| *k != fp);
+        if self.known.len() >= KNOWN_MAX {
+            self.known.pop_front();
+        }
+        self.known.push_back(fp);
+    }
+
+    /// The change made here last is `here`.
+    fn changed_here(&mut self, here: Here) {
+        self.here = Some(here);
+        self.by_peer = None;
+    }
+
+    /// When what was read, of fingerprint `fp`, is a copy only if somebody
+    /// used this computer since the time returned: the clipboard held it
+    /// before, and nobody but the peer changed it since. Copying takes a key
+    /// or a button; without any, a program put it back, however late.
+    fn put_back(&self, fp: u64) -> Option<Instant> {
+        self.by_peer.filter(|_| self.known.contains(&fp))
+    }
+
+    /// Whether the keyboard and mouse here went to another computer all the
+    /// time since `at`.
+    fn away_since(&self, at: Instant) -> bool {
+        self.away.is_some_and(|a| a <= at)
     }
 
     /// A copy too large to send was read: whether the user is told.
@@ -392,6 +443,22 @@ impl Sharing {
         true
     }
 
+    /// Has the desktop asked through `unused` whether this computer is used.
+    pub fn used_as(&self, unused: Unused) {
+        lock(&self.0).unused = Some(unused);
+    }
+
+    /// Whether the keyboard and mouse of this computer go to another one
+    /// from now on: nothing is copied here with them then.
+    pub fn away(&self, away: bool) {
+        let mut s = lock(&self.0);
+        if !away {
+            s.away = None;
+        } else if s.away.is_none() {
+            s.away = Some(Instant::now());
+        }
+    }
+
     /// Whether a peer is `there` from now on: the user is told of a copy
     /// too large to send only then.
     pub fn peer(&self, there: bool) {
@@ -506,6 +573,10 @@ impl Gate {
 
     fn put(s: &mut State, fp: Option<u64>) {
         s.generation += 1;
+        s.by_peer = Some(Instant::now());
+        if let Some(fp) = fp {
+            s.knows(fp);
+        }
         if fp.is_some() {
             s.shared = fp;
             s.shared_by_peer = true;
@@ -530,6 +601,7 @@ impl Gate {
         }
         s.generation += 1;
         s.cleared = s.generation;
+        s.by_peer = Some(Instant::now());
         s.held = Held::Other;
         s.reported = Some(Instant::now());
         true
@@ -574,7 +646,7 @@ impl Gate {
         }
         s.held = Held::Other;
         s.mine = None;
-        s.here = Some(Here::new(false));
+        s.changed_here(Here::new(false));
         true
     }
 
@@ -661,6 +733,15 @@ impl Gate {
             self.other(generation);
             return Delivery::NoWatcher;
         };
+        // Not asked under the lock: the desktop may take a while to answer.
+        let put_back = {
+            let s = lock(&self.state);
+            let since = s.put_back(fp);
+            let away = since.is_some_and(|at| s.away_since(at));
+            let unused = s.unused.clone();
+            drop(s);
+            since.filter(|&at| away || unused.is_some_and(|u| u(at)))
+        };
         // Taken for sent before the call: a copy of files that cannot go
         // is forgotten during it (`files_not_shared`).
         let before = {
@@ -679,6 +760,16 @@ impl Gate {
                 };
                 return Delivery::Echo;
             }
+            // The peer has that itself, or something newer.
+            if put_back.is_some() && s.by_peer == put_back {
+                if s.shared_by_peer && s.shared == Some(fp) {
+                    s.held = Held::Peer(fp);
+                    return Delivery::Echo;
+                }
+                s.held = Held::Other;
+                proto::logln!("clip: not sent: put back here by a program, not copied");
+                return Delivery::PutBack;
+            }
             let before = (s.shared, s.shared_by_peer, s.along, s.reported, s.went_back);
             // Of the peer's, or this side's own since it went back.
             let back = s.shared == Some(fp) && (s.shared_by_peer || s.went_back == Some(fp));
@@ -689,7 +780,8 @@ impl Gate {
             s.reported = Some(now);
             s.held = Held::Sent(fp);
             s.mine = Some(fp);
-            s.here = Some(Here::new(false));
+            s.knows(fp);
+            s.changed_here(Here::new(false));
             before
         };
         if cb(formats) {
@@ -735,7 +827,7 @@ impl Gate {
             }
             // Not the peer's emptying seen here.
             if s.mine.take().is_some() || s.held != Held::Other {
-                s.here = Some(Here::new(true));
+                s.changed_here(Here::new(true));
             }
             let Held::Sent(fp) = std::mem::take(&mut s.held) else {
                 return Delivery::Empty;
@@ -850,6 +942,68 @@ mod tests {
         let g = gate.begin_read();
         assert_eq!(gate.deliver(g, text("from here")), Delivery::Sent);
         assert_eq!(got.lock().unwrap().len(), 1);
+    }
+
+    /// A clipboard manager put the copy before back seconds after the peer's
+    /// newer one came, which turned the peer's back to it.
+    #[test]
+    fn what_a_program_puts_back_late_over_the_peers_newer_copy_is_not_sent() {
+        let late = || Instant::now() + SAME_COPY * 3;
+        for (peer_empties, away, used, goes) in [
+            (false, false, false, false),
+            (true, false, false, false),
+            (false, true, true, false),
+            (true, true, true, false),
+            (false, false, true, true),
+            (true, false, true, true),
+        ] {
+            let case = format!("emptied: {peer_empties}, away: {away}, used: {used}");
+            let gate = Gate::new();
+            let sharing = gate.sharing();
+            sharing.used_as(Arc::new(move |_| !used));
+            let got = counting(&gate);
+            let copy = |t: &str| gate.deliver_at(gate.begin_read(), text(t), Vec::new(), late());
+            assert_eq!(copy("before"), Delivery::Sent, "{case}");
+            sharing.away(away);
+            gate.peer_set(&text("newer"));
+            if peer_empties {
+                assert!(gate.peer_clear(fingerprint(&text("newer")).unwrap()));
+            }
+            let want = if goes {
+                Delivery::Sent
+            } else {
+                Delivery::PutBack
+            };
+            assert_eq!(copy("before"), want, "{case}");
+            assert_eq!(lock(&got).len(), 1 + usize::from(goes), "{case}");
+            assert_eq!(sharing.mine().is_some(), goes, "{case}");
+            if !goes {
+                // The peer's own, put back over that, is there again.
+                assert_eq!(copy("newer"), Delivery::Echo, "{case}");
+                assert!(gate.peer_clear(fingerprint(&text("newer")).unwrap()));
+                // One that was not there before is a copy.
+                assert_eq!(copy("another"), Delivery::Sent, "{case}");
+                // The peer put nothing over that.
+                assert_eq!(copy("before"), Delivery::Sent, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_made_before_the_keys_went_to_another_computer_is_sent() {
+        let gate = Gate::new();
+        let sharing = gate.sharing();
+        let _got = counting(&gate);
+        let copy = |t: &str| gate.deliver(gate.begin_read(), text(t));
+        assert_eq!(copy("a"), Delivery::Sent);
+        gate.peer_set(&text("newer"));
+        // Copied right before the cursor left, read after.
+        sharing.away(true);
+        assert_eq!(copy("a"), Delivery::Sent);
+        gate.peer_set(&text("newer"));
+        assert_eq!(copy("a"), Delivery::PutBack);
+        sharing.away(false);
+        assert_eq!(copy("a"), Delivery::Sent, "it may have been used since");
     }
 
     #[test]

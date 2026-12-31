@@ -206,6 +206,8 @@ impl X11Clipboard {
         conn.flush().map_err(os)?;
         let reader = open_reader()?;
         let gate = Arc::new(Gate::new());
+        gate.sharing()
+            .used_as(crate::used::by(crate::used::x11_idle));
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(Wake::new().map_err(os)?);
         let (sets, rx) = mpsc::channel();

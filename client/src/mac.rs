@@ -446,7 +446,12 @@ fn run(shared: &Shared<Injector>, rx: &CmdReceiver) -> String {
 fn join_clipboard() -> Option<Arc<ClipLink>> {
     let link = clip::mac::MacClipboard::new()
         .map_err(|e| e.to_string())
-        .and_then(|cb| ClipLink::start(Box::new(cb)).map_err(|e| e.to_string()));
+        .and_then(|cb| {
+            if let Some(s) = clip::Clipboard::sharing(&cb) {
+                s.used_as(clip::used::mac());
+            }
+            ClipLink::start(Box::new(cb)).map_err(|e| e.to_string())
+        });
     match link {
         Ok(l) => Some(Arc::new(l)),
         Err(e) => {

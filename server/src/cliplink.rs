@@ -604,6 +604,14 @@ impl ClipLink {
         self
     }
 
+    /// Whether the cursor, and with it the keys, is on a client from now on:
+    /// nobody copies anything here meanwhile.
+    pub fn away(&self, away: bool) {
+        if let Some(s) = &self.sharing {
+            s.away(away);
+        }
+    }
+
     /// Shares copied files through `share` too, and puts the copies it
     /// receives on the clipboard, until this link is dropped.
     pub fn use_files(&self, share: Arc<FileShare>) {

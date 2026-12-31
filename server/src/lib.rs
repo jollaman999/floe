@@ -571,7 +571,11 @@ where
 
 #[cfg(target_os = "macos")]
 fn open_clipboard() -> Result<Box<dyn Clipboard + Send>, ClipError> {
-    Ok(Box::new(clip::mac::MacClipboard::new()?))
+    let clipboard = clip::mac::MacClipboard::new()?;
+    if let Some(s) = clipboard.sharing() {
+        s.used_as(clip::used::mac());
+    }
+    Ok(Box::new(clipboard))
 }
 
 /// Events for the thread that owns a control channel writer, and for the hub.
@@ -6650,10 +6654,15 @@ where
 
     /// The cursor is at `c` now. While it is on a client, the files sent
     /// to the clients are paced so that they do not hold up its moves
-    /// (see `FileShare::pace`).
+    /// (see `FileShare::pace`), and what changes the clipboard here is no
+    /// copy of the user's (see `ClipLink::away`).
     fn cursor_to(&self, c: layout::Cursor) {
+        let away = matches!(c, layout::Cursor::Client(_));
         if let Some(f) = &self.files {
-            f.pace(matches!(c, layout::Cursor::Client(_)));
+            f.pace(away);
+        }
+        if let Some(link) = &self.clip {
+            link.away(away);
         }
         self.watch.update(|s| s.cursor = c);
     }
@@ -6955,6 +6964,7 @@ where
                 if let Some(f) = &self.files {
                     link.use_files(f.clone());
                 }
+                link.away(matches!(self.watch.get().cursor, layout::Cursor::Client(_)));
                 self.clip = Some(Arc::new(link));
             }
             Err(e) => log!("clipboard not shared: {e}"),

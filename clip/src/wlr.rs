@@ -21,11 +21,15 @@
 //! bytes written to their pipe, again on a thread of their own. What the
 //! clipboard held when this side started is not reported, as on the other
 //! backends.
+//!
+//! Whether somebody used this computer since the peer put something (see
+//! [`crate::used`]) is told through `ext_idle_notify_v1`, on compositors that
+//! have it: once, by the first key or move after it.
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -37,6 +41,10 @@ use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_callback, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, event_created_child};
 use wayland_protocols::ext::data_control::v1::client as ext;
+use wayland_protocols::ext::idle_notify::v1::client::{
+    ext_idle_notification_v1::{self, ExtIdleNotificationV1},
+    ext_idle_notifier_v1::{self, ExtIdleNotifierV1},
+};
 use wayland_protocols_wlr::data_control::v1::client as zwlr;
 
 use crate::convert::{normalize_html, normalize_text};
@@ -168,6 +176,18 @@ impl Offer {
     }
 }
 
+/// Whether the seat was used since a change of the peer's.
+struct InUse {
+    /// When it began to be watched, right after the change.
+    since: Instant,
+    seen: Arc<AtomicU8>,
+}
+
+/// Of [`InUse::seen`]: nothing heard yet, not used since, used.
+const NOT_KNOWN: u8 = 0;
+const UNUSED: u8 = 1;
+const USED: u8 = 2;
+
 /// What the Wayland events update; owned by the clipboard thread.
 struct State {
     requests: Arc<Requests>,
@@ -180,6 +200,9 @@ struct State {
     /// To be destroyed once there is room for the requests.
     offers_done: Vec<Offer>,
     sources_done: Vec<Source>,
+    uses_done: Vec<ExtIdleNotificationV1>,
+    /// Whether this computer was used since the peer changed the clipboard.
+    in_use: Arc<Mutex<Option<InUse>>>,
     /// The compositor answered the `wl_display.sync` of [`Owner::work`].
     synced: bool,
     /// Still taking in what the clipboard held at the start.
@@ -501,6 +524,41 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
     }
 }
 
+impl Dispatch<ExtIdleNotifierV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ExtIdleNotifierV1,
+        _: ext_idle_notifier_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ExtIdleNotificationV1, Arc<AtomicU8>> for State {
+    fn event(
+        state: &mut Self,
+        watch: &ExtIdleNotificationV1,
+        event: ext_idle_notification_v1::Event,
+        seen: &Arc<AtomicU8>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use ext_idle_notification_v1::Event;
+        match event {
+            Event::Idled if seen.load(Ordering::Acquire) == NOT_KNOWN => {
+                seen.store(UNUSED, Ordering::Release);
+            }
+            // Told of each move from now on, unless it goes.
+            Event::Resumed if seen.swap(USED, Ordering::AcqRel) != USED => {
+                state.uses_done.push(watch.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The `Dispatch` implementations of one data-control protocol; both have the
 /// same requests and events.
 macro_rules! data_control {
@@ -725,10 +783,17 @@ struct Owner {
     state: State,
     manager: Manager,
     device: Device,
+    seat: wl_seat::WlSeat,
+    /// Tells when the seat is used, where the compositor does.
+    notifier: Option<ExtIdleNotifierV1>,
+    /// What it was asked of last.
+    watched: Option<ExtIdleNotificationV1>,
     /// What the peer sent, not made the selection yet.
     next: Option<Next>,
     /// Emptying the clipboard, which waits for [`State::synced`].
     emptying: bool,
+    /// The peer changed the clipboard, and [`Owner::watch_use`] is to come.
+    unwatched: bool,
     /// There was no room for every request; they are tried again after
     /// [`TICK`].
     unsent: bool,
@@ -771,10 +836,22 @@ impl Owner {
             own: None,
             offers_done: Vec::new(),
             sources_done: Vec::new(),
+            uses_done: Vec::new(),
+            in_use: Arc::default(),
             synced: false,
             starting: true,
             ended: None,
         };
+        let notifier: Option<ExtIdleNotifierV1> = globals.bind(&qh, 1..=2, ()).ok();
+        if notifier.is_some() {
+            let in_use = state.in_use.clone();
+            state.gate.sharing().used_as(Arc::new(move |at| {
+                let in_use = in_use.lock().unwrap_or_else(|e| e.into_inner());
+                in_use
+                    .as_ref()
+                    .is_some_and(|u| u.since >= at && u.seen.load(Ordering::Acquire) == UNUSED)
+            }));
+        }
         let device = manager.device(&seat, &qh);
         // The selection held now comes in this round trip.
         queue.roundtrip(&mut state).map_err(os)?;
@@ -784,8 +861,12 @@ impl Owner {
             state,
             manager,
             device,
+            seat,
+            notifier,
+            watched: None,
             next: None,
             emptying: false,
+            unwatched: false,
             unsent: false,
         })
     }
@@ -866,6 +947,7 @@ impl Owner {
                 self.state.own = None;
             }
             self.emptying = false;
+            self.unwatched = true;
         }
         match &self.next {
             Some(Next::Empty) => {
@@ -899,10 +981,14 @@ impl Owner {
                 }
                 let old = std::mem::replace(&mut self.state.own, source.map(|s| (s, data.clone())));
                 self.state.sources_done.extend(old.map(|(s, _)| s));
+                self.unwatched = true;
             }
             None => {}
         }
         self.next = None;
+        if self.unwatched && !self.watch_use()? {
+            return Ok(false);
+        }
         while let Some(o) = self.state.offers_done.last() {
             if !requests.make(BARE, 0, || o.destroy())? {
                 return Ok(false);
@@ -915,6 +1001,45 @@ impl Owner {
             }
             self.state.sources_done.pop();
         }
+        while let Some(w) = self.state.uses_done.last() {
+            if !requests.make(BARE, 0, || w.destroy())? {
+                return Ok(false);
+            }
+            self.state.uses_done.pop();
+        }
+        Ok(true)
+    }
+
+    /// Asks to be told when the seat is used from now on, the peer having
+    /// changed the clipboard. False when there was no room.
+    fn watch_use(&mut self) -> io::Result<bool> {
+        if let Some(n) = &self.notifier {
+            let seen = Arc::new(AtomicU8::new(NOT_KNOWN));
+            let (qh, seat) = (self.queue.handle(), &self.seat);
+            let mut watch = None;
+            let since = Instant::now();
+            let ask = || {
+                let seen = seen.clone();
+                // The later one also while a video holds the screen on.
+                watch = Some(if n.version() >= 2 {
+                    n.get_input_idle_notification(0, seat, &qh, seen)
+                } else {
+                    n.get_idle_notification(0, seat, &qh, seen)
+                });
+            };
+            if !self.state.requests.make(WITH_OBJECT + 8, 0, ask)? {
+                return Ok(false);
+            }
+            let in_use = Some(InUse { since, seen });
+            *self.state.in_use.lock().unwrap_or_else(|e| e.into_inner()) = in_use;
+            let old = std::mem::replace(&mut self.watched, watch);
+            // One used since is on its way out already.
+            self.state.uses_done.extend(old.filter(|w| {
+                w.data::<Arc<AtomicU8>>()
+                    .is_some_and(|s| s.swap(USED, Ordering::AcqRel) != USED)
+            }));
+        }
+        self.unwatched = false;
         Ok(true)
     }
 
@@ -962,6 +1087,93 @@ mod tests {
         while Instant::now() < end {
             owner.pump().unwrap();
             thread::sleep(TICK);
+        }
+    }
+
+    /// A mouse of the compositor's seat (`zwlr_virtual_pointer_v1`).
+    struct Mouse;
+
+    macro_rules! no_events {
+        ($($of:ty),*) => {$(
+            impl Dispatch<$of, ()> for Mouse {
+                fn event(
+                    _: &mut Self,
+                    _: &$of,
+                    _: <$of as Proxy>::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        )*};
+    }
+    use wayland_protocols_wlr::virtual_pointer::v1::client::{
+        zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+        zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+    };
+    no_events!(ZwlrVirtualPointerManagerV1, ZwlrVirtualPointerV1);
+
+    impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Mouse {
+        fn event(
+            _: &mut Self,
+            _: &wl_registry::WlRegistry,
+            _: wl_registry::Event,
+            _: &GlobalListContents,
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    /// What a program puts back over the peer's newer copy is not reported,
+    /// what is copied after the mouse moved is. Needs a compositor with
+    /// data-control, idle notifications and virtual pointers
+    /// (`WAYLAND_DISPLAY`).
+    #[test]
+    fn a_change_with_nobody_there_is_told_from_a_copy() {
+        let _compositor = compositor();
+        let mouse = Connection::connect_to_env().ok().and_then(|conn| {
+            let (globals, mut queue) = registry_queue_init::<Mouse>(&conn).ok()?;
+            let qh = queue.handle();
+            let has = |n: &str| {
+                globals
+                    .contents()
+                    .with_list(|l| l.iter().any(|g| g.interface == n))
+            };
+            let m: ZwlrVirtualPointerManagerV1 = globals.bind(&qh, 1..=1, ()).ok()?;
+            let mouse = m.create_virtual_pointer(None, &qh, ());
+            queue.roundtrip(&mut Mouse).ok()?;
+            has("ext_idle_notifier_v1").then_some((queue, mouse))
+        });
+        let (Some((mut queue, mouse)), Ok(mut clip)) = (mouse, WlrClipboard::new()) else {
+            eprintln!("no compositor for this here: wlroots idle test skipped");
+            return;
+        };
+        let seen: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let s = seen.clone();
+        clip.watch(Box::new(move |f| {
+            s.lock().unwrap().push(f);
+            true
+        }));
+        let mut program = WlrClipboard::new().unwrap();
+        let wait = || thread::sleep(Duration::from_millis(400));
+        program.set(text("before")).unwrap();
+        wait();
+        assert_eq!(*seen.lock().unwrap(), [text("before")]);
+        for used in [false, true] {
+            clip.set(text("newer")).unwrap();
+            wait();
+            if used {
+                mouse.motion(0, 5.0, 5.0);
+                mouse.frame();
+                queue.roundtrip(&mut Mouse).unwrap();
+                wait();
+            }
+            program.set(text("before")).unwrap();
+            wait();
+            let got = seen.lock().unwrap().len();
+            assert_eq!(got, 1 + usize::from(used), "used: {used}");
         }
     }
 

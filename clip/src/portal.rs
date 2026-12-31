@@ -316,6 +316,9 @@ impl PortalClipboard {
             owning: Mutex::new(Owning::default()),
             reading: Mutex::new(Reading::default()),
         });
+        let bus = shared.conn.clone();
+        let idle = move || crate::used::gnome_idle(&bus);
+        shared.gate.sharing().used_as(crate::used::by(idle));
         let s = shared.clone();
         thread::Builder::new()
             .name("clip-portal".into())

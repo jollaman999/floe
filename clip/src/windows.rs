@@ -268,6 +268,8 @@ impl WinClipboard {
             ole: AtomicBool::new(false),
             asks: Mutex::new(VecDeque::new()),
         });
+        let unused = crate::used::by(crate::used::windows_idle);
+        shared.gate.sharing().used_as(unused);
         // Placeholders an earlier run left.
         let _ = thread::Builder::new()
             .name("clip-clean".into())
