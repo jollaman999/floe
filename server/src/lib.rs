@@ -3756,7 +3756,7 @@ pub(crate) fn session(
 /// Messages from the hub go first; the clipboard goes in parts between them,
 /// so a key never waits for more than [`proto::CLIP_WINDOW`] bytes of it. A
 /// key, a button or the like with nothing after it gets a ping behind it (see
-/// [`proto::Tail`]). Each message goes through `inputs` too, for a client that
+/// [`proto::Tail`]). Each message goes through `inputs` first, for a client that
 /// takes them in datagrams. The client is gone once [`SILENCE_TIMEOUT`] passes
 /// without a byte from it, or [`HELD_UP_TIMEOUT`] while it is still heard
 /// `aside`, in datagrams.
@@ -3790,13 +3790,12 @@ fn pump(
         };
         match rx.recv_timeout(wait) {
             Ok(Event::Send(msg)) => {
+                inputs.goes(&msg, Instant::now());
                 writer.send(&msg)?;
-                let now = Instant::now();
-                inputs.wrote(&msg, now);
                 if matches!(msg, Msg::Pong { .. }) {
                     inputs.aside(&msg);
                 }
-                tail.wrote(&msg, now);
+                tail.wrote(&msg, Instant::now());
                 presses += u64::from(Press::of(&msg).is_some());
             }
             Ok(Event::PingEvery(d)) => {
@@ -3816,10 +3815,9 @@ fn pump(
             Ok(_) => {}
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(m) = out.next() {
+                    inputs.goes(&m, Instant::now());
                     writer.send(&m)?;
-                    let now = Instant::now();
-                    inputs.wrote(&m, now);
-                    tail.wrote(&m, now);
+                    tail.wrote(&m, Instant::now());
                 }
             }
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -7080,7 +7078,10 @@ mod tests {
 
     /// [`hello_session`], as the client's input helper with `helper`.
     fn hello_as(addr: SocketAddr, name: &str, w: u32, h: u32, helper: bool) -> (Conn, u64) {
-        let stream = TcpStream::connect(addr).unwrap();
+        hello_on(TcpStream::connect(addr).unwrap(), name, w, h, helper)
+    }
+
+    fn hello_on(stream: TcpStream, name: &str, w: u32, h: u32, helper: bool) -> (Conn, u64) {
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -7314,6 +7315,85 @@ mod tests {
             press(0);
             press(1);
             assert_eq!([next(), next()], [key(0), key(1)]);
+        }
+    }
+
+    #[test]
+    fn a_button_goes_out_in_its_datagram_before_the_control_channel_has_it() {
+        use std::io::Read;
+        /// Whether a frame of `long` bytes or more is in `came`; those before
+        /// it are taken out.
+        fn has(came: &mut Vec<u8>, long: usize) -> bool {
+            while let Some(len) = came.first_chunk().map(|l| u32::from_be_bytes(*l)) {
+                let len = 4 + len as usize;
+                if len >= long || came.len() < len {
+                    return len >= long;
+                }
+                came.drain(..len);
+            }
+            false
+        }
+        let (script, addr, _server) = placed_a();
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let (client, _) = hello_on(stream.try_clone().unwrap(), "a", 1920, 1080, false);
+        let mut punch = client.motion_sender(UdpSocket::bind("127.0.0.1:0").unwrap(), addr);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let datagrams = socket.try_clone().unwrap();
+        let (reader, _writer) = client.split_with_input(socket, addr).unwrap();
+        // Told from a ping, which may come before it, by the length of its
+        // frame: four bytes of it, the message and a tag.
+        let button = Msg::ButtonAt {
+            button: BUTTON_LEFT,
+            down: true,
+            count: 0,
+            at: Spot::default(),
+            before: 0,
+            trail: Vec::new(),
+        };
+        let long = 4 + button.encode().unwrap().len() + 16;
+        let mut buf = [0; 1 << 16];
+        stream.set_nonblocking(true).unwrap();
+        script.send(Input::Local(1919, 300)).unwrap();
+        // Until the server knows what this client takes, and where.
+        let by = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < by, "the server sends no datagrams");
+            punch
+                .send(KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES, 0)
+                .unwrap();
+            reader.acks().send().unwrap();
+            thread::sleep(Duration::from_millis(50));
+            let mut came = Vec::new();
+            while let Ok(n) = stream.read(&mut buf) {
+                came.extend_from_slice(&buf[..n]);
+            }
+            let datagram = datagrams.recv(&mut buf).is_ok();
+            if has(&mut came, long) && datagram {
+                break;
+            }
+            for down in [false, true] {
+                script.send(Input::Button(BUTTON_LEFT, down)).unwrap();
+            }
+        }
+        for i in 0..200 {
+            // What came for the one before: its pings and re-sends.
+            reader.acks().send().unwrap();
+            thread::sleep(Duration::from_millis(5));
+            while stream.read(&mut buf).is_ok() {}
+            while datagrams.recv(&mut buf).is_ok() {}
+            script.send(Input::Button(BUTTON_LEFT, i % 2 == 1)).unwrap();
+            // Looks without a pause: a thread woken for it would come late
+            // enough for a datagram sent after it.
+            let by = Instant::now() + Duration::from_secs(5);
+            let mut came = Vec::new();
+            while !has(&mut came, long) {
+                assert!(Instant::now() < by, "button {i} did not come");
+                if let Ok(n) = stream.read(&mut buf) {
+                    came.extend_from_slice(&buf[..n]);
+                }
+            }
+            assert!(datagrams.recv(&mut buf).is_ok(), "button {i}");
         }
     }
 

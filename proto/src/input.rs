@@ -177,11 +177,13 @@ impl InputSender {
         }
     }
 
-    /// `msg` was written to the control channel at `now`: sends it to a client
+    /// `msg` goes to the control channel next, at `now`: sends it to a client
     /// that takes the datagrams. Every message after `Welcome` has to go
-    /// through here, in order. After the channel, which is as fast where
-    /// nothing is lost, so that it is no slower for this.
-    pub fn wrote(&mut self, msg: &Msg, now: Instant) {
+    /// through here, in order. Before the channel, whose write takes as long
+    /// as the datagram's and longer: the click does not wait for it. Should
+    /// the write fail, the session is over, and the client lets go of what a
+    /// datagram had it press.
+    pub fn goes(&mut self, msg: &Msg, now: Instant) {
         if !is_numbered(msg) {
             return;
         }
@@ -751,8 +753,8 @@ mod tests {
 
     impl Between {
         fn send(&mut self, m: &Msg, now: Instant) {
+            self.inputs.goes(m, now);
             self.writer.send(m).unwrap();
-            self.inputs.wrote(m, now);
         }
 
         /// The datagrams that came here: the server's, and the client's.

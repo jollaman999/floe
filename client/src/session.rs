@@ -4462,7 +4462,7 @@ mod tests {
         ];
         let want: Vec<Cmd> = sent.iter().filter_map(command_of).collect();
         for m in &sent {
-            inputs.wrote(m, Instant::now());
+            inputs.goes(m, Instant::now());
         }
         let took = |n: usize| -> Vec<Cmd> {
             (0..n)
@@ -4482,6 +4482,14 @@ mod tests {
             conn.send(m).unwrap();
         }
         assert_eq!(took(1), [command_of(&key(30, true)).unwrap()]);
+        // That one once, then one that a datagram brought, and the connection
+        // gone before TCP could: it went in, and is let go of.
+        for code in [30, 31] {
+            inputs.goes(&key(code, true), Instant::now());
+        }
+        assert_eq!(took(1), [command_of(&key(31, true)).unwrap()]);
+        drop(conn);
+        assert_eq!(took(1), [Cmd::Disconnected]);
         stop.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }
@@ -4566,12 +4574,12 @@ mod tests {
             down: true,
         };
         let next = || cmds.recv_timeout(Duration::from_secs(5)).unwrap();
-        inputs.wrote(&button(true), Instant::now());
+        inputs.goes(&button(true), Instant::now());
         assert_eq!(Some(next()), command_of(&button(true)));
         let (declined, wait) = mpsc::channel();
         assert!(holder.hold(wait).is_none());
         for m in [&button(false), &key] {
-            inputs.wrote(m, Instant::now());
+            inputs.goes(m, Instant::now());
         }
         assert_eq!(Some(next()), command_of(&key), "the button-up did not wait");
         assert!(cmds.try_recv().is_err());
@@ -5519,23 +5527,23 @@ mod tests {
         assert_eq!(asked(), None);
         let key = |code| Msg::Key { code, down: true };
         for m in [Msg::Helper(HelperNote::On), Msg::Enter { x: 1, y: 1 }] {
-            inputs.wrote(&m, Instant::now());
+            inputs.goes(&m, Instant::now());
         }
         assert!(came(200).contains(&Cmd::Enter { x: 1, y: 1 }));
         thread::sleep(LATE_AFTER);
-        inputs.wrote(&key(31), Instant::now());
+        inputs.goes(&key(31), Instant::now());
         let n = loop {
             if let Some(n) = asked() {
                 break n;
             }
         };
         assert_eq!(came(0), []);
-        inputs.wrote(&key(32), Instant::now());
+        inputs.goes(&key(32), Instant::now());
         inputs.aside(&Msg::Pong { t_us: n.into() });
         let want = [31, 32].map(|k| command_of(&key(k)).unwrap());
         assert_eq!(came(200), want);
         // Not asked any more.
-        inputs.wrote(&key(33), Instant::now());
+        inputs.goes(&key(33), Instant::now());
         while asked().is_some() {}
         assert_eq!(came(100), [command_of(&key(33)).unwrap()]);
         ev_tx.send(Event::Stop).unwrap();
