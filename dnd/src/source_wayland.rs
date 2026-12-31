@@ -17,7 +17,10 @@
 //! (`LEAVE_GRACE`), and one called off on it leaves it just the same. The
 //! compositor gives no pointer events during a drag, so the plain pointer
 //! coming onto a strip meanwhile ends that. With the button still held after
-//! Escape it does not come (KWin 6.6, mutter 50), and the grace runs out.
+//! Escape it does not come (KWin 6.6, mutter 50). So on a server the source
+//! is asked for its list again as long as the grace lasts (`ASK_EVERY`): one
+//! whose drag was called off is gone, and the compositor closes the pipe with
+//! nothing in it.
 //!
 //! KWin looks at what is under a drag only as the pointer moves: one that
 //! starts when the cursor already rests on a strip, or that reached the edge
@@ -152,6 +155,9 @@ const PANEL_STRIP: i32 = 16;
 /// border: it still has the dock to cross, a pixel or two per event when
 /// slow (a 67 pixel dock at 1 pixel per 16 ms takes 1.1 s).
 const PANEL_GRACE: Duration = Duration::from_millis(1500);
+/// How often the source of a drag that left a strip is asked whether that
+/// drag still goes on.
+const ASK_EVERY: Duration = Duration::from_millis(50);
 /// How far along the strip the hole the plain pointer opens in the
 /// toplevel's strips reaches on each side of where it came onto them.
 const HOLE: i32 = 32;
@@ -482,6 +488,14 @@ struct Over {
     carried: bool,
 }
 
+/// The source of a drag that left the strips was asked for its list again.
+struct Question {
+    id: u64,
+    at: Instant,
+    /// It has not answered yet.
+    open: bool,
+}
+
 struct St {
     log: Log,
     late_drag: Duration,
@@ -510,6 +524,12 @@ struct St {
     /// A drag left a strip at this time, still counted as over it for the
     /// grace given.
     left: Option<(Instant, Duration)>,
+    /// The last question whether that drag still goes on ([`St::ask`]), and
+    /// the answers from the reader threads: the number of the question and
+    /// whether the source gave anything.
+    question: Option<Question>,
+    answers_tx: Sender<(u64, bool)>,
+    answers: Receiver<(u64, bool)>,
     /// The strips are those of the toplevel (GNOME).
     toplevel: bool,
     /// Where the drag over the strips was last, and before that, in surface
@@ -567,6 +587,7 @@ impl St {
     fn new(on_files: OnFiles, log: Log, late_drag: Duration, hold: bool) -> Result<St, String> {
         let wake = Wake::new().map_err(|e| format!("cannot wake the drag thread: {e}"))?;
         let (lists_tx, lists) = mpsc::channel();
+        let (answers_tx, answers) = mpsc::channel();
         Ok(St {
             log,
             late_drag,
@@ -587,6 +608,9 @@ impl St {
             offers: Vec::new(),
             over: None,
             left: None,
+            question: None,
+            answers_tx,
+            answers,
             toplevel: false,
             pos: None,
             prev: None,
@@ -980,6 +1004,7 @@ impl St {
             o.offer.destroy();
         }
         self.left = None;
+        self.question = None;
         self.pos = None;
         self.prev = None;
     }
@@ -1093,6 +1118,56 @@ impl St {
             .ok()?;
         self.reading = Some((id, Instant::now()));
         Some(id)
+    }
+
+    /// On a server, asks the source of the drag that left the strips for its
+    /// list again: one of a drag called off gives nothing (see the module
+    /// comment). Without an answer the drag has its grace.
+    fn ask(&mut self, conn: &Connection) {
+        while let Ok((id, alive)) = self.answers.try_recv() {
+            match &mut self.question {
+                Some(q) if q.id == id && alive => q.open = false,
+                Some(q) if q.id == id => {
+                    (self.log)(format_args!("file drag: called off at the edge"));
+                    self.seen = None;
+                    self.forget();
+                }
+                _ => {}
+            }
+        }
+        let due = match &self.question {
+            Some(q) => !q.open && q.at.elapsed() >= ASK_EVERY,
+            None => true,
+        };
+        if self.hold || self.left.is_none() || self.declining || !due {
+            return;
+        }
+        let Some(o) = self.over.as_ref().filter(|o| o.reported) else {
+            return;
+        };
+        let Ok((r, w)) = std::io::pipe() else {
+            return;
+        };
+        o.offer.receive(URI_LIST.into(), w.as_fd());
+        let _ = conn.flush();
+        drop(w);
+        self.readings += 1;
+        let id = self.readings;
+        self.question = Some(Question {
+            id,
+            at: Instant::now(),
+            open: true,
+        });
+        let (tx, wake) = (self.answers_tx.clone(), self.wake.clone());
+        // Read to its end: a source may not bear its pipe closed on it.
+        let _ = thread::Builder::new()
+            .name("drag-ask".into())
+            .spawn(move || {
+                if let Ok(data) = read_to_end(r, LIST_READ) {
+                    let _ = tx.send((id, !data.is_empty()));
+                    wake.wake();
+                }
+            });
     }
 
     /// How long the drag thread sleeps with nothing to read, `None` as long
@@ -1531,7 +1606,8 @@ fn answer(
 
 /// Whether a drag last at `last` (before that at `prev`) on the toplevel of
 /// `size` with strips along `sides` left a strip toward its border: by its
-/// last move, else by being in the outer half of the strip.
+/// last move, else by being in the outer half of the strip. A drag so fast
+/// that it was on the strip only once is taken to have.
 fn went_out(sides: &[Side], size: (i32, i32), last: (f64, f64), prev: Option<(f64, f64)>) -> bool {
     let (w, h) = (f64::from(size.0), f64::from(size.1));
     let t = f64::from(PANEL_STRIP);
@@ -1548,7 +1624,8 @@ fn went_out(sides: &[Side], size: (i32, i32), last: (f64, f64), prev: Option<(f6
         }
         match prev.map(depth) {
             Some(p) if p != d => d < p,
-            _ => d < t / 2.0,
+            Some(_) => d < t / 2.0,
+            None => true,
         }
     })
 }
@@ -1663,6 +1740,7 @@ fn run(
         if st.left.is_some_and(|(t, grace)| t.elapsed() >= grace) {
             st.forget();
         }
+        st.ask(&conn);
         if st.hold {
             st.arm(&qh);
             st.look_again(Instant::now());
@@ -2079,6 +2157,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                     st.forget();
                 }
                 st.left = None;
+                st.question = None;
                 st.prev = None;
                 st.pos = Some((x, y));
                 if files && !st.declining {
@@ -2201,9 +2280,9 @@ mod tests {
         // Back into the work area.
         assert!(!went_out(&left, SIZE, (15.0, 400.0), Some((14.0, 400.0))));
         assert!(!went_out(&left, SIZE, (2.0, 400.0), Some((1.0, 400.0))));
-        // One position only: by where in the strip.
+        // One position only.
         assert!(went_out(&left, SIZE, (5.0, 400.0), None));
-        assert!(!went_out(&left, SIZE, (12.0, 400.0), None));
+        assert!(went_out(&left, SIZE, (12.0, 400.0), None));
         // Along the strip: by where.
         assert!(went_out(&left, SIZE, (1.0, 410.0), Some((1.0, 400.0))));
         // Not in a strip of these sides.
@@ -2703,6 +2782,70 @@ mod tests {
             want.extend((!kept).then(Vec::new));
             assert_eq!(*told.files.lock().unwrap(), want, "away {away}");
         }
+    }
+
+    #[test]
+    fn a_drag_called_off_on_a_strip_is_over_though_its_button_is_held() {
+        let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+            return;
+        };
+        let qh = queue.handle();
+        let mut end = to.try_clone().unwrap();
+        let mut send = |bytes: Vec<u8>, st: &mut St| {
+            to.write_all(&bytes).unwrap();
+            exchange(&conn, &queue, None, Some(Duration::from_secs(5))).unwrap();
+            queue.dispatch_pending(st).unwrap();
+        };
+        let word = |v: u32| v.to_ne_bytes();
+        let registry = conn.display().get_registry(&qh, ()).id().protocol_id();
+        let mut globals = Vec::new();
+        for (name, interface) in ["wl_compositor", "wl_seat", "wl_data_device_manager"]
+            .into_iter()
+            .enumerate()
+        {
+            let args: [&[u8]; 3] = [&word(name as u32), &string(interface), &word(3)];
+            globals.extend(event(registry, 0, &args));
+        }
+        send(globals, &mut st);
+        let seat = st.seat.clone().unwrap();
+        let device = st.ddm.as_ref().unwrap().get_data_device(&seat, &qh, ());
+        let device = device.id().protocol_id();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let surface = surface.id().protocol_id();
+        let offer = 0xff00_0000u32;
+        let enter: [&[u8]; 5] = [&word(1), &word(surface), &word(0), &word(0), &word(offer)];
+        let mut e = event(device, 0, &[&word(offer)]);
+        e.extend(event(offer, 0, &[&string(URI_LIST)]));
+        e.extend(event(device, 1, &enter));
+        send(e, &mut st);
+        let list = vec![PathBuf::from("/a")];
+        let id = st.over.as_ref().unwrap().list.unwrap();
+        st.lists_tx.send((id, list.clone())).unwrap();
+        st.take_lists();
+        st.ask(&conn);
+        assert!(st.question.is_none(), "asked while it is over the strip");
+        // It goes on: it is asked again later, and its files stay told.
+        send(event(device, 2, &[]), &mut st);
+        st.ask(&conn);
+        let q = st.question.as_ref().expect("asked once it left");
+        st.answers_tx.send((q.id, true)).unwrap();
+        st.ask(&conn);
+        assert_eq!(*told.files.lock().unwrap(), std::slice::from_ref(&list));
+        // Called off: its source is gone, and the pipe is closed with
+        // nothing in it, as a plain read does with the pipe sent along.
+        thread::sleep(ASK_EVERY);
+        st.ask(&conn);
+        assert!(st.question.as_ref().unwrap().open, "asked again");
+        end.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        while end.read(&mut [0; 4096]).is_ok_and(|n| n > 0) {}
+        let end = Instant::now() + Duration::from_secs(5);
+        while st.left.is_some() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(1));
+            st.ask(&conn);
+        }
+        assert_eq!(*told.files.lock().unwrap(), [list, Vec::new()]);
+        assert!(st.seen.is_none());
     }
 
     #[test]
