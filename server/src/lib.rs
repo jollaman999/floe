@@ -2744,6 +2744,7 @@ mod motion_tests {
         link.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         let (mut out, client) = motion_out(link.local_addr().unwrap());
+        let from = lock(&out.targets.targets)[&1].socket.local_addr().unwrap();
         // The link drops the first datagram with the stroke's last position.
         let mut peek = MotionFilter::new(client.udp_rx_key());
         let stop = Arc::new(AtomicBool::new(false));
@@ -2753,9 +2754,13 @@ mod motion_tests {
                 let mut dropped = 0;
                 let mut buf = [0u8; MOTION_PACKET_LEN];
                 while !stop.load(Ordering::Acquire) {
-                    let Ok(n) = link.recv(&mut buf) else {
+                    let Ok((n, by)) = link.recv_from(&mut buf) else {
                         continue;
                     };
+                    // A client of a test before may still send to this port.
+                    if by != from {
+                        continue;
+                    }
                     let m = match peek.open(&buf[..n]) {
                         Ok(m) => m,
                         // Came after a later one, see [`datagrams`].
@@ -7768,7 +7773,13 @@ mod tests {
         let (mut lens, mut got) = (Vec::new(), Vec::new());
         let mut buf = [0u8; 64];
         while got.len() < 40 {
-            let n = sock.recv(&mut buf).expect("no motion reached the client");
+            let (n, by) = sock
+                .recv_from(&mut buf)
+                .expect("no motion reached the client");
+            // A client of a test before may still send to this port.
+            if by != addr {
+                continue;
+            }
             lens.push(n);
             match filter.open(&buf[..n]) {
                 Ok(m) => got.push((m.x, m.y, m.frac)),
