@@ -2683,7 +2683,7 @@ mod tests {
         use x11rb::protocol::xtest::ConnectionExt as _;
         let mut server = x_server();
         let sock = client_socket(Duration::from_millis(300));
-        let (motion, client) = motion_out(sock.local_addr().unwrap());
+        let (motion, client) = motion_out(&sock);
         take_strokes(&motion, false);
         let (mut c, rx) = remote_ctx(1, motion);
         let (user, screen) = RustConnection::connect(None).unwrap();
@@ -2810,7 +2810,7 @@ mod tests {
         use x11rb::protocol::xtest::ConnectionExt as _;
         let _server = x_server();
         let sock = client_socket(Duration::from_millis(300));
-        let (motion, _client) = motion_out(sock.local_addr().unwrap());
+        let (motion, _client) = motion_out(&sock);
         let (mut c, _rx) = remote_ctx(1, motion);
         let (user, screen) = RustConnection::connect(None).unwrap();
         let root = user.setup().roots[screen].root;

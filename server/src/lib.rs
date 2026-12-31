@@ -2398,14 +2398,40 @@ mod motion_tests {
     /// a system may end the wait with nobody having asked for it.
     const STRAY_WAKES: u64 = 2;
 
-    /// A [`MotionOut`] whose session 1 sends to `to`, with the client end of
-    /// its connection.
-    pub(crate) fn motion_out(to: SocketAddr) -> (MotionOut, Conn) {
-        motion_out_with(to, |_| true)
+    /// A [`MotionOut`] whose session 1 sends to `sock`, with the client end
+    /// of its connection. `sock` gets nothing from others from then on.
+    pub(crate) fn motion_out(sock: &UdpSocket) -> (MotionOut, Conn) {
+        motion_out_with(sock, |_| true)
     }
 
     /// [`motion_out`] with `timer` for [`MotionOut::start_with`].
     fn motion_out_with(
+        sock: &UdpSocket,
+        timer: impl FnMut(bool) -> bool + Send + 'static,
+    ) -> (MotionOut, Conn) {
+        let (out, client) = motion_out_to(sock.local_addr().unwrap(), timer);
+        only_from(sock, sent_from(&out));
+        (out, client)
+    }
+
+    /// The address `out` sends from.
+    fn sent_from(out: &MotionOut) -> SocketAddr {
+        lock(&out.targets.targets)[&1].socket.local_addr().unwrap()
+    }
+
+    /// Has `sock` get only what comes from `from`, which sent it nothing yet.
+    /// The port may have been that of another test's socket before, a server's
+    /// or a client's, and what still goes to that one does not open here.
+    fn only_from(sock: &UdpSocket, from: SocketAddr) {
+        sock.connect(from).unwrap();
+        // What came until now.
+        sock.set_nonblocking(true).unwrap();
+        while sock.recv(&mut [0; proto::MOTION_PACKET_MAX + 1]).is_ok() {}
+        sock.set_nonblocking(false).unwrap();
+    }
+
+    /// [`motion_out_with`], sending to `to`.
+    fn motion_out_to(
         to: SocketAddr,
         timer: impl FnMut(bool) -> bool + Send + 'static,
     ) -> (MotionOut, Conn) {
@@ -2474,7 +2500,7 @@ mod motion_tests {
             .find_map(|_| {
                 let sock = client_socket(Duration::from_millis(50));
                 let (calls, set) = timer(true);
-                let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), set);
+                let (mut out, client) = motion_out_with(&sock, set);
                 let rx = client.motion_receiver(sock);
                 thread::sleep(Duration::from_millis(20));
                 assert!(lock(&calls).is_empty(), "nothing sent yet");
@@ -2500,7 +2526,7 @@ mod motion_tests {
     fn the_fine_timer_is_not_held_for_the_late_re_sends() {
         let sock = client_socket(Duration::from_millis(50));
         let (calls, set) = timer(true);
-        let (mut out, _client) = motion_out_with(sock.local_addr().unwrap(), set);
+        let (mut out, _client) = motion_out_with(&sock, set);
         out.send(5, 7, (0, 0));
         assert!(wait_for_re_send(&out, RESEND_AFTER.len() - 1).is_some());
         assert_eq!(*lock(&calls), [true, false]);
@@ -2557,7 +2583,7 @@ mod motion_tests {
         assert_eq!(first_again(us(8000)), RESEND_SOON);
 
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, _client) = motion_out(&sock);
         for direct in [false, true] {
             if direct {
                 out.set_direct();
@@ -2589,7 +2615,7 @@ mod motion_tests {
             // Once the one before it went out: this much is left to wait.
             for n in [2, RESEND_AFTER.len() - 1] {
                 let sock = client_socket(Duration::from_secs(5));
-                let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+                let (mut out, _client) = motion_out(&sock);
                 if direct {
                     out.set_direct();
                 }
@@ -2618,7 +2644,7 @@ mod motion_tests {
     #[test]
     fn a_position_goes_out_again_at_once() {
         let sock = client_socket(Duration::from_secs(5));
-        let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), timer_period);
+        let (mut out, client) = motion_out_with(&sock, timer_period);
         let mut rx = client.motion_receiver(sock);
         // The least of a few: a busy machine may hold any one up.
         let mut least = Duration::MAX;
@@ -2647,7 +2673,7 @@ mod motion_tests {
     fn a_fine_timer_refused_is_not_let_go_nor_asked_for_at_each_wait() {
         let sock = client_socket(Duration::from_millis(50));
         let (calls, set) = timer(false);
-        let (mut out, client) = motion_out_with(sock.local_addr().unwrap(), set);
+        let (mut out, client) = motion_out_with(&sock, set);
         let mut rx = client.motion_receiver(sock);
         out.send(5, 7, (0, 0));
         assert_eq!(arrivals(&mut rx, &out, 0).len(), 1 + RESEND_AFTER.len());
@@ -2699,7 +2725,8 @@ mod motion_tests {
         let mut buf = [0u8; proto::MOTION_PACKET_MAX + 1];
         let mut raw = Vec::new();
         while (raw.len() as u64) < sent - before {
-            let n = rx.socket().recv(&mut buf).unwrap();
+            let n = rx.socket().recv(&mut buf);
+            let n = n.unwrap_or_else(|e| panic!("{} of {sent} - {before} came: {e}", raw.len()));
             raw.push(buf[..n].to_vec());
         }
         rx.socket().set_read_timeout(wait).unwrap();
@@ -2709,11 +2736,14 @@ mod motion_tests {
         raw.sort_by_key(|d| d[..4].to_vec());
         let to = rx.socket().local_addr().unwrap();
         let hand = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let from = rx.socket().peer_addr().unwrap();
+        rx.socket().connect(hand.local_addr().unwrap()).unwrap();
         let mut got = Vec::new();
         for d in raw {
             hand.send_to(&d, to).unwrap();
             got.extend(rx.recv().map(|(m, _)| m));
         }
+        rx.socket().connect(from).unwrap();
         got
     }
 
@@ -2734,7 +2764,7 @@ mod motion_tests {
     #[test]
     fn a_client_that_takes_no_fractions_gets_whole_positions_only() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         out.send(3, 7, (0, 0));
         out.send(3, 7, (128, 0));
         out.send(3, 7, (192, 64));
@@ -2762,7 +2792,7 @@ mod motion_tests {
     #[test]
     fn a_client_that_takes_fractions_gets_every_position_with_them() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         lock(&out.targets.targets)
             .get(&1)
             .unwrap()
@@ -2786,7 +2816,7 @@ mod motion_tests {
     #[test]
     fn whether_a_client_takes_fractions_is_looked_up_again_on_a_new_selection() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, _client) = motion_out(&sock);
         out.send(3, 7, (0, 0));
         out.send(3, 7, (1, 0));
         assert_eq!(out.sent(), 1);
@@ -2815,7 +2845,7 @@ mod motion_tests {
     #[test]
     fn a_resting_cursor_goes_out_again_a_few_times_then_nothing() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         stroke(&mut out);
         let got = arrivals(&mut rx, &out, 0);
@@ -2854,7 +2884,7 @@ mod motion_tests {
         // with them not called off, they go out each time.
         let called_off = (0..10).any(|_| {
             let sock = client_socket(Duration::from_millis(300));
-            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let (mut out, client) = motion_out(&sock);
             let mut rx = client.motion_receiver(sock);
             out.send(5, 7, (0, 0));
             // As an Enter does: no position from before it follows.
@@ -2868,7 +2898,7 @@ mod motion_tests {
     #[test]
     fn a_re_send_on_its_way_as_another_screen_is_selected_does_not_follow() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.send(5, 7, (0, 0));
         // The thread has a re-send to send, and does not get on with it.
@@ -2893,8 +2923,9 @@ mod motion_tests {
         let link = UdpSocket::bind("127.0.0.1:0").unwrap();
         link.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
-        let (mut out, client) = motion_out(link.local_addr().unwrap());
-        let from = lock(&out.targets.targets)[&1].socket.local_addr().unwrap();
+        only_from(&client_sock, link.local_addr().unwrap());
+        let (mut out, client) = motion_out_to(link.local_addr().unwrap(), |_| true);
+        let from = sent_from(&out);
         // The link drops the first datagram with the stroke's last position.
         let mut peek = MotionFilter::new(client.udp_rx_key());
         let stop = Arc::new(AtomicBool::new(false));
@@ -2911,15 +2942,15 @@ mod motion_tests {
                     if by != from {
                         continue;
                     }
-                    let m = match peek.open(&buf[..n]) {
-                        Ok(m) => m,
-                        // Came after a later one, see [`datagrams`].
-                        Err(proto::MotionDrop::Stale) => continue,
+                    match peek.open(&buf[..n]) {
+                        Ok(m) if (m.x, m.y) == (49, 7) && dropped == 0 => {
+                            dropped += 1;
+                            continue;
+                        }
+                        // One that came after a later one (see [`datagrams`])
+                        // goes on too: `arrivals` waits for all but one.
+                        Ok(_) | Err(proto::MotionDrop::Stale) => {}
                         Err(e) => panic!("{e:?}"),
-                    };
-                    if (m.x, m.y) == (49, 7) && dropped == 0 {
-                        dropped += 1;
-                        continue;
                     }
                     link.send_to(&buf[..n], to).unwrap();
                 }
@@ -2939,7 +2970,7 @@ mod motion_tests {
     fn a_last_position_gets_there_though_the_network_was_gone_for_a_moment() {
         for gone in [100, 500].map(Duration::from_millis) {
             let sock = client_socket(Duration::from_secs(3));
-            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let (mut out, client) = motion_out(&sock);
             let mut rx = client.motion_receiver(sock);
             out.send(5, 7, (0, 0));
             let since = Instant::now();
@@ -2968,7 +2999,7 @@ mod motion_tests {
     #[test]
     fn direct_sends_every_position_kept_at_the_flush_in_order() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         for x in 1..=5 {
@@ -2990,7 +3021,7 @@ mod motion_tests {
     #[test]
     fn direct_a_batch_past_the_cap_sends_its_newest_positions() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         let n = QUEUE_MAX as i32 + 10;
@@ -3008,7 +3039,7 @@ mod motion_tests {
     #[test]
     fn direct_while_more_is_read_only_the_newest_position_goes_out() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         out.flush_newest();
@@ -3045,7 +3076,7 @@ mod motion_tests {
     #[test]
     fn direct_a_long_stroke_goes_out_whole_in_few_datagrams_though_some_are_lost() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         take_strokes(&out, true);
         out.set_direct();
         button(&mut out, true);
@@ -3080,7 +3111,7 @@ mod motion_tests {
     #[test]
     fn direct_sends_re_send_the_last_position_and_never_an_older_one_after_a_newer() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         direct_stroke(&mut out);
@@ -3115,7 +3146,7 @@ mod motion_tests {
     #[test]
     fn direct_a_new_selection_sends_the_kept_position_without_re_sends() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         out.send(5, 7, (0, 0));
@@ -3128,7 +3159,7 @@ mod motion_tests {
     #[test]
     fn direct_a_kept_position_goes_out_when_the_sender_ends() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         out.send(9, 7, (0, 0));
@@ -3148,7 +3179,7 @@ mod motion_tests {
     #[test]
     fn every_position_of_a_fast_stroke_goes_out_though_the_sender_stalls() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         // Read as they come: not every system's socket buffer holds them all.
         // A pause longer than the read timeout is not the end while the
@@ -3212,7 +3243,7 @@ mod motion_tests {
     #[test]
     fn a_sender_kept_back_long_sends_the_newest_positions_it_holds() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         let n = QUEUE_MAX as i32 + 10;
         let targets = out.targets.clone();
@@ -3269,7 +3300,7 @@ mod motion_tests {
     #[test]
     fn a_client_of_an_older_version_gets_buttons_and_motions_as_before() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, _client) = motion_out(&sock);
         out.place(Msg::Enter { x: 1, y: 7 });
         let down = button(&mut out, true);
         assert!(matches!(down, Msg::Button { down: true, .. }), "{down:?}");
@@ -3286,7 +3317,7 @@ mod motion_tests {
     #[test]
     fn a_button_says_where_it_was_made_and_what_came_before() {
         let sock = client_socket(Duration::from_millis(100));
-        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, _client) = motion_out(&sock);
         take_strokes(&out, false);
         out.place(Msg::Enter { x: 1, y: 7 });
         // Not moved since the Enter.
@@ -3347,7 +3378,7 @@ mod motion_tests {
     fn a_position_says_which_button_it_came_after_and_brings_only_those_after_it() {
         for direct in [false, true] {
             let sock = client_socket(Duration::from_millis(100));
-            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let (mut out, client) = motion_out(&sock);
             if direct {
                 out.set_direct();
             }
@@ -3399,7 +3430,7 @@ mod motion_tests {
     fn a_stroke_comes_whole_though_most_of_its_datagrams_are_lost() {
         for direct in [false, true] {
             let sock = client_socket(Duration::from_millis(300));
-            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let (mut out, client) = motion_out(&sock);
             if direct {
                 out.set_direct();
             }
@@ -3418,7 +3449,7 @@ mod motion_tests {
     #[test]
     fn a_source_that_fails_is_not_logged_on_the_thread_that_sends() {
         let sock = client_socket(Duration::from_millis(500));
-        let (mut out, _client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, _client) = motion_out(&sock);
         out.set_direct();
         // For documentation, and not here: a container network may use one.
         // Binding tells nothing where `net.ipv4.ip_nonlocal_bind` is set.
@@ -3467,7 +3498,7 @@ mod motion_tests {
             .unwrap();
         let to = udp.local_addr().unwrap();
         let sock = client_socket(Duration::from_millis(300));
-        let (_out, client) = motion_out(sock.local_addr().unwrap());
+        let (_out, client) = motion_out(&sock);
         let peer = Arc::new(PeerSlot {
             changed: AtomicBool::new(false),
             addr: Mutex::new(to),
@@ -3522,7 +3553,7 @@ mod motion_tests {
         let n = QUEUE_MAX as i32 + 30;
         for direct in [false, true] {
             let sock = client_socket(Duration::from_millis(300));
-            let (mut out, client) = motion_out(sock.local_addr().unwrap());
+            let (mut out, client) = motion_out(&sock);
             if direct {
                 out.set_direct();
             }
@@ -3589,7 +3620,7 @@ mod motion_tests {
     #[test]
     fn a_move_goes_out_on_the_calling_thread_when_nothing_can_wait() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.send(3, 7, (0, 0));
         assert_eq!(sent_now(&out), 1);
@@ -3605,7 +3636,7 @@ mod motion_tests {
     #[test]
     fn a_move_goes_to_the_thread_when_the_socket_is_full() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         lock(&out.targets.targets).get_mut(&1).unwrap().full = true;
         out.send(4, 7, (0, 0));
@@ -3623,7 +3654,7 @@ mod motion_tests {
     #[test]
     fn positions_still_waiting_do_not_follow_the_cursor_to_where_it_went() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         out.send(1, 7, (0, 0));
@@ -3647,7 +3678,7 @@ mod motion_tests {
     #[test]
     fn a_flush_does_not_wait_for_the_socket() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         out.set_direct();
         out.send(1, 7, (0, 0));
@@ -3682,7 +3713,7 @@ mod motion_tests {
     #[test]
     fn a_move_goes_to_the_thread_while_another_holds_the_sessions() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         let targets = out.targets.clone();
         let held = lock(&targets.targets);
@@ -3700,7 +3731,7 @@ mod motion_tests {
     #[test]
     fn a_move_waits_behind_the_one_the_thread_is_sending() {
         let sock = client_socket(Duration::from_millis(300));
-        let (mut out, client) = motion_out(sock.local_addr().unwrap());
+        let (mut out, client) = motion_out(&sock);
         let mut rx = client.motion_receiver(sock);
         // As the thread marks it while it sends with `pending` let go.
         lock(&out.shared.pending).sending = true;
