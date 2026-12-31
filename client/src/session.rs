@@ -6532,7 +6532,9 @@ mod tests {
             "{hello:?}"
         );
         assert!(took >= SCREEN_SETTLE, "{took:?}");
-        assert!(took < SCREEN_SETTLE + Duration::from_secs(1), "{took:?}");
+        // Without the pause that follows a lost connection. `next_connection`
+        // may take 0.6 s of this to look.
+        assert!(took < SCREEN_SETTLE + RECONNECT_DELAY, "{took:?}");
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
