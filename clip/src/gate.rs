@@ -555,8 +555,9 @@ impl Gate {
         s.generation
     }
 
-    /// What became of the read begun as `generation` is known, and told.
-    fn read_done(&self, generation: u64) {
+    /// What became of the read begun as `generation` is known, and told; or
+    /// it told nothing, and is to be begun again.
+    pub(crate) fn read_done(&self, generation: u64) {
         let mut s = lock(&self.state);
         if s.reading == Some(generation) {
             s.reading = None;

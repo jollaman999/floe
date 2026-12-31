@@ -10,23 +10,28 @@
 //! pasteboard takes and drops again, as it does those of files on a network
 //! volume, are told as [`ClipError::Refused`] (see [`files_kept`]). The
 //! pasteboard has no change
-//! notification; a thread compares its change count four times a second.
-//! Changes this side made are not reported. A change leaving no type is a
-//! pasteboard emptied ([`Gate::emptied`]); one with a type of
-//! [`mark::mac`] is not read ([`Gate::secret`]).
+//! notification; a thread compares its change count and types four times a
+//! second. The count goes up as a program empties the pasteboard, before it
+//! puts anything there, and not again: what is there then may be nothing, a
+//! part of the copy, or a password whose mark is yet to come. So a change is
+//! read once the types stay the same for a moment ([`settled`]), and again
+//! should more come after all. Changes this side made are not reported. A
+//! change that leaves no type is a pasteboard emptied ([`Gate::emptied`]);
+//! one with a type of [`mark::mac`] is not read ([`Gate::secret`]).
 
 use std::ffi::{CStr, CString, OsStr, c_char, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::convert::{normalize_html, normalize_text};
 use crate::files::{self, MIME_FILES};
 use crate::{
-    ClipError, Clipboard, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, mark,
+    ClipError, Clipboard, Delivery, Formats, Gate, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange,
+    bitmap, mark,
 };
 
 type Id = *mut c_void;
@@ -69,10 +74,25 @@ unsafe extern "C" {
 }
 
 const POLL: Duration = Duration::from_millis(250);
+/// How often the types of a change are looked at until they stay the same,
+/// how many times in a row they are to be, and how many looks it takes at
+/// most: programs put the types one by one, each some milliseconds after the
+/// one before. In all less than what the peer sends waits for a change here to
+/// be read, half a second.
+const SETTLE: Duration = Duration::from_millis(10);
+const SETTLED: u32 = 5;
+const SETTLE_LOOKS: u32 = 30;
+/// For how many looks ([`POLL`]) after a change the content of a type that
+/// was named without any is waited for; not after one it took longer than
+/// that to ask for it.
+const WAITS: u32 = 8;
 /// How long after putting file URLs the pasteboard is looked at once more,
 /// for an entry it drops a little later.
 const FILES_RECHECK: Duration = Duration::from_millis(50);
 
+const TYPE_TEXT: &str = "public.utf8-plain-text";
+const TYPE_HTML: &str = "public.html";
+const TYPE_PNG: &str = "public.png";
 const TYPE_TIFF: &str = "public.tiff";
 const TYPE_FILE_URL: &str = "public.file-url";
 /// `NSBitmapImageFileTypePNG`.
@@ -94,20 +114,33 @@ unsafe fn sel(name: &CStr) -> Sel {
     unsafe { sel_registerName(name.as_ptr()) }
 }
 
-/// An autorelease pool for the calls made while it lives.
-struct Pool(*mut c_void);
+/// The pasteboard is used by one thread at a time: AppKit keeps what it holds
+/// in one object for the whole program, and crashes when two ask it at once.
+static USED: Mutex<()> = Mutex::new(());
+
+/// Around each use of the pasteboard, never two of them on one thread: no
+/// other thread uses it meanwhile, and what the calls leave is let go.
+struct Pool {
+    pool: *mut c_void,
+    /// Dropped after the pool is let go.
+    _used: MutexGuard<'static, ()>,
+}
 
 impl Pool {
     fn new() -> Pool {
-        // SAFETY: popped on drop, on the same thread.
-        Pool(unsafe { objc_autoreleasePoolPush() })
+        let used = USED.lock().unwrap_or_else(|e| e.into_inner());
+        Pool {
+            // SAFETY: popped on drop, on the same thread.
+            pool: unsafe { objc_autoreleasePoolPush() },
+            _used: used,
+        }
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
         // SAFETY: pushed by `Pool::new`.
-        unsafe { objc_autoreleasePoolPop(self.0) }
+        unsafe { objc_autoreleasePoolPop(self.pool) }
     }
 }
 
@@ -136,6 +169,58 @@ fn change_count() -> Result<isize, ClipError> {
     }
 }
 
+/// What the pasteboard says it holds, its content not read.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Sight {
+    count: isize,
+    names: Vec<String>,
+}
+
+impl Sight {
+    fn now() -> Result<Sight, ClipError> {
+        let _pool = Pool::new();
+        // SAFETY: methods of the pasteboard, the pool around them.
+        unsafe {
+            let pb = pasteboard()?;
+            Ok(Sight {
+                count: msg!(isize; pb, c"changeCount"),
+                names: type_names(pb),
+            })
+        }
+    }
+
+    /// Whether reading gives the same as at `other`: the same change, with
+    /// the same of the types that are read or say what is.
+    fn reads_as(&self, other: &Sight) -> bool {
+        let has = |s: &Sight, ty: &str| s.names.iter().any(|n| n == ty);
+        self.count == other.count
+            && self.names.is_empty() == other.names.is_empty()
+            && mark::mac(&self.names) == mark::mac(&other.names)
+            && [TYPE_TEXT, TYPE_HTML, TYPE_PNG, TYPE_TIFF, TYPE_FILE_URL]
+                .iter()
+                .all(|ty| has(self, ty) == has(other, ty))
+    }
+}
+
+/// What the pasteboard holds once that stays the same for [`SETTLED`] looks,
+/// or once none of `looks` is left.
+fn settled<E>(
+    mut see: impl FnMut() -> Result<Sight, E>,
+    mut sleep: impl FnMut(Duration),
+    looks: &mut u32,
+) -> Result<Sight, E> {
+    let mut last = see()?;
+    let mut same = 0;
+    while same < SETTLED && *looks > 0 {
+        *looks -= 1;
+        sleep(SETTLE);
+        let now = see()?;
+        same = if now == last { same + 1 } else { 0 };
+        last = now;
+    }
+    Ok(last)
+}
+
 /// The three types, in the order of [`crate::usable`].
 fn types() -> [(&'static str, Id); 3] {
     // SAFETY: constant NSString objects of AppKit.
@@ -145,6 +230,15 @@ fn types() -> [(&'static str, Id); 3] {
             (MIME_HTML, NSPasteboardTypeHTML),
             (MIME_PNG, NSPasteboardTypePNG),
         ]
+    }
+}
+
+/// The name of the type of `mime`, one of [`types`].
+fn type_of(mime: &str) -> &'static str {
+    match mime {
+        MIME_TEXT => TYPE_TEXT,
+        MIME_HTML => TYPE_HTML,
+        _ => TYPE_PNG,
     }
 }
 
@@ -181,6 +275,32 @@ unsafe fn type_names(pb: Id) -> Vec<String> {
             })
             .collect()
     }
+}
+
+/// Those of `types` the pasteboard has no content of.
+///
+/// # Safety
+/// Calls into the Objective-C runtime; keep a [`Pool`] alive around it.
+unsafe fn without_content(pb: Id, types: &[&'static str]) -> Vec<&'static str> {
+    let empty = |ty: &&str| {
+        let Ok(name) = CString::new(*ty) else {
+            return false;
+        };
+        // SAFETY: an NSString made of the name, and a method taking one.
+        unsafe {
+            let string = objc_getClass(c"NSString".as_ptr());
+            let ty = msg!(Id; string, c"stringWithUTF8String:", name.as_ptr() => *const c_char);
+            !ty.is_null() && msg!(Id; pb, c"dataForType:", ty => Id).is_null()
+        }
+    };
+    types.iter().copied().filter(empty).collect()
+}
+
+/// Whether the pasteboard has content by now of one of `types`.
+fn content_came(types: &[&'static str]) -> bool {
+    let _pool = Pool::new();
+    // SAFETY: the pool is alive.
+    unsafe { pasteboard().is_ok_and(|pb| without_content(pb, types).len() < types.len()) }
 }
 
 /// Whether the image is read from the TIFF: there is one, no PNG was read,
@@ -286,10 +406,11 @@ unsafe fn file_paths(pb: Id) -> Option<Vec<PathBuf>> {
     }
 }
 
-/// What the pasteboard holds in the three types, and its change count. An
-/// image only there as TIFF is read as PNG (see [`takes_tiff`]); the PNG,
-/// not the TIFF, is held to the size limit.
-fn read() -> Result<(Read, isize), ClipError> {
+/// What the pasteboard holds in the three types, what it said it did, and
+/// the types it named without content: a program that declares them all puts
+/// that after. An image only there as TIFF is read as PNG (see
+/// [`takes_tiff`]); the PNG, not the TIFF, is held to the size limit.
+fn read() -> Result<(Read, Sight, Vec<&'static str>), ClipError> {
     let max = proto::MAX_FRAME_LEN;
     let _pool = Pool::new();
     let mut formats = Vec::new();
@@ -298,18 +419,24 @@ fn read() -> Result<(Read, isize), ClipError> {
     // are copied while the pool keeps the objects alive.
     unsafe {
         let pb = pasteboard()?;
-        let count = msg!(isize; pb, c"changeCount");
-        let names = type_names(pb);
+        let at = Sight {
+            count: msg!(isize; pb, c"changeCount"),
+            names: type_names(pb),
+        };
+        let names = &at.names;
         if names.is_empty() {
-            return Ok((Read::Empty, count));
+            return Ok((Read::Empty, at, Vec::new()));
         }
-        let secret = mark::mac(&names);
-        if secret.is_none() && names.iter().any(|n| n == TYPE_FILE_URL) {
+        let secret = mark::mac(names);
+        let named = |ty: &str| names.iter().any(|n| n == ty);
+        let mut missing = Vec::new();
+        if secret.is_none() && named(TYPE_FILE_URL) {
             match file_paths(pb) {
                 Some(paths) => formats.push((MIME_FILES.to_owned(), files::uri_list(&paths))),
-                None => proto::logln!(
+                None if without_content(pb, &[TYPE_FILE_URL]).is_empty() => proto::logln!(
                     "clip: pasteboard file URLs not all of local files; not sent as files"
                 ),
+                None => missing.push(TYPE_FILE_URL),
             }
         }
         for (mime, ty) in types() {
@@ -318,6 +445,7 @@ fn read() -> Result<(Read, isize), ClipError> {
             }
             let data = msg!(Id; pb, c"dataForType:", ty => Id);
             if data.is_null() {
+                missing.extend([type_of(mime)].into_iter().filter(|ty| named(ty)));
                 continue;
             }
             let len = msg!(usize; data, c"length");
@@ -345,9 +473,9 @@ fn read() -> Result<(Read, isize), ClipError> {
         }
         if let Some(m) = secret {
             let text = formats.pop().map(|(_, t)| t).unwrap_or_default();
-            return Ok((Read::Secret(m, text), count));
+            return Ok((Read::Secret(m, text), at, missing));
         }
-        if !left.contains(&MIME_PNG) && takes_tiff(&names, &formats) {
+        if !left.contains(&MIME_PNG) && takes_tiff(names, &formats) {
             match tiff_png(pb) {
                 Ok(Some(png)) if png.len() > max => {
                     proto::logln!(
@@ -357,11 +485,11 @@ fn read() -> Result<(Read, isize), ClipError> {
                     left.push(MIME_PNG);
                 }
                 Ok(Some(png)) => formats.push((MIME_PNG.to_owned(), png)),
-                Ok(None) => {}
+                Ok(None) => missing.push(TYPE_TIFF),
                 Err(e) => proto::logln!("clip: pasteboard TIFF: {e}"),
             }
         }
-        Ok((Read::Formats(formats, left), count))
+        Ok((Read::Formats(formats, left), at, missing))
     }
 }
 
@@ -512,12 +640,29 @@ struct Shared {
     /// The change count after this side last wrote; a change with this count
     /// is not reported.
     own: AtomicIsize,
-    /// The change count looked at last ([`look`]).
-    seen: AtomicIsize,
     stop: AtomicBool,
-    /// Held while writing, so the watcher does not read half a change, and
-    /// while reading.
-    writing: Mutex<()>,
+    /// What was looked at last ([`look`]). Locked while writing, so the
+    /// watcher does not read half a change, and while reading.
+    last: Mutex<Last>,
+}
+
+impl Shared {
+    fn last(&self) -> MutexGuard<'_, Last> {
+        self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The change looked at last, and what became of it.
+#[derive(Default)]
+struct Last {
+    sight: Sight,
+    /// Nothing was there: told should it be so at the next look still.
+    emptied: bool,
+    /// Its types named without content ([`WAITS`]).
+    missing: Vec<&'static str>,
+    waited: u32,
+    /// It went to the peer.
+    sent: bool,
 }
 
 /// The macOS pasteboard. Dropping it ends the watching thread.
@@ -532,9 +677,8 @@ impl MacClipboard {
         let shared = Arc::new(Shared {
             gate: Gate::new(),
             own: AtomicIsize::new(first),
-            seen: AtomicIsize::new(first),
             stop: AtomicBool::new(false),
-            writing: Mutex::new(()),
+            last: Mutex::default(),
         });
         let thread = {
             let shared = shared.clone();
@@ -560,45 +704,142 @@ impl Drop for MacClipboard {
 }
 
 fn watch_loop(shared: &Shared) {
-    while !shared.stop.load(Ordering::Acquire) {
+    let on = || !shared.stop.load(Ordering::Acquire);
+    while on() {
         thread::sleep(POLL);
-        let _writing = shared.writing.lock().unwrap_or_else(|e| e.into_inner());
-        look(shared);
+        look(shared, false, &on);
     }
 }
 
-/// Reports what another program put on the pasteboard since the last look.
-/// Called with `writing` held.
-fn look(shared: &Shared) {
-    let count = match change_count() {
-        Ok(c) => c,
-        Err(e) => {
-            proto::logln!("clip: pasteboard: {e}");
-            return;
+/// Reports what another program put on the pasteboard since the last look,
+/// or more of what it did, and returns what it holds, locked: nothing came
+/// since but what comes this moment. One only emptied is told at the next
+/// look: the copy may be on its way. Before this side writes (`over`), it is
+/// told now. While the types still change nothing is locked, for this side's
+/// writing not to wait; `None` once that is not `wanted` any more.
+fn look<'a>(
+    shared: &'a Shared,
+    over: bool,
+    wanted: &dyn Fn() -> bool,
+) -> Option<MutexGuard<'a, Last>> {
+    let mut looks = SETTLE_LOOKS;
+    let mut calm = None;
+    loop {
+        let mut last = shared.last();
+        match try_look(shared, &mut last, over, calm.as_ref(), looks > 0) {
+            Ok(true) => return Some(last),
+            Ok(false) => {}
+            Err(e) => {
+                proto::logln!("clip: pasteboard: {e}");
+                return Some(last);
+            }
         }
-    };
-    if count == shared.seen.load(Ordering::Acquire) {
-        return;
+        drop(last);
+        let see = || match wanted() {
+            true => Sight::now().map_err(Some),
+            false => Err(None),
+        };
+        match settled(see, thread::sleep, &mut looks) {
+            Ok(sight) => calm = Some(sight),
+            Err(None) => return None,
+            // Told of by the look that comes now.
+            Err(Some(_)) => looks = 0,
+        }
     }
-    shared.seen.store(count, Ordering::Release);
-    if count == shared.own.load(Ordering::Acquire) {
-        return;
-    }
-    let generation = shared.gate.begin_read();
-    match read() {
-        Ok((read, at)) => {
-            shared.seen.store(at, Ordering::Release);
-            match read {
-                Read::Formats(formats, left) => shared.gate.deliver_part(generation, formats, left),
-                Read::Empty => shared.gate.emptied(generation),
-                Read::Secret(m, text) => shared.gate.secret(generation, m, text),
+}
+
+/// One look, of [`look`]: false when the pasteboard is first to stay the
+/// same for a moment, as it did when `calm`, if it is to be waited for
+/// (`waits`).
+fn try_look(
+    shared: &Shared,
+    last: &mut Last,
+    over: bool,
+    calm: Option<&Sight>,
+    waits: bool,
+) -> Result<bool, ClipError> {
+    let now = Sight::now()?;
+    if now.count == shared.own.load(Ordering::Acquire) {
+        if now.count != last.sight.count {
+            *last = Last {
+                sight: now,
+                ..Last::default()
             };
         }
-        Err(e) => {
-            proto::logln!("clip: reading the pasteboard: {e}");
-            shared.gate.deliver(generation, Vec::new());
-        }
+        return Ok(true);
     }
+    if now.reads_as(&last.sight) {
+        if last.emptied {
+            last.emptied = false;
+            shared.gate.emptied(shared.gate.begin_read());
+            return Ok(true);
+        }
+        if last.missing.is_empty() {
+            return Ok(true);
+        }
+        let asked = Instant::now();
+        if !content_came(&last.missing) {
+            last.waited += 1;
+            if last.waited >= WAITS || asked.elapsed() >= POLL {
+                last.missing.clear();
+            }
+            return Ok(true);
+        }
+    } else if waits && calm != Some(&now) {
+        return Ok(false);
+    }
+    let mut generation = shared.gate.begin_read();
+    let (read, at, mut missing) = match read() {
+        Ok(got) => got,
+        Err(e) => {
+            shared.gate.deliver(generation, Vec::new());
+            *last = Last {
+                sight: now,
+                ..Last::default()
+            };
+            return Err(e);
+        }
+    };
+    // Changed while it was read, it may be of two copies, or without the mark
+    // of a secret that came since: it is to stay the same again first.
+    if !Sight::now().is_ok_and(|after| after.reads_as(&at)) {
+        shared.gate.read_done(generation);
+        return Ok(!waits);
+    }
+    let (waited, sent) = if at.count == last.sight.count {
+        (last.waited, last.sent)
+    } else {
+        (0, false)
+    };
+    if waited >= WAITS {
+        missing.clear();
+    }
+    let mut emptied = false;
+    let delivery = match read {
+        Read::Formats(formats, left) => shared.gate.deliver_part(generation, formats, left),
+        Read::Empty if !over => {
+            shared.gate.read_done(generation);
+            emptied = true;
+            Delivery::Empty
+        }
+        Read::Empty => shared.gate.emptied(generation),
+        Read::Secret(m, text) => {
+            if sent {
+                // Its text went before the mark came: the peer empties it.
+                shared.gate.emptied(generation);
+                generation = shared.gate.begin_read();
+            }
+            shared.gate.secret(generation, m, text)
+        }
+    };
+    *last = Last {
+        sight: at,
+        emptied,
+        missing,
+        waited,
+        sent: delivery == Delivery::Sent || (sent && delivery == Delivery::Echo),
+    };
+    Ok(true)
 }
 
 impl Clipboard for MacClipboard {
@@ -621,13 +862,10 @@ impl Clipboard for MacClipboard {
             Some(p) => vec![(MIME_FILES.to_owned(), files::uri_list(p))],
             None => crate::usable(formats)?,
         };
-        let _writing = self
-            .shared
-            .writing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         // A copy made since the last look is newer than these.
-        look(&self.shared);
+        let Some(_last) = look(&self.shared, true, wanted) else {
+            return Ok(false);
+        };
         if !self.shared.gate.peer_put(fp, wanted) {
             return Ok(false);
         }
@@ -646,11 +884,7 @@ impl Clipboard for MacClipboard {
     }
 
     fn clear(&mut self, fp: u64) -> Result<bool, ClipError> {
-        let _writing = self
-            .shared
-            .writing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let _last = self.shared.last();
         if !self.shared.gate.peer_clear(fp) {
             return Ok(false);
         }
@@ -690,6 +924,327 @@ mod tests {
                     bytes.as_ptr() as *const c_void => *const c_void, bytes.len() => usize);
                 assert_ne!(msg!(u8; pb, c"setData:forType:", d => Id, t => Id), 0);
             }
+        }
+    }
+
+    fn sight(count: isize, names: &[&str]) -> Sight {
+        Sight {
+            count,
+            names: names.iter().map(|n| (*n).to_owned()).collect(),
+        }
+    }
+
+    /// What [`settled`] finds of a program that has put `steps`, (when in
+    /// ms, what is there from then on), looked at first at `from`; and when.
+    fn found(steps: &[(u64, Sight)], from: u64) -> (Sight, u64) {
+        let at = std::cell::Cell::new(from);
+        let see = || {
+            let there = steps.iter().rev().find(|(t, _)| *t <= at.get());
+            Ok::<_, ()>(there.map(|(_, s)| s.clone()).unwrap_or_default())
+        };
+        let sleep = |d: Duration| at.set(at.get() + d.as_millis() as u64);
+        let s = settled(see, sleep, &mut { SETTLE_LOOKS }).unwrap();
+        (s, at.get())
+    }
+
+    #[test]
+    fn a_copy_is_read_once_its_types_stay_the_same() {
+        let whole = sight(2, &[TYPE_TEXT, TYPE_HTML, mark::MAC_CONCEALED]);
+        for gap in [1, 5, 20, 40] {
+            let steps = [
+                (0, sight(2, &[])),
+                (gap, sight(2, &[TYPE_TEXT])),
+                (2 * gap, sight(2, &[TYPE_TEXT, TYPE_HTML])),
+                (3 * gap, whole.clone()),
+            ];
+            for from in 0..=3 * gap {
+                let (s, at) = found(&steps, from);
+                assert_eq!(s, whole, "{gap} ms, looked at {from}");
+                assert!(at <= 3 * gap + 60, "{at} ms for {gap}");
+            }
+        }
+        // All there from the first: no longer than it takes to know.
+        assert_eq!(found(&[(0, whole.clone())], 0), (whole, 50));
+        // One that never stays the same is read all the same.
+        let steps: Vec<_> = (0..200).map(|n| (n * 10, sight(n as isize, &[]))).collect();
+        assert_eq!(found(&steps, 0).1, 300);
+    }
+
+    #[test]
+    fn a_change_is_read_again_for_the_types_that_are_read_and_the_marks() {
+        let a = sight(3, &[TYPE_TEXT, "NSStringPboardType"]);
+        assert!(a.reads_as(&a));
+        assert!(a.reads_as(&sight(3, &[TYPE_TEXT, "com.example.own"])));
+        assert!(!a.reads_as(&sight(4, &[TYPE_TEXT])));
+        for more in [
+            TYPE_HTML,
+            TYPE_PNG,
+            TYPE_TIFF,
+            TYPE_FILE_URL,
+            mark::MAC_CONCEALED,
+            mark::MAC_TRANSIENT,
+        ] {
+            assert!(!a.reads_as(&sight(3, &[TYPE_TEXT, more])), "{more}");
+        }
+        assert!(!sight(3, &[]).reads_as(&sight(3, &["com.example.own"])));
+    }
+
+    /// Empties the pasteboard, or `declares` the types to come.
+    fn begin(declares: &[&str]) {
+        let _pool = Pool::new();
+        // SAFETY: the pool is alive; NSPasteboard and NSMutableArray methods.
+        unsafe {
+            let pb = pasteboard().unwrap();
+            if declares.is_empty() {
+                msg!(isize; pb, c"clearContents");
+                return;
+            }
+            let types = msg!(Id; objc_getClass(c"NSMutableArray".as_ptr()), c"array");
+            for ty in declares {
+                msg!((); types, c"addObject:", ns_string(ty) => Id);
+            }
+            msg!(isize; pb, c"declareTypes:owner:", types => Id, std::ptr::null_mut() => Id);
+        }
+    }
+
+    /// Puts `bytes` beside what is there, as one more type of the same copy.
+    fn add(ty: &str, bytes: &[u8]) {
+        let _pool = Pool::new();
+        // SAFETY: as in `put_raw`.
+        unsafe {
+            let pb = pasteboard().unwrap();
+            let d = msg!(Id; objc_getClass(c"NSData".as_ptr()), c"dataWithBytes:length:",
+                bytes.as_ptr() as *const c_void => *const c_void, bytes.len() => usize);
+            assert_ne!(
+                msg!(u8; pb, c"setData:forType:", d => Id, ns_string(ty) => Id),
+                0
+            );
+        }
+    }
+
+    /// # Safety
+    /// A [`Pool`] is alive.
+    unsafe fn ns_string(s: &str) -> Id {
+        let s = CString::new(s).unwrap();
+        // SAFETY: said above.
+        unsafe {
+            let class = objc_getClass(c"NSString".as_ptr());
+            msg!(Id; class, c"stringWithUTF8String:", s.as_ptr() => *const c_char)
+        }
+    }
+
+    /// Empties the pasteboard, or `declares` the types of `items`, and puts
+    /// them one by one, each `gap` after what was before.
+    fn put_in_steps(items: &[(&str, &[u8])], gap: Duration, declares: bool) {
+        let types: Vec<&str> = items.iter().map(|(ty, _)| *ty).collect();
+        begin(if declares { &types } else { &[] });
+        for (ty, bytes) in items {
+            thread::sleep(gap);
+            add(ty, bytes);
+        }
+    }
+
+    /// What is told of a copy looked at between its steps, the looks made
+    /// here: nothing of the copy is lost, one emptied is told at the look
+    /// after, and the text of a password that went before its mark came is
+    /// taken back. Ignored: it takes the pasteboard of whoever runs it. CI
+    /// runs it.
+    #[test]
+    #[ignore]
+    fn a_copy_looked_at_between_its_steps_is_told_as_it_grows() {
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let shared = Shared {
+            gate: Gate::new(),
+            own: AtomicIsize::new(change_count().unwrap()),
+            stop: AtomicBool::new(false),
+            last: Mutex::default(),
+        };
+        let g = got.clone();
+        shared.gate.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
+        let told = || {
+            drop(look(&shared, false, &|| true));
+            std::mem::take(&mut *got.lock().unwrap())
+        };
+        let text = |s: &str| (MIME_TEXT.to_owned(), s.as_bytes().to_vec());
+        let html = |s: &str| (MIME_HTML.to_owned(), s.as_bytes().to_vec());
+        let nothing: [Formats; 0] = [];
+        let emptied = [Formats::new()];
+        assert_eq!(told(), nothing, "there from before");
+
+        begin(&[]);
+        assert_eq!(told(), nothing, "a copy may be on its way");
+        add(TYPE_TEXT, b"one");
+        assert_eq!(told(), [vec![text("one")]]);
+        assert_eq!(told(), nothing);
+        add(TYPE_HTML, b"<b>one</b>");
+        assert_eq!(told(), [vec![text("one"), html("<b>one</b>")]]);
+        assert_eq!(told(), nothing);
+
+        begin(&[]);
+        assert_eq!(told(), nothing);
+        assert_eq!(told(), emptied);
+        assert_eq!(told(), nothing);
+
+        begin(&[TYPE_TEXT, TYPE_HTML]);
+        assert_eq!(told(), nothing, "named alone");
+        add(TYPE_TEXT, b"two");
+        assert_eq!(told(), [vec![text("two")]]);
+        add(TYPE_HTML, b"<b>two</b>");
+        assert_eq!(told(), [vec![text("two"), html("<b>two</b>")]]);
+
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter2");
+        assert_eq!(told(), [vec![text("hunter2")]]);
+        add(mark::MAC_CONCEALED, b"");
+        assert_eq!(told(), emptied, "taken back");
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter2");
+        assert_eq!(told(), nothing, "put back without the mark");
+
+        // Named, and never there: asked for no more after a while.
+        begin(&[TYPE_TEXT, TYPE_HTML]);
+        add(TYPE_TEXT, b"three");
+        assert_eq!(told(), [vec![text("three")]]);
+        for _ in 0..WAITS {
+            assert_eq!(told(), nothing);
+        }
+        assert!(shared.last().missing.is_empty());
+    }
+
+    /// A program that takes longer than a look between emptying the
+    /// pasteboard and each type it puts, all of one change count: nothing of
+    /// it is lost, and the text of a password that went before its mark came
+    /// is taken back. Ignored: it takes the pasteboard of whoever runs it.
+    /// CI runs it.
+    #[test]
+    #[ignore]
+    fn a_copy_put_in_steps_is_read_to_its_end() {
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
+        let told = || {
+            thread::sleep(POLL * 4);
+            std::mem::take(&mut *got.lock().unwrap())
+        };
+        let gap = POLL * 2;
+        for (declares, text) in [(false, "in steps"), (true, "declared")] {
+            let html = format!("<b>{text}</b>");
+            put_in_steps(
+                &[(TYPE_TEXT, text.as_bytes()), (TYPE_HTML, html.as_bytes())],
+                gap,
+                declares,
+            );
+            let told = told();
+            let whole = told.last().expect(text);
+            assert_eq!(whole[0], (MIME_TEXT.to_owned(), text.as_bytes().to_vec()));
+            assert_eq!(whole[1].0, MIME_HTML, "{told:?}");
+        }
+        put_in_steps(
+            &[(TYPE_TEXT, b"hunter2"), (mark::MAC_CONCEALED, b"")],
+            gap,
+            false,
+        );
+        // Whether the text was told of or not.
+        assert!(told().last().is_none_or(Vec::is_empty));
+    }
+
+    /// A program that copies again and again, faster than the types can be
+    /// told to stay the same: it is told of meanwhile, and of the last one;
+    /// what the peer copied is not kept waiting, and emptying what it put
+    /// loses no copy made here. Ignored: it takes the pasteboard of whoever
+    /// runs it. CI runs it.
+    #[test]
+    #[ignore]
+    fn copies_one_after_another_hold_nothing_up() {
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
+        let text = |s: &str| vec![(MIME_TEXT.to_owned(), s.as_bytes().to_vec())];
+        let copies = |name: &'static str, n: u32| {
+            thread::spawn(move || {
+                for i in 1..=n {
+                    put_raw(&[(TYPE_TEXT, format!("{name} {i}").as_bytes())]);
+                    thread::sleep(Duration::from_millis(40));
+                }
+            })
+        };
+        copies("copy", 60).join().unwrap();
+        thread::sleep(POLL * 4);
+        let told = std::mem::take(&mut *got.lock().unwrap());
+        assert_eq!(told.last(), Some(&text("copy 60")));
+        assert!(told.len() > 1, "told only of the last");
+
+        let program = copies("again", 40);
+        thread::sleep(POLL * 2);
+        let offer = text("the peer's");
+        let fp = crate::fingerprint(&offer);
+        let at = Instant::now();
+        assert!(cb.put(offer, fp, &|| true).unwrap());
+        let took = at.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        let at = Instant::now();
+        assert!(!cb.put(text("not wanted"), None, &|| false).unwrap());
+        assert!(at.elapsed() < POLL, "{:?}", at.elapsed());
+        program.join().unwrap();
+        thread::sleep(POLL * 4);
+        let told = std::mem::take(&mut *got.lock().unwrap());
+        assert_eq!(told.last(), Some(&text("again 40")));
+
+        // Emptied by the peer right as something is copied here.
+        for (i, wait) in [0, 100, 200, 260, 290, 310].into_iter().enumerate() {
+            let offer = text(&format!("offer {i}"));
+            let fp = crate::fingerprint(&offer);
+            assert!(cb.put(offer, fp, &|| true).unwrap());
+            let copy = format!("over it {i}");
+            put_raw(&[(TYPE_TEXT, copy.as_bytes())]);
+            thread::sleep(Duration::from_millis(wait));
+            let at = Instant::now();
+            cb.clear(fp.unwrap()).unwrap();
+            assert!(at.elapsed() < POLL / 2, "{:?}", at.elapsed());
+            thread::sleep(POLL * 3);
+            let told = std::mem::take(&mut *got.lock().unwrap());
+            assert_eq!(told, [text(&copy)], "after {wait} ms");
+        }
+    }
+
+    /// Passwords copied one after another, each with its mark a moment after
+    /// its text: none is told of, or it is taken back. Ignored: it takes the
+    /// pasteboard of whoever runs it. CI runs it.
+    #[test]
+    #[ignore]
+    fn no_text_is_left_with_the_peer_whose_mark_comes_after_it() {
+        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        let mut cb = MacClipboard::new().unwrap();
+        let g = got.clone();
+        cb.watch(Box::new(move |f| {
+            g.lock().unwrap().push(f);
+            true
+        }));
+        for i in 0..60 {
+            let text = format!("hunter {i}");
+            put_in_steps(
+                &[(TYPE_TEXT, text.as_bytes()), (mark::MAC_CONCEALED, b"")],
+                Duration::from_millis(20),
+                false,
+            );
+            thread::sleep(Duration::from_millis(210));
+        }
+        thread::sleep(POLL * 4);
+        let told = std::mem::take(&mut *got.lock().unwrap());
+        for (i, f) in told.iter().enumerate() {
+            let next = told.get(i + 1);
+            assert!(f.is_empty() || next.is_some_and(Vec::is_empty), "{told:?}");
         }
     }
 
