@@ -12,7 +12,9 @@
 //! it, and the strips refuse it until then.
 //!
 //! The strips show only while a button is down (looked at every
-//! [`POLL_MS`] while one may be, see [`poll_every`]): shown all the time,
+//! [`POLL_MS`] while one may be, see [`poll_every`], and at once as the
+//! cursor comes near a border with one down, see
+//! [`Approach`](crate::source::Approach)): shown all the time,
 //! they would take clicks at the screen border, such as on a scroll bar or
 //! the taskbar. On a client a button the server holds near the border
 //! counts too ([`OnFiles::near`]), and while up a strip is put back on top
@@ -24,7 +26,7 @@
 //!
 //! On a client ([`WinSource::holding`]) the button-up that ends a crossed
 //! drag is injected here after the crossing. There the strips stay up,
-//! refusing, until the buttons are up (and [`HOLD_POLLS`] more polls), so
+//! refusing, until the buttons are up (and [`HOLD_UP`] more), so
 //! that button-up drops nothing on the window under the border even when it
 //! comes before the drag takes the Escape.
 
@@ -32,7 +34,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{Rect, Side};
 
@@ -49,14 +51,13 @@ const REST_MS: u32 = 500;
 /// How long after it told of one they are looked at every [`POLL_MS`]: a
 /// press is told of before Windows says that the button is down.
 const STIRRED: Duration = Duration::from_secs(1);
-/// How near a strip's border the cursor has to be, in pixels, for a held
-/// button to bring the strips up: a click or a stroke farther in leaves the
-/// windows above it as they are, so the program under the cursor keeps the
-/// cursor it set (a drawing program's cross, for one).
-const NEAR_STRIP: i32 = 200;
-/// Holding strips stay up this many polls after the buttons of a crossed
-/// drag went up, for the drop that button-up makes to land on them.
-const HOLD_POLLS: u32 = 2;
+/// Holding strips stay up this long after the buttons of a crossed drag were
+/// seen to be up, for the drop that button-up makes to land on them: until
+/// the second poll after it, at the times Windows gives them.
+const HOLD_UP: Duration = Duration::from_millis(70);
+/// How long the server holds a button near the border before it counts (see
+/// [`press`]): from one poll to the next.
+const HELD_NEAR: Duration = Duration::from_millis(30);
 
 /// How long [`WinSource::stop`] waits for the strip thread, which may be
 /// asking a slow network folder about a drag's files.
@@ -164,7 +165,7 @@ impl Press {
 }
 
 /// The button state the strips go by: `read` here, or on a client held by
-/// the server near the border both now (`near`) and at the poll before
+/// the server near the border now (`near`) and for [`HELD_NEAR`] before
 /// (`near_before`), so the press itself has landed before a strip comes up
 /// under it.
 fn press(read: bool, near: bool, near_before: bool) -> Press {
@@ -196,19 +197,15 @@ fn raise_again(strip: usize, over: usize) -> bool {
 
 /// Holding strips ([`WinSource::holding`]): whether they should be up, and
 /// whether the crossing is over. Up while a button is down; after a
-/// crossing, also for [`HOLD_POLLS`] polls once no button is down. `up_polls`
-/// counts those polls.
-fn hold_strips(down: bool, crossed: bool, up_polls: &mut u32) -> (bool, bool) {
-    if down {
-        *up_polls = 0;
-        return (true, false);
+/// crossing, also for [`HOLD_UP`] once no button is down, `up` being since
+/// when none was seen to be.
+fn hold_strips(down: bool, crossed: bool, up: &mut Option<Instant>, now: Instant) -> (bool, bool) {
+    if down || !crossed {
+        *up = None;
+        return (down, false);
     }
-    if !crossed {
-        return (false, false);
-    }
-    *up_polls += 1;
-    if *up_polls > HOLD_POLLS {
-        *up_polls = 0;
+    if now.duration_since(*up.get_or_insert(now)) >= HOLD_UP {
+        *up = None;
         return (false, true);
     }
     (true, false)
@@ -288,10 +285,10 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{
-        NEAR_STRIP, POLL_MS, Press, STOP_WAIT, effect, hold_strips, join_within, near_strip,
+        HELD_NEAR, POLL_MS, Press, STOP_WAIT, effect, hold_strips, join_within, near_strip,
         poll_every, press, raise_again, report, strips, want_strips,
     };
-    use crate::source::{DragSource, Edge, OnFiles};
+    use crate::source::{DragSource, Edge, NEAR_BORDER, OnFiles};
     use crate::{Log, Rect};
 
     /// Posted to the strip thread: the drag crossed, take the strips down.
@@ -501,15 +498,15 @@ mod imp {
         armed: bool,
         /// See [`WinSource::holding`].
         hold: bool,
-        /// Polls since the buttons of a crossed drag went up (holding).
-        up_polls: u32,
+        /// Since when the buttons of a crossed drag are up (holding).
+        up: Option<Instant>,
         log: Log,
         /// Where the strips are now, one per shown window.
         rects: Vec<Rect>,
-        /// The button state of the last poll, and whether the server held
-        /// one near the border then.
+        /// The button state of the last poll, and since when the server
+        /// holds one near the border.
         press: Press,
-        near_before: bool,
+        near_since: Option<Instant>,
         /// A window over a strip was logged since the strips came up.
         covered: bool,
     }
@@ -600,7 +597,7 @@ mod imp {
             }
         }
 
-        /// Whether the cursor is within [`NEAR_STRIP`] of where a strip
+        /// Whether the cursor is within [`NEAR_BORDER`] of where a strip
         /// would go.
         fn cursor_near(&self) -> bool {
             let mut p = POINT { x: 0, y: 0 };
@@ -609,7 +606,7 @@ mod imp {
                 return true;
             }
             let rects = strips(&self.edges, virtual_screen(), &list_monitors());
-            near_strip((p.x, p.y), &rects, NEAR_STRIP)
+            near_strip((p.x, p.y), &rects, NEAR_BORDER)
         }
 
         /// Looks at the buttons and shows or hides the strips; whether
@@ -620,8 +617,12 @@ mod imp {
             let read = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
                 || unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
             let near = self.hold && on_files.near();
-            let now = press(read, near, self.near_before);
-            self.near_before = near;
+            let at = Instant::now();
+            self.near_since = near.then(|| self.near_since.unwrap_or(at));
+            let near_before = self
+                .near_since
+                .is_some_and(|since| at.duration_since(since) >= HELD_NEAR);
+            let now = press(read, near, near_before);
             if now != self.press {
                 if proto::status::verbose() {
                     (self.log)(format_args!(
@@ -635,7 +636,7 @@ mod imp {
             let down = now.down();
             let want = if self.hold {
                 let crossed = shared.crossed.load(Ordering::SeqCst);
-                let (want, over) = hold_strips(down, crossed, &mut self.up_polls);
+                let (want, over) = hold_strips(down, crossed, &mut self.up, at);
                 if over {
                     shared.crossed.store(false, Ordering::SeqCst);
                 }
@@ -722,12 +723,12 @@ mod imp {
             shown: false,
             armed: true,
             hold,
-            up_polls: 0,
+            up: None,
             edges,
             log,
             rects: Vec::new(),
             press: Press::Up,
-            near_before: false,
+            near_since: None,
             covered: false,
         };
         let mut failure = None;
@@ -807,9 +808,10 @@ mod imp {
                     let stir = msg.hwnd.is_null() && msg.message == WM_STIR;
                     if stir {
                         stirred = Instant::now();
-                        // The next look is soon: one more now would cut
-                        // [`HOLD_POLLS`] short.
-                        if every == POLL_MS {
+                        // The next look is soon, and one now, at the press,
+                        // could put a strip under it. With the button known
+                        // to be down it is the cursor that came near.
+                        if every == POLL_MS && !strips.press.down() {
                             continue;
                         }
                     }
@@ -1304,9 +1306,14 @@ mod tests {
         assert!(!Press::Up.down());
         assert!(Press::Read.down() && Press::Server.down() && Press::Both.down());
         // Held by the server only, the holding strips go up and stay up.
-        let mut up = 0;
+        let mut up = None;
         assert_eq!(
-            hold_strips(press(false, true, true).down(), false, &mut up),
+            hold_strips(
+                press(false, true, true).down(),
+                false,
+                &mut up,
+                Instant::now()
+            ),
             (true, false)
         );
     }
@@ -1339,24 +1346,28 @@ mod tests {
 
     #[test]
     fn holding_strips_stay_up_after_a_crossing_until_the_buttons_are_up() {
-        let mut up = 0;
-        assert_eq!(hold_strips(false, false, &mut up), (false, false));
-        assert_eq!(hold_strips(true, false, &mut up), (true, false));
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut up = None;
+        assert_eq!(hold_strips(false, false, &mut up, at(0)), (false, false));
+        assert_eq!(hold_strips(true, false, &mut up, at(0)), (true, false));
         // Crossed: up while the button is down, and refusing.
-        assert_eq!(hold_strips(true, true, &mut up), (true, false));
-        assert_eq!(hold_strips(true, true, &mut up), (true, false));
-        // The injected button-up: still up for HOLD_POLLS polls.
-        for _ in 0..HOLD_POLLS {
-            assert_eq!(hold_strips(false, true, &mut up), (true, false));
+        assert_eq!(hold_strips(true, true, &mut up, at(40)), (true, false));
+        assert_eq!(hold_strips(true, true, &mut up, at(80)), (true, false));
+        // The injected button-up: still up at the next two polls, however
+        // many looks come between them.
+        for ms in [120, 121, 122, 123, 160] {
+            assert_eq!(hold_strips(false, true, &mut up, at(ms)), (true, false));
         }
-        assert_eq!(hold_strips(false, true, &mut up), (false, true));
-        assert_eq!(up, 0);
+        assert_eq!(hold_strips(false, true, &mut up, at(200)), (false, true));
+        assert_eq!(up, None);
         // The next press shows them again, no release needed first.
-        assert_eq!(hold_strips(true, false, &mut up), (true, false));
-        // A press again during the grace starts the count over.
-        assert_eq!(hold_strips(false, true, &mut up), (true, false));
-        assert_eq!(hold_strips(true, true, &mut up), (true, false));
-        assert_eq!(up, 0);
+        assert_eq!(hold_strips(true, false, &mut up, at(240)), (true, false));
+        // A press again during the grace starts it over.
+        assert_eq!(hold_strips(false, true, &mut up, at(280)), (true, false));
+        assert_eq!(hold_strips(true, true, &mut up, at(320)), (true, false));
+        assert_eq!(hold_strips(false, true, &mut up, at(360)), (true, false));
+        assert_eq!(hold_strips(false, true, &mut up, at(400)), (true, false));
     }
 
     #[test]
@@ -1443,6 +1454,85 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         source.stop();
+    }
+
+    /// Needs a desktop, and drags the mouse there from its middle to the
+    /// right edge, on whatever window that is.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "moves the mouse with its button down"]
+    fn a_strip_is_up_as_a_drag_comes_near_the_border() {
+        use crate::source::{DragSource, Edge, OnFiles};
+        use std::sync::Arc;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+        // `x` in 65535ths of the screen.
+        let put = |x: i32, flags: u32| {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: x,
+                        dy: 32768,
+                        mouseData: 0,
+                        dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            // SAFETY: one event, with its size.
+            assert_eq!(
+                unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) },
+                1
+            );
+        };
+        let class: Vec<u16> = "FloeDragStrip\0".encode_utf16().collect();
+        let up = || unsafe {
+            let strip = FindWindowW(class.as_ptr(), std::ptr::null());
+            assert!(!strip.is_null());
+            IsWindowVisible(strip) != 0
+        };
+        let state = Arc::new(Looks::default());
+        state.here.store(true, Ordering::SeqCst);
+        let mut source = WinSource::holding(|a| println!("{a}"));
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let on = OnFiles::new(Box::new(|_| {}), state.clone());
+        put(32768, 0);
+        source.start(vec![edge], on).unwrap();
+        let mut took = Vec::new();
+        for i in 0..20 {
+            put(32768, MOUSEEVENTF_LEFTDOWN);
+            // Another part of the time between two looks each time.
+            std::thread::sleep(Duration::from_millis(150 + 7 * i));
+            assert!(!up(), "up in the middle of the screen");
+            let since = Instant::now();
+            // Told of twice, as `Approach` does: the first look may come
+            // before Windows has the cursor there.
+            for x in [65000, 65100] {
+                put(x, 0);
+                state.stir.lock().unwrap().as_ref().expect("told")();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while !up() {
+                assert!(since.elapsed() < Duration::from_secs(5), "it stays down");
+                std::thread::yield_now();
+            }
+            took.push(since.elapsed());
+            put(32768, MOUSEEVENTF_LEFTUP);
+            std::thread::sleep(Duration::from_millis(150));
+            assert!(!up(), "up with no button down");
+        }
+        source.stop();
+        took.sort();
+        println!("up after {took:?}");
+        assert!(took[10] < Duration::from_millis(5), "{took:?}");
     }
 
     #[test]

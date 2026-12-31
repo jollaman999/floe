@@ -1187,6 +1187,18 @@ impl Engine {
         self.mode = Mode::Remote(r);
     }
 
+    /// The local cursor moved, to `near` an edge on each side or not
+    /// ([`dnd::source::near_edges`]), which is asked for only while a drag may
+    /// be on its way there.
+    pub fn on_drag_near(&self, near: impl FnOnce() -> [bool; 4]) {
+        if self.local_buttons != 0
+            && !self.is_remote()
+            && let Some(d) = &self.drag
+        {
+            d.moved(near());
+        }
+    }
+
     /// The local cursor moved; `hits` are the clients it may enter where it is
     /// (see [`layout::probe`]). Returns true to swallow the event.
     ///
@@ -3345,6 +3357,42 @@ pub(crate) mod tests {
             assert!(!e.on_button(BUTTON_LEFT, down, &mut out));
             assert_eq!(presses.load(Ordering::Relaxed), n);
         }
+    }
+
+    #[test]
+    fn the_source_hears_of_a_held_button_near_a_border_and_of_no_other_move() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const RIGHT_OF: [bool; 4] = [false, true, false, false];
+        let d = DragState::new();
+        let told = Arc::new(AtomicUsize::new(0));
+        let n = told.clone();
+        assert!(d.on_files().on_stir(Arc::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+        })));
+        let told = || told.swap(0, Ordering::Relaxed);
+        let mut e = single(RIGHT, CLIENT).with_drag(d);
+        let mut out = Vec::new();
+        e.on_drag_near(|| panic!("asked for with no button held"));
+        e.on_button(BUTTON_LEFT, true, &mut out);
+        assert_eq!(told(), 1);
+        e.on_drag_near(|| RIGHT_OF);
+        assert_eq!(told(), 0, "the press has yet to land");
+        std::thread::sleep(dnd::source::PRESS_LANDED);
+        e.on_drag_near(|| [false; 4]);
+        assert_eq!(told(), 0);
+        for _ in 0..100 {
+            e.on_drag_near(|| RIGHT_OF);
+        }
+        assert_eq!(told(), 2, "once near, not at every move");
+        e.on_drag_near(|| [false; 4]);
+        e.on_drag_near(|| RIGHT_OF);
+        assert_eq!(told(), 1, "near again");
+        e.on_drag_near(|| RIGHT_OF);
+        // Along the right edge to the bottom one.
+        e.on_drag_near(|| [false, true, false, true]);
+        assert_eq!(told(), 2);
+        e.on_button(BUTTON_LEFT, false, &mut out);
+        e.on_drag_near(|| panic!("asked for with no button held"));
     }
 
     #[test]

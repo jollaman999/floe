@@ -880,7 +880,11 @@ impl Ctx {
                     }
                     return false;
                 }
-                self.local_pt = Some((info.pt.x, info.pt.y));
+                let pt = (info.pt.x, info.pt.y);
+                self.local_pt = Some(pt);
+                self.engine.on_drag_near(|| {
+                    monitor_at(pt).map_or([false; 4], |area| dnd::source::near_edges(pt, area))
+                });
                 let hits = probe(&self.roots, info.pt, &mut self.monitors);
                 self.engine.on_local_move(&hits, out)
             }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use crate::Side;
+use crate::{Rect, Side};
 
 /// Longest the button-up of a drag that crossed waits for the drag to be
 /// declined ([`DragSource::crossing`]).
@@ -16,6 +16,66 @@ pub const DECLINE_WAIT: Duration = Duration::from_millis(200);
 /// Told that a drag may begin: see [`CursorState::on_stir`]. It returns at
 /// once, on any thread.
 pub type Stir = Arc<dyn Fn() + Send + Sync>;
+
+/// How near a border the cursor has to be, in pixels, for a held button to
+/// bring up what a source puts there on Windows: a click or a stroke farther
+/// in leaves the windows above it as they are, so the program under the
+/// cursor keeps the cursor it set (a drawing program's cross, for one).
+pub const NEAR_BORDER: i32 = 200;
+
+/// How long after a press a source may be told to look at once: before, what
+/// it brings up at the border could take the press, or a short click there.
+pub const PRESS_LANDED: Duration = Duration::from_millis(40);
+
+/// When a source is to look at once, rather than at its next regular look:
+/// as the cursor comes near a border with a button held.
+#[derive(Debug, Default)]
+pub struct Approach {
+    /// When a button went down last.
+    pressed: Option<Instant>,
+    /// Moves told of since the cursor came near, for each side (see
+    /// [`near_edges`]).
+    told: [u8; 4],
+}
+
+impl Approach {
+    /// A button went down at `now`.
+    pub fn pressed(&mut self, now: Instant) {
+        self.pressed = Some(now);
+        self.told = [0; 4];
+    }
+
+    /// The cursor moves at `now` with a button held, to `near` a border on
+    /// each side or not: whether to have the source look
+    /// ([`CursorState::on_stir`]). Twice each time it comes near one, however
+    /// long it stays: the move told of may not be made yet as the source
+    /// looks, and is at the next one.
+    pub fn moved(&mut self, near: [bool; 4], now: Instant) -> bool {
+        let landed = |at| now.duration_since(at) >= PRESS_LANDED;
+        let landed = self.pressed.is_some_and(landed);
+        let mut tell = false;
+        for (told, near) in self.told.iter_mut().zip(near) {
+            if !near || !landed {
+                *told = 0;
+            } else if *told < 2 {
+                *told += 1;
+                tell = true;
+            }
+        }
+        tell
+    }
+}
+
+/// Whether `(x, y)` is within [`NEAR_BORDER`] of the left, right, top and
+/// bottom edge of the monitor `area` it is on.
+pub fn near_edges((x, y): (i32, i32), area: Rect) -> [bool; 4] {
+    [
+        x < area.left + NEAR_BORDER,
+        x >= area.right - NEAR_BORDER,
+        y < area.top + NEAR_BORDER,
+        y >= area.bottom - NEAR_BORDER,
+    ]
+}
 
 /// Where the cursor is, for an [`OnFiles`] to tell its source.
 pub trait CursorState: Send + Sync {
@@ -57,7 +117,8 @@ pub trait CursorState: Send + Sync {
     /// Has `stir` called from now on, in place of the one before, whenever
     /// a drag may begin: a button went down here, or on a client, the cursor
     /// came here, where its buttons are then to be looked at until it is
-    /// away. False when it is not told of that, as by default.
+    /// away. On Windows also as the cursor comes near a border with a button
+    /// held ([`Approach`]). False when it is not told of that, as by default.
     fn on_stir(&self, stir: Stir) -> bool {
         let _ = stir;
         false

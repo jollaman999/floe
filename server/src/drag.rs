@@ -18,8 +18,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
-use dnd::source::{CursorState, DragSource, Edge, OnFiles, Stir, names_of};
+use dnd::source::{Approach, CursorState, DragSource, Edge, OnFiles, Stir, names_of};
 use proto::{DragExit, Msg};
 
 use crate::Side;
@@ -118,6 +119,7 @@ pub(crate) struct DragState {
     ender: Mutex<Option<Ender>>,
     /// The source's, to hear of a press.
     stir: Mutex<Option<Stir>>,
+    approach: Mutex<Approach>,
 }
 
 impl DragState {
@@ -284,6 +286,20 @@ impl DragState {
 
     /// A button goes down on the server: a drag may begin with it.
     pub fn button_down(&self) {
+        lock(&self.approach).pressed(Instant::now());
+        self.stir();
+    }
+
+    /// The cursor moves on the server with a button held, to `near` an edge
+    /// on each side or not ([`dnd::source::near_edges`]): a drag there is
+    /// seen once the source looks.
+    pub fn moved(&self, near: [bool; 4]) {
+        if lock(&self.approach).moved(near, Instant::now()) {
+            self.stir();
+        }
+    }
+
+    fn stir(&self) {
         if let Some(stir) = lock(&self.stir).as_ref() {
             stir();
         }

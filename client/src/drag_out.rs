@@ -33,14 +33,16 @@
 //! the button and the cursor are then this system's own ([`System::local`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use dnd::sink::{Holder, Lease};
-use dnd::source::{CursorState, DECLINE_WAIT, DragSource, Edge, OnFiles, Stir, names_of};
+use dnd::source::{
+    Approach, CursorState, DECLINE_WAIT, DragSource, Edge, NEAR_BORDER, OnFiles, Stir, names_of,
+};
 use dnd::{Rect, Side};
 use proto::{DragExit, HelperNote, Msg};
 
@@ -467,8 +469,10 @@ struct Seen {
     /// By side number, the monitors whose border there leads on (see
     /// [`borders`]).
     borders: [Vec<proto::Monitor>; 4],
-    /// The sources', to hear of the cursor coming here.
+    /// The sources', to hear of the cursor coming here, and near a border
+    /// with a button held.
     stirs: Vec<Stir>,
+    approach: Approach,
 }
 
 impl Seen {
@@ -476,6 +480,10 @@ impl Seen {
     fn here(&mut self, by_helper: bool) {
         self.away = false;
         self.by_helper = by_helper;
+        self.stir();
+    }
+
+    fn stir(&self) {
         for stir in &self.stirs {
             stir();
         }
@@ -515,6 +523,9 @@ struct Shared {
     /// Where the cursor is ([`pack`]), [`NOWHERE`] when not known; set on
     /// the motion thread without the lock.
     at: AtomicU64,
+    /// The server may hold a button here: set as one goes down, unset by the
+    /// first move that finds none, which spares the others the lock.
+    held: AtomicBool,
     /// See [`System::local`].
     local: Local,
     /// Of the drag core of this connection.
@@ -609,6 +620,10 @@ impl Pointer {
     /// The server moved the cursor to `(x, y)` on this screen.
     pub fn moved(&self, x: i32, y: i32) {
         self.0.at.store(pack(x, y), Ordering::Relaxed);
+        // Elsewhere the sources look at the button themselves.
+        if cfg!(any(windows, test)) && self.0.held.load(Ordering::Relaxed) {
+            self.0.dragged((x, y));
+        }
     }
 }
 
@@ -631,6 +646,27 @@ impl OwnDrags {
 }
 
 impl Shared {
+    /// The cursor goes to `at`, with a button held perhaps: has the sources
+    /// look at once as it comes near a border. Waits for nobody, being on the
+    /// way of the motion: the next move does as well.
+    fn dragged(&self, at: (i32, i32)) {
+        let Ok(mut seen) = self.seen.try_lock() else {
+            return;
+        };
+        let seen = &mut *seen;
+        if seen.buttons == 0 || seen.by_helper {
+            self.held.store(false, Ordering::Relaxed);
+            return;
+        }
+        let near = SIDES.map(|side| {
+            let borders = &seen.borders[usize::from(number(side))];
+            near(side, Some(at), seen.size, borders, NEAR_BORDER)
+        });
+        if seen.approach.moved(near, Instant::now()) {
+            seen.stir();
+        }
+    }
+
     /// Copy `id` from the server, with its files in `dirs`, is this
     /// client's own.
     fn own(&self, id: u64, dirs: Vec<PathBuf>) {
@@ -857,6 +893,7 @@ impl DragOut {
                 }),
                 send,
                 at: AtomicU64::new(NOWHERE),
+                held: AtomicBool::new(false),
                 local,
                 holder: OnceLock::new(),
                 look_again: OnceLock::new(),
@@ -974,6 +1011,8 @@ impl DragOut {
                 let mut seen = lock(&self.shared.seen);
                 if *down {
                     seen.buttons |= bit;
+                    seen.approach.pressed(Instant::now());
+                    self.shared.held.store(true, Ordering::Relaxed);
                 } else {
                     seen.buttons &= !bit;
                 }
@@ -1828,6 +1867,50 @@ mod tests {
         r.settled(exits(0));
         on(&r);
         assert_eq!(heard(&mut r, Msg::Enter { x: 1, y: 1 }), 0);
+    }
+
+    #[test]
+    fn a_source_hears_of_a_held_button_near_a_border_and_of_no_other_move() {
+        use std::sync::atomic::AtomicUsize;
+        let mut r = rig();
+        r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+        r.msg(exits(0b0010));
+        let stirs = Arc::new(AtomicUsize::new(0));
+        let n = stirs.clone();
+        let on = lock(&r.made).on_files[0].clone().unwrap();
+        assert!(on.on_stir(Arc::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+        })));
+        let told = || stirs.swap(0, Ordering::Relaxed);
+        let pointer = r.out.pointer();
+        r.msg(Msg::Enter { x: 1000, y: 500 });
+        told();
+        let (near, far) = (1920 - NEAR_BORDER, 1000);
+        pointer.moved(near, 500);
+        assert_eq!(told(), 0, "no button");
+        let button = |down| Msg::Button { button: 1, down };
+        r.msg(button(true));
+        pointer.moved(near, 500);
+        assert_eq!(told(), 0, "the press has yet to land");
+        thread::sleep(dnd::source::PRESS_LANDED);
+        pointer.moved(near - 1, 500);
+        assert_eq!(told(), 0, "not near yet");
+        for x in near..1920 {
+            pointer.moved(x, 500);
+        }
+        assert_eq!(told(), 2, "once near, not at every move");
+        pointer.moved(far, 500);
+        // Held up by nobody: the next move tells.
+        let seen = lock(&r.out.shared.seen);
+        pointer.moved(near, 500);
+        assert_eq!(told(), 0);
+        drop(seen);
+        pointer.moved(near, 501);
+        assert_eq!(told(), 1);
+        r.msg(button(false));
+        pointer.moved(far, 500);
+        pointer.moved(near, 500);
+        assert_eq!(told(), 0, "let go");
     }
 
     #[test]
