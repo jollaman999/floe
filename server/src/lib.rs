@@ -1500,9 +1500,10 @@ struct Pending {
     /// wakes it only when its own first re-send is due before (see
     /// [`Pending::sleeps_past`]): else it looks at `last` again when it wakes.
     until: Option<Instant>,
-    /// The last position whose first re-send the thread waited for.
+    /// The last position whose first re-send the thread saw to, and when it
+    /// first did: to wait for it, or to send it when that was due by then.
     #[cfg(test)]
-    waited: Option<(i32, i32)>,
+    seen: Option<((i32, i32), Instant)>,
     stop: bool,
 }
 
@@ -2173,15 +2174,15 @@ fn motion_loop<F: FnMut(bool) -> bool>(
             match due {
                 Some((q, at, after)) => {
                     let (now, due) = (Instant::now(), at + after);
+                    #[cfg(test)]
+                    if after == p.first && p.seen.is_none_or(|(of, _)| of != q.at) {
+                        p.seen = Some((q.at, now));
+                    }
                     if now >= due {
                         // A position of its own, made when the last one was.
                         break (p.number(q.id, q.at, q.frac, at), true);
                     }
                     p.until = Some(due);
-                    #[cfg(test)]
-                    if after == p.first {
-                        p.waited = Some(q.at);
-                    }
                     p = match shared.ready.wait_timeout(p, due - now) {
                         Ok((p, _)) => p,
                         Err(e) => e.into_inner().0,
@@ -2351,22 +2352,23 @@ mod motion_tests {
         let (calls, set) = timer(true);
         let (mut out, _client) = motion_out_with(sock.local_addr().unwrap(), set);
         out.send(5, 7, (0, 0));
-        assert!(wait_for_re_send(&out, RESEND_AFTER.len() - 1));
+        assert!(wait_for_re_send(&out, RESEND_AFTER.len() - 1).is_some());
         assert_eq!(*lock(&calls), [true, false]);
     }
 
     /// Waits until the thread of `out` waits for re-send `n` (from 0) of the
-    /// last position; false when this thread was held up past that.
-    fn wait_for_re_send(out: &MotionOut, n: usize) -> bool {
+    /// last position: when that is due; `None` when this thread was held up
+    /// past that.
+    fn wait_for_re_send(out: &MotionOut, n: usize) -> Option<Instant> {
         let until = Instant::now() + Duration::from_secs(10);
         loop {
             let p = lock(&out.shared.pending);
             let over = p.idle && p.queue.is_empty() && p.last.is_none();
             if over || p.last.is_some_and(|(_, _, sent)| sent > n) {
-                return false;
+                return None;
             }
             if p.until.is_some() && p.last.is_some_and(|(_, _, sent)| sent == n) {
-                return true;
+                return p.until;
             }
             drop(p);
             assert!(Instant::now() < until, "re-send {n} never due");
@@ -2374,15 +2376,17 @@ mod motion_tests {
         }
     }
 
-    /// Whether the thread of `out` waited for the first re-send of the
-    /// position `at`; false when that was due before it looked.
-    fn waits_for_first(out: &MotionOut, at: (i32, i32)) -> bool {
+    /// Whether the thread of `out` saw to the first re-send of the position
+    /// `at` before `until`, when it would have woken without it. A busy
+    /// machine may wake it past the time that re-send is due: it is then
+    /// sent at once.
+    fn sees_to_first(out: &MotionOut, at: (i32, i32), until: Instant) -> bool {
         loop {
             let p = lock(&out.shared.pending);
-            if p.waited == Some(at) {
-                return true;
+            if let Some((_, when)) = p.seen.filter(|(of, _)| *of == at) {
+                return when < until;
             }
-            if p.last.is_none_or(|(q, _, n)| q.at == at && n > 0) {
+            if p.last.is_none() {
                 return false;
             }
             drop(p);
@@ -2426,8 +2430,9 @@ mod motion_tests {
         }
     }
 
-    /// How long it waits is looked at, not when the re-send comes: a system
-    /// may wake a thread late, macOS one in the background by 80 ms.
+    /// Whether the thread is woken for it is looked at, not when the re-send
+    /// comes: a system may wake a thread late, macOS one in the background by
+    /// 80 ms.
     #[test]
     fn a_move_made_while_a_later_re_send_is_due_gets_its_own_in_time() {
         for direct in [false, true] {
@@ -2441,17 +2446,19 @@ mod motion_tests {
                 let until = Instant::now() + Duration::from_secs(20);
                 // Again when a busy machine held this thread up past it.
                 let seen = (0..20).any(|x| {
+                    let mut later = None;
                     for y in 7.. {
                         out.send(2 * x, y, (0, 0));
                         out.flush();
-                        if wait_for_re_send(&out, n) {
+                        later = wait_for_re_send(&out, n);
+                        if later.is_some() {
                             break;
                         }
                         assert!(Instant::now() < until, "re-send {n} never caught");
                     }
                     out.send(2 * x + 1, 7, (0, 0));
                     out.flush();
-                    waits_for_first(&out, (2 * x + 1, 7))
+                    later.is_some_and(|at| sees_to_first(&out, (2 * x + 1, 7), at))
                 });
                 assert!(seen, "while re-send {n} was due, direct {direct}");
             }
