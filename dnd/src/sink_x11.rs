@@ -759,11 +759,19 @@ impl Drag {
         } else {
             self.arm(started)
         };
-        let ok = armed.is_ok();
-        let _ = ready.send(armed);
-        if ok {
-            self.events(cmds, wake);
+        if armed.is_err() {
+            // Before it is told: the window would take the next click.
+            self.end();
+            let _ = ready.send(armed);
+            return;
         }
+        let _ = ready.send(armed);
+        self.events(cmds, wake);
+        self.end();
+    }
+
+    /// Takes the window away.
+    fn end(&mut self) {
         let _ = self.conn.destroy_window(self.win);
         // Once the server answers, it has sent all this drag sent (its last
         // `XdndLeave`, say) to the windows it went to, and its selection is
@@ -1372,6 +1380,48 @@ mod tests {
             button(false);
             assert_eq!(heard(), 2, "the next click, whole");
         }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_drag_that_did_not_begin_takes_no_click() {
+        let (c, screen) = RustConnection::connect(None).unwrap();
+        let root = c.setup().roots[screen].root;
+        let win = c.generate_id().unwrap();
+        c.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            400,
+            400,
+            0,
+            xproto::WindowClass::INPUT_ONLY,
+            0,
+            &xproto::CreateWindowAux::new()
+                .override_redirect(1)
+                .event_mask(xproto::EventMask::BUTTON_PRESS),
+        )
+        .unwrap();
+        c.map_window(win).unwrap();
+        c.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 100, 100, 0)
+            .unwrap();
+        let mut sink = X11Sink::new(|a| eprintln!("{a}"));
+        sink.watch(Arc::new(AtomicBool::new(true)));
+        let mut lost = 0;
+        for _ in 0..200 {
+            sink.begin(vec!["/tmp/x".into()]).unwrap_err();
+            for kind in [xproto::BUTTON_PRESS_EVENT, xproto::BUTTON_RELEASE_EVENT] {
+                c.xtest_fake_input(kind, 1, 0, root, 0, 0, 0).unwrap();
+            }
+            c.get_input_focus().unwrap().reply().unwrap();
+            lost += i32::from(c.poll_for_event().unwrap().is_none());
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(lost, 0, "of 200 clicks");
     }
 
     /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
