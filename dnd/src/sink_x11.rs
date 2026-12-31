@@ -65,6 +65,8 @@ const SHOW_WAIT: Duration = Duration::from_secs(5);
 const READY_WAIT: Duration = Duration::from_secs(2);
 /// Longest wait for the button-down after `begin`.
 const PRESS_WAIT: Duration = Duration::from_secs(5);
+/// How long after the press put in was told of the X server has it at most.
+const PRESS_LANDS: Duration = Duration::from_millis(20);
 /// Longest wait for an `XdndStatus` before the drop is decided anyway.
 const STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the button-up after a cancel.
@@ -466,8 +468,9 @@ struct Drag {
     atoms: Atoms,
     list: Vec<u8>,
     phase: Phase,
-    /// The button-down went in, though it may still be on its way here.
-    pressed: bool,
+    /// The button-down went in at this time, though it may still be on its
+    /// way here.
+    pressed: Option<Instant>,
     /// The button that started the drag.
     button: u8,
     target: Option<Target>,
@@ -485,6 +488,8 @@ struct Drag {
     /// The button went up at this time while the drag's own grab holds the
     /// pointer (see [`Drag::let_go`]).
     up: Option<Instant>,
+    /// The button was seen down again since.
+    again: bool,
     /// The files can be read: a drop goes at the button-up.
     ready: bool,
     /// How the drag ended, when that is known: the target took the drop,
@@ -538,7 +543,7 @@ impl Drag {
             atoms,
             list: format_uri_list(&paths).into_bytes(),
             phase: Phase::Armed,
-            pressed: false,
+            pressed: None,
             button: 0,
             target: None,
             accepted: false,
@@ -547,6 +552,7 @@ impl Drag {
             pending: None,
             release: None,
             up: None,
+            again: false,
             ready: true,
             took: None,
             taking,
@@ -726,7 +732,7 @@ impl Drag {
         loop {
             match cmds.try_recv() {
                 Ok(Cmd::Cancel) => self.cancel(&mut since),
-                Ok(Cmd::Pressed) => self.pressed = true,
+                Ok(Cmd::Pressed) => self.pressed = Some(Instant::now()),
                 Ok(Cmd::Ready) => {
                     self.ready = true;
                     if let Phase::Waiting(time) = self.phase {
@@ -793,7 +799,7 @@ impl Drag {
                 XEvent::ButtonPress(e) if self.phase == Phase::Armed && e.event == self.win => {
                     if self.off.load(Ordering::SeqCst) {
                         // Its button-up comes here too, and drops nothing.
-                        self.pressed = true;
+                        self.pressed = Some(Instant::now());
                         self.cancel(&mut since);
                     } else {
                         self.press(e.detail, e.time);
@@ -873,8 +879,19 @@ impl Drag {
         let Some(up) = self.up else {
             return;
         };
-        if up.elapsed() < RELEASE_WAIT && (!self.pressed || self.button_down()) {
-            return;
+        if up.elapsed() < RELEASE_WAIT {
+            let Some(pressed) = self.pressed else {
+                return;
+            };
+            if self.button_down() {
+                self.again = true;
+                return;
+            }
+            // Told of on another connection than it went in on: the X server
+            // may have yet to come to it.
+            if !self.again && pressed.elapsed() < PRESS_LANDS {
+                return;
+            }
         }
         self.up = None;
         let _ = self.conn.ungrab_pointer(x11rb::CURRENT_TIME);
@@ -934,7 +951,7 @@ impl Drag {
         }
         match self.phase {
             // The button-down is on its way: its button-up is not to drop.
-            Phase::Armed if self.pressed => self.phase = Phase::Cancelled,
+            Phase::Armed if self.pressed.is_some() => self.phase = Phase::Cancelled,
             // None comes: the window goes at once, or it would take the next
             // click.
             Phase::Armed => self.phase = Phase::Done,
