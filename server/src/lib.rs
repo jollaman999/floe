@@ -10382,6 +10382,10 @@ mod tests {
         _of_helper: (Arc<Mutex<ConnWriter>>, UdpSocket),
     }
 
+    /// How long a side hangs for that to be known, some 800 ms later at most,
+    /// with what a busy computer adds: less than [`SILENCE_TIMEOUT`].
+    const HANGS_FOR: Duration = Duration::from_millis(1700);
+
     impl Relayed {
         /// The `n`th 1000 bytes of the 1 MiB it is of.
         fn chunk(&mut self, n: u64) {
@@ -10412,11 +10416,11 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
 
-        /// The user's Floe of a answers nothing for `ms`, while the mouse
+        /// The user's Floe of a answers nothing for `how_long`, while the mouse
         /// moves if `moving`.
-        fn hangs(&self, ms: u64, moving: bool) {
+        fn hangs(&self, how_long: Duration, moving: bool) {
             let held = lock(&self.two.a_say);
-            let until = Instant::now() + Duration::from_millis(ms);
+            let until = Instant::now() + how_long;
             while Instant::now() < until {
                 match moving {
                     true => self.moves(),
@@ -10501,7 +10505,7 @@ mod tests {
                 }
                 r.two.say_a(Msg::Turn { mine: true });
             } else {
-                r.hangs(900, moving);
+                r.hangs(HANGS_FOR, moving);
             }
             thread::sleep(Duration::from_millis(300));
             // The side the input went to keeps it; with none meanwhile, the
@@ -10539,7 +10543,7 @@ mod tests {
             // All in there as it hangs, for longer than a drop whose files
             // are there may take: it says so only after.
             r.two.say_a(note(HelperNote::FilesIn(r.id)));
-            r.hangs(DRAG_END_WAIT.as_millis() as u64 + 900, moving);
+            r.hangs(DRAG_END_WAIT + Duration::from_millis(900), moving);
             thread::sleep(Duration::from_millis(100));
             r.two.say_a(note(HelperNote::DragDone(1)));
             let more = (DRAG_STILL + Duration::from_secs(1)).as_millis() as u64;
@@ -10553,7 +10557,7 @@ mod tests {
         let r = relayed_onto_a("helped-relay-held-hangs");
         let cancel = r.cancel();
         input_of(&r.two.a, 200);
-        r.hangs(900, true);
+        r.hangs(HANGS_FOR, true);
         let count = |got: &[Msg]| got.iter().filter(|m| **m == cancel).count();
         let at_a = input_of(&r.two.a, 500);
         assert_eq!(count(&at_a), 1, "{at_a:?}");
@@ -10569,7 +10573,7 @@ mod tests {
         r.lets_go();
         r.chunk(0);
         input_of(&r.two.a, 200);
-        r.hangs(900, true);
+        r.hangs(HANGS_FOR, true);
         lock(&r.two.a_say).shutdown().unwrap();
         let cancel = r.cancel();
         wait_got(&r.two.b, 5, |m| (m == cancel).then_some(()));
@@ -10585,7 +10589,7 @@ mod tests {
         two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
         input_of(&two.a, 200);
         let held = lock(&two.a_say);
-        thread::sleep(Duration::from_millis(900));
+        thread::sleep(HANGS_FOR);
         drop(held);
         // Its files are in, and it does not say that the drag is over.
         two.say_a(note(HelperNote::FilesIn(id)));
