@@ -5283,6 +5283,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// The end of copy `id`, coming in whole at `to`, that `ends` tells.
+    /// However slow a busy computer is, it is waited for while bytes of it
+    /// come: 10 s without any, or two minutes in all, are too long.
+    fn end_once_in(ends: &mpsc::Receiver<Finished>, to: &Files, id: u64) -> Finished {
+        let got = || lock(&to.shared.incoming).find(id).map_or(0, |t| t.got);
+        let since = Instant::now();
+        let (mut had, mut grew) = (got(), since);
+        loop {
+            match ends.recv_timeout(Duration::from_millis(100)) {
+                Ok(
+                    e @ (Finished::Sent { id: i }
+                    | Finished::SendFailed { id: i, .. }
+                    | Finished::Received { id: i, .. }
+                    | Finished::ReceiveFailed { id: i, .. }),
+                ) if i == id => return e,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("nobody tells its end"),
+                _ => {}
+            }
+            let now = got();
+            if now > had {
+                (had, grew) = (now, Instant::now());
+            }
+            let (still, all) = (grew.elapsed(), since.elapsed());
+            assert!(
+                still < Duration::from_secs(10) && all < Duration::from_secs(120),
+                "no end after {all:?}: {had} bytes came, none for {still:?}"
+            );
+        }
+    }
+
     thread_local! {
         /// Called with each note of this thread.
         pub(super) static NOTED: std::cell::RefCell<Option<Box<dyn Fn(&str)>>> =
@@ -5553,7 +5583,10 @@ pub(crate) mod tests {
         let copied_at = Instant::now();
         assert_eq!(copy(), crate::Delivery::Sent);
         let fourth = receiving_other_than(&b, Some(third));
-        assert_eq!(end_of(&sent, fourth), Finished::Sent { id: fourth });
+        assert_eq!(
+            end_once_in(&sent, &b, fourth),
+            Finished::Sent { id: fourth }
+        );
         // Whole on the other side now: taken again right after, it is not
         // sent again. On a loaded computer it may have taken too long.
         let again = copy();
@@ -5582,16 +5615,7 @@ pub(crate) mod tests {
         // The peer's clipboard changed before it heard `x` was called off:
         // its refusal of `x` comes after.
         b.shared.refuse(x);
-        let end = loop {
-            match a_ends.recv_timeout(Duration::from_secs(20)).unwrap() {
-                e @ (Finished::Received { id, .. } | Finished::ReceiveFailed { id, .. })
-                    if id == y =>
-                {
-                    break e;
-                }
-                _ => continue,
-            }
-        };
+        let end = end_once_in(&a_ends, &a, y);
         assert!(matches!(end, Finished::Received { .. }), "{end:?}");
         assert!(
             a_says

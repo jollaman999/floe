@@ -1422,6 +1422,7 @@ fn close_aside(files: Vec<Arc<Files>>) {
 mod tests {
     use super::*;
     use std::io;
+    use std::sync::atomic::AtomicU64;
 
     fn test_identity() -> Arc<Identity> {
         Arc::new(Identity::generate().unwrap())
@@ -1727,6 +1728,30 @@ mod tests {
         assert!(took < Duration::from_secs(1), "{took:?}");
     }
 
+    /// What `ends` tells next, of a copy of which `came` bytes are there.
+    /// However slow a busy computer is, it is waited for while more come:
+    /// 10 s without any, or two minutes in all, are too long.
+    fn next_while_it_comes<T>(ends: &Receiver<T>, came: impl Fn() -> u64) -> T {
+        let since = Instant::now();
+        let (mut had, mut grew) = (came(), since);
+        loop {
+            match ends.recv_timeout(Duration::from_millis(100)) {
+                Ok(e) => return e,
+                Err(mpsc::RecvTimeoutError::Disconnected) => panic!("nobody tells its end"),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let now = came();
+            if now > had {
+                (had, grew) = (now, Instant::now());
+            }
+            let (still, all) = (grew.elapsed(), since.elapsed());
+            assert!(
+                still < Duration::from_secs(10) && all < Duration::from_secs(120),
+                "no end after {all:?}: {had} bytes came, none for {still:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_newer_clipboard_change_calls_off_a_clipboard_copy_but_not_a_drag() {
         let dir = std::env::temp_dir().join(format!(
@@ -1737,7 +1762,6 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("big.bin");
         std::fs::write(&big, vec![1u8; 64 << 20]).unwrap();
-        let wait = Duration::from_secs(20);
         for drag in [true, false] {
             let share = FileShare::new(dir.join(format!("in-{drag}")));
             let (tx, ended) = mpsc::channel();
@@ -1780,10 +1804,15 @@ mod tests {
             // The far end reads it all; as the receiving side does, it
             // refuses the copies for the clipboard offered before a newer
             // clipboard change.
+            let came = Arc::new(AtomicU64::new(0));
+            let read = came.clone();
             let drain = thread::spawn(move || {
                 let mut offered = Vec::new();
                 while let Ok(m) = client.recv() {
                     match m {
+                        Msg::FileChunk { data, .. } => {
+                            read.fetch_add(data.len() as u64, Ordering::Relaxed);
+                        }
                         Msg::FileOffer {
                             transfer_id,
                             drag: false,
@@ -1804,7 +1833,7 @@ mod tests {
                     }
                 }
             });
-            let end = ended.recv_timeout(wait).unwrap();
+            let end = next_while_it_comes(&ended, || came.load(Ordering::Relaxed));
             share.close_all();
             drain.join().unwrap();
             if drag {
@@ -1881,9 +1910,11 @@ mod tests {
             let _ = lock(&tx).send(formats);
         })));
         let id = client.send(vec![big.clone()]).unwrap();
-        assert_eq!(ended.recv_timeout(wait).unwrap(), Finished::Sent { id });
-        let got = clip::files::files_of(&delivered.recv_timeout(wait).unwrap()).unwrap();
-        assert_eq!(got, vec![share.of(1).unwrap().dir_of(id).join("big.bin")]);
+        let there = share.of(1).unwrap().dir_of(id).join("big.bin");
+        let came = || std::fs::metadata(&there).map_or(0, |m| m.len());
+        assert_eq!(next_while_it_comes(&ended, came), Finished::Sent { id });
+        let got = clip::files::files_of(&next_while_it_comes(&delivered, came)).unwrap();
+        assert_eq!(got, vec![there]);
 
         drop(client);
         share.close_all();
