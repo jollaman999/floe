@@ -1465,6 +1465,9 @@ struct Pending {
     /// wakes it only when its own first re-send is due before (see
     /// [`Pending::sleeps_past`]): else it looks at `last` again when it wakes.
     until: Option<Instant>,
+    /// The last position whose first re-send the thread waited for.
+    #[cfg(test)]
+    waited: Option<(i32, i32)>,
     stop: bool,
 }
 
@@ -2074,6 +2077,10 @@ fn motion_loop<F: FnMut(bool) -> bool>(
                         break (p.number(q.id, q.at, q.frac, at), true);
                     }
                     p.until = Some(due);
+                    #[cfg(test)]
+                    if after == RESEND_AFTER[0] {
+                        p.waited = Some(q.at);
+                    }
                     p = match shared.ready.wait_timeout(p, due - now) {
                         Ok((p, _)) => p,
                         Err(e) => e.into_inner().0,
@@ -2263,21 +2270,21 @@ mod motion_tests {
         }
     }
 
-    /// Whether the thread of `out` was seen waiting until the first re-send
-    /// of the position `at` is due; false when it went out before it was.
+    /// Whether the thread of `out` waited for the first re-send of the
+    /// position `at`; false when that was due before it looked.
     fn waits_for_first(out: &MotionOut, at: (i32, i32)) -> bool {
         loop {
             let p = lock(&out.shared.pending);
-            match p.last {
-                Some((q, sent, 0)) if q.at == at => {
-                    if p.until == Some(sent + RESEND_AFTER[0]) {
-                        return true;
-                    }
-                }
-                _ => return false,
+            if p.waited == Some(at) {
+                return true;
+            }
+            if p.last.is_none_or(|(q, _, n)| q.at == at && n > 0) {
+                return false;
             }
             drop(p);
-            thread::yield_now();
+            // Not a yield: on a busy machine that took up to 29 ms, and the
+            // thread looked at had no processor meanwhile.
+            thread::sleep(Duration::from_micros(200));
         }
     }
 
