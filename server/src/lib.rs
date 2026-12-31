@@ -2924,11 +2924,13 @@ mod motion_tests {
     fn a_lost_last_position_is_made_up_for() {
         let client_sock = client_socket(Duration::from_millis(300));
         let to = client_sock.local_addr().unwrap();
+        // Without a read timeout: Windows loses a datagram that comes just as
+        // one ends (one within 0.1 ms did not come any more), and the last
+        // re-send comes 500 ms after the one before it.
         let link = UdpSocket::bind("127.0.0.1:0").unwrap();
-        link.set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        only_from(&client_sock, link.local_addr().unwrap());
-        let (mut out, client) = motion_out_to(link.local_addr().unwrap(), |_| true);
+        let by_link = link.local_addr().unwrap();
+        only_from(&client_sock, by_link);
+        let (mut out, client) = motion_out_to(by_link, |_| true);
         let from = sent_from(&out);
         // The link drops the first datagram with the stroke's last position.
         let mut peek = MotionFilter::new(client.udp_rx_key());
@@ -2938,8 +2940,12 @@ mod motion_tests {
             thread::spawn(move || {
                 let mut dropped = 0;
                 let mut buf = [0u8; MOTION_PACKET_LEN];
-                while !stop.load(Ordering::Acquire) {
-                    let Ok((n, by)) = link.recv_from(&mut buf) else {
+                loop {
+                    let got = link.recv_from(&mut buf);
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok((n, by)) = got else {
                         continue;
                     };
                     // A client of a test before may still send to this port.
@@ -2965,6 +2971,8 @@ mod motion_tests {
         stroke(&mut out);
         let got = arrivals(&mut rx, &out, 1);
         stop.store(true, Ordering::Release);
+        let wake = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wake.send_to(&[0], by_link).unwrap();
         assert_eq!(link.join().unwrap(), 1);
         let end = got.last().map(|m| (m.x, m.y));
         assert_eq!(end, Some((49, 7)), "{got:?}");
