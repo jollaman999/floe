@@ -73,6 +73,13 @@ const PRESS_LANDS: Duration = Duration::from_millis(20);
 const STATUS_WAIT: Duration = Duration::from_secs(1);
 /// Longest wait for the button-up after a cancel.
 const RELEASE_WAIT: Duration = Duration::from_secs(3);
+/// How often the drag asks for the pointer while another client holds it, for
+/// the first [`GRAB_SOON`], and after that. No event tells of it let go of
+/// (none with the pointer over the root window, seen on Xvfb). The capture
+/// that hands it over does so within a few milliseconds.
+const GRAB_EACH: Duration = Duration::from_micros(500);
+const GRAB_LATER: Duration = Duration::from_millis(10);
+const GRAB_SOON: Duration = Duration::from_millis(50);
 /// How often the drag thread looks at what neither an event nor a command
 /// tells of: that the drag is called off, and the waits that end.
 const POLL: Duration = Duration::from_millis(20);
@@ -692,9 +699,9 @@ impl Drag {
             .map_err(|x| e(&x))?;
         self.conn.map_window(self.win).map_err(|x| e(&x))?;
         let holding = self.held.hold();
-        let deadline = Instant::now() + READY_WAIT;
+        let asked = Instant::now();
         let mut last = None;
-        while Instant::now() < deadline {
+        while asked.elapsed() < READY_WAIT {
             let status = self
                 .conn
                 .grab_pointer(
@@ -731,7 +738,11 @@ impl Drag {
                 return Ok(());
             }
             last = Some(status);
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(if asked.elapsed() < GRAB_SOON {
+                GRAB_EACH
+            } else {
+                GRAB_LATER
+            });
         }
         Err(format!("cannot grab the pointer for the drag: {last:?}"))
     }
@@ -1531,6 +1542,49 @@ mod tests {
             assert_eq!(to.heard().0, 2, "the next click, early {early}");
             sink.cancel();
         }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_servers_drag_begins_as_soon_as_the_pointer_is_let_go_of() {
+        // An X server with no program left starts anew.
+        let (c, screen) = RustConnection::connect(None).unwrap();
+        let root = c.setup().roots[screen].root;
+        let button = |kind| {
+            c.xtest_fake_input(kind, 1, 0, root, 0, 0, 0).unwrap();
+            c.get_input_focus().unwrap().reply().unwrap();
+        };
+        let (none, mode) = (xproto::EventMask::NO_EVENT, xproto::GrabMode::ASYNC);
+        let mut took = Vec::new();
+        for i in 0..20 {
+            // The button of the drag, down already, and the capture's grab.
+            button(xproto::BUTTON_PRESS_EVENT);
+            let got = c
+                .grab_pointer(false, root, none, mode, mode, 0u32, 0u32, 0u32)
+                .unwrap();
+            assert_eq!(got.reply().unwrap().status, xproto::GrabStatus::SUCCESS);
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            let (began, freed) = thread::scope(|s| {
+                let begun = s.spawn(|| {
+                    sink.begin(vec!["/tmp/x".into()]).unwrap();
+                    Instant::now()
+                });
+                thread::sleep(Duration::from_micros(20_000 + i * 500));
+                let freed = Instant::now();
+                c.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+                c.flush().unwrap();
+                (begun.join().unwrap(), freed)
+            });
+            took.push(began.duration_since(freed));
+            sink.cancel();
+            button(xproto::BUTTON_RELEASE_EVENT);
+            thread::sleep(Duration::from_millis(60));
+        }
+        took.sort();
+        eprintln!("free to begun: {took:?}");
+        assert!(took[10] < Duration::from_millis(3), "{took:?}");
     }
 
     /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
