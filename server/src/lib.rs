@@ -9561,17 +9561,34 @@ mod tests {
         thread::sleep(Duration::from_millis(ms));
         got.try_iter()
             .filter_map(|(_, m)| m.ok())
-            .filter(|m| {
-                !matches!(
-                    m,
-                    Msg::DragExits { .. }
-                        | Msg::DragFiles { .. }
-                        | Msg::Helper(
-                            HelperNote::Rate { .. } | HelperNote::Here | HelperNote::Away
-                        )
-                )
-            })
+            .filter(of_input)
             .collect()
+    }
+
+    /// [`input_of`] up to `last`, however long that takes to come, and
+    /// within `ms` after it.
+    fn input_until(got: &Got, last: &Msg, ms: u64) -> Vec<Msg> {
+        let mut all = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while all.last() != Some(last) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match got.recv_timeout(left) {
+                Ok((_, Ok(m))) => all.extend(Some(m).filter(of_input)),
+                Ok((_, Err(e))) => panic!("the connection ended after {all:?}: {e}"),
+                Err(_) => panic!("no {last:?} in 10 s, but {all:?}"),
+            }
+        }
+        all.extend(input_of(got, ms));
+        all
+    }
+
+    fn of_input(m: &Msg) -> bool {
+        !matches!(
+            m,
+            Msg::DragExits { .. }
+                | Msg::DragFiles { .. }
+                | Msg::Helper(HelperNote::Rate { .. } | HelperNote::Here | HelperNote::Away)
+        )
     }
 
     /// Both of `p` are told the helper takes the input, and it says it can.
@@ -9857,10 +9874,10 @@ mod tests {
         two.script.send(Input::Key(0x43, 0x2E, false)).unwrap();
         two.script.send(ctrl(false)).unwrap();
         assert_eq!(
-            input_of(&two.a, 300),
+            input_until(&two.a, &note(HelperNote::Kept), 300),
             [right(false), note(HelperNote::Kept)]
         );
-        let got = input_of(&helper, 0);
+        let got = input_until(&helper, &key(29, false), 0);
         assert!(matches!(got[0], Msg::Enter { .. }), "{got:?}");
         assert_eq!(
             got[1..],
@@ -9883,7 +9900,7 @@ mod tests {
         lock(&two.a_say).shutdown().unwrap();
         thread::sleep(Duration::from_millis(300));
         two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
-        let got = input_of(&helper, 300);
+        let got = input_until(&helper, &key(30, true), 300);
         assert!(got.contains(&holds_left(false)), "{got:?}");
         assert!(!got.contains(&left(false)), "{got:?}");
         assert_eq!(got.last(), Some(&key(30, true)));
@@ -9902,7 +9919,7 @@ mod tests {
         script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
         script.send(Input::Key(0x41, 0x1E, false)).unwrap();
         assert_eq!(
-            input_of(&p.user, 300),
+            input_until(&p.user, &key(30, false), 300),
             [
                 note(HelperNote::Off),
                 Msg::Enter { x: 0, y: 300 },
@@ -9917,7 +9934,7 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         script.send(Input::Local(1919, 300)).unwrap();
         assert_eq!(
-            input_of(&p.user, 300),
+            input_until(&p.user, &Msg::Enter { x: 0, y: 300 }, 300),
             [Msg::Leave, Msg::Enter { x: 0, y: 300 }]
         );
     }
@@ -9940,7 +9957,7 @@ mod tests {
         assert!(at - since > DRAG_END_WAIT / 2, "{:?}", at - since);
         thread::sleep(Duration::from_millis(200));
         two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
-        let got = input_of(&helper, 200);
+        let got = input_until(&helper, &key(30, true), 200);
         assert_eq!(got.last(), Some(&key(30, true)), "{got:?}");
     }
 
@@ -9962,7 +9979,8 @@ mod tests {
         two.say_a(note(HelperNote::DragDone(1)));
         thread::sleep(Duration::from_millis(200));
         two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
-        assert_eq!(input_of(&helper, 200).last(), Some(&key(30, true)));
+        let got = input_until(&helper, &key(30, true), 200);
+        assert_eq!(got.last(), Some(&key(30, true)), "{got:?}");
         assert!(!input_of(&two.a, 0).contains(&cancel));
     }
 
@@ -9980,7 +9998,7 @@ mod tests {
         assert!(at - since > Duration::from_secs(16), "{:?}", at - since);
         thread::sleep(Duration::from_millis(200));
         two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
-        let got = input_of(&helper, 200);
+        let got = input_until(&helper, &key(30, true), 200);
         assert_eq!(got.last(), Some(&key(30, true)), "{got:?}");
     }
 
@@ -10575,7 +10593,10 @@ mod tests {
         let (_helper, helper_say) = answering(h);
         lock(&helper_say).send(&note(HelperNote::Hears)).unwrap();
         wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
-        assert_eq!(input_of(&user, 300), [holds(30, false)]);
+        assert_eq!(
+            input_until(&user, &holds(30, false), 300),
+            [holds(30, false)]
+        );
     }
 
     #[test]
@@ -12949,10 +12970,10 @@ mod tests {
             button: BUTTON_LEFT,
             down,
         };
-        let buttons: Vec<Msg> = input_of(&two.a, 300)
-            .into_iter()
-            .filter(|m| matches!(m, Msg::Button { .. } | Msg::ButtonAt { .. }))
-            .collect();
+        let is_button = |m: &Msg| matches!(m, Msg::Button { .. } | Msg::ButtonAt { .. });
+        let next = || wait_got(&two.a, 10, |m| Some(m).filter(is_button)).1;
+        let mut buttons = vec![next(), next()];
+        buttons.extend(input_of(&two.a, 300).into_iter().filter(is_button));
         assert_eq!(buttons.len(), 2, "{buttons:?}");
         assert_eq!(buttons[0], button(true));
     }
