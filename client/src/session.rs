@@ -5897,6 +5897,11 @@ mod tests {
         name("desk.test", Some(&["127.0.0.1"]));
         let conn = accept(&listener);
         motion_at(&udp);
+        // It shows a moment after the first datagram went.
+        while status.snapshot().peer.is_empty() {
+            assert!(Instant::now() < deadline, "no server shown");
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(status.snapshot().peer, shown);
 
         // Another computer has the name's address: refused as at any address.
