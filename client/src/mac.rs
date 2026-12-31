@@ -28,8 +28,8 @@ use crate::inject::{
     Rect, Screen, Shared, State, cmd_channel, coalesce,
 };
 use crate::mac_logic::{
-    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, Landing, MAC_KANA, Modifiers, Source,
-    Still, WheelLines, hanja_keys, mac_button, rises_to, swap_control_command,
+    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, LandWait, Landing, Look, MAC_KANA,
+    Modifiers, Source, Still, WheelLines, hanja_keys, mac_button, rises_to, swap_control_command,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -195,9 +195,6 @@ const SHAPE_LEAST: usize = 256;
 /// How long the motion thread sleeps between two looks at whether the moves
 /// posted were taken (see [`Landing`]).
 const LOOK_EVERY: Duration = Duration::from_micros(50);
-/// How long they are waited for: longer than the 250 ms one event was seen
-/// to take on a busy Mac.
-const LAND_WAIT: Duration = Duration::from_millis(300);
 
 /// What the status says while the needed permission is missing.
 pub(crate) const ACCESS_WAIT: &str = "waiting for Accessibility: allow Floe (or the terminal it \
@@ -320,25 +317,33 @@ impl Direct {
     /// meanwhile: a button does not wait.
     fn land(&self) {
         let started = Instant::now();
-        let awaited = self.0.lock().landing.awaited(started);
+        let (awaited, patience) = {
+            let mut inj = self.0.lock();
+            (inj.landing.awaited(started), inj.landing.patience())
+        };
         let Some((ty, all)) = awaited else { return };
-        let (mut was, mut since) = (taken(ty), started);
+        let was = taken(ty);
         let moves = all.wrapping_sub(was) as i32;
-        while rises_to(was, all) {
+        let mut wait = LandWait::new(all, was, patience);
+        let mut looked = started;
+        while rises_to(taken(ty), all) {
             thread::sleep(LOOK_EVERY);
-            let now = taken(ty);
-            if now != was {
-                (was, since) = (now, Instant::now());
-            } else if since.elapsed() >= LAND_WAIT {
-                let off = self.0.lock().landing.lost(Instant::now());
-                if proto::status::verbose() {
-                    log(format!(
-                        "moves of type {ty} not taken for {} ms, not waiting for any for {} s",
-                        LAND_WAIT.as_millis(),
-                        off.as_secs()
-                    ));
+            let now = Instant::now();
+            match wait.look(taken(ty), now - looked) {
+                Look::Landed => break,
+                Look::Wait => looked = now,
+                Look::Lost => {
+                    let off = self.0.lock().landing.lost(now, wait.rose);
+                    if let Some(off) = off
+                        && proto::status::verbose()
+                    {
+                        log(format!(
+                            "moves of type {ty} not taken, not waiting for any for {} s",
+                            off.as_secs()
+                        ));
+                    }
+                    return;
                 }
-                return;
             }
         }
         let mut inj = self.0.lock();

@@ -240,8 +240,12 @@ impl Still {
 /// the move is taken, and goes back when another program takes that one out.
 ///
 /// Such a move is never counted, nor are those of a session that is not on
-/// the screen, or late. [`Landing::lost`] is for these: nothing is awaited
-/// for a while then, and for longer each time it comes again.
+/// the screen, or late. Which it is shows only later, so after a wait for
+/// nothing the next moves go in and are waited for as well, but for a
+/// shorter time ([`Landing::patience`]). Posted without a wait, they made
+/// a queue the cursor stood still behind for a second more when the first
+/// were late only. When none is taken for [`LATE_MOST`] such waits,
+/// nothing is awaited for a while, and for longer each time it comes again.
 #[derive(Debug, Default)]
 pub struct Landing {
     /// The type of the moves posted last, and its count once all are taken.
@@ -252,7 +256,20 @@ pub struct Landing {
     off: Duration,
     /// How often all were taken since.
     fine: u32,
+    /// What the waits for nothing add up to since all were taken.
+    late: u32,
 }
+
+/// How long the moves are waited for: longer than the 250 ms one event was
+/// seen to take on a busy Mac.
+const LAND_WAIT: Duration = Duration::from_millis(300);
+/// How long after a wait for nothing.
+const LATE_WAIT: Duration = Duration::from_millis(100);
+/// What the waits for nothing add up to until nothing is awaited: 5 without
+/// any event taken, or 20 where some were.
+const LATE_MOST: u32 = 20;
+const LATE_NONE: u32 = 4;
+const LATE_SOME: u32 = 1;
 
 /// How long nothing is awaited after moves were not taken: at first, and at
 /// most.
@@ -284,11 +301,23 @@ impl Landing {
     /// All were taken.
     pub fn landed(&mut self) {
         self.fine = self.fine.saturating_add(1);
+        self.late = 0;
     }
 
-    /// The count did not rise for as long as it is waited for; returns how
-    /// long nothing is awaited now.
-    pub fn lost(&mut self, now: Instant) -> Duration {
+    /// How long the count may stay where it is before the wait ends.
+    pub fn patience(&self) -> Duration {
+        if self.late == 0 { LAND_WAIT } else { LATE_WAIT }
+    }
+
+    /// The count did not rise for as long as it is waited for, but had
+    /// before in the same wait when `rose`. Returns how long nothing is
+    /// awaited now; `None` when the next moves are waited for as well.
+    pub fn lost(&mut self, now: Instant, rose: bool) -> Option<Duration> {
+        self.late += if rose { LATE_SOME } else { LATE_NONE };
+        if self.late < LATE_MOST {
+            return None;
+        }
+        self.late = 0;
         self.off = if self.off.is_zero() || self.fine >= FINE {
             OFF_FIRST
         } else {
@@ -297,7 +326,63 @@ impl Landing {
         self.fine = 0;
         self.off_until = Some(now + self.off);
         self.awaited = None;
-        self.off
+        Some(self.off)
+    }
+}
+
+/// A wait for the count to rise to `all`.
+#[derive(Debug)]
+pub struct LandWait {
+    all: u32,
+    was: u32,
+    /// How long the count stayed at `was`.
+    quiet: Duration,
+    patience: Duration,
+    /// Whether it rose at all.
+    pub rose: bool,
+}
+
+/// What one look adds to the time the count stayed where it is, at most. A
+/// process that was stopped, or got no processor, finds the clock far on:
+/// the window server may have had no chance either.
+const LOOK_MOST: Duration = Duration::from_millis(20);
+
+/// What a look at the count shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    Landed,
+    Wait,
+    Lost,
+}
+
+impl LandWait {
+    pub fn new(all: u32, count: u32, patience: Duration) -> Self {
+        Self {
+            all,
+            was: count,
+            quiet: Duration::ZERO,
+            patience,
+            rose: false,
+        }
+    }
+
+    /// The count is `count`, `since` after the last look.
+    pub fn look(&mut self, count: u32, since: Duration) -> Look {
+        if !rises_to(count, self.all) {
+            return Look::Landed;
+        }
+        if count != self.was {
+            self.was = count;
+            self.quiet = Duration::ZERO;
+            self.rose = true;
+            return Look::Wait;
+        }
+        self.quiet += since.min(LOOK_MOST);
+        if self.quiet >= self.patience {
+            Look::Lost
+        } else {
+            Look::Wait
+        }
     }
 }
 
@@ -729,45 +814,98 @@ mod tests {
         assert_eq!(l.awaited(now), Some((dragged, 101)));
     }
 
+    /// Loses waits until nothing is awaited; returns how many and for how
+    /// long that is.
+    fn lose(l: &mut Landing, now: Instant, rose: bool) -> (u32, Duration) {
+        for n in 1.. {
+            if let Some(off) = l.lost(now, rose) {
+                return (n, off);
+            }
+        }
+        unreachable!()
+    }
+
     #[test]
     fn moves_that_are_not_taken_are_awaited_ever_more_seldom() {
         let start = Instant::now();
         let mut now = start;
         let mut l = Landing::default();
-        let mut waits = 0;
-        // An hour of moves of which one in ten is taken out on its way.
+        let mut waited = Duration::ZERO;
+        // An hour of moves none of which is taken.
         while now < start + Duration::from_secs(3600) {
-            for _ in 0..9 {
-                l.posting(5, 7);
-                if l.awaited(now).is_some() {
-                    l.landed();
-                }
-            }
             l.posting(5, 7);
             if l.awaited(now).is_some() {
-                waits += 1;
-                let off = l.lost(now);
-                assert_eq!(l.awaited(now), None);
-                l.posting(5, 7);
-                assert_eq!(l.awaited(now + off / 2), None, "still off");
-                l.posting(5, 7);
-                assert_eq!(l.awaited(now + off), Some((5, 8)), "tried again");
+                waited += l.patience();
+                if let Some(off) = l.lost(now, false) {
+                    assert_eq!(l.awaited(now), None);
+                    l.posting(5, 7);
+                    assert_eq!(l.awaited(now + off / 2), None, "still off");
+                    l.posting(5, 7);
+                    assert_eq!(l.awaited(now + off), Some((5, 8)), "tried again");
+                }
             }
             now += Duration::from_millis(10);
         }
-        assert!((6..=11).contains(&waits), "{waits} waits for nothing");
+        assert!(
+            waited < Duration::from_secs(10),
+            "{waited:?} waited for nothing"
+        );
     }
 
     #[test]
     fn after_all_are_taken_for_long_the_next_loss_is_a_first_one() {
         let now = Instant::now();
         let mut l = Landing::default();
-        assert_eq!(l.lost(now), OFF_FIRST);
-        assert_eq!(l.lost(now), OFF_FIRST * 4);
+        assert_eq!(lose(&mut l, now, false), (5, OFF_FIRST));
+        assert_eq!(lose(&mut l, now, false), (5, OFF_FIRST * 4));
         for _ in 0..FINE {
             l.landed();
         }
-        assert_eq!(l.lost(now), OFF_FIRST);
+        assert_eq!(lose(&mut l, now, true), (20, OFF_FIRST));
+    }
+
+    #[test]
+    fn moves_that_are_late_only_go_on_being_awaited() {
+        let now = Instant::now();
+        let mut l = Landing::default();
+        l.posting(6, 10);
+        assert_eq!(l.patience(), LAND_WAIT);
+        assert_eq!(l.lost(now, false), None);
+        // The next one goes in behind it, and both are waited for.
+        l.posting(6, 10);
+        assert_eq!(l.awaited(now), Some((6, 12)));
+        assert_eq!(l.patience(), LATE_WAIT);
+        assert_eq!(l.lost(now, true), None);
+        assert_eq!(l.awaited(now), Some((6, 12)));
+        l.landed();
+        assert_eq!(l.patience(), LAND_WAIT);
+        assert_eq!(lose(&mut l, now, false).0, 5, "counted anew");
+    }
+
+    #[test]
+    fn a_wait_ends_when_all_are_taken_or_none_for_long() {
+        let ms = Duration::from_millis;
+        let mut w = LandWait::new(12, 10, ms(100));
+        for _ in 0..9 {
+            assert_eq!(w.look(10, ms(10)), Look::Wait);
+        }
+        assert!(!w.rose);
+        // One is taken: as long again for the next.
+        assert_eq!(w.look(11, ms(10)), Look::Wait);
+        assert!(w.rose);
+        for _ in 0..9 {
+            assert_eq!(w.look(11, ms(10)), Look::Wait);
+        }
+        assert_eq!(w.look(11, ms(10)), Look::Lost);
+        assert_eq!(w.look(12, ms(10)), Look::Landed);
+    }
+
+    #[test]
+    fn the_time_this_process_was_stopped_is_not_waited() {
+        let ms = Duration::from_millis;
+        let mut w = LandWait::new(11, 10, ms(300));
+        assert_eq!(w.look(10, ms(1200)), Look::Wait);
+        assert_eq!(w.look(11, ms(1)), Look::Landed);
     }
 
     #[test]
