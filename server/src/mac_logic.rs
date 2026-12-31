@@ -147,6 +147,30 @@ pub fn button_of(number: i64) -> Option<u8> {
     })
 }
 
+/// The buttons macOS saw go down, a bit for each macOS number.
+#[derive(Debug, Default)]
+pub struct LetBy(u32);
+
+impl LetBy {
+    /// Button `number` goes `down` or up, and the engine says whether to
+    /// `swallow` that: whether it is swallowed. A drag takes the buttons held
+    /// along to a client, where they go up. macOS is to hear of it too: it
+    /// would keep the button down, and begin no drag until the next press of
+    /// it. The left one ends the drag, on the window that takes its drop.
+    pub fn swallows(&mut self, number: i64, down: bool, swallow: bool) -> bool {
+        let bit = u32::try_from(number)
+            .ok()
+            .and_then(|n| 1u32.checked_shl(n))
+            .unwrap_or(0);
+        let seen = self.0 & bit != 0;
+        self.0 &= !bit;
+        if down && !swallow {
+            self.0 |= bit;
+        }
+        swallow && (down || !seen || number == 0)
+    }
+}
+
 /// The macOS mouse button number of `BUTTON_*`: the other way from
 /// [`button_of`].
 pub fn button_number(button: u8) -> Option<i64> {
@@ -458,6 +482,23 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Instant;
+
+    #[test]
+    fn macos_hears_a_button_it_saw_go_down_go_up_on_a_client() {
+        let mut l = LetBy::default();
+        // The right one, taken along by a drag of the left one.
+        assert!(!l.swallows(0, true, false));
+        assert!(!l.swallows(1, true, false));
+        assert!(!l.swallows(1, false, true), "it went up on the client");
+        assert!(l.swallows(0, false, true), "the drag is ended elsewhere");
+        // Both of a click on the client are the client's.
+        assert!(l.swallows(1, true, true) && l.swallows(1, false, true));
+        // A click here, and one after a button-up nobody saw.
+        assert!(!l.swallows(1, true, false) && !l.swallows(1, false, false));
+        assert!(!l.swallows(1, true, false));
+        assert!(l.swallows(1, true, true) && l.swallows(1, false, true));
+        assert!(l.swallows(40, true, true) && l.swallows(-1, false, true));
+    }
 
     #[test]
     fn the_tap_does_not_wait_for_the_cursor() {

@@ -38,8 +38,8 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Entry, Root};
 use crate::mac_logic::{
-    Accum, Aside, Jump, KEY_CAPS_LOCK, Put, SinkCall, Stamp, WheelUnits, button_number, button_of,
-    desktop, engine_key, modifier_down, modifiers_down, monitor_at, source_size,
+    Accum, Aside, Jump, KEY_CAPS_LOCK, LetBy, Put, SinkCall, Stamp, WheelUnits, button_number,
+    button_of, desktop, engine_key, modifier_down, modifiers_down, monitor_at, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -427,16 +427,24 @@ unsafe fn put_in_for_drag(ty: u32, event: CGEventRef) -> bool {
         && unsafe { CGEventGetIntegerValueField(event, SOURCE_USER_DATA) } == RELEASE_MARK
 }
 
+/// Whether an event of type `ty` is a button going down (true) or up; `None`
+/// for any other.
+fn button_goes(ty: u32) -> Option<bool> {
+    match ty {
+        LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => Some(true),
+        LEFT_MOUSE_UP | RIGHT_MOUSE_UP | OTHER_MOUSE_UP => Some(false),
+        _ => None,
+    }
+}
+
 /// The move that is to go in before `event` of type `ty`, a button let by
 /// (see [`Pressed`]); the caller's to release. Null when none is.
 ///
 /// # Safety
 /// `event` is an event.
 unsafe fn move_first(pressed: &mut Pressed, ty: u32, event: CGEventRef) -> CGEventRef {
-    let down = match ty {
-        LEFT_MOUSE_DOWN | RIGHT_MOUSE_DOWN | OTHER_MOUSE_DOWN => true,
-        LEFT_MOUSE_UP | RIGHT_MOUSE_UP | OTHER_MOUSE_UP => false,
-        _ => return null_mut(),
+    let Some(down) = button_goes(ty) else {
+        return null_mut();
     };
     // SAFETY: as the caller says.
     unsafe {
@@ -499,6 +507,8 @@ struct Stats {
 struct Ctx {
     /// The button pressed last that was not for a client.
     pressed: Pressed,
+    /// The buttons macOS saw go down.
+    let_by: LetBy,
     /// The clients next to the server.
     roots: Vec<Root>,
     engine: Engine,
@@ -959,7 +969,11 @@ unsafe extern "C" fn tap_callback(
     }
     // SAFETY: as above.
     let done = with_ctx(|c| {
-        let swallow = unsafe { c.on_event(ty, event) };
+        let mut swallow = unsafe { c.on_event(ty, event) };
+        if let Some(down) = button_goes(ty) {
+            let number = unsafe { CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER) };
+            swallow = c.let_by.swallows(number, down, swallow);
+        }
         let action = c.flush();
         let calls = std::mem::take(&mut c.sink_out);
         let first = if swallow {
@@ -1006,6 +1020,7 @@ fn capture_thread(
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             pressed: Pressed::default(),
+            let_by: LetBy::default(),
             roots,
             engine,
             motion: p.motion,
