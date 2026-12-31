@@ -8617,7 +8617,17 @@ pub(crate) mod tests {
         {
             thread::sleep(Duration::from_millis(5));
         }
-        thread::sleep(Duration::from_millis(300));
+        // Stuck once no more of it goes, not a while after it began: the
+        // second would go beside it before that.
+        let moved = || lock(&f.shared.out).active.first().map(|a| a.moved);
+        let (mut last, mut since) = (moved(), Instant::now());
+        while since.elapsed() < Duration::from_millis(500) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+            let now = moved();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
         let second = copy_id();
         assert!(f.send_as(second, big()));
         until_listed(&f);
