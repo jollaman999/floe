@@ -96,7 +96,7 @@ pub use motion::{
     MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS, Waiting,
 };
 pub use msg::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, FILES_SAY_IN,
     FILES_TAKE_METAS, FileMeta, HelperNote, MAX_DRAG_EXITS, MAX_MONITORS, Monitor, Msg,
     WHEEL_DELTA,
 };

@@ -54,6 +54,12 @@ impl DragExit {
 /// (up to 0.4.4) leaves the message alone; it says nothing of its own.
 pub const FILES_TAKE_METAS: u32 = 1;
 
+/// Another bit there: it says of each copy that came in whole that it did,
+/// with the `Msg::FileDone` it got back, and once more of the last one as the
+/// next file channel opens. A Floe that does not know a copy of its own can
+/// be told of so (up to 0.4.4) leaves such a `FileDone` alone.
+pub const FILES_SAY_IN: u32 = 2;
+
 /// What an entry of an offer is besides its name and size, in
 /// `Msg::FileMetas`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -249,7 +255,8 @@ pub enum Msg {
         data: Vec<u8>,
     },
     /// File channel: the end of copy `transfer_id`, with the SHA-256 of the
-    /// contents of all its files one after the other, in offer order.
+    /// contents of all its files one after the other, in offer order. Sent
+    /// back by the receiver, the copy came in whole ([`FILES_SAY_IN`]).
     FileDone {
         transfer_id: u64,
         sha256: [u8; 32],

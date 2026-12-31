@@ -20,7 +20,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clip::Formats;
-use clip::files::again::{self, Last};
+use clip::files::again::{self, CameIn, Last};
 use clip::files::stream::Feed;
 use clip::files::{Entry, Files, Finished, LinkPace, Paste, Reason, dir_name, remove_dir};
 use proto::sock::PrivateClone;
@@ -444,9 +444,22 @@ struct Unfinished {
 }
 
 impl Left {
-    /// Something newer was copied: none of it goes again.
+    /// Something newer was copied: none of it goes again. What of the
+    /// clients' came in stays known, for them not to send it again.
     pub(crate) fn clear(&self) {
-        let before = std::mem::take(&mut *lock(&self.0));
+        let mut left = lock(&self.0);
+        let before = std::mem::take(&mut *left);
+        let in_here = |(name, c): (&String, &Cut)| {
+            let cut = Cut {
+                at: c.at,
+                unsent: None,
+                coming: false,
+                came_in: Some(c.came_in?),
+            };
+            Some((name.clone(), cut))
+        };
+        left.cuts = before.cuts.iter().filter_map(in_here).collect();
+        drop(left);
         drop(before);
     }
 
@@ -504,6 +517,8 @@ struct Cut {
     /// One of its own was coming in, which is newer than what the clipboard
     /// here holds.
     coming: bool,
+    /// The one of its own that came in last: it may not have heard so.
+    came_in: Option<CameIn>,
 }
 
 impl Peers {
@@ -658,6 +673,7 @@ impl Passing {
                         at: Instant::now(),
                         unsent: Some(Last::waiting(feed.clone())),
                         coming: false,
+                        came_in: None,
                     };
                     left.cuts.insert(to, cut);
                 }
@@ -1175,18 +1191,21 @@ impl FileShare {
     /// The client of `session`, called `name`, has a file channel: what was
     /// on its way to it as its connection before was lost goes again.
     pub(crate) fn back(&self, session: u64, name: &str) {
-        let (f, unsent) = {
+        let (f, unsent, came_in) = {
             let mut p = lock(&self.peers);
             let name = name.to_lowercase();
             p.names.insert(session, name.clone());
             let mut left = lock(&p.left.0);
             let cut = left.cuts.get_mut(&name);
-            let unsent = cut.and_then(|c| c.unsent.take());
-            (p.of(session), unsent)
+            let (unsent, came_in) = cut.map_or((None, None), |c| (c.unsent.take(), c.came_in));
+            (p.of(session), unsent, came_in)
         };
         let Some(f) = f else {
             return;
         };
+        if let Some(copy) = came_in {
+            f.say_in(copy);
+        }
         if let Some(last) = unsent {
             f.take_up(last);
         }
@@ -1228,13 +1247,15 @@ impl FileShare {
                 .cuts
                 .remove(&name)
                 .filter(|c| c.at.elapsed() < again::KEPT);
-            let before = before.map(|c| (c.unsent, c.coming)).unwrap_or_default();
+            let before = before.map(|c| (c.unsent, c.coming, c.came_in));
+            let before = before.unwrap_or_default();
             let cut = Cut {
                 at: Instant::now(),
                 unsent: f.unsent().or(before.0),
                 coming: f.clip_coming().unwrap_or(before.1),
+                came_in: f.came_in().or(before.2),
             };
-            if cut.unsent.is_some() || cut.coming {
+            if cut.unsent.is_some() || cut.coming || cut.came_in.is_some() {
                 left.cuts.retain(|_, c| c.at.elapsed() < again::KEPT);
                 left.cuts.insert(name, cut);
             }
@@ -1922,12 +1943,12 @@ mod tests {
     }
 
     /// Carries what comes from `from` to `to`, waiting `pause` after each
-    /// piece, until either end closes; then closes both.
-    fn carry(mut from: TcpStream, mut to: TcpStream, pause: Duration) {
+    /// piece, until either end closes; then closes both. Loses it once `lost`.
+    fn carry(mut from: TcpStream, mut to: TcpStream, pause: Duration, lost: &AtomicBool) {
         let mut b = vec![0u8; 64 << 10];
         while let Ok(n) = io::Read::read(&mut from, &mut b)
             && n > 0
-            && io::Write::write_all(&mut to, &b[..n]).is_ok()
+            && (lost.load(Ordering::Acquire) || io::Write::write_all(&mut to, &b[..n]).is_ok())
         {
             thread::sleep(pause);
         }
@@ -1944,6 +1965,18 @@ mod tests {
         dir: PathBuf,
         pause: Duration,
     ) -> (Files, mpsc::Receiver<Finished>) {
+        client_losing(share, session, dir, pause, Default::default())
+    }
+
+    /// [`client`] over a link that loses what goes to the client, or to the
+    /// server, once `lost` of that way says so.
+    fn client_losing(
+        share: &FileShare,
+        session: u64,
+        dir: PathBuf,
+        pause: Duration,
+        lost: Option<[Arc<AtomicBool>; 2]>,
+    ) -> (Files, mpsc::Receiver<Finished>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let accept = thread::spawn(move || {
@@ -1956,7 +1989,7 @@ mod tests {
                 socket,
             )
         });
-        let to = if pause.is_zero() {
+        let to = if pause.is_zero() && lost.is_none() {
             addr
         } else {
             let slow = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1965,8 +1998,9 @@ mod tests {
                 let (near, _) = slow.accept().unwrap();
                 let far = TcpStream::connect(addr).unwrap();
                 let (n, f) = (near.try_clone().unwrap(), far.try_clone().unwrap());
-                thread::spawn(move || carry(n, f, pause));
-                carry(far, near, pause);
+                let [there, back] = lost.unwrap_or_default();
+                thread::spawn(move || carry(n, f, pause, &back));
+                carry(far, near, pause, &there);
             });
             slow_addr
         };
@@ -2191,6 +2225,79 @@ mod tests {
             }
         }
         false
+    }
+
+    #[test]
+    fn a_large_copy_all_sent_that_a_client_did_not_get_goes_again_as_it_comes_back() {
+        for of_a_client in [false, true] {
+            let t = Scratch::new("all-sent");
+            let big = t.file("big.bin", 65 << 20, 7);
+            let share = FileShare::new(t.0.join("in"));
+            share.deliver_to(Some(Arc::new(|_| {})));
+            let (a, _a_end) = client(&share, 1, t.0.join("a"), Duration::ZERO);
+            share.back(1, "a");
+            let lost: [Arc<AtomicBool>; 2] = Default::default();
+            let slow = Duration::from_millis(1);
+            let (b, b_end) = client_losing(&share, 2, t.0.join("b"), slow, Some(lost.clone()));
+            share.back(2, "b");
+            let (tx, sent) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            share.watch(Some(Arc::new(move |session, f| {
+                if session == 2 && matches!(f, Finished::Sent { .. }) {
+                    let _ = lock(&tx).send(());
+                }
+                false
+            })));
+            if of_a_client {
+                a.send(vec![big.clone()]).unwrap();
+            } else {
+                share.send_to_all(vec![big.clone()]);
+            }
+            next_coming(&b_end);
+            lost[0].store(true, Ordering::Release);
+            sent.recv_timeout(WAIT).expect("all of it was sent to b");
+            thread::sleep(again::UNHEARD + Duration::from_millis(500));
+            share.gone(2, "b");
+            drop(b);
+            let (_b, b_end) = client(&share, 3, t.0.join("b2"), Duration::ZERO);
+            share.back(3, "b");
+            assert!(comes_whole(&b_end, &big), "of a client: {of_a_client}");
+            share.close_all();
+        }
+    }
+
+    #[test]
+    fn a_copy_that_came_in_as_its_client_was_lost_does_not_come_again() {
+        let t = Scratch::new("came-in");
+        let small = t.file("small.bin", 2 << 20, 7);
+        let share = FileShare::new(t.0.join("in"));
+        let (tx, delivered) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        share.deliver_to(Some(Arc::new(move |f| {
+            let _ = lock(&tx).send(f);
+        })));
+        let lost: [Arc<AtomicBool>; 2] = Default::default();
+        let (a, a_end) =
+            client_losing(&share, 1, t.0.join("a"), Duration::ZERO, Some(lost.clone()));
+        share.back(1, "a");
+        // Both heard what the other says first: a copy came to a.
+        share.send_to_all(vec![small.clone()]);
+        assert!(comes_whole(&a_end, &small));
+        lost[0].store(true, Ordering::Release);
+        a.send(vec![small.clone()]).unwrap();
+        delivered.recv_timeout(WAIT).unwrap();
+        share.gone(1, "a");
+        a.detach();
+        let last = a.unsent().expect("a heard nothing of it");
+        // Files copied here since are not to be replaced by it either.
+        share.cancel_all(100);
+
+        let (a, _a_end) = client(&share, 2, t.0.join("a2"), Duration::ZERO);
+        a.take_up(last);
+        share.back(2, "a");
+        thread::sleep(again::SETTLES);
+        assert_eq!(a.send_again(), None);
+        share.close_all();
     }
 
     #[test]

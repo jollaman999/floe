@@ -70,7 +70,9 @@
 //! run if it may there (see [`meta`]). Each side says as the channel opens
 //! that it takes that (`proto::FILES_TAKE_METAS`), and gets it with each
 //! offer (`Msg::FileMetas`) only then: a Floe up to 0.4.4 closes the
-//! channel at a message it does not know.
+//! channel at a message it does not know. It says too that it tells of each
+//! copy that is in (`proto::FILES_SAY_IN`): one all sent of which the peer
+//! did not say so as the connection is lost goes again (see [`again`]).
 
 use std::collections::VecDeque;
 use std::fs;
@@ -548,6 +550,9 @@ struct Out {
     /// The number of the channel whose peer said last that it takes
     /// `Msg::FileMetas`.
     metas: u64,
+    /// The number of the channel whose peer said last that it tells of each
+    /// copy that is in (`proto::FILES_SAY_IN`).
+    says: u64,
     /// The channels up to this number are over or left behind ([`leave`]):
     /// nothing here is theirs any more.
     past: u64,
@@ -571,6 +576,8 @@ struct Out {
     /// Copies of the peer's this side refused or stopped, to tell it with an
     /// empty `FileOffer` of each.
     refuse: Vec<u64>,
+    /// Copies of the peer's that came in, to tell it.
+    came_in: Vec<again::CameIn>,
     /// Drags of ours called off before they started, to tell the peer the
     /// same way: it may wait for one. One for the clipboard not offered
     /// yet is not told: the peer never heard of it.
@@ -590,6 +597,22 @@ struct Out {
     /// The copy for the clipboard that went last, unless something newer was
     /// copied since on either side, or it was refused (see [`again`]).
     last: Option<again::Last>,
+}
+
+impl Out {
+    /// Whether the peer of the channel attached last tells of each copy that
+    /// is in.
+    fn peer_says(&self) -> bool {
+        self.says == self.channel
+    }
+
+    /// The channel attached last is gone.
+    fn channel_gone(&mut self) {
+        let says = self.peer_says();
+        if let Some(l) = &mut self.last {
+            l.channel_gone(says);
+        }
+    }
 }
 
 /// Copy `id` went out, whole or in part.
@@ -678,6 +701,9 @@ struct In {
     /// The peer's copy for the clipboard that started last, and whether it
     /// still comes or was cut off with the connection.
     clip: Option<(u64, bool)>,
+    /// The peer's copy for the clipboard that came in last, for the peer to
+    /// be told again on the next channel.
+    came_in: Option<again::CameIn>,
     /// As [`Out::past`].
     past: u64,
 }
@@ -1290,6 +1316,25 @@ impl Shared {
         self.wake.notify_all();
     }
 
+    /// Tells the peer that `copy` of its came in.
+    fn say_in(&self, copy: again::CameIn) {
+        {
+            let mut out = lock(&self.out);
+            if out.came_in.len() >= REFUSE_MAX {
+                return;
+            }
+            out.came_in.push(copy);
+        }
+        self.wake.notify_all();
+    }
+
+    /// The peer sends the `FileDone` of copy `id`: when `id` is the copy of
+    /// ours that went last, it is in there and does not go again; true then.
+    fn is_there(&self, id: u64) -> bool {
+        let there = lock(&self.out).last.take_if(|l| l.id == id);
+        there.is_some()
+    }
+
     /// An empty `FileOffer` of `id` from the peer: when `id` is a copy of
     /// ours, the peer refused or stopped it; stops it here and returns true.
     fn refused_by_peer(&self, id: u64) -> bool {
@@ -1468,8 +1513,12 @@ impl Files {
         // before: the peer may have a copy waiting. Nothing went yet, so
         // there is room for it; the threads find a channel that failed.
         let _ = conn.send(&Msg::ClipAck {
-            len: proto::FILES_TAKE_METAS,
+            len: proto::FILES_TAKE_METAS | proto::FILES_SAY_IN,
         });
+        // Said before too, but maybe as the channel before was lost.
+        if let Some(c) = self.came_in() {
+            let _ = conn.send(&in_whole(c));
+        }
         let (mut reader, writer) = conn.split();
         #[cfg(windows)]
         let reading = reader.raw_socket();
@@ -2025,6 +2074,7 @@ fn ended(s: &Shared, c: Chan) {
     {
         let mut out = lock(&s.out);
         out.refuse.clear();
+        out.came_in.clear();
         out.clip_changed = None;
     }
     drop_incoming(s, |_, _| true);
@@ -2042,6 +2092,7 @@ fn leave(s: &Shared, c: Chan) {
         let mut out = lock(&s.out);
         out.past = out.past.max(c.number);
         out.refuse.clear();
+        out.came_in.clear();
         out.clip_changed = None;
         std::mem::take(&mut out.active)
     };
@@ -2097,9 +2148,7 @@ fn stop(s: &Shared) -> Vec<Chan> {
             // miss the wake-up.
             let mut out = lock(&s.out);
             out.open = false;
-            if let Some(l) = &mut out.last {
-                l.channel_gone();
-            }
+            out.channel_gone();
             // Its threads, should they end late, find it is not theirs any
             // more.
             out.channel += 1;
@@ -2117,6 +2166,7 @@ fn stop(s: &Shared) -> Vec<Chan> {
     let queued: Vec<(u64, bool)> = {
         let mut out = lock(&s.out);
         out.refuse.clear();
+        out.came_in.clear();
         out.clip_changed = None;
         if out.coming {
             Vec::new()
@@ -2280,8 +2330,11 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
                 continue;
             }
             Msg::ClipAck { len } => {
+                let mut out = lock(&s.out);
+                if len & proto::FILES_SAY_IN != 0 {
+                    out.says = out.says.max(channel);
+                }
                 if len & proto::FILES_TAKE_METAS != 0 {
-                    let mut out = lock(&s.out);
                     out.metas = out.metas.max(channel);
                     drop(out);
                     s.wake.notify_all();
@@ -2334,7 +2387,11 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
             Msg::FileDone {
                 transfer_id,
                 sha256,
-            } => done(s, transfer_id, sha256, channel),
+            } => {
+                if !s.is_there(transfer_id) {
+                    done(s, transfer_id, sha256, channel);
+                }
+            }
             Msg::FileClipChange { seq } => {
                 let change = "a newer clipboard change on the peer";
                 if !peer_changed(s, seq, change, Some(stop)) {
@@ -2357,9 +2414,7 @@ fn read_loop(s: &Shared, reader: &mut ConnReader, stop: &AtomicBool, channel: u6
         let mut out = lock(&s.out);
         if out.channel == channel {
             out.open = false;
-            if let Some(l) = &mut out.last {
-                l.channel_gone();
-            }
+            out.channel_gone();
         }
         stop.store(true, Ordering::Release);
     }
@@ -2819,12 +2874,13 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32], channel: u64) {
         }
         return;
     };
-    st.copies.remove(i);
+    let drag = st.copies.remove(i).drag;
     let paths = match finished {
         Ok(paths) => paths,
         Err(e) => {
             drop(st);
             note(&format!("copy {id:016x} dropped: {e}"));
+            s.refuse(id);
             s.not_received(id, Reason::from(e));
             return;
         }
@@ -2839,6 +2895,11 @@ fn done(s: &Shared, id: u64, sha256: [u8; 32], channel: u64) {
         // What was copied since is not to be replaced.
         note(&format!("copy {id:016x} received too late: left"));
         return;
+    }
+    if !drag {
+        let copy = again::CameIn { id, sha256 };
+        lock(&s.incoming).came_in = Some(copy);
+        s.say_in(copy);
     }
     // Checked: a paste reading it gets its last bytes.
     let (landed, pasted) = {
@@ -3017,6 +3078,8 @@ struct Work {
     /// Copies to tell the peer of with an empty `FileOffer`: of its, refused;
     /// of ours, called off before they started.
     refuse: Vec<u64>,
+    /// Copies of its that came in, to tell it.
+    came_in: Vec<again::CameIn>,
     /// Copies of ours that stop, and why.
     stopped: Vec<(u64, Stop)>,
     /// Copies of ours that start.
@@ -3038,6 +3101,7 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
         }
         let mut w = Work {
             refuse: std::mem::take(&mut out.refuse),
+            came_in: std::mem::take(&mut out.came_in),
             clip_changed: std::mem::take(&mut out.clip_changed),
             ..Work::default()
         };
@@ -3072,6 +3136,7 @@ fn take_work(s: &Shared, stop: &AtomicBool, wait: Option<Duration>) -> Option<Wo
         }
         let left = until.map(|u| u.saturating_duration_since(Instant::now()));
         let some = !w.refuse.is_empty()
+            || !w.came_in.is_empty()
             || !w.stopped.is_empty()
             || !w.start.is_empty()
             || w.clip_changed.is_some();
@@ -3100,6 +3165,14 @@ fn empty_offer(id: u64) -> Msg {
     }
 }
 
+/// The peer's `copy` came in whole.
+fn in_whole(copy: again::CameIn) -> Msg {
+    Msg::FileDone {
+        transfer_id: copy.id,
+        sha256: copy.sha256,
+    }
+}
+
 /// Sends over channel number `channel` ([`Out::channel`]) until it ends.
 fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool, channel: u64) {
     let mut going = Vec::new();
@@ -3121,6 +3194,7 @@ fn write_loop(s: &Shared, mut writer: ConnWriter, stop: &AtomicBool, channel: u6
         }
         out.active.clear();
         out.refuse.clear();
+        out.came_in.clear();
         out.clip_changed = None;
         if out.channel == channel {
             out.open = false;
@@ -3182,6 +3256,9 @@ fn send_all(
         };
         for id in w.refuse {
             writer.send(&empty_offer(id)).map_err(|e| e.to_string())?;
+        }
+        for c in w.came_in {
+            writer.send(&in_whole(c)).map_err(|e| e.to_string())?;
         }
         // After the offers of the copies before the change (every copy the
         // writer had is offered), before those of the copies after it.
@@ -3579,8 +3656,10 @@ fn sent_whole(s: &Shared, g: &Going) {
         let a = i.map(|i| out.active.remove(i));
         went_out(&mut out, id);
         let refused = a.is_some_and(|a| a.stop == Some(Stop::Refused));
+        let says = out.peer_says();
+        // Not there when the peer said already that it is in.
         if let Some(l) = out.last.as_mut().filter(|l| l.id == id) {
-            l.written(g.total);
+            l.written(g.total, says);
         }
         if refused {
             out.last.take_if(|l| l.id == id);
@@ -3638,7 +3717,7 @@ pub(crate) mod tests {
             .to_vec()
     }
 
-    /// What each side says first on a file channel.
+    /// What each side says first on a file channel, as far as metas go.
     const TAKES_METAS: Msg = Msg::ClipAck {
         len: proto::FILES_TAKE_METAS,
     };
@@ -3646,6 +3725,44 @@ pub(crate) mod tests {
     /// The two ends of a file channel over loopback, as `Files::attach`
     /// takes them.
     fn ends() -> ((Conn, TcpStream), (Conn, TcpStream)) {
+        ends_over(|server| server)
+    }
+
+    /// [`ends`] over a link that loses what goes to the server, or to the
+    /// client, once `lost` of that way says so. It ends as either side does.
+    fn ends_losing(lost: [Arc<AtomicBool>; 2]) -> ((Conn, TcpStream), (Conn, TcpStream)) {
+        ends_over(|server| {
+            let link = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = link.local_addr().unwrap();
+            thread::spawn(move || {
+                let (client, _) = link.accept().unwrap();
+                let server = TcpStream::connect(server).unwrap();
+                let two = |s: &TcpStream| [s.try_clone().unwrap(), s.try_clone().unwrap()];
+                let ([c, c2], [s, s2]) = (two(&client), two(&server));
+                let [there, back] = lost;
+                for (mut from, mut to, lost) in [(c, s, there), (s2, c2, back)] {
+                    thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let mut b = vec![0u8; 64 << 10];
+                        while let Ok(n @ 1..) = from.read(&mut b) {
+                            if !lost.load(Ordering::Acquire) && to.write_all(&b[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = from.shutdown(Shutdown::Both);
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            });
+            addr
+        })
+    }
+
+    /// [`ends`], the client going to the address `way` gives for the
+    /// server's.
+    fn ends_over(
+        way: impl FnOnce(std::net::SocketAddr) -> std::net::SocketAddr,
+    ) -> ((Conn, TcpStream), (Conn, TcpStream)) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -3669,10 +3786,22 @@ pub(crate) mod tests {
                 socket,
             )
         });
-        let s = TcpStream::connect(addr).unwrap();
+        let s = TcpStream::connect(way(addr)).unwrap();
         let socket = s.try_clone().unwrap();
         let client = Conn::client_for(s, "pw", None, Channel::Files).unwrap();
         ((client, socket), server.join().unwrap())
+    }
+
+    /// Waits up to 30 s for `f`.
+    fn until(f: impl Fn() -> bool) -> bool {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !f() {
+            if Instant::now() >= end {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
     }
 
     /// Two `Files` joined by a file channel over loopback; each delivers to a
@@ -3751,6 +3880,66 @@ pub(crate) mod tests {
         }
     }
 
+    /// The connection was lost with the end of a copy still on its way: all
+    /// of it was sent, and one of more than 64 MiB did not go again. One
+    /// whose end got there went twice.
+    #[test]
+    fn a_copy_all_sent_goes_again_only_when_it_is_not_in_there() {
+        let t = TempDir::new("all-sent");
+        for (len, gets_there) in [
+            (65 << 20, false),
+            (65 << 20, true),
+            (2 << 20, false),
+            (2 << 20, true),
+        ] {
+            let case = format!("{len} bytes, got there: {gets_there}");
+            let big = t.path().join("big.bin");
+            fs::File::create(&big).unwrap().set_len(len).unwrap();
+            let make = |name: &str| {
+                let (tx, rx) = mpsc::channel();
+                let tx = Mutex::new(tx);
+                let deliver = move |f| {
+                    let _ = lock(&tx).send(f);
+                };
+                (Files::new(t.path().join(name), Box::new(deliver)), rx)
+            };
+            let ((a, _a_rx), (b, b_rx)) = (make("a-in"), make("b-in"));
+            let lost: [Arc<AtomicBool>; 2] = Default::default();
+            let ((client, socket), (server, server_socket)) = ends_losing(lost.clone());
+            a.attach(client, socket).unwrap();
+            b.attach(server, server_socket).unwrap();
+            // What each says first is there.
+            let said = |f: &Files| lock(&f.shared.out).metas == 1;
+            assert!(until(|| said(&a) && said(&b)), "{case}");
+            a.shared.hold.store(true, Ordering::Release);
+            let id = a.send(vec![big]).unwrap();
+            let comes = || lock(&b.shared.incoming).find(id).is_some();
+            assert!(until(comes), "{case}");
+            lost[usize::from(gets_there)].store(true, Ordering::Release);
+            a.shared.hold.store(false, Ordering::Release);
+            assert!(until(|| lock(&a.shared.out).sent.contains(&id)), "{case}");
+            if gets_there {
+                b_rx.recv_timeout(Duration::from_secs(30)).expect(&case);
+            }
+            b.detach();
+            a.detach();
+
+            let ((client, socket), (server, server_socket)) = ends();
+            a.attach(client, socket).unwrap();
+            b.attach(server, server_socket).unwrap();
+            thread::sleep(again::SETTLES);
+            let goes = a.send_again();
+            assert_eq!(goes.is_some(), !gets_there, "{case}");
+            if goes.is_some() {
+                let got = b_rx.recv_timeout(Duration::from_secs(30)).expect(&case);
+                let got = files_of(&got).unwrap();
+                assert_eq!(fs::metadata(&got[0]).unwrap().len(), len, "{case}");
+                // It is in now, however the connection ends.
+                assert!(until(|| lock(&a.shared.out).last.is_none()), "{case}");
+            }
+        }
+    }
+
     #[test]
     fn a_copy_goes_again_a_few_times_and_once_written_only_right_after() {
         let cut = |tries| {
@@ -3762,12 +3951,17 @@ pub(crate) mod tests {
         assert!(cut(0).due());
         assert!(cut(2).due());
         assert!(!cut(3).due());
-        for (bytes, due) in [(1 << 20, true), (1 << 30, false)] {
+        for (bytes, says, due) in [
+            (1 << 20, false, true),
+            (1 << 30, false, false),
+            (1 << 20, true, true),
+            (1 << 30, true, true),
+        ] {
             let mut l = again::Last::new(1, Vec::new(), 0);
-            l.written(bytes);
+            l.written(bytes, says);
             assert!(!l.due());
-            l.channel_gone();
-            assert_eq!(l.due(), due, "{bytes}");
+            l.channel_gone(says);
+            assert_eq!(l.due(), due, "{bytes}, says: {says}");
         }
     }
 
@@ -6093,7 +6287,8 @@ pub(crate) mod tests {
         f.watch(Box::new(|e| matches!(e, Finished::Receiving { .. })));
         f.attach(conn, socket).unwrap();
         // One up to 0.4.4 knows this kind of message, and leaves it alone.
-        assert_eq!(sender.recv().unwrap(), TAKES_METAS);
+        let len = proto::FILES_TAKE_METAS | proto::FILES_SAY_IN;
+        assert_eq!(sender.recv().unwrap(), Msg::ClipAck { len });
         (f, says, sender)
     }
 

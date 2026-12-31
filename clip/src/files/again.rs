@@ -20,11 +20,20 @@ const TRIES: u32 = 3;
 /// one before are over, and what the peer copied meanwhile came, which is
 /// newer.
 pub const SETTLES: Duration = Duration::from_secs(1);
-/// A copy all written this long before the channel went may not have got
-/// there: a peer that went silent is given up on after 3 to 4 seconds. Only
-/// one of up to [`UNHEARD_MAX`] bytes, as one that did get there goes twice.
+/// A copy all written goes again when the channel went before the peer said
+/// that it is in (`proto::FILES_SAY_IN`). Of a peer that never says so (up to
+/// 0.4.4), one written this long before may not have got there: a peer that
+/// went silent is given up on after 3 to 4 seconds. Only one of up to
+/// [`UNHEARD_MAX`] bytes then, as one that did get there goes twice.
 pub const UNHEARD: Duration = Duration::from_secs(6);
 const UNHEARD_MAX: u64 = 64 << 20;
+
+/// A copy that came in whole: its id, and what its `Msg::FileDone` said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CameIn {
+    pub(super) id: u64,
+    pub(super) sha256: [u8; 32],
+}
 
 /// The copy for the clipboard that went last.
 #[derive(Debug, Clone)]
@@ -75,7 +84,8 @@ pub fn let_go(dir: &Path) {
 enum Fate {
     /// Queued or being sent.
     Going,
-    /// All of its bytes were written.
+    /// All of its bytes were written, and the peer did not say that they
+    /// are in.
     Written(Instant, u64),
     /// The channel went before it was over.
     Cut(Instant),
@@ -122,9 +132,10 @@ impl Last {
         self.due() && self.feed().is_some_and(|f| f.id() == id)
     }
 
-    pub(super) fn written(&mut self, bytes: u64) {
+    /// The peer `says` when it is in, or never does.
+    pub(super) fn written(&mut self, bytes: u64, says: bool) {
         self.fate = Fate::Written(Instant::now(), bytes);
-        if bytes > UNHEARD_MAX {
+        if bytes > UNHEARD_MAX && !says {
             // As it does not go again, its folder may go.
             if let Some(f) = self.fed.take() {
                 *lock(&f.0) = None;
@@ -139,11 +150,11 @@ impl Last {
         }
     }
 
-    /// The channel it went over is gone.
-    pub(super) fn channel_gone(&mut self) {
+    /// The channel it went over is gone, whose peer `says` when a copy is in,
+    /// or never does.
+    pub(super) fn channel_gone(&mut self, says: bool) {
         if let Fate::Written(at, bytes) = self.fate
-            && at.elapsed() < UNHEARD
-            && bytes <= UNHEARD_MAX
+            && (says || at.elapsed() < UNHEARD && bytes <= UNHEARD_MAX)
         {
             self.cut();
         }
@@ -172,6 +183,7 @@ impl Files {
             .is_some_and(|w| w != who)
         {
             self.changed_here();
+            lock(&self.shared.incoming).came_in = None;
         }
     }
 
@@ -184,10 +196,13 @@ impl Files {
     /// The copy for the clipboard that would not get to the peer if it went
     /// now, for [`Files::take_up`].
     pub fn unsent(&self) -> Option<Last> {
-        let mut last = lock(&self.shared.out).last.clone()?;
+        let (mut last, says) = {
+            let out = lock(&self.shared.out);
+            (out.last.clone()?, out.peer_says())
+        };
         match last.fate {
             Fate::Going => last.cut(),
-            _ => last.channel_gone(),
+            _ => last.channel_gone(says),
         }
         last.due().then_some(last)
     }
@@ -206,12 +221,28 @@ impl Files {
     }
 
     /// Copy `id` was passed on [`UNHEARD`] ago or before: when all of it was
-    /// written, it got there.
+    /// written, it got there, unless the peer would have said so.
     pub fn got_there(&self, id: u64) {
         let there = |l: &mut Last| {
             matches!(l.fate, Fate::Written(..)) && l.feed().is_some_and(|f| f.id() == id)
         };
-        lock(&self.shared.out).last.take_if(there);
+        let mut out = lock(&self.shared.out);
+        if !out.peer_says() {
+            out.last.take_if(there);
+        }
+    }
+
+    /// The copy of the peer's for the clipboard that came in last, for
+    /// [`Files::say_in`].
+    pub fn came_in(&self) -> Option<CameIn> {
+        lock(&self.shared.incoming).came_in
+    }
+
+    /// Tells the peer that `copy` came in, through another [`Files`]: it may
+    /// not have heard so as the connection was lost right then, and would
+    /// send it again.
+    pub fn say_in(&self, copy: CameIn) {
+        self.shared.say_in(copy);
     }
 
     /// Whether a copy of the peer's for the clipboard is coming in, or was
