@@ -22,11 +22,11 @@ use crate::{Formats, MIME_HTML, MIME_PNG, MIME_TEXT, OnChange, bitmap, canonical
 pub(crate) const READ_MAX: Duration = Duration::from_secs(5);
 /// How often it asks meanwhile whether what is to be put is still wanted.
 const ASK_EVERY: Duration = Duration::from_millis(20);
-/// What this side sent, reported again within this long of the time before,
-/// is the same copy: a clipboard manager put it back, or a program told of it
-/// twice. Later it was copied again: files may have been changed since, and
-/// the other side may hold something else since that it did not tell of (it
-/// emptied its clipboard, or a copy marked secret is there).
+/// What this side sent, or the peer put, reported again within this long of
+/// the time before, is the same copy: a clipboard manager put it back, or a
+/// program told of it twice. Later it was copied again: files may have been
+/// changed since, and the other side may hold something else since that it did
+/// not tell of (it emptied its clipboard, or a copy marked secret is there).
 pub(crate) const SAME_COPY: Duration = Duration::from_secs(2);
 
 /// Bytes `proto::Msg::ClipOffer` takes for `formats`: tag, seq, count, then
@@ -154,8 +154,8 @@ pub fn files_not_shared(paths: &[PathBuf]) {
 pub enum Delivery {
     Sent,
     /// The other side holds this already: it sent it, or it was sent last,
-    /// with the same HTML and image, or less of them. The whole of what was
-    /// sent last is that only right after ([`SAME_COPY`]).
+    /// with the same HTML and image, or less of them. What it sent, and the
+    /// whole of what was sent last, are that only right after ([`SAME_COPY`]).
     Echo,
     /// The clipboard was set, or read again, after this read began.
     Stale,
@@ -213,8 +213,13 @@ struct State {
     shared_by_peer: bool,
     /// What went along with `shared`, when this side sent it.
     along: Along,
-    /// When `shared` was sent, or reported last since.
+    /// When `shared` was sent or put, or reported last since.
     reported: Option<Instant>,
+    /// `shared`, when what the peer put was copied here again and went back
+    /// to it: put by the peer once more, it does not go back again. Clipboard
+    /// managers on both sides that put it back late would else send it to and
+    /// fro without end.
+    went_back: Option<u64>,
     /// What the clipboard holds, as far as this side knows.
     held: Held,
     /// What a program here copied last, sent or not, while the clipboard
@@ -230,6 +235,8 @@ struct State {
     cleared: u64,
     /// The latest read begun, until what became of it is known.
     reading: Option<u64>,
+    /// When it began.
+    began: Option<Instant>,
     /// The [`secret_digest`] of the text of the last copy marked secret,
     /// until a change of other content.
     secret: Option<Digest>,
@@ -242,19 +249,24 @@ struct State {
 impl State {
     /// Whether what was read, of fingerprint `fp` with `along`, is what the
     /// peer holds already. Of what the peer put, only `fp` says: the system
-    /// or a clipboard manager may give its HTML back in other words, which
-    /// sent back would go on from one side to the other. All of what this
-    /// side sent is the same copy only right after ([`SAME_COPY`]); less of
-    /// it is put back by a clipboard manager, not copied. Of `files`, `along`
-    /// says nothing.
+    /// or a clipboard manager may give its HTML back in other words. All of
+    /// what this side sent or the peer put is the same copy only right after
+    /// ([`SAME_COPY`]); less of what this side sent is put back by a clipboard
+    /// manager, not copied. Of `files`, `along` says nothing; those the peer
+    /// put are in the folder they came into, and never go back.
     fn holds(&self, fp: u64, along: &Along, files: bool, now: Instant) -> bool {
+        let right_after = |now: Instant| {
+            self.reported
+                .is_some_and(|at| now.saturating_duration_since(at) < SAME_COPY)
+        };
         if self.shared != Some(fp) {
             false
         } else if self.shared_by_peer {
-            true
+            // As it was when the read began: a large picture takes a while.
+            let read = self.began.map_or(Duration::ZERO, |at| at.elapsed());
+            files || self.went_back == Some(fp) || right_after(now.checked_sub(read).unwrap_or(now))
         } else if files || *along == self.along {
-            self.reported
-                .is_some_and(|at| now.saturating_duration_since(at) < SAME_COPY)
+            right_after(now)
         } else {
             along.is_of(&self.along)
         }
@@ -497,6 +509,8 @@ impl Gate {
         if fp.is_some() {
             s.shared = fp;
             s.shared_by_peer = true;
+            s.reported = Some(Instant::now());
+            s.went_back = s.went_back.filter(|b| Some(*b) == fp);
         }
         s.held = fp.map_or(Held::Other, Held::Peer);
         s.mine = None;
@@ -517,6 +531,7 @@ impl Gate {
         s.generation += 1;
         s.cleared = s.generation;
         s.held = Held::Other;
+        s.reported = Some(Instant::now());
         true
     }
 
@@ -536,6 +551,7 @@ impl Gate {
         let mut s = lock(&self.state);
         s.generation += 1;
         s.reading = Some(s.generation);
+        s.began = Some(Instant::now());
         s.generation
     }
 
@@ -662,7 +678,10 @@ impl Gate {
                 };
                 return Delivery::Echo;
             }
-            let before = (s.shared, s.shared_by_peer, s.along, s.reported);
+            let before = (s.shared, s.shared_by_peer, s.along, s.reported, s.went_back);
+            // Of the peer's, or this side's own since it went back.
+            let back = s.shared == Some(fp) && (s.shared_by_peer || s.went_back == Some(fp));
+            s.went_back = back.then_some(fp);
             s.shared = Some(fp);
             s.shared_by_peer = false;
             s.along = along;
@@ -682,7 +701,7 @@ impl Gate {
         if s.generation == generation {
             s.held = Held::Other;
             if s.shared == Some(fp) && !s.shared_by_peer {
-                (s.shared, s.shared_by_peer, s.along, s.reported) = before;
+                (s.shared, s.shared_by_peer, s.along, s.reported, s.went_back) = before;
             }
         }
         Delivery::Unsent
@@ -1501,12 +1520,87 @@ mod tests {
         assert_eq!(copy(&text("t"), 40_000), Delivery::Echo);
         assert_eq!(copy(&text("u"), 41_000), Delivery::Sent);
         assert_eq!(copy(&text("u"), 60_000), Delivery::Sent);
-        // The peer's own never goes back, whenever that is.
-        gate.peer_set(&text("u"));
-        for ms in [61_000, 600_000] {
-            assert_eq!(copy(&text("u"), ms), Delivery::Echo, "{ms} ms");
-        }
         assert_eq!(got.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn what_the_peer_put_goes_back_once_when_it_is_copied_here_later() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        let t0 = Instant::now();
+        let copy = |t: &str, ms: u64| {
+            let g = gate.begin_read();
+            gate.deliver_at(g, text(t), Vec::new(), t0 + Duration::from_millis(ms))
+        };
+        gate.peer_set(&text("x"));
+        for ms in [100, 1500, 3000] {
+            assert_eq!(copy("x", ms), Delivery::Echo, "put back, {ms} ms");
+        }
+        // A password was copied on the other side since, say: it told
+        // nothing of that.
+        assert_eq!(copy("x", 20_000), Delivery::Sent);
+        assert_eq!(copy("x", 21_000), Delivery::Echo);
+        assert_eq!(copy("x", 40_000), Delivery::Sent, "this side's now");
+        // It comes back all the same: not again.
+        gate.peer_set(&text("x"));
+        for ms in [60_000, 600_000] {
+            assert_eq!(copy("x", ms), Delivery::Echo, "{ms} ms");
+        }
+        // After something else it is another copy.
+        gate.peer_set(&text("y"));
+        gate.peer_set(&text("x"));
+        assert_eq!(copy("x", 700_000), Delivery::Sent);
+
+        // Put back onto the clipboard the other side emptied (Klipper).
+        gate.peer_set(&text("z"));
+        assert!(gate.peer_clear(fingerprint(&text("z")).unwrap()));
+        assert_eq!(copy("z", 100), Delivery::Echo);
+        assert_eq!(copy("z", 20_000), Delivery::Sent);
+        assert_eq!(got.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn a_picture_slow_to_read_as_it_is_put_back_does_not_go_back() {
+        let gate = Gate::new();
+        let got = counting(&gate);
+        gate.peer_set(&text("x"));
+        let g = gate.begin_read();
+        std::thread::sleep(SAME_COPY + Duration::from_millis(100));
+        assert_eq!(gate.deliver(g, text("x")), Delivery::Echo);
+        assert!(got.lock().unwrap().is_empty());
+    }
+
+    /// Both sides with a clipboard manager that puts what comes back only
+    /// long after, each time.
+    #[test]
+    fn two_sides_that_put_everything_back_late_do_not_send_it_to_and_fro() {
+        let gates = [Gate::new(), Gate::new()];
+        let got = [counting(&gates[0]), counting(&gates[1])];
+        let t0 = Instant::now();
+        let mut ms = 0;
+        let mut put_back = |i: usize, t: &str| {
+            ms += 10_000;
+            let g = gates[i].begin_read();
+            gates[i].deliver_at(g, text(t), Vec::new(), t0 + Duration::from_millis(ms))
+        };
+        for t in ["x", "y", "x"] {
+            for g in &got {
+                g.lock().unwrap().clear();
+            }
+            let mut at = 0;
+            assert_eq!(put_back(at, t), Delivery::Sent);
+            let mut went = 1;
+            loop {
+                at = 1 - at;
+                gates[at].peer_set(&text(t));
+                if put_back(at, t) == Delivery::Echo {
+                    break;
+                }
+                went += 1;
+                assert!(went < 10, "{t} goes to and fro");
+            }
+            assert!(went <= 3, "{t} went {went} times");
+        }
     }
 
     #[cfg(unix)]

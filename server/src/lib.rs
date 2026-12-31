@@ -11378,6 +11378,56 @@ mod tests {
     }
 
     #[test]
+    fn a_clients_text_copied_here_again_later_goes_to_the_clients() {
+        use cliplink::tests::{Gated, text};
+        let gated = Gated::default();
+        let g = gated.clone();
+        let (_script, inputs) = mpsc::channel();
+        let (addr, watch) = start(
+            config(vec![
+                Placement {
+                    name: Some("a".into()),
+                    ..Placement::unnamed(Side::Right)
+                },
+                Placement {
+                    name: Some("b".into()),
+                    ..Placement::unnamed(Side::Left)
+                },
+            ]),
+            scripted(Arc::default(), inputs),
+            move || Ok(Box::new(g.clone()) as Box<dyn Clipboard + Send>),
+        );
+        let (_a, a_say) = answering(hello(addr, "a", 100, 100));
+        let (b, _b_say) = answering(hello(addr, "b", 100, 100));
+        wait_for("both clients", || watch.get().clients.len() == 2);
+        let x_on_b = |within: Duration| {
+            let until = Instant::now() + within;
+            while let Ok((_, m)) = b.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                if matches!(m, Ok(Msg::ClipOffer { formats, .. }) if formats == text("x")) {
+                    return true;
+                }
+            }
+            false
+        };
+        lock(&a_say)
+            .send(&Msg::ClipOffer {
+                seq: 1,
+                formats: text("x"),
+            })
+            .unwrap();
+        assert!(x_on_b(Duration::from_secs(5)));
+        let fp = clip::fingerprint(&text("x"));
+        wait_for("x here", || gated.0.sharing().rejoined(fp));
+        // A clipboard manager puts it back.
+        assert_eq!(gated.change(text("x")), clip::Delivery::Echo);
+        // b holds a password since, which it did not tell of. The user copies
+        // x here, to paste it there.
+        thread::sleep(Duration::from_millis(2200));
+        assert_eq!(gated.change(text("x")), clip::Delivery::Sent);
+        assert!(x_on_b(Duration::from_secs(5)));
+    }
+
+    #[test]
     fn files_cut_off_with_a_client_go_again_once_it_is_back() {
         use cliplink::tests::Gated;
         for newer in [false, true] {
