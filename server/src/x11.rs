@@ -2604,9 +2604,10 @@ mod tests {
         while sock.recv(&mut [0; 2048]).is_ok() {}
         let start = c.engine.virtual_cursor().unwrap().0;
 
-        // Read as they come: each goes out once, as before.
+        // Read as they come: each goes out once, however long reading them
+        // takes (the cursor is put back meanwhile, see [`DRIFT`]).
         let had = c.motion.sent();
-        hear(&mut || {
+        let mut xs = hear(&mut || {
             for _ in 0..50 {
                 (0..4).for_each(|_| go(1));
                 done();
@@ -2614,6 +2615,9 @@ mod tests {
             }
         });
         assert_eq!(c.motion.sent() - had, 200);
+        xs.dedup_by_key(|x| x.1);
+        let xs = Vec::from_iter(xs.iter().map(|x| x.1));
+        assert_eq!(xs, Vec::from_iter(start + 1..=start + 200));
 
         // A backlog, as of a capture that did not run for a while.
         let had = c.motion.sent();

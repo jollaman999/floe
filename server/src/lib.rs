@@ -1325,6 +1325,10 @@ const REACH: Reach = Reach {
 /// takes all of them along, for the end of the stroke.
 const TRAIL_MOST: usize = 256;
 
+/// So few positions [`MotionOut::flush_newest`] sends one by one: no backlog,
+/// only a caller that took long over them.
+const FEW: usize = 8;
+
 /// How far back the trail of a [`MotionOut::flush_newest`] goes, which sends
 /// one datagram where [`REACH`] is meant for one each position: past the last
 /// one, should that be lost ([`MotionOut::fills_a_trail`]).
@@ -1816,11 +1820,11 @@ impl MotionOut {
     }
 
     /// As [`MotionOut::flush`], for a caller that has more to read yet and
-    /// must get on with that: sends the newest position alone, a stroke's
-    /// with all the others in its trail.
+    /// must get on with that: of more than [`FEW`], sends the newest position
+    /// alone, a stroke's with all the others in its trail.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn flush_newest(&mut self) {
-        self.flush_as(true);
+        self.flush_as(self.held.len() > FEW);
     }
 
     /// Whether so much is kept that [`MotionOut::flush_newest`] should not
@@ -2853,16 +2857,26 @@ mod motion_tests {
         assert_eq!(out.sent(), 1);
         out.flush();
         assert_eq!(out.sent(), 1, "it went out before");
+        // As many as come in a moment are no backlog.
+        for x in 1..=FEW as i32 {
+            out.send(x, 8, (0, 0));
+        }
+        out.flush_newest();
+        assert_eq!(out.sent(), 1 + FEW as u64);
         // A client without trails gets a stroke's positions one by one.
         button(&mut out, true);
         for x in 51..=60 {
             out.send(x, 7, (0, 0));
         }
         out.flush_newest();
-        assert_eq!(out.sent(), 11);
+        assert_eq!(out.sent(), 11 + FEW as u64);
         let mut got = xs(&arrivals(&mut rx, &out, 0));
         got.dedup();
-        assert_eq!(got, Vec::from_iter(50..=60));
+        let few = 1..=FEW as i32;
+        assert_eq!(
+            got,
+            Vec::from_iter([50].into_iter().chain(few).chain(51..=60))
+        );
     }
 
     /// Read in one go, as after a while the capture did not run.
