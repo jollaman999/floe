@@ -63,7 +63,7 @@
     <line x1="348" y1="116" x2="604" y2="116" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
     <rect x="446" y="103" width="68" height="26" rx="13" fill="#ffffff"/>
     <text x="480" y="121" text-anchor="middle" font-size="14" font-weight="700" fill="#2a45c9">UDP</text>
-    <text x="480" y="148" text-anchor="middle" font-size="15" font-weight="600" stroke="#1b2a80" stroke-width="3" stroke-linejoin="round" paint-order="stroke">cursor position, newest wins</text>
+    <text x="480" y="148" text-anchor="middle" font-size="15" font-weight="600" stroke="#1b2a80" stroke-width="3" stroke-linejoin="round" paint-order="stroke">cursor, keys, buttons, wheel</text>
 
     <line x1="348" y1="204" x2="604" y2="204" stroke="#ffffff" stroke-width="3" stroke-linecap="round" marker-end="url(#headthin)"/>
     <rect x="446" y="191" width="68" height="26" rx="13" fill="#ffffff"/>

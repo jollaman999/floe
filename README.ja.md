@@ -563,7 +563,7 @@ X11 セッションでは何も尋ねられません。
 
 ## 仕組み
 
-<p align="center"><img src="assets/how-it-works.ja.svg" alt="Floe の動作: サーバーがマウスとキーボードを捕捉し、カーソルを UDP で、キー・クリップボード・ファイルを TCP でクライアントへ送る" width="860" /></p>
+<p align="center"><img src="assets/how-it-works.ja.svg" alt="Floe の動作: サーバーがマウスとキーボードを捕捉し、カーソルを UDP で、キーを UDP と TCP の両方で、クリップボードとファイルを TCP でクライアントへ送る" width="860" /></p>
 
 - **ペアリング。** クライアントは TCP のポート 24900 でサーバーに接続します。両者は
   秘密を送らずに、同じペアリングの秘密を持っていることを証明し(CPace)、この接続だけで

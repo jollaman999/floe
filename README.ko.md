@@ -537,7 +537,7 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 
 ## 동작 방식
 
-<p align="center"><img src="assets/how-it-works.ko.svg" alt="Floe 동작 방식: 서버가 마우스와 키보드 입력을 가로채 커서는 UDP로, 키·클립보드·파일은 TCP로 클라이언트에 보낸다" width="860" /></p>
+<p align="center"><img src="assets/how-it-works.ko.svg" alt="Floe 동작 방식: 서버가 마우스와 키보드 입력을 가로채 커서는 UDP로, 키는 UDP와 TCP 둘 다로, 클립보드와 파일은 TCP로 클라이언트에 보낸다" width="860" /></p>
 
 - **페어링.** 클라이언트는 서버의 TCP 24900번 포트로 접속합니다. 두 컴퓨터는
   시크릿을 보내지 않고 같은 페어링 시크릿을 가졌는지 확인하고(CPace), 이 연결에서만

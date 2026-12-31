@@ -475,7 +475,7 @@ Deskflow 的商业构建。
 
 ## 工作原理
 
-<p align="center"><img src="assets/how-it-works.zh-CN.svg" alt="Floe 的工作方式：服务端捕获鼠标和键盘，通过 UDP 发送光标，通过 TCP 发送按键、剪贴板和文件到客户端" width="860" /></p>
+<p align="center"><img src="assets/how-it-works.zh-CN.svg" alt="Floe 的工作方式：服务端捕获鼠标和键盘，通过 UDP 发送光标，同时通过 UDP 和 TCP 发送按键，通过 TCP 发送剪贴板和文件到客户端" width="860" /></p>
 
 - **配对。** 客户端通过 TCP 连接服务端的 24900 端口。双方不发送配对密钥，就能证明持有
   同一个密钥（CPace），并生成仅用于本次连接的密钥。此后的通信全部加密：
