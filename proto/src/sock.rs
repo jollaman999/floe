@@ -474,6 +474,90 @@ pub(crate) fn wait_either(
     Ok((fds[0].revents != 0, fds[1].revents != 0))
 }
 
+/// How long a connection rests before the system asks the peer's whether it
+/// is still there ([`keep_alive`]).
+const ALIVE_AFTER: Duration = Duration::from_secs(10);
+/// How long after that it asks again without an answer. The connection ends
+/// after three (Linux, macOS) or ten (Windows, which has it so).
+const ALIVE_EVERY: Duration = Duration::from_secs(if cfg!(windows) { 2 } else { 5 });
+
+/// Has the system look whether the peer still has the connection of `socket`
+/// while nothing goes over it. A peer that dropped it, or a firewall on the
+/// way that forgot it, is not heard of otherwise; it also keeps the firewall
+/// from forgetting. No thread wakes up for it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn keep_alive(socket: &TcpStream) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    #[cfg(target_os = "linux")]
+    const AFTER: libc::c_int = libc::TCP_KEEPIDLE;
+    #[cfg(target_os = "macos")]
+    const AFTER: libc::c_int = libc::TCP_KEEPALIVE;
+    for (level, name, value) in [
+        (libc::IPPROTO_TCP, AFTER, ALIVE_AFTER.as_secs()),
+        (
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            ALIVE_EVERY.as_secs(),
+        ),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+    ] {
+        let value = value as libc::c_int;
+        // SAFETY: the value lives through the call, and its size is given.
+        let r = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn keep_alive(socket: &TcpStream) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        SIO_KEEPALIVE_VALS, WSAGetLastError, WSAIoctl, tcp_keepalive,
+    };
+    let values = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: ALIVE_AFTER.as_millis() as u32,
+        keepaliveinterval: ALIVE_EVERY.as_millis() as u32,
+    };
+    let mut len = 0u32;
+    // SAFETY: the buffer is of the size given and outlives the call, which is
+    // not overlapped and gives nothing back.
+    let r = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_KEEPALIVE_VALS,
+            (&raw const values).cast(),
+            size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut len,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if r != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn keep_alive(_: &TcpStream) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// `wait` for a poll, which counts whole milliseconds: not less, and for
 /// ever without one.
 fn poll_ms(wait: Option<Duration>) -> i32 {
@@ -720,6 +804,23 @@ pub(crate) mod tests {
         let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let sc = s.try_clone_private().unwrap();
         assert_eq!(s.peer_addr().unwrap(), sc.peer_addr().unwrap());
+    }
+
+    #[test]
+    fn a_connection_can_be_asked_whether_it_is_still_there() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        keep_alive(&s).unwrap();
+        #[cfg(target_os = "linux")]
+        for (name, want) in [
+            (libc::TCP_KEEPIDLE, 10),
+            (libc::TCP_KEEPINTVL, 5),
+            (libc::TCP_KEEPCNT, 3),
+        ] {
+            let mut got: libc::c_int = 0;
+            tcp_option(&s, name, &mut got).unwrap();
+            assert_eq!(got, want);
+        }
     }
 
     /// The address a datagram `send` sends to a new socket on `at` comes from.

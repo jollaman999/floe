@@ -1509,6 +1509,12 @@ impl Files {
             out.channel += 1;
             out.channel
         };
+        // One the peer dropped unheard of (a firewall on the way forgot it,
+        // say) looks open for ever: nothing opens it again, and what is
+        // copied there does not come.
+        if let Err(e) = proto::sock::keep_alive(&socket) {
+            note(&format!("file channel: not looked after while idle: {e}"));
+        }
         // At once, not from the write thread, which waits for the channel
         // before: the peer may have a copy waiting. Nothing went yet, so
         // there is room for it; the threads find a channel that failed.
@@ -1719,10 +1725,16 @@ impl Files {
         if again.is_some_and(|(old, _)| out.last.as_ref().is_none_or(|l| l.id != old)) {
             return false;
         }
-        if !drag {
-            out.last = None;
-        }
         let open = out.coming || there && out.open;
+        if !drag {
+            // For the channel that takes the place of the one that is gone.
+            // One passed on is the caller's to send again.
+            let waits = !open && !hangs && matches!(what, Source::Listing { .. });
+            out.last = waits.then(|| {
+                last.cut();
+                last.clone()
+            });
+        }
         if !open || hangs {
             drop(out);
             let why = if open {
@@ -3936,6 +3948,44 @@ pub(crate) mod tests {
                 assert_eq!(fs::metadata(&got[0]).unwrap().len(), len, "{case}");
                 // It is in now, however the connection ends.
                 assert!(until(|| lock(&a.shared.out).last.is_none()), "{case}");
+            }
+        }
+    }
+
+    /// The file channel alone was lost, and what was copied until it was
+    /// there again never went.
+    #[test]
+    fn what_is_copied_while_the_channel_is_gone_goes_once_there_is_one() {
+        let t = TempDir::new("no-channel");
+        let file = t.path().join("f.bin");
+        fs::write(&file, [7u8; 1000]).unwrap();
+        for newer in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let a = Files::new(t.path().join("a-in"), Box::new(|_| {}));
+            let deliver = move |f| {
+                let _ = lock(&tx).send(f);
+            };
+            let b = Files::new(t.path().join("b-in"), Box::new(deliver));
+            let ((client, socket), (server, server_socket)) = ends();
+            a.attach(client, socket).unwrap();
+            b.attach(server, server_socket).unwrap();
+            b.detach();
+            assert!(until(|| !a.attached()));
+            assert_eq!(a.send(vec![file.clone()]), None);
+            assert!(!a.send_as(5, vec![file.clone()]), "a drag's");
+            if newer {
+                a.cancel_outgoing(1);
+            }
+
+            let ((client, socket), (server, server_socket)) = ends();
+            a.attach(client, socket).unwrap();
+            b.attach(server, server_socket).unwrap();
+            thread::sleep(again::SETTLES);
+            assert_eq!(a.send_again().is_some(), !newer);
+            if !newer {
+                let got = files_of(&rx.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap();
+                assert_eq!(fs::read(&got[0]).unwrap(), [7u8; 1000]);
             }
         }
     }
