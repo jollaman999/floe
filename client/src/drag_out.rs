@@ -430,10 +430,23 @@ struct Own {
     dirs: Vec<PathBuf>,
     /// Leases on it not let go of yet.
     leases: u32,
+    /// The button of its drag.
+    button: Button,
     /// The side whose source reported its drag and has not reported it gone.
     over: Option<Side>,
     /// The catch-up asked of the sources once its last lease was let go.
     settle: Option<u64>,
+}
+
+/// The button of a drag the server carried in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Button {
+    /// Not down here yet: the next press is its.
+    Comes,
+    Down,
+    /// Up again, or the cursor left. What it dropped may still be read for
+    /// long, but the next press is another drag's.
+    Up,
 }
 
 /// What the sources report into, on their threads.
@@ -481,6 +494,18 @@ impl Seen {
         self.away = false;
         self.by_helper = by_helper;
         self.stir();
+    }
+
+    /// The server holds `buttons` down here now.
+    fn hold(&mut self, buttons: u32) {
+        self.buttons = buttons;
+        for o in &mut self.own {
+            o.button = match o.button {
+                Button::Comes if buttons != 0 => Button::Down,
+                Button::Down if buttons == 0 => Button::Up,
+                b => b,
+            };
+        }
     }
 
     fn stir(&self) {
@@ -593,7 +618,7 @@ impl CursorState for Watch {
         let seen = lock(&self.shared.seen);
         // The sink's drag holds the button: its press must land on the
         // sink's window, not on a strip, and its drag is no drag out.
-        let sinking = seen.own.iter().any(|o| o.leases > 0);
+        let sinking = (seen.own.iter()).any(|o| o.leases > 0 && o.button != Button::Up);
         let borders = &seen.borders[usize::from(number(self.side))];
         let (at, held) = match seen.by_helper {
             true if sinking => return false,
@@ -677,6 +702,7 @@ impl Shared {
                 id,
                 dirs,
                 leases: 0,
+                button: Button::Comes,
                 over: None,
                 settle: None,
             }),
@@ -685,6 +711,7 @@ impl Shared {
 
     fn take_lease(&self, id: u64) {
         let mut seen = lock(&self.seen);
+        let held = seen.buttons != 0;
         let o = match seen.own.iter().position(|o| o.id == id) {
             Some(i) => &mut seen.own[i],
             None => {
@@ -692,12 +719,19 @@ impl Shared {
                     id,
                     dirs: Vec::new(),
                     leases: 0,
+                    button: Button::Comes,
                     over: None,
                     settle: None,
                 });
                 seen.own.last_mut().expect("pushed above")
             }
         };
+        if o.leases == 0 {
+            o.button = match held {
+                true => Button::Down,
+                false => Button::Comes,
+            };
+        }
         o.leases += 1;
         o.settle = None;
     }
@@ -987,11 +1021,13 @@ impl DragOut {
                 false
             }
             Msg::Helper(HelperNote::Kept) => {
-                lock(&self.shared.seen).buttons = 0;
+                lock(&self.shared.seen).hold(0);
                 false
             }
             Msg::Helper(HelperNote::HoldsButton { button, down: true }) => {
-                lock(&self.shared.seen).buttons |= 1u32 << u32::from(*button).min(31);
+                let mut seen = lock(&self.shared.seen);
+                let held = seen.buttons | 1u32 << u32::from(*button).min(31);
+                seen.hold(held);
                 false
             }
             Msg::Helper(HelperNote::Off) => {
@@ -1003,18 +1039,20 @@ impl DragOut {
                 seen.away = true;
                 seen.by_helper = false;
                 seen.crossings += 1;
-                seen.buttons = 0;
+                seen.hold(0);
                 false
             }
             Msg::Button { button, down } => {
                 let bit = 1u32 << u32::from(*button).min(31);
                 let mut seen = lock(&self.shared.seen);
                 if *down {
-                    seen.buttons |= bit;
+                    let held = seen.buttons | bit;
+                    seen.hold(held);
                     seen.approach.pressed(Instant::now());
                     self.shared.held.store(true, Ordering::Relaxed);
                 } else {
-                    seen.buttons &= !bit;
+                    let held = seen.buttons & !bit;
+                    seen.hold(held);
                 }
                 false
             }
@@ -2430,6 +2468,37 @@ mod tests {
         drop(lease);
         assert!(left.near(), "over");
         assert!(r.to_server().is_empty());
+    }
+
+    #[test]
+    fn a_drop_that_never_ends_does_not_keep_later_drags_here() {
+        let mut r = rig();
+        r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+        r.settled(exits(0b0001));
+        let left = lock(&r.made).on_files[0].clone().expect("started");
+        let button = |down| Msg::Button { button: 1, down };
+        for before in [false, true] {
+            r.msg(Msg::Enter { x: 0, y: 300 });
+            let id = 0x91 + u64::from(before);
+            if before {
+                r.msg(button(true));
+            }
+            let own = r.out.own_drags();
+            let core = own.lease(id);
+            if !before {
+                r.msg(button(true));
+            }
+            let sink = own.lease(id);
+            drop(core);
+            assert!(!left.near(), "the sink's drag");
+            r.msg(button(false));
+            // Its thread begins late.
+            let late = own.lease(id);
+            r.msg(button(true));
+            assert!(left.near(), "a drag of a program here");
+            r.msg(button(false));
+            std::mem::forget((sink, late));
+        }
     }
 
     #[test]
