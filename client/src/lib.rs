@@ -77,6 +77,8 @@ mod win;
 pub mod windesk;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winmap;
+#[cfg(windows)]
+pub use winmap::HeldPage;
 #[cfg(target_os = "linux")]
 mod wlr;
 #[cfg(target_os = "linux")]
@@ -237,7 +239,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
         proto::prio::keep_fine_timer();
         status.set_connecting(&cfg.server.to_string());
         let (events_tx, events) = std::sync::mpsc::channel();
-        let (inj, injector) = win::start(events_tx.clone(), status.clone(), false)?;
+        let (inj, injector) = win::start(events_tx.clone(), status.clone(), false, None)?;
         if let Some(link) = &inj.clip {
             filelink::enable(link);
         }
@@ -273,12 +275,17 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
 /// screen gets it, or an elevated window is in the way (see `turn`).
 /// Input only: no clipboard, no files, no drags. Returns as [`run_with`]
 /// does: after [`Status::request_quit`], which its service asks for before
-/// it ends the process, with the keys and buttons held down let go of.
+/// it ends the process, with the keys and buttons held down let go of. Those
+/// are noted in `held`, which the service keeps for the next helper.
 #[cfg(windows)]
-pub fn run_agent(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientError> {
+pub fn run_agent(
+    cfg: ClientConfig,
+    status: Arc<Status>,
+    held: Option<&'static HeldPage>,
+) -> Result<(), ClientError> {
     proto::prio::keep_fine_timer();
     let (events_tx, events) = std::sync::mpsc::channel();
-    let (inj, injector) = win::start(events_tx.clone(), status.clone(), true)?;
+    let (inj, injector) = win::start(events_tx.clone(), status.clone(), true, held)?;
     let Some(screen) = session::wait_screen(&events, &status)? else {
         return Ok(());
     };

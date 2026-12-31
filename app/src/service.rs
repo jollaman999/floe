@@ -840,7 +840,7 @@ mod win {
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, ERROR_CALL_NOT_IMPLEMENTED, GENERIC_ALL, GetLastError,
-        HANDLE, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+        HANDLE, INVALID_HANDLE_VALUE, LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
@@ -860,6 +860,10 @@ mod win {
         READ_CONTROL,
     };
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    use windows_sys::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW,
+        PAGE_READWRITE,
+    };
     use windows_sys::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
     use windows_sys::Win32::System::Services::{
         ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
@@ -1875,6 +1879,67 @@ mod win {
         set_status(SERVICE_STOPPED);
     }
 
+    fn random_name(what: &str) -> io::Result<String> {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut random = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| io::Error::other("no random numbers from the system"))?;
+        let random = u128::from_le_bytes(random);
+        Ok(format!(r"Global\floe-agent-{what}-{random:032x}"))
+    }
+
+    /// Makes a named event or memory that only SYSTEM opens, by `make`. Fails
+    /// when there is one of that name: whoever made it could write to it.
+    fn for_system(make: impl FnOnce(*const SECURITY_ATTRIBUTES) -> HANDLE) -> io::Result<HANDLE> {
+        // Room for a SID (at most 68 bytes) and an ACL of one entry for
+        // it, aligned as they have to be.
+        let mut sid = [0u32; 17];
+        let mut acl = [0u32; 32];
+        // SAFETY: the buffers are as long as said and outlive the calls;
+        // the event is closed when dropped, or here.
+        unsafe {
+            let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
+            let sd = (&raw mut sd).cast::<c_void>();
+            let mut len = size_of_val(&sid) as u32;
+            let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
+            if CreateWellKnownSid(
+                WinLocalSystemSid,
+                std::ptr::null_mut(),
+                sid.as_mut_ptr().cast(),
+                &mut len,
+            ) == 0
+                || InitializeAcl(acl_ptr, size_of_val(&acl) as u32, ACL_REVISION) == 0
+                || AddAccessAllowedAce(
+                    acl_ptr,
+                    ACL_REVISION,
+                    GENERIC_ALL,
+                    sid.as_mut_ptr().cast(),
+                ) == 0
+                // SECURITY_DESCRIPTOR_REVISION
+                || InitializeSecurityDescriptor(sd, 1) == 0
+                || SetSecurityDescriptorDacl(sd, 1, acl_ptr, 0) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let handle = make(&attributes);
+            let e = GetLastError();
+            if handle.is_null() {
+                return Err(io::Error::from_raw_os_error(e as i32));
+            }
+            if e == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Err(io::Error::from_raw_os_error(e as i32));
+            }
+            Ok(handle)
+        }
+    }
+
     /// The event that asks a helper to end. No handle can be inherited by a
     /// process in another session, so it has a name; it is random, and only
     /// SYSTEM opens the event, so no program of the user's ends the helper.
@@ -1885,67 +1950,17 @@ mod win {
 
     impl StopEvent {
         fn new() -> io::Result<StopEvent> {
-            use ring::rand::{SecureRandom, SystemRandom};
-            let mut random = [0u8; 16];
-            SystemRandom::new()
-                .fill(&mut random)
-                .map_err(|_| io::Error::other("no random numbers from the system"))?;
-            StopEvent::named(format!(
-                r"Global\floe-agent-stop-{:032x}",
-                u128::from_le_bytes(random)
-            ))
+            StopEvent::named(random_name("stop")?)
         }
 
         /// Fails when there is an event of that name: whoever made it could
         /// set it.
         fn named(name: String) -> io::Result<StopEvent> {
             let wide_name = wide(&name);
-            // Room for a SID (at most 68 bytes) and an ACL of one entry for
-            // it, aligned as they have to be.
-            let mut sid = [0u32; 17];
-            let mut acl = [0u32; 32];
-            // SAFETY: the buffers are as long as said and outlive the calls;
-            // the event is closed when dropped, or here.
-            unsafe {
-                let mut sd: SECURITY_DESCRIPTOR = std::mem::zeroed();
-                let sd = (&raw mut sd).cast::<c_void>();
-                let mut len = size_of_val(&sid) as u32;
-                let acl_ptr = acl.as_mut_ptr().cast::<ACL>();
-                if CreateWellKnownSid(
-                    WinLocalSystemSid,
-                    std::ptr::null_mut(),
-                    sid.as_mut_ptr().cast(),
-                    &mut len,
-                ) == 0
-                    || InitializeAcl(acl_ptr, size_of_val(&acl) as u32, ACL_REVISION) == 0
-                    || AddAccessAllowedAce(
-                        acl_ptr,
-                        ACL_REVISION,
-                        GENERIC_ALL,
-                        sid.as_mut_ptr().cast(),
-                    ) == 0
-                    // SECURITY_DESCRIPTOR_REVISION
-                    || InitializeSecurityDescriptor(sd, 1) == 0
-                    || SetSecurityDescriptorDacl(sd, 1, acl_ptr, 0) == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                let attributes = SECURITY_ATTRIBUTES {
-                    nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: sd,
-                    bInheritHandle: 0,
-                };
-                let event = CreateEventW(&attributes, 1, 0, wide_name.as_ptr());
-                let e = GetLastError();
-                if event.is_null() {
-                    return Err(io::Error::from_raw_os_error(e as i32));
-                }
-                if e == ERROR_ALREADY_EXISTS {
-                    CloseHandle(event);
-                    return Err(io::Error::from_raw_os_error(e as i32));
-                }
-                Ok(StopEvent { event, name })
-            }
+            // SAFETY: the name and the attributes outlive the call; the
+            // event is closed when dropped.
+            let event = for_system(|a| unsafe { CreateEventW(a, 1, 0, wide_name.as_ptr()) })?;
+            Ok(StopEvent { event, name })
         }
     }
 
@@ -1953,6 +1968,62 @@ mod win {
         fn drop(&mut self) {
             // SAFETY: made by CreateEventW, closed once.
             unsafe { CloseHandle(self.event) };
+        }
+    }
+
+    /// The memory in which a helper of a client notes what it holds down (see
+    /// `client::HeldPage`). The service keeps it from helper to helper of
+    /// one session and does not look at it. Made as [`StopEvent`] is, and for the same
+    /// reasons: only SYSTEM opens it.
+    struct HeldMemory {
+        map: HANDLE,
+        name: String,
+    }
+
+    impl HeldMemory {
+        fn new() -> io::Result<HeldMemory> {
+            let name = random_name("held")?;
+            let (wide_name, len) = (wide(&name), size_of::<client::HeldPage>() as u32);
+            // SAFETY: the name and the attributes outlive the call; the
+            // memory, zeros at first, is closed when dropped.
+            let map = for_system(|a| unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    a,
+                    PAGE_READWRITE,
+                    0,
+                    len,
+                    wide_name.as_ptr(),
+                )
+            })?;
+            Ok(HeldMemory { map, name })
+        }
+    }
+
+    impl Drop for HeldMemory {
+        fn drop(&mut self) {
+            // SAFETY: made by CreateFileMappingW, closed once.
+            unsafe { CloseHandle(self.map) };
+        }
+    }
+
+    /// The helper: the service's [`HeldMemory`] of that name.
+    fn held_memory(name: &str) -> io::Result<&'static client::HeldPage> {
+        let access = FILE_MAP_READ | FILE_MAP_WRITE;
+        let name = wide(name);
+        // SAFETY: the view is as long as the page (mapping one that is longer
+        // than the memory fails), aligned as any is, and stays for the life
+        // of the process; any bits are a valid page, and what is written
+        // there by others is read as atomics.
+        unsafe {
+            let map = OpenFileMappingW(access, 0, name.as_ptr());
+            if map.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let view = MapViewOfFile(map, access, 0, 0, size_of::<client::HeldPage>());
+            let e = io::Error::last_os_error();
+            CloseHandle(map);
+            view.Value.cast::<client::HeldPage>().as_ref().ok_or(e)
         }
     }
 
@@ -2037,6 +2108,8 @@ mod win {
         let mut ready = ours(&data_dir()).is_ok();
         set_status(state_for(ready));
         let events = [STOP.load(Ordering::Acquire), WAKE.load(Ordering::Acquire)];
+        // What a helper held is down in its session alone.
+        let mut held: Option<(u32, HeldMemory)> = None;
         let mut agent: Option<Agent> = None;
         let mut delay = Duration::from_secs(1);
         let mut next_start = Instant::now();
@@ -2093,7 +2166,15 @@ mod win {
             }
             // No session at the console: one is being switched to.
             if agent.is_none() && console != u32::MAX && Instant::now() >= next_start {
-                match start_agent(console) {
+                if held.as_ref().is_none_or(|(session, _)| *session != console) {
+                    held = HeldMemory::new()
+                        .inspect_err(|e| {
+                            log(format!("no memory for what a helper holds down: {e}"));
+                        })
+                        .ok()
+                        .map(|h| (console, h));
+                }
+                match start_agent(console, held.as_ref().map(|(_, h)| h)) {
                     Ok(a) => {
                         log(format!("started the helper in session {console}"));
                         agent = Some(a);
@@ -2113,15 +2194,19 @@ mod win {
 
     /// Starts `floe agent` as SYSTEM in `session`: this process's token,
     /// moved to that session.
-    fn start_agent(session: u32) -> io::Result<Agent> {
+    fn start_agent(session: u32, held: Option<&HeldMemory>) -> io::Result<Agent> {
         let exe = proto::exe::current_exe()?;
         let stop = StopEvent::new()
             .inspect_err(|e| log(format!("no event to ask the helper to end with: {e}")))
             .ok();
-        let mut cmd = wide(match &stop {
-            Some(s) => format!("\"{}\" agent {}", exe.display(), s.name),
-            None => format!("\"{}\" agent", exe.display()),
-        });
+        let mut cmd = format!("\"{}\" agent", exe.display());
+        if let Some(s) = &stop {
+            cmd = format!("{cmd} {}", s.name);
+            if let Some(h) = held {
+                cmd = format!("{cmd} {}", h.name);
+            }
+        }
+        let mut cmd = wide(cmd);
         let app = wide(&exe);
         let mut desktop = wide(r"winsta0\default");
         // SAFETY: the handles are closed before returning, the process's
@@ -2208,8 +2293,9 @@ mod win {
         crate::config::load(&dir.join(AGENT_CONF)).map_err(String::from)
     }
 
-    /// `floe agent [event]`: the helper, as the service starts it, and the
-    /// event the service asks it to end with (see [`StopEvent`]).
+    /// `floe agent [event [memory]]`: the helper, as the service starts it,
+    /// the event the service asks it to end with (see [`StopEvent`]) and
+    /// where it notes what it holds down (see [`HeldMemory`]).
     pub fn agent() -> ExitCode {
         log_to_file(false);
         proto::log::start();
@@ -2274,7 +2360,12 @@ mod win {
         let status = std::sync::Arc::new(proto::status::Status::new());
         let quit = status.clone();
         on_stop(Box::new(move || quit.request_quit()));
-        match client::run_agent(cfg, status) {
+        let held = std::env::args().nth(3).and_then(|name| {
+            held_memory(&name)
+                .inspect_err(|e| say(&format!("cannot note what is held down: {e}")))
+                .ok()
+        });
+        match client::run_agent(cfg, status, held) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 say(&e.to_string());
@@ -2444,6 +2535,33 @@ mod win {
                 assert_eq!(WaitForSingleObject(e.event, 0), WAIT_TIMEOUT);
                 assert_ne!(SetEvent(e.event), 0);
                 assert_eq!(WaitForSingleObject(e.event, 0), WAIT_OBJECT_0);
+            }
+        }
+
+        #[test]
+        fn only_system_opens_the_memory_of_what_a_helper_holds() {
+            use std::sync::atomic::Ordering;
+            let held = match HeldMemory::new() {
+                Ok(held) => held,
+                Err(e) if !as_administrator() => {
+                    eprintln!("skipped: not run as administrator: {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            assert!(held.name.starts_with(r"Global\floe-agent-held-"));
+            assert!(held_memory(&format!("{}0", held.name)).is_err());
+            match held_memory(&held.name) {
+                Err(e) if !as_system() => {
+                    assert_eq!(e.raw_os_error(), Some(ERROR_ACCESS_DENIED as i32));
+                }
+                // What one helper notes is there for the next.
+                one => {
+                    let (one, next) = (one.unwrap(), held_memory(&held.name).unwrap());
+                    assert!(one.iter().all(|w| w.load(Ordering::Relaxed) == 0));
+                    one[3].store(5, Ordering::Relaxed);
+                    assert_eq!(next[3].load(Ordering::Relaxed), 5);
+                }
             }
         }
     }

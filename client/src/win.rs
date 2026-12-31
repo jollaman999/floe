@@ -36,6 +36,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -67,7 +68,7 @@ use crate::inject::{
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
 use crate::turn::{self, Sent};
-use crate::winmap::{self, Input, Repeating, Taken};
+use crate::winmap::{self, HeldNote, HeldPage, Input, Repeating, Taken};
 
 const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
@@ -122,11 +123,13 @@ fn log(msg: impl AsRef<str>) {
 /// thread. The first screen layout is sent as [`Event::Screen`] before this
 /// returns. The input helper (`agent`) opens no clipboard, and moves its
 /// injecting threads to the input desktop. While the two sides take turns it
-/// injects only on its own thread, and where the user's client cannot.
+/// injects only on its own thread, and where the user's client cannot. It
+/// notes what it holds down in `held` (see [`HeldNote`]).
 pub(crate) fn start(
     events: Sender<Event>,
     status: Arc<Status>,
     agent: bool,
+    held: Option<&'static HeldPage>,
 ) -> Result<(InjectorHandle, JoinHandle<()>), ClientError> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -166,6 +169,7 @@ pub(crate) fn start(
             whole_until_left: false,
             taking: false,
             taken: Taken::default(),
+            note: HeldNote::new(held),
             first_in: None,
             cost: INPUT_COST,
             steps: rx.steps(),
@@ -361,6 +365,8 @@ struct Injector {
     taking: bool,
     /// The keys and buttons that side had.
     taken: Taken,
+    /// What the input helper holds down, for the next one.
+    note: HeldNote,
     /// Since when, and after what, the first input that goes in is waited
     /// for, for the debug log.
     first_in: Option<(Instant, &'static str)>,
@@ -473,6 +479,7 @@ fn run(shared: &Shared<Injector>, rx: &CmdReceiver, agent: bool) -> String {
             return "stopped".into();
         }
         inj.let_go_of_leftovers();
+        inj.let_go_of_the_last_helpers();
         inj.log_stats();
     }
 }
@@ -672,6 +679,26 @@ impl Injector {
         self.send(&records);
     }
 
+    /// Lets go of what the helper before this one was ended with, once the
+    /// server said that nobody has it and this side injects.
+    fn let_go_of_the_last_helpers(&mut self) {
+        if !self.note.due() || self.paused || !self.on_input_desktop() {
+            return;
+        }
+        let left = self.note.let_go(last_input());
+        let inputs = self.leftovers(&left);
+        log(format!(
+            "the helper before this one was ended as it held something: letting go of {}",
+            inputs.len()
+        ));
+        if inputs.is_empty() {
+            self.note.holds(self.state.state.pressed());
+            return;
+        }
+        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        self.send(&records);
+    }
+
     fn check_layout(&mut self, layout: Layout) {
         if layout == self.layout {
             return;
@@ -700,6 +727,13 @@ impl Injector {
             self.let_go_of_leftovers();
             self.taken.all();
         }
+        if let Some(c) = batch
+            .iter()
+            .find(|c| matches!(c, Cmd::Leave | Cmd::Kept | Cmd::Enter { .. }))
+        {
+            self.note.hears(c);
+            self.let_go_of_the_last_helpers();
+        }
         if let Some(t) = &mut self.tally {
             for c in batch.iter() {
                 t.received(c, self.paused);
@@ -711,6 +745,7 @@ impl Injector {
         let was = self.state.state.entered();
         let was_away = self.state.state.away();
         for c in batch.iter() {
+            self.note.hears(c);
             self.note(*c);
             if self.paused {
                 self.state.handle_paused(*c, &mut ops);
@@ -768,6 +803,7 @@ impl Injector {
             }
         }
         if inputs.is_empty() {
+            self.note.holds(self.state.state.pressed());
             return;
         }
         let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
@@ -779,6 +815,8 @@ impl Injector {
     /// helper that takes all of the client's input, what the system did not
     /// take as the input desktop switched goes in on the one it switched to.
     fn send(&mut self, records: &[INPUT]) {
+        self.note
+            .puts(self.state.state.pressed(), tick(), last_input);
         let switches = crate::windesk::switches();
         let cost = &mut self.cost;
         let mut sent = self.steps.put(records.len(), *cost, |piece| {
@@ -804,6 +842,7 @@ impl Injector {
                 }
             }
         }
+        self.note.went_in(self.state.state.pressed(), tick());
         if let Some(t) = &mut self.tally {
             t.sent(sent, records.len());
         }
@@ -870,6 +909,22 @@ impl Injector {
         self.failures = 0;
         self.stats_at = Instant::now();
     }
+}
+
+/// The time `GetLastInputInfo` has of an input put in now.
+fn tick() -> u32 {
+    // SAFETY: a plain call, which reads memory of this process.
+    unsafe { GetTickCount() }
+}
+
+/// When the last input of this session came, whoever put it in.
+fn last_input() -> Option<u32> {
+    let mut last = km::LASTINPUTINFO {
+        cbSize: size_of::<km::LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: a plain call.
+    (unsafe { km::GetLastInputInfo(&mut last) } != 0).then_some(last.dwTime)
 }
 
 /// `SendInput`: how many of `records` the system took.

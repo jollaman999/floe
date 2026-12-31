@@ -6453,8 +6453,32 @@ where
             }
         }
         if on {
+            if let Some(h) = helper_id.filter(|h| told.contains(h)) {
+                self.tell_nothing_held(h);
+            }
             told.into_iter().for_each(|id| self.tell_overdue(id));
         }
+    }
+
+    /// The input helper `helper` just got its client's input to take. When
+    /// that is not there and its user's Floe holds nothing, nor may, says so
+    /// with a `Leave`: what a helper before it was ended with is down all the
+    /// same, and it may let go of that. Else it hears [`HelperNote::Kept`].
+    fn tell_nothing_held(&mut self, helper: u64) {
+        let Some(m) = self.members.iter().find(|m| m.id == helper) else {
+            return;
+        };
+        let held = |p: &Pressed| {
+            p.name.eq_ignore_ascii_case(&m.name) && p.presses.iter().any(|&(_, down, _)| down)
+        };
+        let forgets = |f: &Forgets| f.name.eq_ignore_ascii_case(&m.name);
+        if self.target == Some(helper)
+            || self.forgets.iter().any(forgets)
+            || lock(&self.motions.desk).pressed.iter().any(held)
+        {
+            return;
+        }
+        m.out.send(Msg::Leave);
     }
 
     /// The cursor was on a connection gone now, of the client in `slot`,
@@ -9875,6 +9899,7 @@ mod tests {
     fn helped(p: &Pair) {
         assert_eq!(next_got(&p.user), note(HelperNote::On));
         assert_eq!(next_got(&p.helper), note(HelperNote::On));
+        assert_eq!(next_got(&p.helper), Msg::Leave);
         says(&p.helper_say, Msg::Turn { mine: true });
     }
 
@@ -9959,6 +9984,7 @@ mod tests {
         let (helper, helper_say) = answering(h);
         lock(&helper_say).send(&note(HelperNote::Hears)).unwrap();
         assert_eq!(next_got(&helper), note(HelperNote::On));
+        assert_eq!(next_got(&helper), Msg::Leave);
         assert_eq!(next_got(&p.user), note(HelperNote::On));
         script.send(Input::Key(0x42, 0x30, true)).unwrap();
         assert_eq!(next_got(&p.user), key(48, true));
@@ -10080,6 +10106,7 @@ mod tests {
         let (got, say) = answering(h);
         lock(&say).send(&note(HelperNote::Hears)).unwrap();
         wait_got(&got, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        assert_eq!(next_got(&got), Msg::Leave);
         says(&say, Msg::Turn { mine: true });
         (got, say, socket)
     }
@@ -10284,6 +10311,36 @@ mod tests {
             }
             stopped.store(true, Ordering::Release);
         }
+    }
+
+    #[test]
+    fn a_new_helper_hears_that_nobody_holds_anything_once_both_were_gone() {
+        let (script, addr, watch) = placed_a();
+        let connect = |held: bool| {
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let h = hello_as(addr, "a", 1920, 1080, true).0;
+            let sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER));
+            let ((user, user_say), (helper, say)) = (answering(u), answering(h));
+            says(&say, note(HelperNote::Hears));
+            says(&say, Msg::Turn { mine: true });
+            // Before any input: what was down there, the last one may have
+            // been ended with.
+            assert_eq!(next_got(&helper), note(HelperNote::On), "{held}");
+            assert_eq!(next_got(&helper), Msg::Leave, "{held}");
+            (user, user_say, helper, say, sockets)
+        };
+        let (_user, user_say, helper, say, _sockets) = connect(false);
+        script.send(Input::Local(1919, 300)).unwrap();
+        script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+        input_until(&helper, &left(true), 0);
+        for s in [&say, &user_say] {
+            lock(s).shutdown().unwrap();
+        }
+        wait_for("no client", || watch.get().clients.is_empty());
+        script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        let (_user, _user_say, helper, _say, _sockets) = connect(true);
+        assert_eq!(input_of(&helper, 100), []);
     }
 
     #[test]

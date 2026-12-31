@@ -4,6 +4,7 @@
 //! tested on every platform; `win.rs` checks the flag values against the API.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::inject::{
@@ -632,11 +633,244 @@ impl Repeating {
     }
 }
 
+/// The memory the service keeps from one input helper to the next: when the
+/// helper last put something in while it held anything (`GetTickCount`), then
+/// one bit for each evdev key and button it holds down.
+pub type HeldPage = [AtomicU32; HELD_WORDS];
+pub const HELD_WORDS: usize = 1 + HELD_CODES as usize / 32;
+/// Above every evdev code (`KEY_MAX` is 0x2FF).
+const HELD_CODES: u32 = 0x300;
+
+/// What this input helper holds down, for the next one: ended before it lets
+/// go (killed, or it crashed), nobody else knows. And what the one before
+/// left so, until the server says whether the user's Floe holds that now.
+#[derive(Default)]
+pub struct HeldNote {
+    page: Option<&'static HeldPage>,
+    left: Vec<u32>,
+    /// The server said that the user's Floe holds nothing.
+    nobody: bool,
+    /// Nothing but this helper put anything in since it holds something.
+    alone: bool,
+}
+
+/// Whether the last input was not after `at` (`GetTickCount`, which wraps).
+fn not_after(last: Option<u32>, at: u32) -> bool {
+    last.is_some_and(|last| last.wrapping_sub(at) as i32 <= 0)
+}
+
+impl HeldNote {
+    pub fn new(page: Option<&'static HeldPage>) -> HeldNote {
+        let noted = |code: &u32| {
+            page.is_some_and(|p| {
+                p[1 + *code as usize / 32].load(Ordering::Acquire) & 1 << (code % 32) != 0
+            })
+        };
+        HeldNote {
+            page,
+            left: (0..HELD_CODES).filter(noted).collect(),
+            nobody: false,
+            alone: false,
+        }
+    }
+
+    /// Something is about to go in, with `held` down then: noted before that,
+    /// so what a press leaves down is always there. `last_input` is as
+    /// `GetLastInputInfo` has it.
+    pub fn puts(
+        &mut self,
+        held: impl Iterator<Item = u32>,
+        now: u32,
+        last_input: impl Fn() -> Option<u32>,
+    ) {
+        let Some(page) = self.page else {
+            return;
+        };
+        // Once this computer's own devices were used while something is down
+        // here, the time stays behind that until nothing is.
+        self.alone = page[1..].iter().all(|w| w.load(Ordering::Relaxed) == 0)
+            || (self.alone && not_after(last_input(), page[0].load(Ordering::Relaxed)));
+        for code in held.filter(|c| *c < HELD_CODES) {
+            page[1 + code as usize / 32].fetch_or(1 << (code % 32), Ordering::AcqRel);
+        }
+        self.stamp(now);
+    }
+
+    /// It went in by `now`.
+    pub fn went_in(&self, held: impl Iterator<Item = u32>, now: u32) {
+        self.stamp(now);
+        self.holds(held);
+    }
+
+    /// `held` is all that is down here, with nothing put in: another side
+    /// may have the rest.
+    pub fn holds(&self, held: impl Iterator<Item = u32>) {
+        let Some(page) = self.page else {
+            return;
+        };
+        let mut bits = [0; HELD_WORDS];
+        for code in held.chain(self.left.iter().copied()) {
+            if code < HELD_CODES {
+                bits[1 + code as usize / 32] |= 1 << (code % 32);
+            }
+        }
+        for (word, bits) in page.iter().zip(bits).skip(1) {
+            if word.load(Ordering::Relaxed) != bits {
+                word.store(bits, Ordering::Release);
+            }
+        }
+    }
+
+    /// Not while there is something left: it tells when that was last put in.
+    fn stamp(&self, now: u32) {
+        if let Some(page) = self.page
+            && self.alone
+            && self.left.is_empty()
+        {
+            page[0].store(now, Ordering::Release);
+        }
+    }
+
+    /// What `c` says of what the helper before left down.
+    pub fn hears(&mut self, c: &Cmd) {
+        match c {
+            _ if self.left.is_empty() => {}
+            Cmd::Leave => self.nobody = true,
+            Cmd::Kept | Cmd::Enter { .. } => {
+                self.left.clear();
+                self.holds([].into_iter());
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether there is something the helper before left down that nobody
+    /// has.
+    pub fn due(&self) -> bool {
+        self.nobody && !self.left.is_empty()
+    }
+
+    /// That, to be let go of now; nothing when there was input since that
+    /// helper last put something in (`last_input`, as `GetLastInputInfo` has
+    /// it): what is down may be held at this computer's own devices.
+    pub fn let_go(&mut self, last_input: Option<u32>) -> Vec<(u32, bool)> {
+        self.nobody = false;
+        let left = std::mem::take(&mut self.left);
+        let at = self.page.map(|p| p[0].load(Ordering::Acquire));
+        let still = at.is_some_and(|at| not_after(last_input, at));
+        left.into_iter()
+            .filter(|_| still)
+            .map(|code| (code, false))
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::inject::Screen;
     use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, WHEEL_DELTA};
+
+    /// A page as the service makes it, and the note of a helper that starts.
+    fn page() -> &'static HeldPage {
+        Box::leak(Box::new([const { AtomicU32::new(0) }; HELD_WORDS]))
+    }
+
+    fn left_of(page: &'static HeldPage, last: Option<u32>) -> Vec<u32> {
+        let mut next = HeldNote::new(Some(page));
+        next.hears(&Cmd::Leave);
+        next.let_go(last)
+            .into_iter()
+            .map(|(code, _)| code)
+            .collect()
+    }
+
+    #[test]
+    fn what_a_helper_ended_with_is_there_for_the_next_at_any_moment() {
+        let page = page();
+        let mut note = HeldNote::new(Some(page));
+        assert_eq!(left_of(page, Some(0)), []);
+        // About to be pressed, pressed, and with a key more.
+        note.puts([BTN_LEFT].into_iter(), 100, || Some(50));
+        assert_eq!(left_of(page, Some(100)), [BTN_LEFT]);
+        note.went_in([BTN_LEFT].into_iter(), 101);
+        note.puts([119, BTN_LEFT].into_iter(), 200, || Some(101));
+        note.went_in([119, BTN_LEFT].into_iter(), 201);
+        assert_eq!(left_of(page, Some(201)), [119, BTN_LEFT]);
+        // A release that is about to go in may not have.
+        note.puts([119].into_iter(), 300, || Some(200));
+        assert_eq!(left_of(page, Some(300)), [119, BTN_LEFT]);
+        note.went_in([119].into_iter(), 301);
+        assert_eq!(left_of(page, Some(301)), [119]);
+        // Let go of, or another side has it.
+        note.holds([].into_iter());
+        assert_eq!(left_of(page, Some(301)), []);
+        assert!(page[1..].iter().all(|w| w.load(Ordering::Relaxed) == 0));
+    }
+
+    #[test]
+    fn nothing_is_let_go_of_after_other_input() {
+        let page = page();
+        let mut note = HeldNote::new(Some(page));
+        let held = || [BTN_LEFT].into_iter();
+        let at = u32::MAX - 5;
+        note.puts(held(), at, || None);
+        note.went_in(held(), at);
+        for (last, left) in [
+            (Some(at), &[BTN_LEFT][..]),
+            (Some(at - 1), &[BTN_LEFT]),
+            (Some(at + 1), &[]),
+            (Some(3), &[]),
+            (None, &[]),
+        ] {
+            assert_eq!(left_of(page, last), left, "{last:?}");
+        }
+        // Nothing went in: the button may be held at this computer since.
+        note.holds(held());
+        assert_eq!(left_of(page, Some(3)), []);
+        // Nor does a move that goes in after that make it this helper's.
+        note.puts(held(), 10, || Some(3));
+        note.went_in(held(), 11);
+        assert_eq!(left_of(page, Some(11)), []);
+        note.puts(held(), 20, || Some(11));
+        note.went_in(held(), 21);
+        assert_eq!(left_of(page, Some(21)), []);
+        // It does once all was let go of.
+        note.went_in([].into_iter(), 30);
+        note.puts(held(), 40, || Some(35));
+        note.went_in(held(), 41);
+        assert_eq!(left_of(page, Some(41)), [BTN_LEFT]);
+    }
+
+    #[test]
+    fn only_what_the_server_says_nobody_has_is_let_go_of() {
+        let page = page();
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        for (says, due) in [(Cmd::Kept, false), (enter, false), (Cmd::Leave, true)] {
+            HeldNote::new(Some(page)).puts([BTN_LEFT].into_iter(), 7, || None);
+            let mut next = HeldNote::new(Some(page));
+            assert!(!next.due());
+            next.hears(&Cmd::Helped(true));
+            assert!(!next.due());
+            next.hears(&says);
+            assert_eq!(next.due(), due, "{says:?}");
+        }
+        // Ended before it heard of it, the one after knows of it still, and
+        // of when it was put in.
+        let mut unheard = HeldNote::new(Some(page));
+        unheard.puts([].into_iter(), 9, || Some(7));
+        unheard.went_in([].into_iter(), 9);
+        assert_eq!(left_of(page, Some(7)), [BTN_LEFT]);
+        assert_eq!(left_of(page, Some(8)), []);
+        // Said by the server that the user's Floe has it: gone from there too.
+        let mut next = HeldNote::new(Some(page));
+        next.hears(&Cmd::Kept);
+        assert_eq!(left_of(page, Some(7)), []);
+        // No memory: nothing is noted.
+        let mut none = HeldNote::new(None);
+        none.puts([BTN_LEFT].into_iter(), 1, || None);
+        assert!(!none.due());
+    }
 
     /// The pixel Windows puts the cursor on for normalized `n`.
     fn pixel(n: i32, origin: i32, size: u32) -> i64 {
