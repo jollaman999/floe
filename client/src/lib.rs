@@ -67,10 +67,6 @@ mod mine;
 mod pass;
 #[cfg(target_os = "linux")]
 pub mod portal;
-#[cfg_attr(not(windows), allow(dead_code))]
-mod press;
-#[cfg(windows)]
-mod press_win;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod session;
 #[cfg_attr(not(windows), allow(dead_code))]

@@ -806,14 +806,6 @@ pub(crate) fn follow_injects() -> bool {
     FOLLOW.with_borrow_mut(Follow::injects)
 }
 
-/// Whether the calling thread is on the user's desktop and that gets the
-/// input, with no switch heard of that it has not looked at yet.
-pub(crate) fn follow_at_user() -> bool {
-    let at_user = |name: &str| name.eq_ignore_ascii_case(turn::USER_DESKTOP);
-    FOLLOW.with_borrow(|f| !turn::look_due(f.seen, switches(), f.on) && at_user(&f.name))
-        && input_desktop().is_some_and(|d| at_user(&d))
-}
-
 /// The name of the desktop the calling thread was last moved to.
 pub(crate) fn follow_desktop() -> String {
     FOLLOW.with_borrow(|f| f.name.clone())
