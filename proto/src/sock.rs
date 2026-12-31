@@ -474,6 +474,24 @@ pub(crate) fn wait_either(
     Ok((fds[0].revents != 0, fds[1].revents != 0))
 }
 
+/// Whether `socket` has something to read, after at most `wait`: a datagram,
+/// or an error, which the next read tells. The read is not to do the waiting
+/// on Windows: half of the datagrams sent just as the receive timeout of a
+/// `recv_from` ran out were lost, given neither to it nor to a later read.
+#[cfg(windows)]
+pub fn readable_within(socket: &UdpSocket, wait: Duration) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut fd = WSAPOLLFD {
+        fd: socket.as_raw_socket() as usize,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: one entry, alive for the call. Should it fail, the read waits
+    // for its timeout.
+    unsafe { WSAPoll(&mut fd, 1, poll_ms(Some(wait))) != 0 }
+}
+
 /// How long a connection rests before the system asks the peer's whether it
 /// is still there ([`keep_alive`]).
 const ALIVE_AFTER: Duration = Duration::from_secs(10);
@@ -792,6 +810,35 @@ pub fn hold_motion(socket: &UdpSocket) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wait_ends_with_a_datagram_and_with_an_error_and_takes_neither() {
+        use std::time::Instant;
+        let long = Duration::from_secs(10);
+        let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (rx, tx) = (bind(), bind());
+        rx.set_read_timeout(Some(long)).unwrap();
+        let at = Instant::now();
+        assert!(!readable_within(&rx, Duration::from_millis(200)));
+        // It may end up to a tick (15.6 ms) or two early.
+        assert!(at.elapsed() >= Duration::from_millis(150));
+        tx.send_to(b"motion", rx.local_addr().unwrap()).unwrap();
+        for _ in 0..2 {
+            assert!(readable_within(&rx, long));
+        }
+        assert_eq!(rx.recv(&mut [0; 8]).unwrap(), 6);
+        assert!(!readable_within(&rx, Duration::ZERO));
+        // Nobody is there any more. Left unread, that would end every wait
+        // at once.
+        let gone = tx.local_addr().unwrap();
+        drop(tx);
+        rx.send_to(b"keepalive", gone).unwrap();
+        assert!(readable_within(&rx, long));
+        let e = rx.recv(&mut [0; 8]).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        assert!(!readable_within(&rx, Duration::ZERO));
+    }
 
     #[test]
     fn a_private_copy_is_the_same_socket() {

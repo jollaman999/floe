@@ -2246,20 +2246,11 @@ fn ready_within(rx: &MotionReceiver, wait: Duration) -> bool {
 
 /// Windows waits in `WSAPoll`: a `recv` with a 1 ms receive timeout at times
 /// came back only after about 12 ms (16 ms at the default timer), leaving the
-/// datagrams that arrived meanwhile in the socket that long.
+/// datagrams that arrived meanwhile in the socket that long. One that came
+/// as a timeout ended was lost (see [`proto::sock::readable_within`]).
 #[cfg(windows)]
 fn ready_within(rx: &MotionReceiver, wait: Duration) -> bool {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
-    let mut fd = WSAPOLLFD {
-        fd: rx.socket().as_raw_socket() as usize,
-        events: POLLRDNORM,
-        revents: 0,
-    };
-    let ms = i32::try_from(wait.as_millis()).unwrap_or(i32::MAX);
-    // SAFETY: one entry, alive for the call.
-    let n = unsafe { WSAPoll(&mut fd, 1, ms) };
-    n > 0 && fd.revents & POLLRDNORM != 0
+    proto::sock::readable_within(rx.socket(), wait)
 }
 
 /// Elsewhere the socket's receive timeout does the waiting.
@@ -2467,7 +2458,8 @@ fn motion_loop(
         }
         let want =
             motion_wait(last_motion, now).min((next_keepalive - now).max(2 * MOTION_POLL_MOVING));
-        let arrived = if want == MOTION_POLL {
+        // At rest the receive timeout does the waiting, but on Windows.
+        let arrived = if want == MOTION_POLL && !cfg!(windows) {
             true
         } else {
             ready_within(&rx, want)
@@ -2476,18 +2468,22 @@ fn motion_loop(
         if want != wait {
             #[cfg(windows)]
             fine.hold(want == MOTION_POLL_MOVING);
-            // On Windows `ready_within` waits while the pointer moves; the
-            // receive timeout stays at the idle wait.
+            // On Windows `ready_within` waits; the receive timeout stays at
+            // the idle wait.
             #[cfg(not(windows))]
             if let Err(e) = rx.socket().set_read_timeout(Some(want)) {
                 log(format!("motion socket: {e}"));
             }
             wait = want;
         }
-        let got = if arrived {
-            rx.recv()
+        let nothing = || io::ErrorKind::TimedOut.into();
+        let got = if !arrived {
+            Err(nothing())
+        } else if cfg!(windows) {
+            // No wait in the read, not even after a repeat it drops.
+            rx.recv_one().and_then(|got| got.ok_or_else(nothing))
         } else {
-            Err(io::ErrorKind::TimedOut.into())
+            rx.recv()
         };
         match got {
             Ok((m, from)) => {
@@ -4948,6 +4944,72 @@ mod tests {
         assert_eq!(Some(next()), command_of(&button(false)));
         acks.close();
         control.join().unwrap();
+    }
+
+    /// What the motion thread at rest hears of `n` probes, each sent as its
+    /// wait since the one before ends.
+    #[cfg(windows)]
+    fn heard_at_the_end_of_waits(n: usize) -> usize {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            Conn::server(listener.accept().unwrap().0, "pw", server_id()).unwrap()
+        });
+        let client = Conn::client(std::net::TcpStream::connect(addr).unwrap(), "pw", None).unwrap();
+        let server = server.join().unwrap();
+        let bind = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (own, udp) = (bind(), bind());
+        let (to, at) = (own.local_addr().unwrap(), udp.local_addr().unwrap());
+        let mut probes = server.motion_sender(udp.try_clone().unwrap(), to);
+        let keepalive = Mutex::new(client.motion_sender(own.try_clone().unwrap(), at));
+        let reading = Reading::new(own.try_clone().unwrap());
+        let rx = client.motion_receiver(own);
+        let (reader, _writer) = client.split_with_input(bind(), at).unwrap();
+        let acks = reader.acks();
+        let (out, hears) = mpsc::channel();
+        let stop = AtomicBool::new(false);
+        let system = crate::drag_out::System {
+            source: Box::new(|| None),
+            monitors: Box::new(Vec::new),
+            sink_dirs: Box::new(|_| Vec::new()),
+            local: Box::new(|| None),
+        };
+        let pointer = DragOut::new(system, Box::new(|_| {})).pointer();
+        thread::scope(|s| {
+            s.spawn(|| {
+                let cmds = mpsc::channel().0.into();
+                motion_loop(
+                    rx,
+                    &reading,
+                    &keepalive,
+                    &acks,
+                    at,
+                    cmds,
+                    None,
+                    &Mutex::default(),
+                    &pointer,
+                    &out,
+                    &stop,
+                )
+            });
+            proto::prio::raise_current_thread_aside("probes");
+            for _ in 0..n {
+                probes
+                    .send(proto::MOTION_PROBE, proto::MOTION_PROBE)
+                    .unwrap();
+                // Ends on the same tick as the wait, where a sleep has a
+                // finer timer.
+                thread::park_timeout(MOTION_POLL);
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        hears.try_iter().count()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_motion_that_comes_as_a_wait_ends_is_not_lost() {
+        assert_eq!(heard_at_the_end_of_waits(8), 8);
     }
 
     #[test]

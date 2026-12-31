@@ -3554,6 +3554,60 @@ mod motion_tests {
         assert_eq!(*lock(&peer.addr), sock.local_addr().unwrap());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_keepalive_that_comes_as_a_wait_ends_is_not_lost() {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(PUNCH_POLL)).unwrap();
+        let to = udp.local_addr().unwrap();
+        let sock = client_socket(Duration::from_millis(300));
+        let (_out, client) = motion_out(&sock);
+        let peer = Arc::new(PeerSlot {
+            changed: AtomicBool::new(false),
+            addr: Mutex::new(to),
+        });
+        let punchers = Punchers::default();
+        lock(&punchers).insert(
+            1,
+            Puncher {
+                ip: to.ip(),
+                filter: MotionFilter::new(client.udp_tx_key()),
+                peer: peer.clone(),
+                fine: Arc::default(),
+                strokes: Arc::default(),
+                notes: Arc::default(),
+                hub: mpsc::channel().0,
+                pulse: Arc::default(),
+                says: MotionFilter::new(client.input_rx_key()),
+                input: Arc::default(),
+                asks: mpsc::channel().0,
+                aside: LastHeard::new(),
+            },
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let stop = stop.clone();
+            thread::spawn(move || punch_loop(udp, punchers, stop))
+        };
+        // Each from another port than the one before, which tells that it
+        // was heard.
+        let ports = [(); 2].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+        let key = client.udp_tx_key();
+        proto::prio::raise_current_thread_aside("keepalives");
+        let mut heard = 0;
+        for i in 0..12 {
+            let from = &ports[i % 2];
+            from.send_to(&key.seal(i as u64, 0, 0, 0), to).unwrap();
+            // Ends on the same tick as the wait, where a sleep has a finer
+            // timer.
+            thread::park_timeout(PUNCH_POLL);
+            heard += usize::from(*lock(&peer.addr) == from.local_addr().unwrap());
+        }
+        stop.store(true, Ordering::Release);
+        thread.join().unwrap();
+        assert_eq!(heard, 12);
+    }
+
     #[test]
     fn positions_dropped_before_they_went_out_go_with_the_next_ones() {
         let n = QUEUE_MAX as i32 + 30;
@@ -3885,6 +3939,11 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
     loop {
         if stop.load(Ordering::Acquire) {
             return;
+        }
+        // The receive timeout does the waiting elsewhere.
+        #[cfg(windows)]
+        if !proto::sock::readable_within(&socket, PUNCH_POLL) {
+            continue;
         }
         let (n, src) = match socket.recv_from(&mut buf) {
             Ok(r) => r,

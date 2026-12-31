@@ -489,13 +489,20 @@ impl MotionReceiver {
 
     /// Blocks until a datagram is accepted and returns it with its source address.
     pub fn recv(&mut self) -> io::Result<(Motion, SocketAddr)> {
-        let mut buf = [0u8; MOTION_PACKET_MAX + 1];
         loop {
-            let (n, from) = self.socket.recv_from(&mut buf)?;
-            if let Some(m) = self.accept(&buf[..n]) {
-                return Ok((m, from));
+            if let Some(got) = self.recv_one()? {
+                return Ok(got);
             }
         }
+    }
+
+    /// Reads one datagram: `None` if it was dropped. After
+    /// [`readable_within`](crate::sock::readable_within) this does not wait,
+    /// where [`Self::recv`] would after a dropped one.
+    pub fn recv_one(&mut self) -> io::Result<Option<(Motion, SocketAddr)>> {
+        let mut buf = [0u8; MOTION_PACKET_MAX + 1];
+        let (n, from) = self.socket.recv_from(&mut buf)?;
+        Ok(self.accept(&buf[..n]).map(|m| (m, from)))
     }
 
     /// Filters a datagram read from [`Self::socket`] some other way (for
