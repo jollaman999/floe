@@ -88,7 +88,7 @@ impl Command for Cmd {
             Cmd::Key { code, down } => Input::Key { code, down },
             Cmd::Leave => Input::Leave,
             Cmd::Kept => Input::Passed,
-            Cmd::Disconnected => Input::Disconnected,
+            Cmd::Disconnected | Cmd::Lost => Input::Disconnected,
             Cmd::Motion { .. }
             | Cmd::Wheel { .. }
             | Cmd::Turn

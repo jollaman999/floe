@@ -368,6 +368,8 @@ fn serve_turns(
         // Set when it is not this side's turn: then it connects as soon as
         // the turn comes, not after the reconnect delay.
         let mut waited = false;
+        // The input helper's connection was lost (see [`Cmd::Lost`]).
+        let mut lost = false;
         // Not this side's turn: no connection until it is.
         let opened = on_turn(mode, status).then(|| {
             id += 1;
@@ -384,8 +386,16 @@ fn serve_turns(
                 status.set_connected(&server);
                 status.clear_mismatch(&server);
                 status.set_peer_apps(vec![(server.clone(), conn.server_app.clone())]);
+                let since = Instant::now();
                 let r = wait_conn(&conn, id, &mut screen, status, events, mode);
-                let reason = conn.end(status.quit_requested());
+                let quit = status.quit_requested();
+                lost = mode.helper
+                    && !quit
+                    && matches!(&r, Wait::Ended(Some(why)) if why != SAID_BYE)
+                    && conn.helped.heard().lost(Instant::now());
+                let reason = conn.end(quit, lost);
+                // One that is lost again and again waits like any other.
+                lost &= since.elapsed() >= RECONNECT_DELAY;
                 match r {
                     Wait::Ended(why) => log(format!("disconnected: {}", why.unwrap_or(reason))),
                     Wait::ScreenChanged => {
@@ -405,6 +415,10 @@ fn serve_turns(
                 status.set_connecting(&server);
             }
             Some(Err(e)) => {
+                if mode.helper {
+                    // Nobody says what of it the user's Floe has.
+                    let _ = inj.cmds.send(Cmd::Disconnected);
+                }
                 let line = format!("connecting to {}: {e}", cfg.server);
                 if let Some(line) = failures.say(&line, Instant::now()) {
                     log(line);
@@ -419,7 +433,12 @@ fn serve_turns(
                 }
             }
         }
-        let until = Instant::now() + RECONNECT_DELAY;
+        let delay = if lost {
+            Duration::ZERO
+        } else {
+            RECONNECT_DELAY
+        };
+        let until = Instant::now() + delay;
         loop {
             // Without a connection the windows have no say in the turn.
             let (quit_poll, _) = polls(mode, true);
@@ -479,6 +498,9 @@ fn failure_of(e: &ClientError) -> Failure {
         _ => Failure::Other,
     }
 }
+
+/// Why a connection ended whose server let go of the client.
+const SAID_BYE: &str = "server said Bye";
 
 enum Wait {
     /// The connection ended; `Some` overrides the reason the threads saw.
@@ -612,6 +634,42 @@ fn wait_conn(
     }
 }
 
+/// When the server was heard on a connection.
+#[derive(Default)]
+struct Heard {
+    last: Option<Instant>,
+    /// When it was heard again after a pause of [`LATE_ENTER_AFTER`].
+    again: Option<Instant>,
+}
+
+/// How long after a pause of the server a connection that ends counts as
+/// lost by it: what was held up in the network comes first.
+const LOST_WITHIN: Duration = Duration::from_secs(5);
+
+impl Heard {
+    fn came(&mut self, now: Instant) {
+        if self.pauses(now) {
+            self.again = Some(now);
+        }
+        self.last = Some(now);
+    }
+
+    fn pauses(&self, now: Instant) -> bool {
+        self.last
+            .is_some_and(|at| now.saturating_duration_since(at) >= LATE_ENTER_AFTER)
+    }
+
+    /// Whether a connection that ends `now` was lost in the network: the
+    /// server may have given it up long ago. One that ends with the server
+    /// was heard until then.
+    fn lost(&self, now: Instant) -> bool {
+        self.pauses(now)
+            || self
+                .again
+                .is_some_and(|at| now.saturating_duration_since(at) < LOST_WITHIN)
+    }
+}
+
 /// What the server said of the input helper on a connection.
 #[derive(Default)]
 struct Helped {
@@ -623,6 +681,7 @@ struct Helped {
     /// as it is done: odd while it is at one.
     control: AtomicU64,
     pings: Mutex<Pings>,
+    heard: Mutex<Heard>,
     /// To the main loop, for [`Event::Look`].
     events: OnceLock<Sender<Event>>,
 }
@@ -714,6 +773,10 @@ impl Helped {
         if let Some(events) = self.events.get() {
             let _ = events.send(Event::Look);
         }
+    }
+
+    fn heard(&self) -> MutexGuard<'_, Heard> {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn pings(&self) -> MutexGuard<'_, Pings> {
@@ -1330,9 +1393,10 @@ impl Connection {
     /// control channel ended. What is held down is let go of first: the
     /// rest waits for the threads of the file copy, which a slow disk may
     /// hold up, and of the connection. Input these still bring in meanwhile
-    /// is let go of after them.
-    fn end(self, quit: bool) -> String {
+    /// is let go of after them. `lost`: see [`Cmd::Lost`].
+    fn end(self, quit: bool, lost: bool) -> String {
         let cmds = self.cmds.clone();
+        let ended = if lost { Cmd::Lost } else { Cmd::Disconnected };
         if let Some(drag) = &self.drag {
             if quit {
                 // The files of its drag do not come any more: heard here, as
@@ -1343,14 +1407,14 @@ impl Connection {
                     why: Reason::Quit.to_string(),
                 });
             }
-            let_go(drag, &cmds);
+            let_go(drag, &cmds, ended);
         }
         if quit && let Some(files) = self.clip.as_ref().and_then(|l| l.files()) {
             // Copies on their way are told as dropped for the quit.
             files.quit();
         }
         let reason = self.close();
-        let _ = cmds.send(Cmd::Disconnected);
+        let _ = cmds.send(ended);
         reason
     }
 
@@ -1400,9 +1464,9 @@ impl Connection {
 
 /// Lets go of what is held down, at the end of a connection: through `drag`,
 /// which calls a drag going on off first, so that its button going up drops
-/// nothing.
-fn let_go(drag: &DragCtl, cmds: &CmdSender) {
-    if let Some(c) = drag.cmd(Cmd::Disconnected) {
+/// nothing. `ended` is the command that says it.
+fn let_go(drag: &DragCtl, cmds: &CmdSender, ended: Cmd) {
+    if let Some(c) = drag.cmd(ended) {
         let _ = cmds.send(c);
     }
 }
@@ -1510,7 +1574,7 @@ impl Injecting<'_> {
             Cmd::Button { .. } | Cmd::Key { .. } | Cmd::Wheel { .. } => {
                 self.put(Some(c), |_, _| {})
             }
-            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected | Cmd::Kept => {
+            Cmd::Enter { .. } | Cmd::Leave | Cmd::Disconnected | Cmd::Lost | Cmd::Kept => {
                 // Queued with `order` locked: a motion comes before or after
                 // both.
                 let mut o = lock_order(self.order);
@@ -1719,6 +1783,7 @@ fn control_loop(
         path: Vec::new(),
     };
     let (mut beat, mut late) = (Beat::default(), Late::default());
+    helped.heard().came(Instant::now());
     let mut ready = VecDeque::new();
     let acks = reader.acks();
     // At work until it waits for a message.
@@ -1749,7 +1814,9 @@ fn control_loop(
             Err(e) => return e.to_string(),
         };
         if fresh {
-            let ask = late.came(msg, helped.on(), Instant::now(), &mut ready);
+            let now = Instant::now();
+            helped.heard().came(now);
+            let ask = late.came(msg, helped.on(), now, &mut ready);
             // In datagrams too: a control channel held up is what may have
             // had nothing come.
             acks.ask(late.asks());
@@ -1912,7 +1979,7 @@ fn control_loop(
                     return "writer stopped".into();
                 }
             }
-            Msg::Bye => return "server said Bye".into(),
+            Msg::Bye => return SAID_BYE.into(),
             _ => {}
         }
         if let Msg::Helper(note) = msg
@@ -3983,7 +4050,7 @@ mod tests {
         files.send(&offer(STUCK, false, "../f")).unwrap();
         stuck_rx.recv_timeout(wait).unwrap();
 
-        let ending = thread::spawn(move || conn.end(true));
+        let ending = thread::spawn(move || conn.end(true, false));
         let mut got = Vec::new();
         while !got.contains(&Cmd::Disconnected) {
             match cmd_rx.recv_timeout(Duration::from_secs(2)) {
@@ -4061,7 +4128,7 @@ mod tests {
         assert_eq!(drag.cmd(press), None, "the drag puts its press in itself");
 
         let (tx, rx) = mpsc::channel();
-        let_go(&drag, &CmdSender::from(tx));
+        let_go(&drag, &CmdSender::from(tx), Cmd::Disconnected);
         let did = std::mem::take(&mut *did.lock().unwrap());
         assert_eq!(did, [Did::Begun, Did::Cancelled(vec![press])]);
         assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Cmd::Disconnected]);
@@ -5425,6 +5492,79 @@ mod tests {
         assert!(client.join().unwrap().is_ok());
     }
 
+    #[test]
+    fn a_helper_that_lost_its_server_keeps_what_is_held_and_connects_again_at_once() {
+        // (the helper, the server says that it ends, it was heard until then)
+        for (helper, bye, heard) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            // It ended there, and the user's Floe has nothing of its.
+            (true, false, true),
+        ] {
+            let (listener, _udp) = loopback_ports();
+            let addr = listener.local_addr().unwrap();
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let cfg = ClientConfig {
+                server: addr.into(),
+                secret: "pw".into(),
+                trust: pinned(),
+                name: "test-desk".into(),
+            };
+            let client = {
+                let ev_tx = ev_tx.clone();
+                thread::spawn(move || {
+                    let inj = InjectorHandle {
+                        cmds: cmd_tx.into(),
+                        direct: None,
+                        clip: None,
+                    };
+                    let mode = Mode {
+                        turn: &Staying(AtomicBool::new(true)),
+                        grace: TURN_GRACE,
+                        drags: false,
+                        helper,
+                        remote: &|| false,
+                    };
+                    serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+                })
+            };
+            let mut conn = accept(&listener);
+            // One lost sooner waits before it connects again.
+            for i in 0..22 {
+                thread::sleep(Duration::from_millis(100));
+                if heard {
+                    conn.send(&Msg::Ping { t_us: i }).unwrap();
+                }
+            }
+            if bye {
+                conn.send(&Msg::Bye).unwrap();
+            }
+            while cmd_rx.try_recv().is_ok() {}
+            drop(conn);
+            let since = Instant::now();
+            let ended = loop {
+                match cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                    c @ (Cmd::Lost | Cmd::Disconnected) => break c,
+                    _ => {}
+                }
+            };
+            let lost = helper && !bye && !heard;
+            let want = if lost { Cmd::Lost } else { Cmd::Disconnected };
+            assert_eq!(ended, want, "helper {helper}, bye {bye}, heard {heard}");
+            let again = accept_within(&listener, RECONNECT_DELAY * 3).expect("not connected again");
+            let took = since.elapsed();
+            assert_eq!(took < RECONNECT_DELAY / 2, lost, "{took:?}");
+            // As it lets the server go itself, it lets go of what is held.
+            while cmd_rx.try_recv().is_ok() {}
+            ev_tx.send(Event::Stop).unwrap();
+            assert!(client.join().unwrap().is_ok());
+            assert!(cmd_rx.try_iter().any(|c| c == Cmd::Disconnected));
+            drop(again);
+        }
+    }
+
     /// A turn of this side only while the helper takes the input.
     struct Helped;
 
@@ -5628,7 +5768,7 @@ mod tests {
         assert_eq!(said(false).1, []);
         let (id, notes) = said(true);
         assert_eq!(notes, [HelperNote::FilesIn(id)]);
-        conn.end(true);
+        conn.end(true, false);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -7599,7 +7739,7 @@ mod tests {
                 put.get(put.len() / 2)
             );
         }
-        conn.end(true);
+        conn.end(true, false);
     }
 
     #[test]

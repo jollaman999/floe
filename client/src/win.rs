@@ -411,7 +411,11 @@ fn run(shared: &Shared<Injector>, rx: &CmdReceiver, agent: bool) -> String {
         if agent {
             wait = wait.min(DESKTOP_POLL);
         }
-        if let Some(at) = shared.lock().taken.look_at() {
+        let due = {
+            let inj = shared.lock();
+            [inj.taken.look_at(), inj.state.state.lost()]
+        };
+        for at in due.into_iter().flatten() {
             wait = wait.min(at.saturating_duration_since(Instant::now()));
         }
         let apply = |batch: &mut Vec<Cmd>| {
@@ -462,10 +466,12 @@ fn run(shared: &Shared<Injector>, rx: &CmdReceiver, agent: bool) -> String {
             }
             screen_at = Instant::now();
         };
-        if !pass(rx, &mut batch, wait, apply, look) {
+        let on = pass(rx, &mut batch, wait, apply, look);
+        let mut inj = shared.lock();
+        inj.let_go_of_lost(!on);
+        if !on {
             return "stopped".into();
         }
-        let mut inj = shared.lock();
         inj.let_go_of_leftovers();
         inj.log_stats();
     }
@@ -600,6 +606,18 @@ impl Injector {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Lets go of what a lost connection left down, once that is due or as
+    /// this side stops.
+    fn let_go_of_lost(&mut self, stops: bool) {
+        let now = Instant::now();
+        if self.state.state.lost().is_some_and(|at| stops || at <= now) {
+            log(
+                "the connection was lost, and nothing says that the user's Floe has what is held: letting go of it",
+            );
+            self.apply(&mut vec![Cmd::Disconnected], now);
         }
     }
 

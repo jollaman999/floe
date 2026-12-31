@@ -115,6 +115,8 @@ pub enum HelperNote {
     DragDone(u32),
     /// Server -> client: the input goes to the client's other connection,
     /// with what is held down: this one forgets that without letting go.
+    /// Said again to the input helper as it connects again, before any
+    /// input, when its last connection was lost since.
     Kept,
     /// Server -> client, after the `Enter` that follows [`HelperNote::Kept`]:
     /// the other connection pressed the key and it is held (`down`): it is

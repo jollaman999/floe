@@ -4414,6 +4414,19 @@ struct Overdue {
     presses: Vec<Press>,
 }
 
+/// What an input helper held as the input went to its client's user's Floe,
+/// which it is told ([`HelperNote::Kept`]). When its connection is lost
+/// before that gets there, its next one is told: else it lets go of keys and
+/// buttons the user's Floe holds since (see [`Hub::tell_kept`]).
+struct Forgets {
+    /// The client.
+    name: String,
+    /// The session of the helper then, and that of the user's Floe.
+    from: u64,
+    to: u64,
+    at: Instant,
+}
+
 /// The drag of files from here a user's Floe has the input for, or whose
 /// files it still waits for.
 struct Dragging {
@@ -4654,6 +4667,7 @@ struct Hub<F, C> {
     /// connection, until the cursor enters a client again.
     passed: Option<u64>,
     overdue: Vec<Overdue>,
+    forgets: Vec<Forgets>,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
@@ -4739,6 +4753,7 @@ where
             turns: 0,
             passed: None,
             overdue: Vec::new(),
+            forgets: Vec::new(),
             tx,
             watch,
             status,
@@ -4802,6 +4817,7 @@ where
                 Event::Hears(id) => {
                     if let Some(m) = self.members.iter_mut().find(|m| m.id == id) {
                         m.hears = true;
+                        self.tell_kept();
                         self.seat_of(id);
                     }
                 }
@@ -6026,6 +6042,10 @@ where
         else {
             return;
         };
+        // The input is here again, or went on: what was to be forgotten here
+        // is not any more.
+        let (name, helper) = (m.name.clone(), m.helper);
+        self.forgets.retain(|f| !f.name.eq_ignore_ascii_case(&name));
         let mut passed = Vec::new();
         let mut desk = lock(&self.motions.desk);
         for p in &mut desk.pressed {
@@ -6039,6 +6059,14 @@ where
                         name: o.name.clone(),
                         helper: o.helper,
                         presses: late.map(|p| p.0).collect(),
+                    });
+                }
+                if !helper && p.presses.iter().any(|p| p.1) {
+                    self.forgets.push(Forgets {
+                        name: name.clone(),
+                        from: p.session,
+                        to: id,
+                        at: Instant::now(),
                     });
                 }
                 passed.append(&mut p.presses);
@@ -6055,6 +6083,27 @@ where
         let members = &self.members;
         desk.pressed
             .retain(|p| !p.presses.is_empty() || members.iter().any(|m| m.id == p.session));
+    }
+
+    /// Has the input helpers that are there in place of one that may not have
+    /// heard it forget what the user's Floe holds now, once that one is known
+    /// to have been told: until then nobody else would let go of it.
+    fn tell_kept(&mut self) {
+        let members = &self.members;
+        self.forgets.retain(|f| {
+            let has_it = members.iter().any(|m| {
+                let answered = lock(&m.pulse).answered;
+                m.id == f.to && answered.is_some_and(|(sent, _)| sent > f.at)
+            });
+            let new = members.iter().find(|m| {
+                m.helper && m.hears && m.id != f.from && m.name.eq_ignore_ascii_case(&f.name)
+            });
+            let Some(new) = new.filter(|_| has_it) else {
+                return true;
+            };
+            new.out.send(Msg::Helper(HelperNote::Kept));
+            false
+        });
     }
 
     /// Session `back` hung and gets on again, or a new one is there in its
@@ -6098,6 +6147,7 @@ where
     /// connection still answers too, and whether a drag there is held up.
     fn answered(&mut self, id: u64) {
         self.probe(id);
+        self.tell_kept();
         self.tell_rate(id);
         let Some(m) = self.members.iter().find(|m| m.id == id) else {
             return;
@@ -6425,6 +6475,8 @@ where
     /// [`Hub::seat`] to hand over ([`layout::Live::hand_over`]).
     fn take_out(&mut self, i: usize, replaced: bool) {
         let m = self.members.remove(i);
+        // What it had been given it lets go of itself, or it is gone.
+        self.forgets.retain(|f| f.to != m.id);
         self.shared.live.gone(m.id);
         if !replaced {
             lock(&self.motions.desk)
@@ -10165,6 +10217,73 @@ mod tests {
             input_until(&p.user, &Msg::Enter { x: 0, y: 300 }, 300),
             [Msg::Leave, Msg::Enter { x: 0, y: 300 }]
         );
+    }
+
+    /// What the user's Floe does after the input came to it as the helper's
+    /// connection was lost.
+    #[derive(Debug, PartialEq)]
+    enum User {
+        Answers,
+        /// It may not have heard that it has what the helper held.
+        Silent,
+        Gone,
+    }
+
+    #[test]
+    fn a_helper_that_lost_its_connection_forgets_only_what_the_other_side_has() {
+        for does in [User::Answers, User::Silent, User::Gone] {
+            let (script, addr, watch) = placed_a();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let h = hello_as(addr, "a", 1920, 1080, true).0;
+            let _sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER));
+            let stopped = Arc::new(AtomicBool::new(false));
+            let user = answering_until(u, stopped.clone());
+            let (helper, say) = answering(h);
+            says(&say, note(HelperNote::Hears));
+            says(&say, Msg::Turn { mine: true });
+            script.send(Input::Local(1919, 300)).unwrap();
+            script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+            input_until(&helper, &left(true), 0);
+            let mut user = Some(user);
+            let quiet = (does != User::Answers).then(|| {
+                stopped.store(true, Ordering::Release);
+                user.take().unwrap().join().unwrap()
+            });
+            lock(&say).shutdown().unwrap();
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Raw(1, 0)).unwrap();
+            thread::sleep(Duration::from_millis(500));
+            let _quiet = quiet.filter(|_| does == User::Silent);
+            thread::sleep(Duration::from_millis(200));
+
+            let h = hello_as(addr, "a", 1920, 1080, true).0;
+            let _socket = punch_with(&h, addr, KEEPALIVE_HELPER);
+            let (helper, say) = answering(h);
+            says(&say, note(HelperNote::Hears));
+            says(&say, Msg::Turn { mine: true });
+            let mut got = input_of(&helper, 300);
+            // The input is not back there while a button is held.
+            script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            for _ in 0..10 {
+                script.send(Input::Raw(1, 0)).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            }
+            got.extend(input_of(&helper, 100));
+            let kept = got.iter().position(|m| *m == note(HelperNote::Kept));
+            let enter = got.iter().position(|m| matches!(m, Msg::Enter { .. }));
+            if does == User::Answers {
+                assert!(kept.is_some() && enter.is_some(), "{got:?}");
+                assert!(kept < enter, "{got:?}");
+                assert!(got.contains(&holds(30, true)), "{got:?}");
+                let told = got.iter().filter(|m| **m == note(HelperNote::Kept));
+                assert_eq!(told.count(), 1, "{got:?}");
+            } else {
+                assert_eq!(kept, None, "{does:?}: {got:?}");
+            }
+            stopped.store(true, Ordering::Release);
+        }
     }
 
     #[test]

@@ -566,6 +566,13 @@ pub enum Cmd {
     LookAgain,
     /// The connection to the server ended.
     Disconnected,
+    /// The input helper's connection was lost in the network, with no word
+    /// of the server's that it ends. The client's other connection may have
+    /// the input since, with what is held here: that stays down until the
+    /// next connection says so ([`Cmd::Kept`]). Without that it is let go
+    /// of, as with [`Cmd::Disconnected`], after [`LOST_FOR`] or as input
+    /// comes.
+    Lost,
     /// This side's turn changed (see `session::Turn`), ahead of the input
     /// the server sends after it: the input helper's injecting thread looks
     /// where the input goes at once (see [`apply_turns`]). Nothing to
@@ -629,6 +636,10 @@ pub const OVERDUE: Duration = Duration::from_millis(400);
 /// may come: a side that hung as a whole has yet to read it, and to hear
 /// from the server that nothing else is on the way.
 const OVERDUE_KEPT: Duration = Duration::from_secs(1);
+
+/// How long what is held stays down after a [`Cmd::Lost`]: a connection made
+/// at once has said by then whether the client's other one has it.
+pub const LOST_FOR: Duration = Duration::from_secs(1);
 
 /// Applies `batch` in order with `apply`, and at each [`Cmd::Turn`] in it
 /// calls `turned` between the commands before it and those after it. The
@@ -812,7 +823,9 @@ impl CmdSender {
                 self.held
                     .fetch_or(button_bit(button).unwrap_or(0), Ordering::AcqRel);
             }
-            Cmd::Leave | Cmd::Disconnected | Cmd::Kept => self.held.store(0, Ordering::Release),
+            Cmd::Leave | Cmd::Disconnected | Cmd::Lost | Cmd::Kept => {
+                self.held.store(0, Ordering::Release)
+            }
             _ => {}
         }
     }
@@ -1715,7 +1728,7 @@ pub fn coalesce(cmds: &mut Vec<Cmd>, state: &State, keep: Keep) -> usize {
             }
             Cmd::Enter { x, y } => at = Some(state.screen.map(x, y)),
             Cmd::HoldsButton { button, down: true } => held |= button_bit(button).unwrap_or(0),
-            Cmd::Leave | Cmd::Disconnected | Cmd::Kept => {
+            Cmd::Leave | Cmd::Disconnected | Cmd::Lost | Cmd::Kept => {
                 held = 0;
                 at = None;
             }
@@ -1761,6 +1774,7 @@ impl Tally {
             Cmd::Enter { .. }
             | Cmd::Leave
             | Cmd::Disconnected
+            | Cmd::Lost
             | Cmd::Turn
             | Cmd::Helped(_)
             | Cmd::LookAgain
@@ -1835,6 +1849,8 @@ pub struct State {
     /// last of them went in.
     overdue: BTreeSet<u32>,
     overdue_at: Option<Instant>,
+    /// See [`State::lost`].
+    lost: Option<Instant>,
     pub ignored: Ignored,
     /// Kept from path to path (see [`State::path`]).
     picked: Vec<usize>,
@@ -1853,6 +1869,7 @@ impl State {
             buttons: BTreeSet::new(),
             overdue: BTreeSet::new(),
             overdue_at: None,
+            lost: None,
             ignored: Ignored::default(),
             picked: Vec::new(),
         }
@@ -1869,6 +1886,13 @@ impl State {
 
     pub fn entered(&self) -> bool {
         self.entered
+    }
+
+    /// When what a lost connection left down ([`Cmd::Lost`]) is to be let go
+    /// of, with a [`Cmd::Disconnected`]; `None` when nothing is.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn lost(&self) -> Option<Instant> {
+        self.lost
     }
 
     /// The evdev keys and buttons held.
@@ -2008,12 +2032,25 @@ impl State {
     pub fn handle(&mut self, cmd: Cmd, out: &mut Vec<Op>) {
         match cmd {
             Cmd::Enter { x, y } => {
+                if self.lost.take().is_some() {
+                    self.release_all(out);
+                }
                 self.entered = true;
                 self.away = false;
                 self.at = None;
                 self.move_to(Pos::new(x, y), out);
             }
+            Cmd::Lost => {
+                self.entered = false;
+                self.away = false;
+                self.at = None;
+                self.moved_holding = false;
+                let holds = self.pressed().next().is_some();
+                let due = self.lost.take();
+                self.lost = holds.then(|| due.unwrap_or_else(|| Instant::now() + LOST_FOR));
+            }
             Cmd::Leave | Cmd::Disconnected => {
+                self.lost = None;
                 let put_away = self.put_away
                     && self.entered
                     && cmd == Cmd::Leave
@@ -2032,6 +2069,7 @@ impl State {
             Cmd::Turn | Cmd::Helped(_) => {}
             Cmd::Beside { here } => self.away = !self.entered && !here,
             Cmd::Kept => {
+                self.lost = None;
                 self.entered = false;
                 self.away = false;
                 self.at = None;
@@ -2174,6 +2212,50 @@ mod tests {
             state.handle(*c, &mut out);
         }
         out
+    }
+
+    #[test]
+    fn what_a_lost_connection_left_down_stays_until_the_next_one_tells() {
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let key = |down| Cmd::Key { code: 30, down };
+        let left = |down| Cmd::Button {
+            button: proto::BUTTON_LEFT,
+            down,
+        };
+        let ups = [
+            Op::Button {
+                code: BTN_LEFT,
+                down: false,
+            },
+            Op::Key {
+                code: 30,
+                down: false,
+            },
+        ];
+        for next in [Cmd::Kept, enter, Cmd::Leave, Cmd::Disconnected] {
+            let mut state = State::new(one());
+            run(&mut state, &[enter, key(true), left(true)]);
+            assert_eq!(run(&mut state, &[Cmd::Lost]), []);
+            let due = state.lost().unwrap();
+            assert!(due <= Instant::now() + LOST_FOR && !state.entered());
+            // Told again as the rest of the connection ends; input that
+            // still comes of it does nothing.
+            assert_eq!(run(&mut state, &[left(false), Cmd::Lost]), []);
+            assert_eq!(state.lost(), Some(due));
+
+            let got = run(&mut state, &[next]);
+            assert_eq!(state.lost(), None);
+            assert_eq!(state.pressed().next(), None);
+            match next {
+                Cmd::Kept => assert_eq!(got, []),
+                // Before the cursor goes anywhere.
+                _ => assert_eq!(got[..2], ups, "{next:?}"),
+            }
+        }
+        // Nothing held: nothing to wait for.
+        let mut state = State::new(one());
+        run(&mut state, &[enter, key(true), key(false), Cmd::Lost]);
+        assert_eq!(state.lost(), None);
     }
 
     #[test]
