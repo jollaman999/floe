@@ -765,8 +765,7 @@ impl<H: Host + Clone + 'static> Dropper<H> {
         }
         self.started = Some(id);
         self.went_in.starts(self.number);
-        self.ctl.files(id, &names, dir.as_deref());
-        match self.ctl.cmd(Input::Button { button, down: true }) {
+        match self.ctl.files_pressed(id, &names, dir.as_deref(), button) {
             // The core put the press in itself.
             None => self.pressed |= bit(button),
             Some(cmd) if self.dragging.load(Ordering::Acquire) => {
@@ -2820,6 +2819,34 @@ mod tests {
 
         fn log(&self, args: fmt::Arguments<'_>) {
             self.0.log(args);
+        }
+    }
+
+    /// However soon the sink's `begin` is over.
+    #[test]
+    fn a_press_that_does_not_get_through_ends_a_drag_that_begins_at_once() {
+        for n in 0..300 {
+            let (tx, put) = mpsc::channel();
+            let (go, go_rx) = mpsc::channel();
+            go.send(()).unwrap();
+            let sink = Box::new(SlowSink {
+                go: go_rx,
+                starting: None,
+                ending: None,
+            });
+            let host = BlockedHost(FakeHost(tx, Arc::default()));
+            let d = Dropper::apart(sink, host, Some(root()), Box::new(|_| {})).unwrap();
+            let q = Queued::start(d, None).unwrap();
+            q.coming(receiving(0));
+            q.start(42, names(), LEFT);
+            let wait = Duration::from_secs(60);
+            assert_eq!(put.recv_timeout(wait).unwrap(), DOWN);
+            let until = Instant::now() + wait;
+            while !q.is_over() {
+                assert!(Instant::now() < until, "round {n}: it did not get through");
+                thread::yield_now();
+            }
+            assert_eq!(q.put_down(), 0);
         }
     }
 

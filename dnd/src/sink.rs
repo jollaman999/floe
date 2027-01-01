@@ -2816,6 +2816,29 @@ impl DragCtl {
         self.shared.with(|d| d.files(id, names, dir));
     }
 
+    /// [`DragCtl::files`] with its press already made, as [`DragCtl::cmd`]
+    /// takes it. At once: were the sink's `begin` over between the two, the
+    /// press would go in without a look at whether it got through
+    /// ([`Host::got_through`]).
+    pub fn files_pressed(
+        &self,
+        id: u64,
+        names: &[String],
+        dir: Option<&Path>,
+        button: u8,
+    ) -> Option<Input> {
+        self.shared.with_refused(Drag::make_way);
+        self.shared.with(|d| {
+            d.files(id, names, dir);
+            let press = Input::Button { button, down: true };
+            if d.busy() {
+                d.cmd(press, Instant::now())
+            } else {
+                Some(press)
+            }
+        })
+    }
+
     pub fn server_cancel(&self, id: u64) {
         self.shared.with(|d| d.server_cancel(id));
     }
