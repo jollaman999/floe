@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::inject::{
     BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Cmd, Keep, Op, Picked, Rect, State,
-    off_segment, pick,
+    evdev_button, off_segment, pick,
 };
 
 pub const MOUSEEVENTF_MOVE: u32 = 0x0001;
@@ -814,6 +814,12 @@ pub struct HeldNote {
     some_left: bool,
     /// The server said that the user's Floe holds nothing.
     nobody: bool,
+    /// A server of 0.5 ([`Cmd::Word`]): it says so, or that the user's Floe
+    /// does, before the cursor enters.
+    tells: bool,
+    /// An older one had the cursor enter: what the user's Floe holds follows
+    /// that, up to the next key or button or until the cursor leaves.
+    lists: bool,
     /// Nothing but this helper put anything in since it holds something.
     alone: bool,
 }
@@ -831,6 +837,8 @@ impl HeldNote {
             some_left: left.any(),
             left: Arc::new(Mutex::new(left)),
             nobody: false,
+            tells: false,
+            lists: false,
             alone: false,
         }
     }
@@ -896,16 +904,31 @@ impl HeldNote {
 
     /// What `c` says of what the helper before left down.
     pub fn hears(&mut self, c: &Cmd) {
-        match c {
+        match *c {
+            Cmd::Word { .. } => self.tells = true,
             _ if !self.some_left => {}
             Cmd::Leave => self.nobody = true,
+            Cmd::Enter { .. } if !self.tells && !self.nobody => self.lists = true,
             Cmd::Kept | Cmd::Enter { .. } => {
                 lock(&self.left).clear();
                 self.holds([].into_iter());
                 self.some_left = false;
             }
+            Cmd::HoldsKey { code, down: true } if self.lists => self.others_have(code),
+            Cmd::HoldsButton { button, down: true } if self.lists => {
+                if let Some(code) = evdev_button(button) {
+                    self.others_have(code);
+                }
+            }
+            Cmd::Key { .. } | Cmd::Button { .. } if self.lists => self.nobody = true,
             _ => {}
         }
+    }
+
+    /// The user's Floe holds `code` of what was left.
+    fn others_have(&mut self, code: u32) {
+        lock(&self.left).codes.retain(|&c| c != code);
+        self.holds([].into_iter());
     }
 
     /// Whether there is something the helper before left down that nobody
@@ -1153,6 +1176,54 @@ mod tests {
         let mut none = HeldNote::new(None);
         none.puts([BTN_LEFT].into_iter(), 1, || None);
         assert!(!none.due());
+    }
+
+    /// A 0.4 server has the cursor enter, and says what the user's Floe holds
+    /// right behind that.
+    #[test]
+    fn an_older_server_lists_what_others_have_as_the_cursor_enters() {
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let key = Cmd::Key {
+            code: 30,
+            down: true,
+        };
+        let holds_key = Cmd::HoldsKey {
+            code: 119,
+            down: true,
+        };
+        let holds_left = Cmd::HoldsButton {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        let both = [119, BTN_LEFT];
+        for (says, let_go) in [
+            (&[enter][..], None),
+            (&[enter, key], Some(&both[..])),
+            (&[enter, Cmd::Leave], Some(&both)),
+            (&[enter, holds_key], None),
+            (&[enter, holds_key, key], Some(&[BTN_LEFT])),
+            (&[enter, holds_left, Cmd::Leave], Some(&[119])),
+            (&[enter, holds_key, holds_left, key], Some(&[])),
+            (&[enter, Cmd::Kept, key], None),
+            // One of 0.5 would have said so before.
+            (&[Cmd::Word { word: 1, sent: 0 }, enter, key], None),
+        ] {
+            let page = page();
+            let mut ended = HeldNote::new(Some(page));
+            ended.puts(both.into_iter(), 100, || Some(50));
+            ended.went_in(both.into_iter(), 100);
+            let mut next = HeldNote::new(Some(page));
+            for c in says {
+                assert!(!next.due(), "{says:?}");
+                next.hears(c);
+            }
+            assert_eq!(next.due(), let_go.is_some(), "{says:?}");
+            if let Some(let_go) = let_go {
+                let got = next.let_go(Some(100));
+                let got: Vec<u32> = got.into_iter().map(|(code, _)| code).collect();
+                assert_eq!(got, let_go, "{says:?}");
+            }
+        }
     }
 
     /// The pixel Windows puts the cursor on for normalized `n`.

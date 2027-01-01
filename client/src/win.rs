@@ -840,13 +840,14 @@ impl Injector {
             self.let_go_of_leftovers();
             self.taken.all();
         }
-        if let Some(c) = batch
-            .iter()
-            .find(|c| matches!(c, Cmd::Leave | Cmd::Kept | Cmd::Enter { .. }))
-        {
+        for c in batch.iter() {
+            let was = self.note.due();
             self.note.hears(c);
-            self.let_go_of_the_last_helpers();
+            if !was && self.note.due() {
+                break;
+            }
         }
+        self.let_go_of_the_last_helpers();
         if let Some(t) = &mut self.tally {
             for c in batch.iter() {
                 t.received(c, self.paused);
