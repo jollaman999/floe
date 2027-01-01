@@ -933,6 +933,7 @@ impl Injector {
             }
         }
         self.coalesced += coalesce(batch, &self.state.state, self.cost.keep_shape()) as u64;
+        crate::late::join_turns(batch);
         let mut ops = Vec::new();
         // The ops of those made a while ago, and when.
         let mut made = Vec::new();

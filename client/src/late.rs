@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use proto::{HelperNote, LatePress, LateWheel, Msg};
 
+use crate::inject::Cmd;
 use crate::winmap::{HeldPage, PAGE_COUNT, PAGE_INPUT, PAGE_WORD};
 
 /// What the helper and the user's Floe both see.
@@ -474,22 +475,39 @@ pub(crate) fn there(first: u64, len: usize, went: Option<u64>) -> usize {
     usize::try_from(there).map_or(len, |n| n.min(len))
 }
 
-/// The turn of two right after each other at one place, if both are the same
-/// way. They would go in with nothing between them, and Windows makes one
-/// message of those a window has yet to read: as it reads the first just
-/// then, the second is lost or the first counts twice. It is as old as the
-/// first, which was made for what was there then.
+/// The turn of two right after each other, if both are the same way. They
+/// would go in with nothing between them, and Windows makes one message of
+/// those a window has yet to read: as it reads the first just then, the
+/// second is lost or the first counts twice.
+fn both_turns((ax, ay): (i32, i32), (bx, by): (i32, i32)) -> Option<(i32, i32)> {
+    let same_way = ax.signum() == bx.signum() && ay.signum() == by.signum();
+    same_way.then_some((ax.checked_add(bx)?, ay.checked_add(by)?))
+}
+
+/// [`both_turns`] of two at one place. It is as old as the first, which was
+/// made for what was there then.
 fn one_turn(a: &LatePress, b: &LatePress) -> Option<LatePress> {
     let (v, w) = (a.wheel?, b.wheel?);
-    let same_way = |v: i32, w: i32| v.signum() == w.signum();
-    (v.at == w.at && same_way(v.dx, w.dx) && same_way(v.dy, w.dy)).then_some(LatePress {
-        wheel: Some(LateWheel {
-            dx: v.dx.checked_add(w.dx)?,
-            dy: v.dy.checked_add(w.dy)?,
-            at: w.at,
-        }),
+    let (dx, dy) = both_turns((v.dx, v.dy), (w.dx, w.dy)).filter(|_| v.at == w.at)?;
+    Some(LatePress {
+        wheel: Some(LateWheel { dx, dy, at: v.at }),
         ..*a
     })
+}
+
+/// Makes one of the wheel turns of `batch` that are right after each other
+/// (see [`both_turns`]), as what came while nothing could go in is.
+pub(crate) fn join_turns(batch: &mut Vec<Cmd>) {
+    batch.dedup_by(|b, a| {
+        let (Cmd::Wheel { dx, dy }, &mut Cmd::Wheel { dx: bx, dy: by }) = (a, b) else {
+            return false;
+        };
+        let both = both_turns((*dx, *dy), (bx, by));
+        if let Some(both) = both {
+            (*dx, *dy) = both;
+        }
+        both.is_some()
+    });
 }
 
 /// What to do about `presses`, oldest first and the first one number `first`,
@@ -864,6 +882,36 @@ mod tests {
         assert_eq!(there(1, 10, Some(0)), 0);
         assert_eq!((there(5, 3, Some(5)), there(5, 3, Some(90))), (1, 3));
         assert_eq!((there(5, 3, None), there(5, 3, Some(1))), (3, 0));
+    }
+
+    #[test]
+    fn turns_that_come_at_once_with_nothing_between_them_go_in_as_one() {
+        let w = |dx, dy| Cmd::Wheel { dx, dy };
+        let key = Cmd::Key {
+            code: 29,
+            down: true,
+        };
+        let mut batch = vec![
+            w(0, 120),
+            w(0, 1),
+            w(0, 7),
+            w(0, -120),
+            key,
+            w(0, -1),
+            w(0, i32::MIN),
+            w(3, 0),
+            w(4, 0),
+        ];
+        join_turns(&mut batch);
+        let want = [
+            w(0, 128),
+            w(0, -120),
+            key,
+            w(0, -1),
+            w(0, i32::MIN),
+            w(7, 0),
+        ];
+        assert_eq!(batch, want);
     }
 
     #[test]

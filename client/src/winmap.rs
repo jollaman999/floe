@@ -908,7 +908,9 @@ fn taken_by(c: &Cmd) -> Option<usize> {
 
 /// Where `batch` is cut for [`only_for_front`]: before the first button or
 /// wheel turn that is looked at with anything before it, so that the cursor
-/// is where that was made by the time the window under it is looked at.
+/// is where that was made by the time the window under it is looked at. Not
+/// before a wheel turn right after another: nothing moved the cursor between
+/// them, and the two are to go in as one (`crate::late::join_turns`).
 /// `ago` as there; `catching`: [`InFront::catches_up`].
 pub fn judged_at(batch: &[Cmd], ago: u32, catching: bool) -> Option<usize> {
     let mut ago = ago;
@@ -916,7 +918,10 @@ pub fn judged_at(batch: &[Cmd], ago: u32, catching: bool) -> Option<usize> {
         if let Cmd::Ago(ms) = *c {
             ago = ms;
         }
-        if i != 0 && taken_by(c) == Some(UNDER) && (ago != 0 || catching) {
+        let turns = matches!(c, Cmd::Wheel { .. })
+            && i.checked_sub(1)
+                .is_some_and(|i| matches!(batch[i], Cmd::Wheel { .. }));
+        if i != 0 && !turns && taken_by(c) == Some(UNDER) && (ago != 0 || catching) {
             return Some(i);
         }
     }
@@ -1531,6 +1536,10 @@ mod tests {
         assert_eq!(judged_at(&[to, wheel, wheel], 0, true), Some(1));
         assert_eq!(judged_at(&[wheel, to, wheel], 0, true), Some(2));
         assert_eq!(judged_at(&[key, key, to], 0, true), None);
+        // Turns right after each other stay together, to go in as one.
+        assert_eq!(judged_at(&[wheel, wheel, key], 0, true), None);
+        assert_eq!(judged_at(&[wheel, wheel, key, wheel], 0, true), Some(3));
+        assert_eq!(judged_at(&[wheel, left(true)], 0, true), Some(1));
         let mut front = InFront::default();
         front.look([(3, true), (7, false)], 100);
         front.look([(3, true), (8, false)], 100 + HELD_UP);
