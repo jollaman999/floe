@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use proto::WHEEL_DELTA;
 
-use crate::inject::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
+use crate::inject::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, Op};
 
 // CGEventFlags: one bit for each modifier, and one for each key of a pair
 // (the NX_DEVICE* masks of IOLLEvent.h).
@@ -222,6 +222,42 @@ impl Still {
     /// the same place: the drop of files `carrying` that did not move yet.
     pub fn needs_move(&mut self, carrying: bool) -> bool {
         carrying && std::mem::take(&mut self.0)
+    }
+}
+
+/// The button-up of files dragged here, while it waits for the drag to see
+/// where the mouse is, and what came after it, to go in behind it. The moves
+/// too: macOS drops the files where the cursor is by the time it looks.
+#[derive(Debug, Default)]
+pub struct Dropping(Vec<Op>);
+
+impl Dropping {
+    /// `up` waits from now on.
+    pub fn begin(&mut self, up: Op) {
+        self.0 = vec![up];
+    }
+
+    /// `op` comes next: handed back when it goes in at once. So does a key
+    /// while nothing but moves waits, for an Escape to end the drag.
+    pub fn next(&mut self, op: Op) -> Option<Op> {
+        let moves = |op: &Op| matches!(op, Op::MoveTo { .. });
+        let Some((_, after)) = self.0.split_first_mut() else {
+            return Some(op);
+        };
+        if matches!(op, Op::Key { .. }) && after.iter().all(moves) {
+            return Some(op);
+        }
+        match after.last_mut() {
+            Some(last) if moves(last) && moves(&op) => *last = op,
+            _ => self.0.push(op),
+        }
+        None
+    }
+
+    /// The wait is over: the button-up and all that is to go in behind it,
+    /// in order.
+    pub fn end(&mut self) -> Vec<Op> {
+        std::mem::take(&mut self.0)
     }
 }
 
@@ -1070,6 +1106,32 @@ mod tests {
         assert!(!s.needs_move(true), "it moved");
         s.press(true);
         assert!(!s.needs_move(true), "it moved before the second button");
+    }
+
+    #[test]
+    fn what_comes_while_a_drop_waits_goes_in_behind_it() {
+        let to = |x| Op::MoveTo { x, y: 0.0 };
+        let button = |code, down| Op::Button { code, down };
+        let key = |code| Op::Key { code, down: true };
+        let wheel = Op::Scroll { dx: 0, dy: 120 };
+        let up = button(BTN_LEFT, false);
+        let mut b = Dropping::default();
+        for op in [to(1.0), up, key(30), wheel] {
+            assert_eq!(b.next(op), Some(op), "nothing waits");
+        }
+        assert_eq!(b.end(), []);
+
+        b.begin(up);
+        assert_eq!(b.next(to(1.0)), None);
+        assert_eq!(b.next(key(1)), Some(key(1)), "an Escape ends the drag");
+        assert_eq!(b.next(to(2.0)), None);
+        assert_eq!(b.next(button(BTN_LEFT, true)), None);
+        assert_eq!(b.next(to(3.0)), None);
+        assert_eq!(b.next(key(30)), None, "typed where the click goes");
+        assert_eq!(b.next(wheel), None);
+        let all = [up, to(2.0), button(BTN_LEFT, true), to(3.0), key(30), wheel];
+        assert_eq!(b.end(), all);
+        assert_eq!(b.next(to(4.0)), Some(to(4.0)));
     }
 
     #[test]

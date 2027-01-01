@@ -848,6 +848,8 @@ mod imp {
     }
 
     static MOVES: Moves = Moves::new();
+    /// Set while the button-up waits in [`see_move`].
+    static LETTING_GO: AtomicBool = AtomicBool::new(false);
 
     /// Has the drag going on here see the mouse at `at`, in the coordinates of
     /// events, which `put` moves it to, before its button goes up: for up to
@@ -856,6 +858,7 @@ mod imp {
     pub fn see_move(at: (f64, f64), put: impl Fn(), wait: Duration) -> bool {
         // SAFETY: a plain query.
         let at = flip_point(at, unsafe { main_height() });
+        LETTING_GO.store(true, Ordering::Release);
         let seen = MOVES.after(at, &put, PRESS_WAIT_MAX, wait, carrying);
         match MOVES.anew(put, |over| cover(at, over), wait, carrying) {
             Some(0) => {}
@@ -864,6 +867,7 @@ mod imp {
             )),
             None => log("file drag: what is under the cursor does not answer"),
         }
+        LETTING_GO.store(false, Ordering::Release);
         seen
     }
 
@@ -2171,7 +2175,10 @@ mod imp {
                     .as_ref()
                     .is_some_and(|c| c.generation == generation)
             });
-            if stale {
+            if stale && LETTING_GO.load(Ordering::Acquire) {
+                // Its button is not up yet.
+                cleanup_later(generation);
+            } else if stale {
                 log("file drag: the session did not end");
                 end_last(0, || {
                     // SAFETY: on the main thread.
@@ -2190,10 +2197,16 @@ mod imp {
         if left == 0 || current() != Some(generation) {
             return;
         }
-        if RUNNING.get() {
-            post_moves(&[MOUSE_MOVED]);
-        }
-        on_main_after(MOVE_AGAIN, move || move_until_over(generation, left - 1));
+        // Not before the button went up, which sees to the moves itself.
+        let left = if LETTING_GO.load(Ordering::Acquire) {
+            left
+        } else {
+            if RUNNING.get() {
+                post_moves(&[MOUSE_MOVED]);
+            }
+            left - 1
+        };
+        on_main_after(MOVE_AGAIN, move || move_until_over(generation, left));
     }
 
     /// Ends the session macOS has yet to tell the end of, if there is one, and

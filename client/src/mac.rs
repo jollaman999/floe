@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::ffi::{c_char, c_void};
 use std::ptr::null;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,12 +25,13 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, CmdSender, DirectMotion, Ignored, InputCost, Keep, MoveNow, Op, Order, Pos,
-    Rect, Screen, Shared, State, cmd_channel, coalesce,
+    BTN_LEFT, Cmd, CmdReceiver, CmdSender, DirectMotion, Ignored, InputCost, Keep, MoveNow, Op,
+    Order, Pos, Rect, Screen, Shared, State, cmd_channel, coalesce,
 };
 use crate::mac_logic::{
-    Clicks, HanYeong, HanYeongToggle, KeySwap, KoreanKey, LandWait, Landing, Look, MAC_KANA,
-    Modifiers, Source, Still, WheelLines, hanja_keys, mac_button, rises_to, swap_control_command,
+    Clicks, Dropping, HanYeong, HanYeongToggle, KeySwap, KoreanKey, LandWait, Landing, Look,
+    MAC_KANA, Modifiers, Source, Still, WheelLines, hanja_keys, mac_button, rises_to,
+    swap_control_command,
 };
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -178,6 +179,10 @@ const SCROLL_POINT_DELTA_AXIS_2: u32 = 97;
 const POLL: Duration = Duration::from_millis(100);
 const SCREEN_EVERY: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
+/// Longest the button-up of files dragged here waits for the drag to see where
+/// the mouse is ([`dnd::sink_mac::see_move`]), and as long again for what is
+/// there to answer.
+const SEE_MOVE_WAIT: Duration = Duration::from_secs(3);
 /// What posting one move costs before it is measured here: taken as dear as
 /// `SendInput` on Windows, not measured on a Mac.
 const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(350));
@@ -289,6 +294,7 @@ pub(crate) fn start(
     let clip = join_clipboard();
     let (tx, rx) = cmd_channel();
     let shared = Arc::new(Shared::new(Injector::new(screen, events, status), &rx));
+    shared.lock().own = Arc::downgrade(&shared);
     let direct = Arc::new(Direct(shared.clone()));
     let thread = thread::Builder::new()
         .name("inject".into())
@@ -778,6 +784,9 @@ struct Injector {
     clicks: Clicks,
     still: Still,
     pressed: Pressed,
+    /// This one, for the thread a drop waits on.
+    own: Weak<Shared<Injector>>,
+    dropping: Dropping,
     wheel: WheelLines,
     /// evdev key codes already logged as having no macOS key.
     unmapped: BTreeSet<u32>,
@@ -830,6 +839,8 @@ impl Injector {
             clicks: Clicks::default(),
             still: Still::default(),
             pressed: Pressed::default(),
+            own: Weak::new(),
+            dropping: Dropping::default(),
             wheel: WheelLines::default(),
             unmapped: BTreeSet::new(),
             moves: 0,
@@ -870,6 +881,10 @@ impl Injector {
     fn release(&mut self) {
         let mut batch = vec![Cmd::Disconnected];
         self.apply(&mut batch);
+        // Nothing waits any more.
+        for op in self.dropping.end() {
+            self.put(op);
+        }
     }
 
     fn apply(&mut self, batch: &mut Vec<Cmd>) {
@@ -889,6 +904,58 @@ impl Injector {
     }
 
     fn post(&mut self, op: Op) {
+        let Some(op) = self.dropping.next(op) else {
+            return;
+        };
+        if !(matches!(
+            op,
+            Op::Button {
+                down: false,
+                code: BTN_LEFT
+            }
+        ) && dnd::sink_mac::carrying()
+            && self.drop_files(op))
+        {
+            self.put(op);
+        }
+    }
+
+    /// Has `up`, the button-up of files dragged here, go in once the drag saw
+    /// where the mouse is and what is there answers, and what comes until then
+    /// behind it ([`Dropping`]). Waited for on a thread of its own: keys go in
+    /// meanwhile. False when there is none.
+    fn drop_files(&mut self, up: Op) -> bool {
+        let Some(shared) = self.own.upgrade() else {
+            return false;
+        };
+        let at = (self.pos.x, self.pos.y);
+        let to = Op::MoveTo {
+            x: at.0 as f32,
+            y: at.1 as f32,
+        };
+        self.dropping.begin(up);
+        let waits = thread::Builder::new().name("drop".into()).spawn(move || {
+            let move_there = || shared.lock().put(to);
+            if !dnd::sink_mac::see_move(at, move_there, SEE_MOVE_WAIT) {
+                log("file drag: it saw no move before its button goes up");
+            }
+            let mut inj = shared.lock();
+            let mut ops = inj.dropping.end().into_iter();
+            if let Some(up) = ops.next() {
+                inj.put(up);
+            }
+            for op in ops {
+                inj.post(op);
+            }
+        });
+        if let Err(e) = &waits {
+            log(format!("file drag: no thread for its drop: {e}"));
+            self.dropping.end();
+        }
+        waits.is_ok()
+    }
+
+    fn put(&mut self, op: Op) {
         if let Op::Button { code, down } = op
             && let Some(b) = mac_button(code)
             && (self
@@ -896,7 +963,7 @@ impl Injector {
                 .move_first(b.number as isize, down, (self.pos.x, self.pos.y))
                 | (!down && self.still.needs_move(dnd::sink_mac::carrying())))
         {
-            self.post(Op::MoveTo {
+            self.put(Op::MoveTo {
                 x: self.pos.x as f32,
                 y: self.pos.y as f32,
             });
@@ -1016,6 +1083,9 @@ impl Injector {
                 return;
             }
             CGEventSetFlags(event, self.modifiers.flags());
+            if matches!(op, Op::MoveTo { .. }) {
+                dnd::sink_mac::move_goes_in();
+            }
             let started = Instant::now();
             CGEventPost(HID_EVENT_TAP, event);
             if matches!(op, Op::MoveTo { .. }) {
