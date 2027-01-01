@@ -214,6 +214,24 @@ impl Feed {
         }
     }
 
+    /// Whether file entry `index` is done with: all of it in, given its time
+    /// and closed. The copy is written file after file, so it is once the
+    /// next one was made, or the copy is in. None is of a copy not coming.
+    pub fn file_done(&self, index: usize) -> bool {
+        let entries = self.entries.get(index..).unwrap_or_default();
+        let mut files = entries.iter().filter(|e| !e.dir);
+        if entries.first().is_none_or(|e| e.dir) {
+            return false;
+        }
+        match self.state() {
+            State::Done => true,
+            State::Failed(_) => false,
+            State::Coming => files
+                .nth(1)
+                .is_some_and(|e| std::fs::symlink_metadata(self.path(e)).is_ok()),
+        }
+    }
+
     /// A target began reading the copy: took a [`Feed::reader`], or said it
     /// is about to (a background copy starting).
     pub fn read_begins(&self) {
@@ -490,6 +508,28 @@ pub(crate) mod tests {
 
     fn data(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_file_is_done_with_once_the_next_one_is_made_or_the_copy_is_in() {
+        let t = TempDir::new("feed-file-done");
+        let dir = t.0.join("1");
+        let entries = vec![file("a", 1), folder("d"), file("d/b", 1), folder("e")];
+        let f = Feed::new(1, dir.clone(), Arc::from(entries));
+        let done = || (0..5).map(|i| f.file_done(i)).collect::<Vec<_>>();
+        fs::create_dir_all(dir.join("d")).unwrap();
+        fs::write(dir.join("a"), "x").unwrap();
+        assert!(f.file_in(0), "all of it, but maybe not its time");
+        assert_eq!(done(), [false; 5]);
+        fs::write(dir.join("d/b"), "x").unwrap();
+        assert_eq!(done(), [true, false, false, false, false]);
+        f.done();
+        assert_eq!(done(), [true, false, true, false, false]);
+        let entries = vec![file("a", 1), file("d/b", 1)];
+        let f = Feed::new(1, dir, Arc::from(entries));
+        assert!(f.file_done(0));
+        f.fail("called off");
+        assert!(!f.file_done(0));
     }
 
     #[test]

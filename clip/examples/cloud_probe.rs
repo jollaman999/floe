@@ -14,6 +14,16 @@
 //! - `netcancel`: reads near the end of `a.bin` and cancels the read after
 //!   3 s (.NET, `CancelIoEx`); likewise.
 //! - `peek`: reads the first page of `a.bin` and closes it; likewise.
+//! - `many [FILES] [LOAD] [MS]`: another copy, of FILES small files (600), one
+//!   coming in every MS milliseconds (0), read by four threads of a program
+//!   of its own (this one again: Windows does not tell a provider of what it
+//!   opens itself), with LOAD threads more that only compute. Some are opened
+//!   early, some of these so that nothing may take their place. Prints those
+//!   found given (a plain file in place of the placeholder), and those wrong
+//!   in bytes or time; then how many are placeholders with nothing on the
+//!   disk again, and reads all once more.
+//! - `many-fail [FILES] [LOAD] [MS]`: the same, failing halfway: every file
+//!   is to be read right or not at all.
 //! - `clean`: unregisters the sync root and removes `DIR\stream`.
 
 #[cfg(windows)]
@@ -67,6 +77,11 @@ fn main() {
     let work = PathBuf::from(args.first().expect("DIR"));
     let mode = args.get(1).map_or("ok", String::as_str);
     let root = work.join("stream");
+    let num = |i: usize, or: usize| args.get(i).map_or(or, |n| n.parse().expect("a number"));
+    if mode == "many-read" {
+        many_read(&work, num(2, 600), num(3, 0));
+        return;
+    }
     if mode == "clean" {
         let r = cloud_win::remove_at(&root);
         println!("probe: clean: {r:?}; stream left: {}", root.exists());
@@ -75,6 +90,15 @@ fn main() {
     let mib: u64 = args.get(2).map_or(32, |n| n.parse().expect("MIB"));
     let rate: u64 = args.get(3).map_or(4, |n| n.parse().expect("MIB_PER_S"));
     cloud_win::start_at(&root).expect("sync root");
+
+    if mode == "many" || mode == "many-fail" {
+        many(
+            &work,
+            [num(2, 600), num(3, 0), num(4, 0)],
+            mode == "many-fail",
+        );
+        return;
+    }
 
     let id = clip::files::copy_id();
     let dir = work.join("incoming").join(format!("{id:016x}"));
@@ -282,6 +306,188 @@ fn main() {
     println!("probe: let go; placeholders there: {}", copy_dir.exists());
     let let_go = Instant::now();
     while copy_dir.exists() && let_go.elapsed() < Duration::from_secs(60) {
+        thread::sleep(Duration::from_millis(500));
+    }
+    println!(
+        "probe: {:.1} s after letting go, placeholders there: {}",
+        let_go.elapsed().as_secs_f64(),
+        copy_dir.exists()
+    );
+}
+
+/// The bytes of the `many` mode's file `i`, and when it was changed.
+#[cfg(windows)]
+fn many_file(i: usize) -> (Vec<u8>, std::time::SystemTime) {
+    let n = 1000 + i % 600 * 137;
+    let at = std::time::Duration::from_secs(1_000_000_000 + i as u64);
+    (
+        (0..n).map(|k| ((k + i) % 251) as u8).collect(),
+        std::time::UNIX_EPOCH + at,
+    )
+}
+
+/// Not on the disk whole: a placeholder nothing filled.
+#[cfg(windows)]
+const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+/// The reader of the `many` mode, of the `n` files in `dir`.
+#[cfg(windows)]
+fn many_read(dir: &std::path::Path, n: usize, load: usize) {
+    use std::collections::HashMap;
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const FILE_SHARE_READ: u32 = 1;
+    let path = |i: usize| dir.join(format!("f{i:04}"));
+    let started = Instant::now();
+    let (next, end) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let early: Mutex<HashMap<usize, File>> = Mutex::default();
+    let [given, open, failed, wrong] = [const { AtomicUsize::new(0) }; 4];
+    let add = |c: &AtomicUsize, b: bool| {
+        c.fetch_add(usize::from(b), Ordering::SeqCst);
+    };
+    let read = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::SeqCst);
+            if i >= n {
+                return;
+            }
+            // Two at different distances, one letting nobody move it.
+            for (ahead, every, share) in [(100, 10, 7), (40, 25, FILE_SHARE_READ)] {
+                if (i + ahead) % every == 0 && i + ahead < n {
+                    let f = File::options()
+                        .read(true)
+                        .share_mode(share)
+                        .open(path(i + ahead));
+                    if let Ok(f) = f {
+                        early.lock().unwrap().insert(i + ahead, f);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_micros((i * 7919 % 5000) as u64));
+            let (bytes, modified) = many_file(i);
+            let filled = fs::metadata(path(i))
+                .is_ok_and(|m| m.file_attributes() & RECALL_ON_DATA_ACCESS == 0);
+            let opened = early.lock().unwrap().remove(&i);
+            add(&given, filled);
+            add(&open, opened.is_some());
+            let mut got = Vec::new();
+            let r = opened
+                .map_or_else(|| File::open(path(i)), Ok)
+                .and_then(|mut f| {
+                    f.read_to_end(&mut got)?;
+                    f.metadata()?.modified()
+                });
+            match r {
+                Ok(at) if got == bytes && at == modified => {}
+                Ok(at) => {
+                    add(&wrong, true);
+                    println!("probe: f{i:04} WRONG: {} bytes, {at:?}", got.len());
+                }
+                Err(_) => add(&failed, true),
+            }
+        }
+    };
+    thread::scope(|s| {
+        for _ in 0..load {
+            s.spawn(|| {
+                while !end.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        let readers: Vec<_> = (0..4).map(|_| s.spawn(read)).collect();
+        for r in readers {
+            r.join().unwrap();
+        }
+        end.store(true, Ordering::Relaxed);
+    });
+    let of = |c: &AtomicUsize| c.load(Ordering::SeqCst);
+    println!(
+        "probe: {n} files in {:.1} s: {} found given or filled, {} opened early, {} not to be read, {} wrong",
+        started.elapsed().as_secs_f64(),
+        of(&given),
+        of(&open),
+        of(&failed),
+        of(&wrong)
+    );
+}
+
+/// The `many` mode, with `n` files, `load` threads computing and `ms` between
+/// two files coming in; `fail`: halfway the copy does not come any more.
+#[cfg(windows)]
+fn many(work: &std::path::Path, [n, load, ms]: [usize; 3], fail: bool) {
+    use std::fs::{self, File};
+    use std::os::windows::fs::MetadataExt;
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use clip::files::stream::Feed;
+    use clip::files::{Entry, cloud_win};
+
+    let id = clip::files::copy_id();
+    let dir = work.join("incoming").join(format!("{id:016x}"));
+    fs::create_dir_all(&dir).unwrap();
+    let entries: Vec<Entry> = (0..n)
+        .map(|i| Entry {
+            name: format!("f{i:04}"),
+            size: many_file(i).0.len() as u64,
+            dir: false,
+            src: None,
+            meta: clip::files::meta::FileMeta {
+                modified: Some((1_000_000_000 + i as i64, 0)),
+                exec: None,
+            },
+        })
+        .collect();
+    let feed = Feed::new(id, dir.clone(), Arc::from(entries));
+    let placed = cloud_win::place(&feed).expect("placeholders");
+    let writer = {
+        let feed = feed.clone();
+        thread::spawn(move || {
+            for i in 0..n {
+                if fail && i == n / 2 {
+                    feed.fail("called off");
+                    return;
+                }
+                let (bytes, modified) = many_file(i);
+                let path = dir.join(format!("f{i:04}"));
+                fs::write(&path, bytes).unwrap();
+                let f = File::options().write(true).open(&path).unwrap();
+                f.set_modified(modified).unwrap();
+                feed.progress();
+                thread::sleep(Duration::from_millis(ms as u64));
+            }
+            feed.done();
+        })
+    };
+    let copy_dir = placed.paths()[0].parent().unwrap().to_path_buf();
+    for _ in 0..2 {
+        let reader = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(&copy_dir)
+            .args(["many-read", &n.to_string(), &load.to_string()])
+            .status();
+        assert!(reader.unwrap().success());
+        thread::sleep(Duration::from_secs(12));
+        let empty = placed.paths().iter().filter(|p| {
+            fs::metadata(p).is_ok_and(|m| m.file_attributes() & RECALL_ON_DATA_ACCESS != 0)
+        });
+        println!(
+            "probe: 12 s later {} have nothing on the disk",
+            empty.count()
+        );
+    }
+    writer.join().unwrap();
+    drop(placed);
+    drop(feed);
+    let let_go = Instant::now();
+    while copy_dir.exists() && let_go.elapsed() < Duration::from_secs(120) {
         thread::sleep(Duration::from_millis(500));
     }
     println!(

@@ -27,6 +27,14 @@
 //! program reads in parts. A program reading all of a large file in one
 //! piece first thing after opening it, before it is in, fails so too.
 //!
+//! A program reading file after file (Explorer copying a folder) finds the
+//! small ones further on as plain files: the received file itself, under a
+//! second name (a hard link) in place of its placeholder, once it is done
+//! with ([`Placements::next_to_give`]). Filling a placeholder takes Windows
+//! longer than copying a small file does, and writes its bytes once more.
+//! Windows tells nothing of those, so a placeholder is left among them every
+//! [`LEFT_EVERY`] files to say how far the program is.
+//!
 //! The folder goes once nothing offers the copy and nothing happened to it
 //! for [`GRACE`] (a program that took the paths may open them a little
 //! later), with no placeholder open: as Windows tells, or, as a program
@@ -59,6 +67,17 @@ pub(crate) const PAGE: u64 = 4096;
 const CHUNK: usize = 1 << 20;
 /// How long the placeholders of a copy nothing offers nor has open stay.
 pub(crate) const GRACE: Duration = Duration::from_secs(10);
+/// [`GRACE`] of a copy with files given ahead ([`Placements::next_to_give`]),
+/// whose reading Windows does not tell of.
+pub(crate) const GRACE_GIVEN: Duration = Duration::from_secs(60);
+/// How many entries past the one a program opened last files are given.
+pub(crate) const AHEAD: usize = 64;
+/// Of so many files in a row one is left a placeholder, sooner when those
+/// given since the last one hold [`LEFT_BYTES`]: opening it tells how far
+/// the program is, and that it still reads.
+pub(crate) const LEFT_EVERY: usize = 32;
+/// See [`LEFT_EVERY`].
+pub(crate) const LEFT_BYTES: u64 = 4 << 20;
 /// How long nothing of a copy is open before a read stopped in the middle
 /// counts as given up: a program that looks into a file and opens it again
 /// to copy it does so sooner.
@@ -355,9 +374,34 @@ struct Placement {
     emptied: HashSet<usize>,
     /// Files opened that Windows asked no bytes of since.
     fresh: HashSet<usize>,
+    /// Files with the received file itself in place of their placeholder.
+    given: HashSet<usize>,
+    /// The entries looked at to give: given, or left as they are.
+    seen: HashSet<usize>,
+    /// The files given in a row last, and the bytes in them.
+    row: (usize, u64),
+    /// The entry opened last by a program reading file after file.
+    at: usize,
+    /// A thread gives files now.
+    giving: bool,
+    /// A file that could not be given was told of.
+    told: bool,
+    /// None can be: the disk the received files are on does no such thing.
+    cannot: bool,
     /// The drop of the offer that went last was taken by nothing, and
     /// nothing opened it since: it goes without waiting for [`GRACE`].
     unwanted: bool,
+}
+
+impl Placement {
+    /// How long it stays after something last happened to it.
+    fn grace(&self) -> Duration {
+        if self.given.is_empty() {
+            GRACE
+        } else {
+            GRACE_GIVEN
+        }
+    }
 }
 
 /// What to do about a copy nothing offers ([`Placements::sweep`]).
@@ -369,8 +413,8 @@ pub(crate) enum Sweep {
     Wait,
     /// Nothing has it open: its folder goes (the feed, to let go of).
     Remove,
-    /// Windows told of placeholders still open: its folder goes if none
-    /// is open after all.
+    /// Windows told of placeholders still open, or has files it tells
+    /// nothing of: its folder goes if none is open after all.
     IfClosed,
 }
 
@@ -407,6 +451,13 @@ impl Placements {
                 served: HashSet::new(),
                 emptied: HashSet::new(),
                 fresh: HashSet::new(),
+                given: HashSet::new(),
+                seen: HashSet::new(),
+                row: (0, 0),
+                at: 0,
+                giving: false,
+                told: false,
+                cannot: false,
                 unwanted: false,
             },
         ));
@@ -498,6 +549,87 @@ impl Placements {
         }
     }
 
+    /// Placeholder `index` of copy `id` was opened, by a program that reads
+    /// file after file when another was served before: the files after it
+    /// are to be given. True when no thread does: one is to
+    /// ([`Placements::next_to_give`]).
+    pub fn reads_on(&mut self, id: u64, index: usize) -> bool {
+        let Some(p) = self.get(id) else {
+            return false;
+        };
+        if p.cannot || !p.served.iter().any(|i| *i != index) {
+            return false;
+        }
+        p.at = index;
+        !std::mem::replace(&mut p.giving, true)
+    }
+
+    /// The next file of copy `id` to give, at most [`AHEAD`] entries past
+    /// the one opened last: a small one nothing asked bytes of yet. `None`
+    /// when there is none now; the thread asking is done then. What became
+    /// of it is told with [`Placements::gave`] or [`Placements::rests`].
+    pub fn next_to_give(&mut self, id: u64) -> Option<(Arc<Feed>, usize)> {
+        let p = self.get(id)?;
+        for i in p.at + 1..=p.at.saturating_add(AHEAD) {
+            let Some(e) = p.feed.entries().get(i) else {
+                break;
+            };
+            if p.seen.contains(&i) {
+                continue;
+            }
+            let (files, bytes) = p.row;
+            let small = !e.dir && (1..=OPEN_SMALL).contains(&e.size);
+            let left = files + 1 >= LEFT_EVERY || bytes + e.size > LEFT_BYTES;
+            if small && !left && !p.fetched.contains(&i) {
+                return Some((p.feed.clone(), i));
+            }
+            if !e.dir {
+                p.row = (0, 0);
+            }
+            p.seen.insert(i);
+        }
+        p.giving = false;
+        None
+    }
+
+    /// File `index` of copy `id` was given (`done`), or stays a placeholder.
+    pub fn gave(&mut self, id: u64, index: usize, done: bool) {
+        let Some(p) = self.get(id) else {
+            return;
+        };
+        p.seen.insert(index);
+        if done {
+            let size = p.feed.entries().get(index).map_or(0, |e| e.size);
+            p.given.insert(index);
+            p.row = (p.row.0 + 1, p.row.1 + size);
+        } else {
+            p.row = (0, 0);
+        }
+    }
+
+    /// A file of copy `id` could not be given: whether it is the first.
+    pub fn first_not_given(&mut self, id: u64) -> bool {
+        self.get(id)
+            .is_some_and(|p| !std::mem::replace(&mut p.told, true))
+    }
+
+    /// No file of copy `id` can be given: the thread giving them ends, and
+    /// none begins again.
+    pub fn cannot_give(&mut self, id: u64) {
+        if let Some(p) = self.get(id) {
+            p.cannot = true;
+            p.giving = false;
+        }
+    }
+
+    /// The thread giving files of copy `id` ends: the next one is not in
+    /// yet. The program comes to its placeholder, which starts another.
+    pub fn rests(&mut self, id: u64) {
+        if let Some(p) = self.get(id) {
+            p.giving = false;
+        }
+    }
+
     /// The feed of copy `id` to give up, once: when nothing of it was open
     /// for [`CONFIRM`] after something had it open for [`HELD`], it is
     /// still coming, and a file of it was read but not to its end. The
@@ -525,7 +657,8 @@ impl Placements {
         if p.open > 0 || now.duration_since(p.last) < CONFIRM {
             return Vec::new();
         }
-        let mut now: Vec<usize> = p.served.difference(&p.emptied).copied().collect();
+        let left = p.served.difference(&p.emptied);
+        let mut now: Vec<usize> = left.filter(|i| !p.given.contains(i)).copied().collect();
         now.sort_unstable();
         let mut out = Vec::new();
         for i in now {
@@ -544,9 +677,9 @@ impl Placements {
         };
         if p.owners > 0 {
             Sweep::Done
-        } else if !p.unwanted && now.duration_since(p.last) < GRACE {
+        } else if !p.unwanted && now.duration_since(p.last) < p.grace() {
             Sweep::Wait
-        } else if p.open == 0 {
+        } else if p.open == 0 && p.given.is_empty() {
             Sweep::Remove
         } else {
             Sweep::IfClosed
@@ -1335,7 +1468,58 @@ mod imp {
     ) {
         // SAFETY: as Windows passes it.
         if let Some((id, index)) = unsafe { file_of(&*info) } {
-            lock(&PLACED).opened(id, index, Instant::now());
+            let begins = {
+                let mut p = lock(&PLACED);
+                p.opened(id, index, Instant::now());
+                p.reads_on(id, index)
+            };
+            if begins {
+                let spawned = thread::Builder::new()
+                    .name("cloud-give".into())
+                    .spawn(move || give_ahead(id));
+                if spawned.is_err() {
+                    lock(&PLACED).rests(id);
+                }
+            }
+        }
+    }
+
+    /// Gives the files of copy `id` that are next ([`Placements::next_to_give`]).
+    fn give_ahead(id: u64) {
+        let Ok(cloud) = cloud() else {
+            return;
+        };
+        let dir = copy_dir(&cloud.root, id);
+        // One thread at a time gives files of a copy.
+        let link = dir.with_extension("link");
+        loop {
+            let next = lock(&PLACED).next_to_give(id);
+            let Some((feed, index)) = next else {
+                return;
+            };
+            if !feed.file_done(index) {
+                return lock(&PLACED).rests(id);
+            }
+            let e = &feed.entries()[index];
+            let mut to = dir.clone();
+            to.extend(e.name.split('/'));
+            // The received file itself, by way of another name. A program
+            // that has the placeholder open reads on from that one.
+            if let Err(e) = fs::hard_link(feed.path(e), &link) {
+                note(&format!("copy {id:016x}: all stay placeholders: {e}"));
+                return lock(&PLACED).cannot_give(id);
+            }
+            let given = fs::rename(&link, &to);
+            let mut p = lock(&PLACED);
+            p.gave(id, index, given.is_ok());
+            if let Err(e) = given {
+                let first = p.first_not_given(id);
+                drop(p);
+                let _ = fs::remove_file(&link);
+                if first {
+                    note(&format!("{} stays a placeholder: {e}", to.display()));
+                }
+            }
         }
     }
 
@@ -1855,6 +2039,113 @@ mod tests {
         };
         assert_ne!(ok, 0);
         Duration::from_nanos((kernel + user) * 100)
+    }
+
+    /// The files [`Placements::next_to_give`] says now, each given.
+    fn give_all(p: &mut Placements, id: u64) -> Vec<usize> {
+        let mut out = Vec::new();
+        while let Some((_, i)) = p.next_to_give(id) {
+            p.gave(id, i, true);
+            out.push(i);
+        }
+        out
+    }
+
+    #[test]
+    fn small_files_after_those_read_are_given_but_for_one_in_a_row() {
+        let t = TempDir::new("cloud-ahead");
+        let mut entries = vec![folder("d")];
+        entries.extend((1..200).map(|i| file(&format!("d/f{i}"), 10)));
+        entries[5] = file("d/big", OPEN_SMALL + 1);
+        entries[7] = file("d/empty", 0);
+        let f = Feed::new(1, t.0.join(dir_name(1)), Arc::from(entries));
+        let mut p = Placements::default();
+        let t0 = Instant::now();
+        p.own(&f, t0);
+        // Looking into one file is not reading file after file.
+        p.opened(1, 1, t0);
+        assert!(!p.reads_on(1, 1));
+        p.fetched(1, 1, t0);
+        p.served(1, 1);
+        assert!(!p.reads_on(1, 1), "the same file again");
+        assert!(!p.reads_on(2, 1), "another copy");
+        // The next one is.
+        p.fetched(1, 4, t0);
+        assert!(p.reads_on(1, 2));
+        assert!(!p.reads_on(1, 2), "a thread gives them already");
+        let given = give_all(&mut p, 1);
+        let mut want: Vec<usize> = (3..=2 + AHEAD).collect();
+        want.retain(|i| ![4, 5, 7, 7 + LEFT_EVERY].contains(i));
+        assert_eq!(given, want, "not one asked for, big, empty or left");
+        // The one left is opened: those after it, and no other twice.
+        assert!(p.reads_on(1, 7 + LEFT_EVERY));
+        let next = give_all(&mut p, 1);
+        assert_eq!(next[0], 3 + AHEAD);
+        assert_eq!(next.last(), Some(&(6 + LEFT_EVERY + AHEAD)), "one left");
+        // Not in yet, or open: another try at the next one opened.
+        assert!(p.reads_on(1, 150));
+        assert_eq!(p.next_to_give(1).unwrap().1, 151);
+        p.rests(1);
+        assert!(p.reads_on(1, 150));
+        assert_eq!(p.next_to_give(1).unwrap().1, 151);
+        p.gave(1, 151, false);
+        assert_eq!(p.next_to_give(1).unwrap().1, 152);
+        // Another file looked into further on: those between are given still.
+        assert!(!p.reads_on(1, 180), "still at it");
+        assert_eq!(p.next_to_give(1).unwrap().1, 181);
+        p.reads_on(1, 151);
+        assert_eq!(p.next_to_give(1).unwrap().1, 152);
+        assert!(p.first_not_given(1) && !p.first_not_given(1));
+        assert!(!p.first_not_given(2), "another copy");
+        // To the end of the copy.
+        assert_eq!(give_all(&mut p, 1).last(), Some(&199));
+        assert!(p.reads_on(1, 199));
+        assert!(give_all(&mut p, 1).is_empty());
+        assert!(p.reads_on(1, 199));
+        p.cannot_give(1);
+        assert!(!p.reads_on(1, 199), "nor does another thread try");
+    }
+
+    #[test]
+    fn few_bytes_are_given_before_one_is_left() {
+        let t = TempDir::new("cloud-ahead-bytes");
+        let entries: Vec<Entry> = (0..40)
+            .map(|i| file(&format!("f{i}"), OPEN_SMALL))
+            .collect();
+        let f = Feed::new(1, t.0.join(dir_name(1)), Arc::from(entries));
+        let mut p = Placements::default();
+        p.own(&f, Instant::now());
+        p.served(1, 0);
+        assert!(p.reads_on(1, 1));
+        let given = give_all(&mut p, 1);
+        let row = (LEFT_BYTES / OPEN_SMALL) as usize;
+        assert_eq!(given[..row], (2..2 + row).collect::<Vec<_>>());
+        assert_eq!(given[row], 2 + row + 1, "one left between");
+    }
+
+    #[test]
+    fn files_given_stay_longer_and_are_not_emptied() {
+        let t = TempDir::new("cloud-given");
+        let mut p = Placements::default();
+        let f = Feed::new(
+            1,
+            t.0.join(dir_name(1)),
+            Arc::from(vec![file("a", 4), file("b", 4), file("c", 4)]),
+        );
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        p.own(&f, t0);
+        p.opened(1, 0, t0);
+        p.served(1, 0);
+        p.served(1, 2);
+        p.gave(1, 2, true);
+        p.closed(1, t0);
+        assert_eq!(p.to_empty(1, at(5)), ["a"], "not the received file");
+        assert!(p.disown(1, t0));
+        assert_eq!(p.sweep(1, at(GRACE_GIVEN.as_secs() - 1)), Sweep::Wait);
+        // Windows does not tell of one open there.
+        assert_eq!(p.sweep(1, at(GRACE_GIVEN.as_secs())), Sweep::IfClosed);
+        assert!(p.expire(1).is_some());
     }
 
     #[test]
