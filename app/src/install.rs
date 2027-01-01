@@ -5770,21 +5770,28 @@ mod tests {
 
     #[test]
     fn uninstall_stops_only_a_floe_of_the_installed_program() {
+        use std::io::Read;
         use std::process::Stdio;
         let dir = std::env::temp_dir().join(format!("floe-runs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("bin")).unwrap();
         std::os::unix::fs::symlink(dir.join("bin"), dir.join("link")).unwrap();
         // Stands for Floe: a shell waiting for a line, with the lock open.
+        // It says so once it runs: until then the process still is one of
+        // this program, which Floe never is with the lock open.
         let run = |name: &str, lock: &Path| {
             let program = dir.join(name);
             fs::copy("/bin/sh", &program).unwrap();
             let lock = fs::File::options().append(true).create(true).open(lock);
             let mut cmd = Command::new(&program);
-            cmd.args(["-c", "read x"])
+            cmd.args(["-c", "echo >&2; read x"])
                 .stdin(Stdio::piped())
-                .stdout(lock.unwrap());
-            proto::child::spawn(&mut cmd).unwrap()
+                .stdout(lock.unwrap())
+                .stderr(Stdio::piped());
+            let mut child = proto::child::spawn(&mut cmd).unwrap();
+            let runs = child.stderr.as_mut().unwrap().read_exact(&mut [0]);
+            runs.unwrap();
+            child
         };
         let (bin, lock, other) = (
             dir.join("bin/floe"),
