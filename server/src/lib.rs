@@ -407,6 +407,18 @@ pub(crate) fn held_ports(
     Ok(Some((l.try_clone_private()?, u.try_clone_private()?)))
 }
 
+/// Whether [`held_ports`] has the ports on `addr` or could bind them now,
+/// waiting as it does; false when `status` was asked to quit meanwhile. They
+/// are let go of again: a client is refused, not left without an answer, for
+/// as long as nothing takes connections.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_ports(addr: SocketAddr, status: &Status) -> Result<bool, ServerError> {
+    if lock(&PORTS).as_ref().is_some_and(|(a, _, _)| *a == addr) {
+        return Ok(true);
+    }
+    Ok(bind_ports(addr, status)?.is_some())
+}
+
 /// Binds TCP and UDP on `addr`, trying again for [`BIND_WAIT`] while either
 /// is in use: the server before this one lets go of both only as it ends.
 /// `None` when `status` was asked to quit meanwhile.

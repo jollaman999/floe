@@ -37,6 +37,7 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,10 +111,10 @@ pub(crate) fn run(
     status: Arc<Status>,
 ) -> Result<(), ServerError> {
     start_time();
-    let Some(first) = open_unless(|| status.quit_requested(), Backend::open) else {
+    let Some(first) = open_first(cfg.listen, &status, Backend::open)? else {
         return Ok(());
     };
-    let sessions = Arc::new(Sessions::new(first?, Arc::new(Backend::open)));
+    let sessions = Arc::new(Sessions::new(first, Arc::new(Backend::open)));
     let Some((listener, udp)) = crate::held_ports(cfg.listen, &status)? else {
         return Ok(());
     };
@@ -128,6 +129,21 @@ pub(crate) fn run(
         move |p| s1.start_capture(p),
         move || s2.with(|b| b.open_clipboard()),
     )
+}
+
+/// What `open` comes to, once the ports on `listen` are known to be free:
+/// without them the server cannot run, and it is started again every few
+/// seconds, each time with a new session and maybe a dialog for nothing.
+/// `None` once `status` was asked to quit.
+fn open_first<B: Send>(
+    listen: SocketAddr,
+    status: &Status,
+    open: impl FnOnce(Arc<Attempt>) -> Result<B, ServerError> + Send,
+) -> Result<Option<B>, ServerError> {
+    if !crate::try_ports(listen, status)? {
+        return Ok(None);
+    }
+    open_unless(|| status.quit_requested(), open).transpose()
 }
 
 /// How often [`open_unless`] looks whether to call it off.
@@ -2025,6 +2041,36 @@ mod tests {
             open_unless(|| false, |_| Err::<(), _>(ServerError::Unsupported)),
             Some(Err(ServerError::Unsupported))
         ));
+    }
+
+    #[test]
+    fn no_session_is_opened_while_the_ports_cannot_be_had() {
+        let status = Status::new();
+        // Nothing binds a link-local address without its interface, whatever
+        // the system's settings (`ip_nonlocal_bind`).
+        let none = "[fe80::1]:0".parse().unwrap();
+        let mut asked = false;
+        let r = open_first(none, &status, |_| {
+            asked = true;
+            Ok(())
+        });
+        assert!(r.is_err());
+        assert!(!asked, "a session was opened for a server that cannot run");
+    }
+
+    #[test]
+    fn a_client_is_refused_while_the_first_session_is_opened() {
+        let status = Status::new();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap();
+        drop(free);
+        let r = open_first(addr, &status, |_| {
+            Ok(std::net::TcpStream::connect(addr).map(|_| ()))
+        });
+        let refused = r.unwrap().unwrap().unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        // And the ports are there to be bound after it.
+        assert!(crate::bind_ports(addr, &status).unwrap().is_some());
     }
 
     #[test]
