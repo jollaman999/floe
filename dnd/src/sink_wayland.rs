@@ -276,7 +276,7 @@ impl WaylandSink {
         let said = taking.clone();
         let off = self.off.clone();
         let (settling, settled) = mpsc::channel();
-        self.settled = Some(settled).filter(|_| self.stir.is_some());
+        self.settled = Some(settled).filter(|_| self.stir.is_some() || self.held.is_some());
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
@@ -819,7 +819,7 @@ impl Grip {
     /// The same once the drag started, before the compositor answered: it
     /// tells the surface of no button while a drag goes on.
     fn starting(&mut self, code: u32, down: bool) -> Do {
-        match !down && !self.gone_up && self.button == Some(code) {
+        match !down && self.button == Some(code) {
             true => self.up(),
             false => Do::Nothing,
         }
@@ -1031,8 +1031,10 @@ fn run(
             let _ = ready.send(Err(e.into()));
             break;
         }
+        // With the button known to be up the press asked for starts it.
         if st.phase == Phase::Armed
             && !st.grip.clicked
+            && !st.grip.gone_up
             && (armed_at.is_some_and(|t| t.elapsed() >= CLICK_AFTER)
                 || st.grip.counted && st.pressed.is_some_and(|p| p.1.elapsed() >= CLICK_SOON))
             && let Some(click) = st.click.clone()
@@ -1058,9 +1060,13 @@ fn run(
                 stir();
             }
         }
+        // The user's own button-up, which no one waited for.
+        if st.dropped && st.stir.is_none() {
+            st.settling = None;
+        }
         if st.phase == Phase::Dragging
             && !st.dropped
-            && let (Some(begun), Some(stir)) = (st.begun, &st.stir)
+            && let Some(begun) = st.begun
         {
             let listed = st.listed.map(|t| t.elapsed());
             let settles = settles(st.taking.get(), st.said.bare, begun.elapsed(), listed);
@@ -1068,11 +1074,14 @@ fn run(
             if settles != Settles::Done
                 && st.down.is_none()
                 && st.stirred.is_none_or(|t| t.elapsed() >= POLL)
+                && let Some(stir) = &st.stir
             {
                 stir();
                 st.stirred = Some(Instant::now());
             }
-            if settles != Settles::Stir {
+            // On a server the core lets go of that very button next.
+            let own_wait = st.stir.is_none() && st.down.is_some();
+            if settles != Settles::Stir && !own_wait {
                 st.settling = None;
             }
         }
@@ -1757,7 +1766,6 @@ mod tests {
         assert_eq!(g.starting(MIDDLE, false), Do::Nothing);
         assert_eq!(g.starting(LEFT, false), Do::Hold);
         assert_eq!(g.armed(LEFT, true), Do::Start);
-        assert_eq!(g.starting(LEFT, false), Do::Nothing, "once");
         assert!(g.gone_up);
         // The click there: its button-up starts it.
         let mut g = grip(false, true);
@@ -1785,10 +1793,123 @@ mod tests {
         let mut g = grip(true, false);
         assert_eq!(g.armed(LEFT, true), Do::Start);
         assert!(g.gone_up);
+        // The core lets go of it right away, knowing of the button-up
+        // already: that drag did not begin either.
+        assert_eq!(g.starting(MIDDLE, false), Do::Nothing);
+        assert_eq!(g.starting(LEFT, false), Do::Hold);
+        assert_eq!(g.armed(LEFT, true), Do::Start);
         // Late, with the click on its way: its let go comes next.
         let mut g = grip(true, true);
         assert_eq!(g.armed(LEFT, true), Do::Nothing);
         assert_eq!(g.armed(LEFT, false), Do::Hold);
+    }
+
+    #[test]
+    fn a_servers_button_up_waits_until_the_drag_is_taken() {
+        let settled_after = |set: fn(&mut St)| {
+            // A compositor that says nothing.
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = match Connection::from_socket(ours) {
+                Err(e @ wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("no libwayland-client here ({e}): test skipped");
+                    return None;
+                }
+                c => c.unwrap(),
+            };
+            let queue = conn.new_event_queue();
+            let mut st = St::new(String::new(), |_| {}, None);
+            let (settling, settled) = mpsc::channel();
+            st.phase = Phase::Dragging;
+            st.begun = Some(Instant::now());
+            st.settling = Some(settling);
+            set(&mut st);
+            let (ready, _begun) = mpsc::sync_channel(1);
+            let (tx, rx, wake) = Cmds::new().unwrap();
+            let drag = thread::spawn(move || {
+                run(
+                    conn,
+                    queue,
+                    st,
+                    &ready,
+                    (&rx, &wake),
+                    &mut Told(None),
+                    &Kept::default(),
+                );
+            });
+            let t = Instant::now();
+            let told: Result<(), _> = settled.recv_timeout(Duration::from_secs(5));
+            assert_eq!(told, Err(mpsc::RecvTimeoutError::Disconnected));
+            let took = t.elapsed();
+            tx.send(Cmd::Cancel);
+            drag.join().unwrap();
+            Some(took)
+        };
+        // Nothing asks for the list.
+        let Some(asked) = settled_after(|_| {}) else {
+            return;
+        };
+        assert!(asked >= ASKS_WAIT - POLL && asked < TAKES_WAIT, "{asked:?}");
+        // Taken, or dropped by the user's button-up, which was never held.
+        let taken = settled_after(|st| {
+            st.said.target(Some(URI_LIST), Instant::now());
+            st.said.action(DndAction::Copy);
+        });
+        assert!(taken.unwrap() < ASKS_WAIT / 2, "{taken:?}");
+        let dropped = settled_after(|st| st.dropped = true);
+        assert!(dropped.unwrap() < ASKS_WAIT / 2, "{dropped:?}");
+    }
+
+    #[test]
+    fn no_click_goes_in_for_a_drag_that_begins_again() {
+        let clicks_in = |gone_up| {
+            // A compositor that says nothing.
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = match Connection::from_socket(ours) {
+                Err(e @ wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("no libwayland-client here ({e}): test skipped");
+                    return None;
+                }
+                c => c.unwrap(),
+            };
+            let queue = conn.new_event_queue();
+            let clicks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let n = clicks.clone();
+            let click: Click = Arc::new(move || {
+                n.fetch_add(1, Ordering::SeqCst);
+            });
+            let mut st = St::new(String::new(), |_| {}, Some(click));
+            st.phase = Phase::Armed;
+            st.grip = Grip {
+                counted: true,
+                clicked: false,
+                button: evdev(proto::BUTTON_LEFT),
+                gone_up,
+            };
+            st.pressed = Some((proto::BUTTON_LEFT, Instant::now()));
+            let (ready, _begun) = mpsc::sync_channel(1);
+            let (tx, rx, wake) = Cmds::new().unwrap();
+            let drag = thread::spawn(move || {
+                run(
+                    conn,
+                    queue,
+                    st,
+                    &ready,
+                    (&rx, &wake),
+                    &mut Told(None),
+                    &Kept::default(),
+                );
+            });
+            thread::sleep(CLICK_SOON * 3);
+            tx.send(Cmd::Cancel);
+            drag.join().unwrap();
+            Some(clicks.load(Ordering::SeqCst))
+        };
+        // The user holds the button down: GNOME takes no second press.
+        let Some(held) = clicks_in(false) else {
+            return;
+        };
+        assert_eq!(held, 1);
+        assert_eq!(clicks_in(true), Some(0));
     }
 
     #[test]

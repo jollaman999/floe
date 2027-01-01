@@ -72,6 +72,11 @@ use proto::{Msg, Spot};
 
 use crate::SinkFiles;
 
+/// How long a button-up waits at most for the drag to be taken
+/// ([`DragSink::starting`]), with no [`Beginner`] to wait for it.
+#[cfg(any(target_os = "linux", test))]
+const FOLLOWS_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The server's side of a file drag from a client; see the module comment.
 /// The capture calls `start` and `up`, the hub the [`SinkFiles`] calls: the
 /// files come in, or the copy is called off (no drop, only the button goes
@@ -867,6 +872,15 @@ impl<H: Host + Clone + 'static> Dropper<H> {
             return;
         }
         self.pressed &= !bit(button);
+        // Thrown over, the button was up by the time the drag began: it would
+        // drop before the window under the cursor took the drag.
+        #[cfg(any(target_os = "linux", test))]
+        if !self.apart {
+            let follows = lock(&self.sink).starting();
+            if let Some(follows) = follows {
+                let _ = follows.recv_timeout(FOLLOWS_WAIT);
+            }
+        }
         if let Some(at) = at {
             self.ctl.late_button(button, false, at);
             return;
@@ -1355,6 +1369,10 @@ impl DragSink for Pressed {
         self.inner.taking()
     }
 
+    fn starting(&mut self) -> Option<Receiver<()>> {
+        self.inner.starting()
+    }
+
     fn landing(&mut self, landing: Landing) {
         self.inner.landing(landing);
     }
@@ -1497,6 +1515,60 @@ mod tests {
         fn landing(&mut self, landing: Landing) {
             *lock(&self.landing) = Some(landing);
         }
+    }
+
+    /// A sink whose drag is to be taken before its button goes up.
+    struct TakenLate(FakeSink, Option<Receiver<()>>);
+
+    impl DragSink for TakenLate {
+        fn begin(&mut self, paths: Vec<PathBuf>) -> Result<(), String> {
+            self.0.begin(paths)
+        }
+
+        fn cancel(&mut self) {
+            self.0.cancel();
+        }
+
+        fn dropped(&mut self) {
+            self.0.dropped();
+        }
+
+        fn press_after_begin(&self) -> bool {
+            true
+        }
+
+        fn starting(&mut self) -> Option<Receiver<()>> {
+            self.1.take()
+        }
+    }
+
+    #[test]
+    fn the_button_of_a_drag_thrown_over_goes_up_once_the_drag_is_taken() {
+        let sink = FakeSink {
+            calls: Arc::default(),
+            press_after: true,
+            left_only: false,
+            landing: Arc::default(),
+        };
+        let (taken, starting) = mpsc::channel();
+        let (tx, buttons) = mpsc::channel();
+        let host = FakeHost(tx, Arc::default());
+        let sink = Box::new(TakenLate(sink, Some(starting)));
+        let mut d = Dropper::new(sink, host, Some(root()), Box::new(|_| {})).unwrap();
+        // The cursor came over with the button up already.
+        d.start(7, vec!["a.txt".into()], bit(BUTTON_LEFT));
+        d.files(7, vec![root().join("a.txt")]);
+        let drop = thread::spawn(move || {
+            d.up(BUTTON_LEFT, None);
+            d
+        });
+        let wait = Duration::from_secs(5);
+        assert_eq!(buttons.recv_timeout(wait), Ok((BUTTON_LEFT, true)));
+        let early = buttons.recv_timeout(Duration::from_millis(100));
+        assert!(early.is_err(), "let go of before it was taken: {early:?}");
+        std::mem::drop(taken);
+        assert_eq!(buttons.recv_timeout(wait), Ok((BUTTON_LEFT, false)));
+        std::mem::drop(drop.join().unwrap());
     }
 
     /// A sink that drops at once: begins only with `begin_streamed` and
