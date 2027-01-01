@@ -3,7 +3,7 @@
 //! codes, and [`Op`]s as `INPUT` records. Kept free of `windows-sys` so it is
 //! tested on every platform; `win.rs` checks the flag values against the API.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -754,6 +754,43 @@ pub struct InFront {
     at: Option<u32>,
     /// What was there before this helper was held up, and when it got on.
     before: Option<([Seen; 2], u32)>,
+    /// Another came to the front and maybe went while it was held up
+    /// ([`Came`]): the keys made since then may be for that one.
+    other: bool,
+    /// A key was left out for that, and whether that is still to be told.
+    left_out: Option<bool>,
+}
+
+/// What came to the front as Windows told of it, in `GetTickCount`'s time:
+/// each window, and whether it is the user's own; 0 for another desktop. For
+/// one that came and went while nobody looked.
+#[derive(Default)]
+pub struct Came(VecDeque<(u32, u32, bool)>);
+
+/// The most of those kept.
+const CAME_KEPT: usize = 32;
+
+impl Came {
+    pub const fn new() -> Came {
+        Came(VecDeque::new())
+    }
+
+    pub fn came(&mut self, at: u32, window: u32, own: bool) {
+        if self.0.len() == CAME_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((at, window, own));
+    }
+
+    /// Whether another than `window` came since `at`; of the user's own, one
+    /// that is not. Also when that is not known any more.
+    pub fn other_since(&self, at: u32, (window, own): (u32, bool)) -> bool {
+        let since = |t: u32| t.wrapping_sub(at) < u32::MAX / 2;
+        let other =
+            |&(t, w, o): &(u32, u32, bool)| since(t) && (w == 0 || w != window && !(own && o));
+        self.0.len() == CAME_KEPT && self.0.front().is_some_and(|f| since(f.0))
+            || self.0.iter().any(other)
+    }
 }
 
 impl InFront {
@@ -775,8 +812,9 @@ impl InFront {
     /// [`UNDER`]): the window, and whether it is the user's own. With none
     /// (0) it is not known whose it is.
     pub fn look(&mut self, seen: [(u32, bool); 2], now: u32) {
-        if self.at.is_some_and(|at| now.wrapping_sub(at) >= HELD_UP) {
+        if self.held_up(now).is_some() {
             self.before = Some((self.seen, now));
+            (self.other, self.left_out) = (false, None);
         }
         self.at = Some(now);
         for (which, (window, own)) in seen.into_iter().enumerate() {
@@ -794,6 +832,27 @@ impl InFront {
                 }
             }
         }
+    }
+
+    /// When this helper was held up until `now`: when it looked last, and
+    /// what was in front then, for [`Came::other_since`].
+    pub fn held_up(&self, now: u32) -> Option<(u32, (u32, bool))> {
+        let at = self.at.filter(|at| now.wrapping_sub(*at) >= HELD_UP)?;
+        Some((at, self.last(FRONT)))
+    }
+
+    /// Another window was in front while it was held up, as found out right
+    /// after [`InFront::look`].
+    pub fn other_came(&mut self) {
+        self.other = self.before.is_some();
+    }
+
+    /// Whether a key was left out, as it may have been for a window that is
+    /// gone ([`InFront::other_came`]): once each time the helper was held up.
+    pub fn left_out(&mut self) -> bool {
+        self.left_out
+            .as_mut()
+            .is_some_and(|new| std::mem::take(new))
     }
 
     /// The window `which` as it was looked last.
@@ -815,12 +874,17 @@ impl InFront {
 
     /// Whether what comes at `now` for the window `which` may go in: it was
     /// made a moment ago, or whenever it was made, no window of an
-    /// administrator's nor another desktop came there or went since.
+    /// administrator's nor another desktop came there or went since. A click
+    /// that went in says what the keys after it are for.
     pub fn takes(&mut self, which: usize, now: u32) -> bool {
         self.before
             .take_if(|(_, at)| now.wrapping_sub(*at) >= CATCHES_UP);
         self.before.is_none_or(|(was, _)| {
             let (was, is) = (was[which], self.seen[which]);
+            if which == FRONT && self.other {
+                self.left_out.get_or_insert(true);
+                return false;
+            }
             was.own && is.own || was.window != 0 && was.window == is.window
         })
     }
@@ -882,7 +946,11 @@ pub fn only_for_front(
         };
         if ago == 0 {
             *off = false;
-            return front.takes(which, now);
+            let takes = front.takes(which, now);
+            if takes && matches!(c, Cmd::Button { .. }) {
+                front.other = false;
+            }
+            return takes;
         }
         *off |= !front.was_there(which, now.wrapping_sub(ago));
         !*off
@@ -1357,6 +1425,67 @@ mod tests {
                 assert!(!front.catches_up(), "{case:?}: later");
             }
         }
+    }
+
+    /// What is typed for another window that comes and goes while the helper
+    /// is held up, a prompt for a password say, is not for the one before.
+    #[test]
+    fn what_piled_up_while_another_window_came_and_went_is_for_neither() {
+        let key = |down| Cmd::Key { code: 30, down };
+        let click = Cmd::Button {
+            button: proto::BUTTON_LEFT,
+            down: true,
+        };
+        let goes = |came: &[(u32, u32, bool)], own: bool, batch: &[Cmd]| {
+            let mut all = Came::new();
+            came.iter().for_each(|&(at, w, own)| all.came(at, w, own));
+            let mut front = InFront::default();
+            front.look([(1, own), (1, own)], 1000);
+            let now = 1000 + HELD_UP;
+            let held = front.held_up(now);
+            front.look([(1, own), (1, own)], now);
+            if held.is_some_and(|(at, was)| all.other_since(at, was)) {
+                front.other_came();
+            }
+            let whole = batch;
+            let mut batch = batch.to_vec();
+            only_for_front(&mut batch, &mut front, 0, &mut false, now);
+            assert_eq!(front.left_out(), batch != whole);
+            assert!(!front.left_out(), "told once");
+            batch
+        };
+        let typed = [key(true), key(false)];
+        let other = [(1100, 2, false), (1400, 1, false)];
+        assert_eq!(goes(&[], false, &typed), typed);
+        assert_eq!(goes(&other, false, &typed), [key(false)]);
+        assert_eq!(
+            goes(&[(900, 2, false), (950, 1, false)], false, &typed),
+            typed
+        );
+        assert_eq!(goes(&[(1100, 1, false)], false, &typed), typed, "the same");
+        assert_eq!(
+            goes(&[(1100, 0, false)], false, &typed),
+            [key(false)],
+            "a desktop"
+        );
+        assert_eq!(goes(&other, true, &typed), [key(false)]);
+        assert_eq!(
+            goes(&[(1100, 2, true)], true, &typed),
+            typed,
+            "the user's own"
+        );
+        assert_eq!(goes(&[(1100, 0, true)], true, &typed), [key(false)]);
+        // A click first: the keys are for what it brought to the front.
+        let clicked = [click, key(true)];
+        assert_eq!(goes(&other, false, &clicked), clicked);
+        // More came than are kept.
+        let many: Vec<_> = (0..40).map(|i| (1100 + i, 1, false)).collect();
+        assert_eq!(goes(&many, false, &typed), [key(false)]);
+        // Across the end of the count.
+        let mut all = Came::new();
+        all.came(5, 2, false);
+        assert!(all.other_since(u32::MAX - 5, (1, false)));
+        assert!(!all.other_since(6, (1, false)));
     }
 
     #[test]

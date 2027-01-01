@@ -44,6 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::inject::OwnFront;
 use crate::session::{Event, Turn};
 use crate::turn::{self, Heard, Opens, Who};
+use crate::winmap;
 
 /// The service that starts the input helper.
 pub const SERVICE: &str = "Floe";
@@ -825,10 +826,44 @@ unsafe extern "system" fn on_switch(
     _: i32,
     _: i32,
     _: u32,
-    _: u32,
+    at: u32,
 ) {
+    lock_came().came(at, 0, false);
     switched();
     stir();
+}
+
+/// The input helper: what came to the front, for [`other_came`].
+static CAME_THERE: Mutex<winmap::Came> = Mutex::new(winmap::Came::new());
+
+fn lock_came() -> std::sync::MutexGuard<'static, winmap::Came> {
+    CAME_THERE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+unsafe extern "system" fn on_helper_front(
+    _: *mut core::ffi::c_void,
+    _: u32,
+    window: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    at: u32,
+) {
+    // One that is gone again is not known: not the user's own.
+    let own = window_level(window).is_some_and(|l| !turn::raised(l));
+    lock_came().came(at, window as usize as u32, own);
+}
+
+/// How long the injecting thread of a helper that was held up waits to be
+/// told what came meanwhile.
+const CAME_WAIT: Duration = Duration::from_millis(100);
+
+/// The input helper, held up since it looked at `at`, with `was` in front:
+/// whether another window or desktop came meanwhile, be it gone again; also
+/// when that is not known.
+pub(crate) fn other_came(at: u32, was: (u32, bool)) -> bool {
+    // Windows told of it by now, but this process had no time to hear of it.
+    front_there(CAME_WAIT).is_none() || lock_came().other_since(at, was)
 }
 
 /// [`on_switch`] in the user's client, whose injection does not go by them.
@@ -940,6 +975,17 @@ const FRONT_WAIT: Duration = Duration::from_millis(20);
 /// for one that is not the user's own, or under the cursor, and when that is
 /// not known.
 pub(crate) fn own_front() -> Option<OwnFront> {
+    let front = front_there(FRONT_WAIT).filter(|f| f.own)?;
+    let here = session_locked(input_desktop().as_deref()) == Some(false);
+    (here && !input_raised()).then(|| OwnFront {
+        one: front.since.elapsed(),
+        only: front.only.elapsed(),
+    })
+}
+
+/// What is in front, by the thread that is told of it, after all that it was
+/// told of before; `None` when it does not answer within `wait`.
+fn front_there(wait: Duration) -> Option<Front> {
     let thread = FRONTS.load(Ordering::Acquire);
     let (tx, rx) = mpsc::channel::<Front>();
     let tx = Box::into_raw(Box::new(tx));
@@ -950,12 +996,7 @@ pub(crate) fn own_front() -> Option<OwnFront> {
             return None;
         }
     }
-    let front = rx.recv_timeout(FRONT_WAIT).ok().filter(|f| f.own)?;
-    let here = session_locked(input_desktop().as_deref()) == Some(false);
-    (here && !input_raised()).then(|| OwnFront {
-        one: front.since.elapsed(),
-        only: front.only.elapsed(),
-    })
+    rx.recv_timeout(wait).ok()
 }
 
 /// Answers [`own_front`] on its thread, after all that came before.
@@ -982,7 +1023,7 @@ fn answer_front(msg: &MSG) {
 /// tells them, on a thread of its own, whose messages hold no injection up.
 /// The injecting thread looks now and then all the same.
 pub(crate) fn watch_switches() {
-    watch_with(on_switch, None);
+    watch_with(on_switch, Some(on_helper_front));
 }
 
 /// `fronts`: told of the windows that come to the front.

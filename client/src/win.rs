@@ -634,8 +634,14 @@ impl Injector {
             true => crate::windesk::helper_under(),
             false => self.front.last(winmap::UNDER),
         };
+        let now = tick();
+        let held = self.front.held_up(now);
         self.front
-            .look([crate::windesk::helper_front(), under], tick());
+            .look([crate::windesk::helper_front(), under], now);
+        // Only then is it asked for, as that waits for another thread.
+        if held.is_some_and(|(at, was)| crate::windesk::other_came(at, was)) {
+            self.front.other_came();
+        }
     }
 
     /// The input helper that takes all of the client's input: moves the
@@ -870,6 +876,13 @@ impl Injector {
                 });
             }
             winmap::only_for_front(batch, &mut self.front, self.ago, &mut self.off, tick());
+            // Not how much: it may have been typed on a UAC prompt.
+            if self.front.left_out() {
+                log(
+                    "the input helper was held up, and another window or desktop was in front \
+                     meanwhile: what was typed then goes in nowhere",
+                );
+            }
             self.apply_all(batch, since);
             self.another_time = None;
             let gate = self.gate.get_or_insert_default();
