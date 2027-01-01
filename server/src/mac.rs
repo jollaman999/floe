@@ -599,6 +599,7 @@ impl Ctx {
         if up.is_empty() {
             return;
         }
+        *crate::lock(&UP_AT) = None;
         log!(
             "let go of {} held while the event tap was off",
             match up.len() {
@@ -616,6 +617,9 @@ impl Ctx {
     unsafe fn on_event(&mut self, ty: u32, event: CGEventRef) -> bool {
         let int = |field| unsafe { CGEventGetIntegerValueField(event, field) };
         let out = &mut self.out;
+        if button_goes(ty) == Some(false) {
+            *crate::lock(&UP_AT) = Some(unsafe { CGEventGetLocation(event) });
+        }
         match ty {
             MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
                 let p = unsafe { CGEventGetLocation(event) };
@@ -819,7 +823,11 @@ fn hand_on(sink: &SinkSlot, calls: Vec<SinkCall>) {
 ///
 /// # Safety
 /// The event returned is the caller's to release.
-unsafe fn sink_button_event(button: u8, down: bool) -> Result<CGEventRef, String> {
+unsafe fn sink_button_event(
+    button: u8,
+    down: bool,
+    at: Option<CGPoint>,
+) -> Result<CGEventRef, String> {
     let number = button_number(button).ok_or_else(|| format!("no macOS button {button}"))?;
     let ty = match (number, down) {
         (0, true) => LEFT_MOUSE_DOWN,
@@ -830,7 +838,9 @@ unsafe fn sink_button_event(button: u8, down: bool) -> Result<CGEventRef, String
         (_, false) => OTHER_MOUSE_UP,
     };
     unsafe {
-        let at = cursor_at().ok_or("cannot read where the cursor is")?;
+        let at = at
+            .or_else(cursor_at)
+            .ok_or("cannot read where the cursor is")?;
         let e = CGEventCreateMouseEvent(null_mut(), ty, at, number as u32);
         if e.is_null() {
             return Err("cannot make the mouse event".into());
@@ -849,13 +859,32 @@ static SINK_LEFT: AtomicBool = AtomicBool::new(false);
 /// long, behind it; the capture goes on.
 const SEE_MOVE_WAIT: Duration = Duration::from_secs(3);
 
-/// Puts `button` (`BUTTON_*`) in down or up where the cursor is, for the
-/// server sink's drag: posted after the capture's tap, which so lets it by.
-pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
+/// Where the mouse button that went up last did, until [`went_up_at`] asks.
+static UP_AT: Mutex<Option<CGPoint>> = Mutex::new(None);
+
+/// Where the button of the sink's drag went up, as its event has it: what the
+/// system says of the cursor is behind the moves the tap just let by. `None`
+/// when no event told of it.
+pub(crate) fn went_up_at() -> Option<proto::Spot> {
+    crate::lock(&UP_AT).take().map(|p| proto::Spot {
+        x: p.x.floor() as i32,
+        y: p.y.floor() as i32,
+        ..Default::default()
+    })
+}
+
+/// Puts `button` (`BUTTON_*`) in down or up at `at`, or where the cursor is,
+/// for the server sink's drag: posted after the capture's tap, which so lets
+/// it by.
+pub(crate) fn put_sink_button(
+    button: u8,
+    down: bool,
+    at: Option<(i32, i32)>,
+) -> Result<(), String> {
     let left = button == BUTTON_LEFT;
     // SAFETY: the events are posted and released here.
     unsafe {
-        let e = sink_button_event(button, down)?;
+        let e = sink_button_event(button, down, at.map(point))?;
         if left && !down {
             let move_there = || {
                 let m = move_to_up(LEFT_MOUSE_UP, e);
@@ -1475,7 +1504,7 @@ mod tests {
         for (button, down, ty, number) in cases {
             // SAFETY: made and released here; nothing is posted.
             unsafe {
-                let e = sink_button_event(button, down).unwrap();
+                let e = sink_button_event(button, down, None).unwrap();
                 assert_eq!(CGEventGetType(e), ty, "button {button} down {down}");
                 assert_eq!(CGEventGetIntegerValueField(e, MOUSE_BUTTON_NUMBER), number);
                 assert_eq!(CGEventGetIntegerValueField(e, MOUSE_CLICK_STATE), 1);
@@ -1483,7 +1512,14 @@ mod tests {
             }
         }
         // SAFETY: fails before making anything.
-        assert!(unsafe { sink_button_event(0, true) }.is_err());
+        assert!(unsafe { sink_button_event(0, true, None) }.is_err());
+        // SAFETY: as above.
+        unsafe {
+            let e = sink_button_event(BUTTON_LEFT, false, Some(point((-7, 30)))).unwrap();
+            let at = CGEventGetLocation(e);
+            assert_eq!((at.x, at.y), (-7.0, 30.0), "where it is told to");
+            CFRelease(e);
+        }
     }
 
     #[test]

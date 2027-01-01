@@ -1003,7 +1003,9 @@ impl Queued {
             gate,
             #[cfg(windows)]
             cursor: crate::win::sink_spot,
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
+            cursor: crate::mac::went_up_at,
+            #[cfg(not(any(windows, target_os = "macos")))]
             cursor: || None,
             #[cfg(target_os = "linux")]
             held: Default::default(),
@@ -1135,12 +1137,31 @@ struct MacHost {
 impl Host for MacHost {
     fn button(&self, button: u8, down: bool) {
         let what = if down { "down" } else { "up" };
-        match crate::mac::put_sink_button(button, down) {
+        match crate::mac::put_sink_button(button, down, None) {
             Ok(()) => (self.log)(format_args!(
                 "file drag from a client: put button {button} {what} in"
             )),
             Err(e) => (self.log)(format_args!(
                 "file drag from a client: putting button {button} {what} in: {e}"
+            )),
+        }
+    }
+
+    /// The cursor may not be there yet, on a Mac that is behind with the
+    /// moves the button-up came after.
+    fn late_button(&self, button: u8, down: bool, at: Option<Spot>) {
+        let Some(at) = at else {
+            return self.button(button, down);
+        };
+        let what = if down { "down" } else { "up" };
+        match crate::mac::put_sink_button(button, down, Some((at.x, at.y))) {
+            Ok(()) => (self.log)(format_args!(
+                "file drag from a client: put button {button} {what} in at ({}, {}), where it was made",
+                at.x, at.y
+            )),
+            Err(e) => (self.log)(format_args!(
+                "file drag from a client: putting button {button} {what} in at ({}, {}): {e}",
+                at.x, at.y
             )),
         }
     }
