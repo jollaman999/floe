@@ -771,11 +771,22 @@ pub fn report_takeovers(f: impl Fn(Takeover) + Send + Sync + 'static) {
 struct Outlet {
     inputs: Arc<Mutex<InputSender>>,
     tx: mpsc::Sender<Event>,
+    /// How many [`Event::Mark`] went.
+    marks: Arc<AtomicU64>,
 }
 
 impl Outlet {
     fn send(&self, msg: Msg) {
         self.queue(&mut lock(&self.inputs), msg);
+    }
+
+    /// Marks where the control channel is at, behind all that was sent: what
+    /// the client answers a ping for that goes behind the mark, it took all
+    /// of that before ([`Pulse::past`]). The number of the mark.
+    fn mark(&self) -> u64 {
+        let n = self.marks.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(Event::Mark(n));
+        n
     }
 
     /// [`Outlet::send`] with `inputs`, its own, held.
@@ -1598,7 +1609,7 @@ impl Sessions {
                     && p.keeps
                 {
                     p.counts_anew(proto::random_word().ok(), &open.out);
-                    p.worded = Some(Instant::now());
+                    p.worded = Some(open.out.mark());
                 }
             }
         }
@@ -4284,6 +4295,7 @@ pub(crate) fn session(
     let out = Outlet {
         inputs: Arc::new(Mutex::new(inputs)),
         tx: tx.clone(),
+        marks: Arc::default(),
     };
     let motion = MotionTarget {
         sender,
@@ -4667,8 +4679,15 @@ impl Pulse {
     /// not tell: the session's thread may be at one as the hub queues more,
     /// and looks at the clock after that.
     fn past(&self, n: u64) -> bool {
-        self.mark
-            .is_some_and(|(mark, before)| mark == n && self.newest > before)
+        self.passed().is_some_and(|mark| mark >= n)
+    }
+
+    /// The last mark that a ping the client answered went behind, as far as
+    /// is known: one before the last mark may be noted only with the next
+    /// answer.
+    fn passed(&self) -> Option<u64> {
+        let (mark, before) = self.mark?;
+        (self.newest > before).then_some(mark)
     }
 
     fn pong(&mut self, t_us: u64, now: Instant) {
@@ -4780,9 +4799,10 @@ struct Pressed {
     word: Option<u64>,
     /// How many it was sent before that: nobody else is told of those.
     base: u64,
-    /// When it got the word, as the input was there already: until it is
-    /// known to have it, what it puts in is told by the one before.
-    worded: Option<Instant>,
+    /// The [`Outlet::mark`] behind the word, when it got that as the input
+    /// was there already: until it is known to have it, what it puts in is
+    /// told by the one before.
+    worded: Option<u64>,
     /// It is known to be the user's Floe's.
     user: bool,
     /// When each of `presses` was pressed.
@@ -4885,9 +4905,10 @@ impl Pressed {
         }
     }
 
-    /// It answered what was sent at `at`.
-    fn heard(&mut self, at: Instant) {
-        self.worded.take_if(|worded| *worded <= at);
+    /// It answered a ping that went behind the mark `passed`
+    /// ([`Pulse::passed`]).
+    fn heard(&mut self, passed: Option<u64>) {
+        self.worded.take_if(|worded| passed >= Some(*worded));
     }
 
     /// The input helper counts from here on, with `word`.
@@ -5067,8 +5088,7 @@ struct Member {
     /// gets the input back after that, as two that put some in at once keep
     /// no order.
     catches_up: Option<Instant>,
-    /// How many [`Event::Mark`] went to its session: the last one behind the
-    /// `Msg::Late` it is to catch up with.
+    /// The [`Outlet::mark`] behind what it is to catch up with.
     marks: u64,
     /// It was told that the helper takes the client's input
     /// ([`HelperNote::On`]).
@@ -6930,8 +6950,7 @@ where
             m.catches_up = catches_up;
             // Behind the `Msg::Late`: what it answers after this, it answers
             // after that.
-            m.marks += 1;
-            let _ = m.out.tx.send(Event::Mark(m.marks));
+            m.marks = m.out.mark();
         }
     }
 
@@ -7031,8 +7050,7 @@ where
         {
             u.catches_up = Some(Instant::now());
             // Behind those notes, as behind a `Msg::Late`.
-            u.marks += 1;
-            let _ = u.out.tx.send(Event::Mark(u.marks));
+            u.marks = u.out.mark();
         }
     }
 
@@ -7046,14 +7064,17 @@ where
         let Some(m) = self.members.iter().find(|m| m.id == id) else {
             return;
         };
-        let answered = lock(&m.pulse).answered;
-        if let Some((at, presses)) = answered
+        let (answered, passed) = {
+            let pulse = lock(&m.pulse);
+            (pulse.answered, pulse.passed())
+        };
+        if let Some((_, presses)) = answered
             && let Some(p) = lock(&self.motions.desk)
                 .pressed
                 .iter_mut()
                 .find(|p| p.session == id)
         {
-            p.heard(at);
+            p.heard(passed);
             p.went_in(presses);
         }
         let Some(other) = self.beside(id, !m.helper) else {
@@ -12248,7 +12269,10 @@ mod tests {
         assert!(p.past(1));
         assert!(!p.past(2), "the next mark is not written yet");
         p.marked(2);
-        assert!(!p.past(2) && !p.past(1));
+        assert!(!p.past(2) && !p.past(1), "one more answer tells");
+        p.ping(40, t, 0);
+        p.pong(40, t);
+        assert!(p.past(2) && p.past(1));
         // With no ping before the mark.
         let mut p = Pulse::default();
         assert!(!p.past(0), "none was queued");
@@ -12378,7 +12402,6 @@ mod tests {
 
     #[test]
     fn a_helper_that_may_not_have_its_word_yet_hands_nothing_over() {
-        let now = Instant::now();
         let mut p = Pressed {
             keeps: true,
             word: Some(7),
@@ -12386,10 +12409,13 @@ mod tests {
         };
         p.takes(&key(30, true), None);
         assert!(p.late_since().is_some());
-        p.worded = Some(now);
-        p.heard(now - Duration::from_millis(1));
-        assert!(p.late_since().is_none(), "it counts for the one before");
-        p.heard(now);
+        // With the mark 3 behind its word.
+        p.worded = Some(3);
+        for passed in [None, Some(2)] {
+            p.heard(passed);
+            assert!(p.late_since().is_none(), "it counts for the one before");
+        }
+        p.heard(Some(4));
         assert!(p.late_since().is_some());
     }
 
@@ -13226,6 +13252,74 @@ mod tests {
     #[test]
     fn a_ping_written_before_what_the_helper_left_does_not_tell_that_it_went_in() {
         waits_for_a_users_floe_held_up(HELD_UP);
+    }
+
+    /// The server's thread of the helper's session is held up as it wrote the
+    /// `Enter`, and the helper gets another word meanwhile, as its user's own
+    /// window came to the front: the ping that is due by then goes before
+    /// that word, and after it by the clock. The helper answers it and hangs:
+    /// what is typed then is left to it, as it counts with the word it has.
+    #[test]
+    fn a_ping_written_before_a_helpers_word_does_not_tell_that_it_has_it() {
+        let (script, addr, watch) = placed(HELD_UP);
+        let u = hello(addr, HELD_UP, 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, HELD_UP, 1920, 1080, true).0;
+        let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+        let (user, user_say) = answering(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        // It hangs once it answered the first ping behind its second `Enter`.
+        let hangs = Arc::new(AtomicBool::new(false));
+        let (helper, helper_say) = {
+            let hangs = hangs.clone();
+            let (mut reader, writer) = h.split();
+            let mut entered = 0;
+            let recv = move || {
+                while hangs.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let m = reader.recv();
+                match m {
+                    Ok(Msg::Enter { .. }) => entered += 1,
+                    Ok(Msg::Ping { .. }) if entered == 2 => hangs.store(true, Ordering::Release),
+                    _ => {}
+                }
+                m
+            };
+            answering_with(recv, writer)
+        };
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
+        // An administrator's window is in front.
+        says(&user_say, front_told(0, 0));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::Here));
+        // Pinged often by now.
+        thread::sleep(PING_QUICK * 3);
+        // The input goes to the user's Floe and comes back.
+        let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
+        says(&helper_say, Msg::Turn { mine: false });
+        wait_moving(&script, &user, enters);
+        // What it got as the cursor came is not looked at.
+        input_of(&helper, 0);
+        lock(&helper_say).send(&Msg::Turn { mine: true }).unwrap();
+        wait_moving(&script, &helper, enters);
+        // The user's own window comes to the front: another word.
+        lock(&user_say).send(&front_told(0, 1)).unwrap();
+        wait_for("the helper to hang", || hangs.load(Ordering::Acquire));
+        thread::sleep(Duration::from_millis(300));
+        for down in [true, false] {
+            script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+        }
+        wait_moving(&script, &user, |m| {
+            if let Msg::Helper(HelperNote::AskFront(n)) = m {
+                lock(&user_say).send(&front_told(*n, 5000)).unwrap();
+            }
+            enters(m)
+        });
+        none_within(&user, 500, |m| matches!(m, Msg::Late { .. }));
     }
 
     fn waits_for_a_users_floe_held_up(name: &str) {
@@ -14489,6 +14583,7 @@ mod tests {
         let outlet = Outlet {
             inputs: Arc::new(Mutex::new(inputs)),
             tx,
+            marks: Arc::default(),
         };
         let mut out = ClipSender::new();
         let text = vec![b'z'; 3 * proto::CLIP_PART_MAX];
