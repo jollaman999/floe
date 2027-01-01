@@ -603,6 +603,8 @@ pub struct Live {
     ahead: Mutex<Option<(usize, u64)>>,
     /// [`Live::goes_now`] since [`Live::take_passed`].
     passed: AtomicBool,
+    /// [`Live::moves_again`] since [`Live::take_again`].
+    again: AtomicBool,
     waker: Mutex<Option<Waker>>,
     /// Whether the client of each session takes where a button was made
     /// (`Msg::ButtonAt`), as far as it told; the session holds the other end.
@@ -643,6 +645,7 @@ impl Live {
             pairs: Mutex::new(Vec::new()),
             ahead: Mutex::new(None),
             passed: AtomicBool::new(false),
+            again: AtomicBool::new(false),
             waker: Mutex::new(None),
             places: Mutex::default(),
         }
@@ -807,6 +810,18 @@ impl Live {
     /// `waker` is not called any more, unless another one took its place.
     pub(crate) fn wake_no_more(&self, waker: &Waker) {
         lock(&self.waker).take_if(|w| Arc::ptr_eq(w, waker));
+    }
+
+    /// Has the capture tell the client where the cursor is, also with the mouse
+    /// at rest.
+    pub(crate) fn moves_again(&self) {
+        self.again.store(true, Ordering::Release);
+        self.goes_now();
+    }
+
+    /// Whether [`Live::moves_again`] was called since the last call.
+    pub(crate) fn take_again(&self) -> bool {
+        self.again.swap(false, Ordering::AcqRel)
     }
 
     /// Whether [`Live::goes_now`] was called since the last call.

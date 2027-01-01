@@ -591,6 +591,11 @@ impl Engine {
     pub fn files_told(&mut self, out: &mut Vec<Out>) -> bool {
         if self.live.take_passed() && self.is_remote() {
             self.check_live(out);
+            if self.live.take_again()
+                && let Mode::Remote(r) = self.mode
+            {
+                out.push(Out::Motion(r.v.0, r.v.1, r.frac));
+            }
         }
         if !self.drag.as_ref().is_some_and(|d| d.take_told()) {
             return false;
