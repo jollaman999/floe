@@ -1913,6 +1913,9 @@ impl Engine {
             return true;
         }
         if down {
+            if self.held_buttons == 0 {
+                self.remote.pressed();
+            }
             self.held_buttons |= b;
             // What is dragged from now on was not stopped yet.
             if let Mode::Remote(r) = &mut self.mode {
@@ -3009,6 +3012,32 @@ pub(crate) mod tests {
             }
             e.files_told(&mut out);
             assert!(e.is_remote() && out.is_empty(), "side {side}: {out:?}");
+        }
+    }
+
+    /// A busy client may see its drag over the side only after the button of
+    /// it went up, and report it gone as late: a press since is none of it.
+    #[test]
+    fn a_drag_reported_after_its_button_went_up_is_not_taken_along_by_the_next_press() {
+        for reported_held in [false, true] {
+            let (mut e, r, d, mut out) = stopped_on_client();
+            let old = || reports(&r, &d, 0, &["old.txt"]);
+            if reported_held {
+                old();
+            }
+            assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+            if !reported_held {
+                old();
+            }
+            e.on_raw_motion(300, 0, &mut out);
+            assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+            e.on_raw_motion(-9999, 0, &mut out);
+            assert!(e.is_remote(), "{reported_held}: {out:?}");
+            reports(&r, &d, 0, &["new.txt"]);
+            e.on_raw_motion(-1, 0, &mut out);
+            assert!(!e.is_remote());
+            let new = |o: &Out| matches!(o, Out::SinkStart { names, .. } if names == &["new.txt"]);
+            assert!(out.iter().any(new), "{reported_held}: {out:?}");
         }
     }
 

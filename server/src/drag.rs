@@ -568,6 +568,16 @@ impl RemoteDrag {
         self.over.load(Ordering::Acquire)
     }
 
+    /// A button goes down on the client, with none held: what was reported
+    /// before is the drag of an earlier press, which a busy client may see
+    /// over the side, and off it again, only long after its button went up.
+    pub fn pressed(&self) {
+        if self.file_drag() {
+            lock(&self.inner).over = None;
+            self.over.store(false, Ordering::Release);
+        }
+    }
+
     /// Client `session` went away: a drag it reported is forgotten.
     pub fn forget(&self, session: u64) {
         let mut inner = lock(&self.inner);
