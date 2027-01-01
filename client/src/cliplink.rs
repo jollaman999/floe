@@ -1827,7 +1827,12 @@ pub(crate) mod tests {
                 continue;
             }
             link.offer(2, text("last"));
-            assert_eq!(fake.wait_sets(1), vec![text("last")]);
+            let sets = fake.wait_sets(1);
+            if sets[0] != text("last") {
+                // It was being put by then.
+                continue;
+            }
+            assert_eq!(sets, vec![text("last")]);
             return;
         }
         panic!("taken in at once");
