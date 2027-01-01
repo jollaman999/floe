@@ -314,6 +314,9 @@ mod imp {
     use windows_sys::Win32::System::Ole::{
         CF_HDROP, DROPEFFECT_COPY, DoDragDrop, OleInitialize, OleUninitialize,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, GetCapture, SetCapture, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    };
     use windows_sys::Win32::UI::Shell::{
         CFSTR_FILEDESCRIPTORW, SHDRAGIMAGE, SHFILEINFOW, SHGFI_SYSICONINDEX,
         SHGFI_USEFILEATTRIBUTES, SHGetImageList, SHIL_JUMBO,
@@ -322,10 +325,11 @@ mod imp {
         CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
         DrawIconEx, GetClassNameW, GetCursorPos, GetMessagePos, GetMessageW, GetSystemMetrics,
         HICON, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG,
-        RegisterClassExW, SM_CXICON, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_LBUTTONDOWN,
-        WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+        PM_REMOVE, PeekMessageW, RegisterClassExW, SM_CXICON, SW_HIDE, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+        WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN,
+        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP, WindowFromPoint,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -761,6 +765,40 @@ mod imp {
         pressed
     }
 
+    /// Whether the grip was pressed, its message looked at or not.
+    fn grip_pressed(grip: HWND) -> bool {
+        // SAFETY: plain calls, on a window of this thread.
+        unsafe {
+            let mut msg: MSG = zeroed();
+            while PeekMessageW(&mut msg, grip, WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        PRESSED.with(|p| p.get()) != 0
+    }
+
+    /// Has `grip` get the button-up of a drag called off: the window under
+    /// the cursor saw no press of it, and a button-up alone is a click to
+    /// some. Windows' own drags leave it none either.
+    fn take_mouse(grip: HWND) {
+        // SAFETY: a window of this thread, which the button went down on.
+        unsafe { SetCapture(grip) };
+    }
+
+    /// Whether `grip` has the mouse still ([`take_mouse`]).
+    fn has_mouse(grip: HWND) -> bool {
+        // SAFETY: a plain call.
+        unsafe { GetCapture() == grip }
+    }
+
+    /// Whether a mouse button is down, swapped or not.
+    fn button_down() -> bool {
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .into_iter()
+            // SAFETY: plain call; the high bit is "down now".
+            .any(|k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0)
+    }
+
     /// Runs this thread's messages (the target's calls into the data object
     /// and its streams come through them) until `done`.
     fn pump_until(done: impl Fn() -> bool) {
@@ -897,6 +935,11 @@ mod imp {
         let _ = ready.send(Ok(()));
         PRESSED.with(|p| p.set(0));
         let pressed = wait_press(&called_off);
+        // Called off right after the press went in, which the grip has.
+        let mut up_comes = pressed.is_none() && grip_pressed(grip);
+        if up_comes {
+            take_mouse(grip);
+        }
         // Out of the way of the targets below; the press is ours already.
         unsafe { ShowWindow(grip, SW_HIDE) };
         drop(gripping);
@@ -919,6 +962,10 @@ mod imp {
                     &mut effect,
                 )
             };
+            if hr == DRAGDROP_S_CANCEL {
+                up_comes = true;
+                take_mouse(grip);
+            }
             let taken = match hr {
                 DRAGDROP_S_DROP if effect != 0 => {
                     log(format_args!("file drag: dropped {items} item(s)"));
@@ -964,6 +1011,10 @@ mod imp {
                 ));
             }
             landed.landed(false);
+        }
+        if up_comes {
+            // For as long as the user holds it.
+            pump_until(|| !button_down() || !has_mouse(grip));
         }
         // SAFETY: what this thread made, taken down on it.
         unsafe {
