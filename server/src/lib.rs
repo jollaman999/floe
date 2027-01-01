@@ -13423,7 +13423,7 @@ mod tests {
         helped(&p);
         script.send(Input::Local(1919, 300)).unwrap();
         assert_eq!(next_got(&p.user), note(HelperNote::Here));
-        lock(&p.helper_say).shutdown().unwrap();
+        ends(&p.helper_say);
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         // It takes the input as one alone does, whatever is in front.
@@ -13909,7 +13909,7 @@ mod tests {
         let (helper, _say, _socket) = helper_of_a(&two);
         two.drag_onto_a("one.txt");
         input_of(&two.a, 200);
-        lock(&two.a_say).shutdown().unwrap();
+        ends(&two.a_say);
         thread::sleep(Duration::from_millis(300));
         two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         let got = input_until(&helper, &key(30, true), 300);
@@ -13927,7 +13927,7 @@ mod tests {
         script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
         // However long a busy computer takes over them.
         input_until(&p.helper, &left(true), 100);
-        lock(&p.helper_say).shutdown().unwrap();
+        ends(&p.helper_say);
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
         script.send(Input::Key(0x41, 0x1E, false)).unwrap();
@@ -13983,12 +13983,12 @@ mod tests {
             script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
             input_until(&helper, &left(true), 0);
             let _quiet = (does != User::Answers).then(|| lock(&gate));
-            lock(&say).shutdown().unwrap();
+            ends(&say);
             thread::sleep(Duration::from_millis(200));
             script.send(Input::Raw(1, 0)).unwrap();
             thread::sleep(Duration::from_millis(500));
             if does == User::Gone {
-                lock(&user_say).shutdown().unwrap();
+                ends(&user_say);
             }
             thread::sleep(Duration::from_millis(200));
 
@@ -14066,7 +14066,7 @@ mod tests {
         script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
         thread::sleep(Duration::from_millis(100));
-        lock(&p.helper_say).shutdown().unwrap();
+        ends(&p.helper_say);
         // The next one has the turn before the mouse moves again.
         let h = hello_as(addr, "a", 1920, 1080, true).0;
         let _socket = punch_with(&h, addr, KEEPALIVE_HELPER);
@@ -14102,8 +14102,8 @@ mod tests {
             script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
             input_until(&p.helper, &left(true), 0);
             // The one killed let go of nothing.
-            lock(&p.helper_say).shutdown().unwrap();
-            lock(&p.user_say).shutdown().unwrap();
+            ends(&p.helper_say);
+            ends(&p.user_say);
             wait_for("both to go", || watch.get().clients.is_empty());
             script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
             script.send(Input::Key(0x41, 0x1E, false)).unwrap();
@@ -14139,7 +14139,7 @@ mod tests {
             script.send(Input::Local(1919, 300)).unwrap();
             script.send(Input::Key(0x41, 0x1E, true)).unwrap();
             input_until(&got, &key(30, true), 0);
-            lock(&say).shutdown().unwrap();
+            ends(&say);
             wait_for("no client", || watch.get().clients.is_empty());
             script.send(Input::Key(0x41, 0x1E, false)).unwrap();
             if again {
@@ -14594,7 +14594,7 @@ mod tests {
         r.chunk(0);
         input_of(&r.two.a, 200);
         r.hangs(HANGS_FOR, true);
-        lock(&r.two.a_say).shutdown().unwrap();
+        ends(&r.two.a_say);
         let cancel = r.cancel();
         wait_got(&r.two.b, 5, |m| (m == cancel).then_some(()));
         let more = (DRAG_STILL + Duration::from_secs(1)).as_millis() as u64;
@@ -15203,6 +15203,15 @@ mod tests {
         answering_front(move || reader.recv(), writer, own, gate.clone())
     }
 
+    /// Ends the connection `say` writes to. A Mac says that it is not connected
+    /// where something came as it was being shut down: it is ended then too.
+    fn ends(say: &Mutex<ConnWriter>) {
+        match lock(say).shutdown() {
+            Err(ProtoError::Io(e)) if e.kind() == io::ErrorKind::NotConnected => {}
+            r => r.unwrap(),
+        }
+    }
+
     /// The words among what `got` has by now, each with what had been sent.
     fn words_of(got: &Got) -> Vec<(u64, u64)> {
         let word = |(_, m)| match m {
@@ -15721,7 +15730,7 @@ mod tests {
                 }
             });
             thread::sleep(Duration::from_millis(20) + Duration::from_micros(round * 130));
-            lock(&helper_say).shutdown().unwrap();
+            ends(&helper_say);
             typer.join().unwrap();
             let (mut first, mut in_late, mut direct) = (None, 0, 0);
             for m in all_within(&user, 400) {
@@ -16451,7 +16460,7 @@ mod tests {
         says(&say, note(HelperNote::Own(false)));
         thread::sleep(Duration::from_millis(300));
         let _ = (all_within(&user, 0), all_within(&helper, 0));
-        lock(&say).shutdown().unwrap();
+        ends(&say);
         drop(socket);
         thread::sleep(Duration::from_millis(100));
 
@@ -17021,7 +17030,7 @@ mod tests {
             }
             // That is known to have gone in.
             thread::sleep(PING_QUICK * 3);
-            lock(&helper_say).shutdown().unwrap();
+            ends(&helper_say);
             let (mut told, mut asks) = (false, false);
             let since = Instant::now();
             while since.elapsed() < Duration::from_millis(500) {
@@ -17062,7 +17071,7 @@ mod tests {
         script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         wait_moving(&script, &user, |m| matches!(m, Msg::Late { .. }));
         script.send(Input::Key(0x41, 0x1E, false)).unwrap();
-        lock(&helper_say).shutdown().unwrap();
+        ends(&helper_say);
         wait_moving(&script, &user, |m| *m == note(HelperNote::Off));
 
         // It gets on, lost its connection and is there again.
@@ -17588,7 +17597,7 @@ mod tests {
             // Once it answered for them, they are nobody's any more.
             let (got, say) = answering(after);
             thread::sleep(PING_QUICK * 3);
-            lock(&say).shutdown().unwrap();
+            ends(&say);
             drop(got);
             thread::sleep(Duration::from_millis(50));
             let (last, _say, _socket) = r.next_helper();
@@ -17803,7 +17812,7 @@ mod tests {
         script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         input_until(&p.helper, &key(30, true), 0);
         // Killed: it let go of nothing.
-        lock(&p.helper_say).shutdown().unwrap();
+        ends(&p.helper_say);
         says(&p.user_say, Msg::Turn { mine: true });
         thread::sleep(Duration::from_millis(300));
         script.send(Input::Key(0x41, 0x1E, false)).unwrap();
@@ -18410,7 +18419,7 @@ mod tests {
             let (helper, _say, _socket) = helper_of_a(&two);
             two.drag_onto_a("one.txt");
             if gone {
-                lock(&two.a_say).shutdown().unwrap();
+                ends(&two.a_say);
             } else {
                 // A UAC prompt: the desktop is another.
                 two.say_a(Msg::Turn { mine: false });
@@ -21337,7 +21346,7 @@ mod tests {
         let two = two_clients("relay-a-gone", true, true);
         let id = two.relayed_to_b();
         none_within(&two.b, 300, |m| matches!(m, Msg::DragCancel { .. }));
-        lock(&two.a_say).shutdown().unwrap();
+        ends(&two.a_say);
         wait_got(&two.b, 5, |m| {
             (m == Msg::DragCancel { transfer_id: id }).then_some(())
         });
@@ -21348,7 +21357,7 @@ mod tests {
         let two = two_clients("relay-b-gone", true, true);
         let id = two.relayed_to_b();
         none_within(&two.a, 300, |m| matches!(m, Msg::DragCancel { .. }));
-        lock(&two.b_say).shutdown().unwrap();
+        ends(&two.b_say);
         wait_got(&two.a, 5, |m| {
             (m == Msg::DragCancel { transfer_id: id }).then_some(())
         });
@@ -21647,7 +21656,7 @@ mod tests {
         drops.store(false, Ordering::Release);
         two.script.send(Input::Hub(Event::SinkDrops)).unwrap();
         wait_got(&two.a, 5, edges(&[right]));
-        lock(&two.b_say).shutdown().unwrap();
+        ends(&two.b_say);
         wait_got(&two.a, 5, edges(&[]));
     }
 
