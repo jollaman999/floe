@@ -138,6 +138,9 @@ const UNHELD_TIMER: usize = 3;
 /// the change is told, Windows may still let the cursor be put anywhere.
 const UNHELD_LOOKS: u32 = 16;
 
+/// How far apart two looks at [`tick`] may be for the same moment, in ms.
+const TICK: u32 = 16;
+
 /// See [`jumps`].
 const JUMP: i32 = 100;
 
@@ -519,6 +522,10 @@ struct Ctx {
     last_abs: Option<(i32, i32)>,
     /// Where the server's cursor was at the last hooked move while remote.
     last_pt: Option<(i32, i32)>,
+    /// Where the server's cursor was held as it came back outside the mouse
+    /// hook, and where it was put then, until the next mouse event (see
+    /// [`worked_out_before`]).
+    back_from: Option<((i32, i32), (i32, i32))>,
     /// The looks of [`UNHELD_TIMER`] so far, and the moves the hook had seen
     /// at the last one.
     unheld_looks: u32,
@@ -601,6 +608,7 @@ impl Ctx {
                         at.0,
                         at.1
                     );
+                    self.back_from = None;
                     self.anchor.hold(at);
                     let pct = monitor_scale_pct(at);
                     self.engine.set_source_scale_pct(pct);
@@ -660,7 +668,7 @@ impl Ctx {
                 }
                 Out::Left { reason, warp: to } => {
                     self.back = Some(tick());
-                    self.last_pt = None;
+                    self.back_from = self.last_pt.take().map(|from| (from, to));
                     self.hold_pending = None;
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_VEIL, 0, 0) };
                     self.motion.put(Msg::Leave, &self.events);
@@ -810,6 +818,7 @@ impl Ctx {
             // Then it is a click here, as any while the cursor is local.
             self.let_go_unheld((info.pt.x, info.pt.y));
         }
+        let back_from = self.back_from.take().filter(|_| hooked);
         let out = &mut self.out;
         let wheel = ((info.mouseData >> 16) as u16 as i16) as i32;
         match msg {
@@ -882,6 +891,18 @@ impl Ctx {
                     return false;
                 }
                 let pt = (info.pt.x, info.pt.y);
+                if let Some((from, to)) = back_from
+                    && helper::before_back(info.time, self.back.map(|b| b.wrapping_add(TICK)))
+                    && let Some((x, y)) = worked_out_before(pt, from, to)
+                {
+                    self.log(format!(
+                        "a move from before the cursor came back, to ({}, {}): made from the edge, to ({x}, {y})",
+                        pt.0, pt.1
+                    ));
+                    put_cursor(x, y);
+                    self.local_pt = Some((x, y));
+                    return true;
+                }
                 self.local_pt = Some(pt);
                 self.engine.on_drag_near(|| {
                     monitor_at(pt).map_or([false; 4], |area| dnd::source::near_edges(pt, area))
@@ -1144,6 +1165,17 @@ fn measure_from(
     anchor: Option<(i32, i32)>,
 ) -> (i32, i32) {
     last.or(anchor).unwrap_or(pt)
+}
+
+/// Where the move to `pt`, the first since the cursor came back to the
+/// server, belongs if Windows worked it out before, from `from`, where the
+/// cursor was held, and not from `to`, where it was put. A file drag brings
+/// the cursor back from the message loop, with such a move maybe on its way
+/// to the hook: let through, it took the cursor back to the middle of the
+/// monitor, and the files were dropped there.
+fn worked_out_before(pt: (i32, i32), from: (i32, i32), to: (i32, i32)) -> Option<(i32, i32)> {
+    let far = |a: (i32, i32)| (pt.0 - a.0).abs().max((pt.1 - a.1).abs());
+    (far(from) < far(to)).then(|| (to.0 + pt.0 - from.0, to.1 + pt.1 - from.1))
 }
 
 /// Display scale in percent of the monitor (x, y) is on (100 at 96 DPI).
@@ -1526,6 +1558,10 @@ fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT, hooked: bool) -> Option<bool> {
             );
         }
         let to = c.flush();
+        if hooked {
+            // Windows works the next move out after the hook returns.
+            c.back_from = None;
+        }
         let up = c.sink_out.iter().any(|s| matches!(s, SinkCall::Up(_)));
         (s, to, up)
     })?;
@@ -2720,6 +2756,7 @@ fn capture_thread(
             loss_told: false,
             last_abs: None,
             last_pt: None,
+            back_from: None,
             unheld_looks: 0,
             unheld_moves: 0,
             hold_pending: None,
@@ -3280,5 +3317,20 @@ mod tests {
         assert!(jumps((1100, 540), last));
         assert_eq!(put_since(last, Some(last)), last);
         assert_eq!(put_since(last, None), last);
+    }
+
+    /// Measured: a file drag came back to the server at (1917, 420) while
+    /// Windows had a move from the anchor on its way to the hook. It took the
+    /// cursor to (900, 560), and the files were dropped on the desktop.
+    #[test]
+    fn a_move_worked_out_on_the_anchor_is_made_from_the_edge_once_back() {
+        let (from, to) = ((960, 540), (1917, 420));
+        assert_eq!(worked_out_before((900, 560), from, to), Some((1857, 440)));
+        // The anchor lets the cursor wander.
+        let from = (1150, 400);
+        assert_eq!(worked_out_before((1090, 420), from, to), Some((1857, 440)));
+        // Worked out from the edge.
+        assert_eq!(worked_out_before((1857, 440), from, to), None);
+        assert_eq!(worked_out_before(to, from, to), None);
     }
 }
