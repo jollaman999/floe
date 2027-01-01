@@ -43,8 +43,8 @@
 //! The parts that need no macOS calls are outside `imp`, so their tests run
 //! on every platform.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::source::Edge;
@@ -186,6 +186,8 @@ struct Sight {
     drag: bool,
     /// On a client: the cursor is on this screen. No press is told of there.
     here: bool,
+    /// A button whose press went on to what is below is down, or on its way.
+    passed: bool,
 }
 
 /// When the strips take the mouse, and whether the mouse is looked at.
@@ -205,6 +207,9 @@ struct Look {
     /// was seen then.
     held: bool,
     pressed: bool,
+    /// The strips take the mouse again once the button that went on is up:
+    /// it went down during a drag, which may yet become one of files.
+    back: bool,
 }
 
 impl Look {
@@ -228,8 +233,14 @@ impl Look {
             self.down = Some(now);
             let from = *self.from.get_or_insert(sight.at);
             let moved = (sight.at.0 - from.0).hypot(sight.at.1 - from.1) >= MOVED;
-            self.taking |= held || moved;
+            if self.back {
+                self.back = sight.passed;
+                self.taking = !sight.passed;
+            } else {
+                self.taking |= held || moved;
+            }
         } else {
+            self.back = false;
             self.from = Some(sight.at);
             self.taking &= sight.drag && within(self.down, DROP_WAIT);
         }
@@ -238,10 +249,12 @@ impl Look {
     }
 
     /// A press at `at` came to a strip and goes on to what is below: it is
-    /// the user's, made before the button-up of the drag was seen. Whether
-    /// the strips have to be told to let the mouse through.
-    fn let_by(&mut self, at: (f64, f64)) -> bool {
+    /// the user's, made before the button-up of the drag was seen, or one
+    /// `during` a drag of something else than files. Whether the strips have
+    /// to be told to let the mouse through.
+    fn let_by(&mut self, at: (f64, f64), during: bool) -> bool {
         self.from = Some(at);
+        self.back |= during;
         self.going && std::mem::replace(&mut self.taking, false)
     }
 
@@ -378,7 +391,8 @@ impl Passed {
 
     /// Whether a button other than `button` is down (`held`, a bit for each)
     /// that was pressed elsewhere, not on a strip a moment before `now`: a
-    /// drag came to the strip, and goes on.
+    /// drag came to the strip, and goes on. When it is one of files, the
+    /// strip stays for it, or would not hear of it.
     fn drags(&self, button: isize, held: usize, now: Instant) -> bool {
         let lately = self
             .lately
@@ -386,6 +400,26 @@ impl Passed {
         let bit = |b: isize| 1usize.checked_shl(b as u32).unwrap_or(0);
         let here = self.down.iter().filter(|_| lately);
         held & !here.fold(bit(button), |bits, b| bits | bit(*b)) != 0
+    }
+
+    /// Whether the button that went on last is still down (`held` as in
+    /// [`drags`](Self::drags)), or its press still to be posted.
+    fn goes_on(&self, held: usize) -> bool {
+        self.step != Step::Idle
+            || self
+                .held
+                .is_some_and(|b| held & 1usize.checked_shl(b as u32).unwrap_or(0) != 0)
+    }
+
+    /// An event the mouse made meanwhile was posted after the press.
+    fn followed(&mut self, button: isize, down: bool) {
+        let fresh = self.fresh;
+        if down {
+            self.press(button);
+            self.fresh = fresh;
+        } else {
+            self.up(button);
+        }
     }
 
     fn press(&mut self, button: isize) {
@@ -456,6 +490,349 @@ impl Passed {
             self.fresh = false;
         }
         was
+    }
+}
+
+/// An event of a button, as the mouse made it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Click {
+    pub button: isize,
+    pub down: bool,
+    pub at: (f64, f64),
+    /// Its click state and CGEventFlags.
+    pub clicks: i64,
+    pub flags: u64,
+}
+
+/// Where a press that came to a strip and goes on is.
+#[derive(Debug, PartialEq)]
+enum Stage {
+    /// Not on its way yet. The strip has the button, and macOS brings its
+    /// button-up there too.
+    AtStrip,
+    /// The strip had to let go of the button at `since`, by a button-up
+    /// posted, and the `press` is not posted yet. For macOS the button is up:
+    /// a button-up of the mouse now would be lost, and the press be held for
+    /// good. So what the mouse does with the button `waits` for the press.
+    Freed {
+        press: Click,
+        since: Instant,
+        waits: Vec<Click>,
+    },
+    /// It is being posted, what `waits` right after it. `kept`: the last
+    /// press posted is one macOS did not have from the mouse.
+    Posting { waits: Vec<Click>, kept: bool },
+    /// It is posted, and the button not up yet. `seen`: macOS says that the
+    /// button is down. `kept` as above.
+    Below { seen: bool, kept: bool },
+}
+
+#[derive(Debug, PartialEq)]
+struct Going {
+    /// Tells it from the others.
+    id: u64,
+    button: isize,
+    stage: Stage,
+}
+
+/// What becomes of an event of a button the mouse made.
+#[derive(Debug, PartialEq)]
+enum Mouse {
+    ToMacos,
+    /// It waits for the press before it.
+    Waits,
+    /// The button-up of a press that waited, and is posted: to be posted too.
+    Posted,
+    /// So does this one, the first: should the main thread not have posted
+    /// them in this time, another does ([`Handover::late`]).
+    WaitsFor(Duration),
+}
+
+/// How long the main thread may take to post a press it took from a strip.
+/// It is done in milliseconds, but for a main thread that hangs.
+const LATE: Duration = Duration::from_millis(200);
+
+/// What a look at the button of a press of this client's own mouse finds.
+#[derive(Debug, PartialEq)]
+enum Settled {
+    /// Nothing to do, now or later.
+    Fine,
+    /// To be looked at once more: the press or its button-up is on its way.
+    Again,
+    /// Its button-up went by before it: macOS has the button down for good.
+    Lost,
+}
+/// How many looks there are at most.
+const LOOKS: u32 = 4;
+
+/// The presses that go on, from when they came to a strip until the button is
+/// up: between the main thread, which posts them, and the one that has the
+/// events of the buttons before macOS ([`Pressed`]), so that each press posted
+/// has its button-up after it.
+#[derive(Debug, Default)]
+struct Handover {
+    going: Vec<Going>,
+    ids: u64,
+}
+
+static HANDOVER: Mutex<Handover> = Mutex::new(Handover {
+    going: Vec::new(),
+    ids: 0,
+});
+/// Whether there is any in [`HANDOVER`]: without, no event of a button has to
+/// lock it.
+static HANDING: AtomicBool = AtomicBool::new(false);
+/// The buttons that went up last, a bit for each, as [`Pressed`] had them.
+/// Written before `HANDING` is looked at.
+static LET_GO: AtomicU32 = AtomicU32::new(0);
+
+/// [`HANDOVER`], with [`HANDING`] kept right as it is let go of.
+struct Handing(MutexGuard<'static, Handover>);
+
+fn handover() -> Handing {
+    Handing(HANDOVER.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl std::ops::Deref for Handing {
+    type Target = Handover;
+    fn deref(&self) -> &Handover {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Handing {
+    fn deref_mut(&mut self) -> &mut Handover {
+        &mut self.0
+    }
+}
+
+impl Drop for Handing {
+    fn drop(&mut self) {
+        HANDING.store(!self.0.going.is_empty(), Ordering::SeqCst);
+    }
+}
+
+/// Has the presses and the button-ups of `button` in `events` take turns: what
+/// was posted comes to a strip once more only after what the mouse did next.
+/// For as many of both the press comes first, but where the button is
+/// `pressed` again below: a button-up ends that one, and the press goes on in
+/// its place, until the mouse lets go. Whether a press is the last now, and was
+/// not.
+fn take_turns<T: Copy>(events: &mut [(Click, T, i64)], button: isize, pressed: bool) -> bool {
+    let of = |down| {
+        (events.iter().copied())
+            .filter(|(c, ..)| c.button == button && c.down == down)
+            .collect::<Vec<_>>()
+    };
+    let (downs, ups) = (of(true), of(false));
+    let mut down = downs.len() > ups.len() || (downs.len() == ups.len() && !pressed);
+    let (mut downs, mut ups) = (downs.into_iter(), ups.into_iter());
+    let mut last = (false, false);
+    for e in events.iter_mut().filter(|(c, ..)| c.button == button) {
+        let next = if down {
+            downs.next().or_else(|| ups.next())
+        } else {
+            ups.next().or_else(|| downs.next())
+        };
+        let Some(next) = next else { break };
+        last = (e.0.down, next.0.down);
+        *e = next;
+        down = !next.0.down;
+    }
+    last == (false, true)
+}
+
+fn button_bit(button: isize) -> u32 {
+    1u32.checked_shl(button as u32).unwrap_or(0)
+}
+
+impl Handover {
+    fn of(&mut self, id: u64) -> Option<&mut Stage> {
+        let g = self.going.iter_mut().find(|g| g.id == id)?;
+        Some(&mut g.stage)
+    }
+
+    /// A press of `button` came to a strip and goes on, or once more: what
+    /// tells it from others.
+    fn starts(&mut self, button: isize) -> u64 {
+        self.up_came(button);
+        self.ids += 1;
+        self.going.push(Going {
+            id: self.ids,
+            button,
+            stage: Stage::AtStrip,
+        });
+        self.ids
+    }
+
+    /// The strip is to let go of the button of `press`, the one `id`: whether
+    /// a button-up is to be posted for it, after this. Not when the mouse let
+    /// go already (`up`): that comes to the strip, which has the button until
+    /// it does.
+    fn frees(&mut self, id: u64, press: Click, up: bool, now: Instant) -> bool {
+        match self.of(id) {
+            Some(stage) if !up => {
+                *stage = Stage::Freed {
+                    press,
+                    since: now,
+                    waits: Vec::new(),
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether macOS is not to have `c`, which the mouse makes: a press that
+    /// waits, and the button-up of one that did. The button-up of any other it
+    /// has, also when one is posted later: without, the button stayed down in
+    /// its state of the hardware, and the next press was lost.
+    fn keeps(&mut self, c: Click) -> bool {
+        for g in self.going.iter_mut().rev().filter(|g| g.button == c.button) {
+            return match &g.stage {
+                Stage::Freed { waits, .. } | Stage::Posting { waits, .. } => {
+                    let kept = matches!(g.stage, Stage::Posting { kept: true, .. });
+                    c.down || waits.last().map_or(kept, |w| w.down)
+                }
+                Stage::Below { kept, .. } => *kept && !c.down,
+                Stage::AtStrip => continue,
+            };
+        }
+        false
+    }
+
+    /// The mouse made `c` at `now`.
+    fn mouse(&mut self, c: Click, now: Instant) -> Mouse {
+        for g in self.going.iter_mut().rev().filter(|g| g.button == c.button) {
+            match &mut g.stage {
+                Stage::Freed { since, waits, .. } => {
+                    waits.push(c);
+                    return match waits.len() {
+                        1 => Mouse::WaitsFor(LATE.saturating_sub(now.duration_since(*since))),
+                        _ => Mouse::Waits,
+                    };
+                }
+                Stage::Posting { waits, .. } => {
+                    waits.push(c);
+                    return Mouse::Waits;
+                }
+                Stage::Below { kept: true, .. } if !c.down => {
+                    self.up_came(c.button);
+                    return Mouse::Posted;
+                }
+                Stage::AtStrip | Stage::Below { .. } => {}
+            }
+        }
+        self.up_came(c.button);
+        Mouse::ToMacos
+    }
+
+    /// The main thread posts the press `id` next: false when it was late, and
+    /// that was done.
+    fn posts(&mut self, id: u64) -> bool {
+        let Some(stage) = self.of(id) else {
+            return false;
+        };
+        let waits = match stage {
+            Stage::AtStrip => Vec::new(),
+            Stage::Freed { waits, .. } => std::mem::take(waits),
+            Stage::Posting { .. } | Stage::Below { .. } => return false,
+        };
+        *stage = Stage::Posting { waits, kept: false };
+        true
+    }
+
+    /// Something waits for the press of `button` since [`LATE`] at `now`: the
+    /// press, to be posted by who asks instead of the main thread, which then
+    /// does not. Or in how long to ask again.
+    fn late(&mut self, button: isize, now: Instant) -> Option<Result<(u64, Click), Duration>> {
+        let g = (self.going.iter_mut())
+            .find(|g| g.button == button && matches!(g.stage, Stage::Freed { .. }))?;
+        let Stage::Freed {
+            press,
+            since,
+            waits,
+        } = &mut g.stage
+        else {
+            return None;
+        };
+        let left = LATE.saturating_sub(now.duration_since(*since));
+        if waits.is_empty() {
+            return None;
+        }
+        if !left.is_zero() {
+            return Some(Err(left));
+        }
+        let (press, waits) = (*press, std::mem::take(waits));
+        g.stage = Stage::Posting { waits, kept: false };
+        Some(Ok((g.id, press)))
+    }
+
+    /// All there was of the presses `ids` of one button is posted, a press
+    /// last if it is `down`: what is to be posted now. With none the mouse has
+    /// the button again: what it does comes to macOS after what was posted.
+    fn posted(&mut self, ids: &[u64], down: bool) -> Vec<Click> {
+        let mut all = Vec::new();
+        let mut kept = false;
+        for id in ids {
+            if let Some(Stage::Posting { waits, kept: k }) = self.of(*id) {
+                all.append(waits);
+                kept = *k;
+            }
+        }
+        if let Some(Stage::Posting { kept, .. }) = ids.last().and_then(|id| self.of(*id))
+            && let Some(last) = all.last()
+        {
+            *kept = last.down;
+        }
+        if all.is_empty() {
+            let last = ids.last().filter(|_| down);
+            self.going
+                .retain(|g| !ids.contains(&g.id) || last == Some(&g.id));
+            if let Some(stage) = last.and_then(|id| self.of(*id)) {
+                *stage = Stage::Below { seen: false, kept };
+            }
+        }
+        all
+    }
+
+    /// The press `id` was just posted: whether its button-up came to macOS
+    /// before it did. `macos` is whether macOS has the button down, `mouse`
+    /// whether the mouse had after that, and `nth` counts the looks from 0.
+    fn settled(&mut self, id: u64, macos: bool, mouse: bool, nth: u32) -> Settled {
+        match self.of(id) {
+            Some(Stage::Below { .. }) => {}
+            _ => return Settled::Fine,
+        }
+        match (macos, mouse) {
+            // The press is there, and the button-up is still to come.
+            (true, true) => Settled::Fine,
+            (true, false) if nth > 0 => Settled::Lost,
+            _ if nth + 1 < LOOKS => Settled::Again,
+            _ => Settled::Fine,
+        }
+    }
+
+    /// `button` went up below, or its button-up came to a strip.
+    fn up_came(&mut self, button: isize) {
+        self.going
+            .retain(|g| g.button != button || !matches!(g.stage, Stage::Below { .. }));
+    }
+
+    /// Whether a button whose press went on is not up yet, `held` being those
+    /// macOS says are down (a bit for each). One that is no more was let go
+    /// of unseen.
+    fn goes_on(&mut self, held: usize) -> bool {
+        self.going.retain_mut(|g| match &mut g.stage {
+            Stage::Below { seen, .. } => {
+                let down = held & 1usize.checked_shl(g.button as u32).unwrap_or(0) != 0;
+                let gone = held == 0 || (*seen && !down);
+                *seen |= down;
+                !gone
+            }
+            _ => true,
+        });
+        !self.going.is_empty()
     }
 }
 
@@ -573,6 +950,32 @@ impl Pressed {
         }
         dragged(&mut self.0, button, down, at) && GOES_ON.load(Ordering::Relaxed)
     }
+
+    /// The mouse made `c`, which macOS would have now. When the press of that
+    /// button came to a strip and is on its way to what is below, `c` is posted
+    /// after it. Whether macOS is not to have this one.
+    pub fn waits(&mut self, c: Click) -> bool {
+        let bit = button_bit(c.button);
+        if c.down {
+            LET_GO.fetch_and(!bit, Ordering::SeqCst);
+        } else {
+            LET_GO.fetch_or(bit, Ordering::SeqCst);
+        }
+        if !HANDING.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut h = handover();
+        let kept = h.keeps(c);
+        let _mouse = h.mouse(c, Instant::now());
+        drop(h);
+        #[cfg(target_os = "macos")]
+        match _mouse {
+            Mouse::WaitsFor(left) => imp::post_late_in(c.button, left),
+            Mouse::Posted => imp::post_soon(c),
+            Mouse::Waits | Mouse::ToMacos => {}
+        }
+        kept
+    }
 }
 
 /// Whether an event of NSEventType `ty` is a button going down (true) or up;
@@ -647,8 +1050,9 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use super::{
-        CocoaRect, Cover, CoverStep, GOES_ON, Look, POLL, Passed, RELEASE_MARK, Sight, Step, Watch,
-        Windows, around, button_event, strips_on,
+        Click, CocoaRect, Cover, CoverStep, GOES_ON, HANDING, LET_GO, Look, POLL, Passed,
+        RELEASE_MARK, Settled, Sight, Step, Watch, Windows, around, button_bit, button_event,
+        dragged, handover, strips_on, take_turns,
     };
     use crate::source::{DragSource, Edge, OnFiles, Rest};
     use crate::{Log, Rect};
@@ -752,6 +1156,7 @@ mod imp {
             button: u32,
         ) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGEventSourceButtonState(state: i32, button: u32) -> u8;
         fn CGEventGetFlags(event: *mut c_void) -> u64;
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventGetType(event: *mut c_void) -> u32;
@@ -781,6 +1186,7 @@ mod imp {
             work: unsafe extern "C" fn(*mut c_void),
         );
         fn dispatch_time(when: u64, delta: i64) -> u64;
+        fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *const Opaque;
         fn pthread_main_np() -> i32;
     }
 
@@ -855,8 +1261,11 @@ mod imp {
     /// The size of the window put under the cursor to end a crossed drag.
     const COVER: f64 = 64.0;
     // CGEventType.
+    const LEFT_MOUSE_DOWN: u32 = 1;
     const LEFT_MOUSE_UP: u32 = 2;
+    const RIGHT_MOUSE_DOWN: u32 = 3;
     const RIGHT_MOUSE_UP: u32 = 4;
+    const OTHER_MOUSE_DOWN: u32 = 25;
     const OTHER_MOUSE_UP: u32 = 26;
     const MOUSE_MOVED: u32 = 5;
     const RIGHT_MOUSE_DRAGGED: u32 = 7;
@@ -894,6 +1303,7 @@ mod imp {
     const FREE_WAIT: Duration = Duration::from_millis(50);
     /// kCGMouseEventButtonNumber.
     const BUTTON_NUMBER: u32 = 3;
+    const QOS_USER_INTERACTIVE: isize = 0x21;
     /// kCGMouseEventClickState.
     const CLICK_STATE: u32 = 1;
     /// kCGEventSourceUserData, and what it is on an event that went on, and
@@ -901,6 +1311,17 @@ mod imp {
     const USER_DATA: u32 = 42;
     const WENT_ON: i64 = 0x466c_6f65;
     const FREES: i64 = WENT_ON + 1;
+    /// As [`WENT_ON`], for one of a mouse of this client's own.
+    const OWN_WENT_ON: i64 = WENT_ON + 2;
+    /// kCGEventSourceUnixProcessID: who posted it, 0 for a mouse.
+    const POSTED_BY: u32 = 41;
+    /// kCGEventSourceStateHIDSystemState.
+    const HID_STATE: i32 = 1;
+    /// kCGEventSourceStateCombinedSessionState.
+    const SESSION_STATE: i32 = 0;
+    /// How long after a press of this client's own mouse was posted it is
+    /// looked at whether its button-up went by before it, and between looks.
+    const LOOK: Duration = Duration::from_millis(5);
 
     /// What the strips of one `start` share with the source.
     struct Shared {
@@ -922,7 +1343,7 @@ mod imp {
         static VIEWS: RefCell<Vec<(Id, Arc<Shared>)>> = const { RefCell::new(Vec::new()) };
         /// The buttons going on to what is below the strips, and their events
         /// still to be posted.
-        static PASSED: RefCell<(Passed, Vec<Id>)> =
+        static PASSED: RefCell<(Passed, Vec<(Id, Option<u64>)>)> =
             RefCell::default();
         /// The view of the cover shown last, and how its drag goes on.
         static COVERED: RefCell<Option<(Id, Cover)>> = const { RefCell::new(None) };
@@ -965,13 +1386,17 @@ mod imp {
                 }
                 return true;
             }
-            let again = mark == WENT_ON;
+            let again = mark == WENT_ON || mark == OWN_WENT_ON;
             let button = msg!(isize; event, c"buttonNumber");
             let held = msg!(usize; class(c"NSEvent"), c"pressedMouseButtons");
+            let strips = shared.strips.get().and_then(Weak::upgrade);
+            let during =
+                down && !again && PASSED.with(|p| p.borrow().0.drags(button, held, Instant::now()));
+            let files = during
+                && (shared.watch().over || strips.as_ref().is_some_and(|s| s.files_dragged()));
             let goes = PASSED.with(|p| {
                 let passed = &mut p.borrow_mut().0;
-                // The strip stays for the drag, or it would not hear of it.
-                if down && !again && passed.drags(button, held, Instant::now()) {
+                if files {
                     return false;
                 }
                 if again {
@@ -983,6 +1408,15 @@ mod imp {
             if !goes {
                 return again;
             }
+            if !down {
+                handover().up_came(button);
+            }
+            // A server has the events of every mouse before macOS, a client
+            // those it puts in itself.
+            let own = mark == OWN_WENT_ON
+                || (!again
+                    && strips.as_ref().is_some_and(|s| s.hold)
+                    && CGEventGetIntegerValueField(of, POSTED_BY) != i64::from(std::process::id()));
             // A new one: a copy keeps the window it went to, the strip.
             let new = click_event(
                 msg!(usize; event, c"type") as u32,
@@ -990,23 +1424,24 @@ mod imp {
                 CGEventGetLocation(of),
                 CGEventGetIntegerValueField(of, CLICK_STATE),
                 CGEventGetFlags(of),
-                WENT_ON,
+                if own { OWN_WENT_ON } else { WENT_ON },
             );
             if new.is_null() {
                 return false;
             }
             let at = CGEventGetLocation(of);
-            if let Some(strips) = shared.strips.get().and_then(Weak::upgrade)
+            if let Some(strips) = strips
                 && down
             {
-                strips.let_by(if again { pointer() } else { (at.x, at.y) });
+                strips.let_by(if again { pointer() } else { (at.x, at.y) }, during);
             }
             if down {
                 GOES_ON.store(true, Ordering::Relaxed);
             }
+            let id = down.then(|| handover().starts(button));
             let first = PASSED.with(|p| {
                 let (passed, waiting) = &mut *p.borrow_mut();
-                waiting.push(new);
+                waiting.push((new, id));
                 passed.wait()
             });
             if first {
@@ -1015,17 +1450,7 @@ mod imp {
                         post_passed();
                         return;
                     };
-                    let (x, y) = pointer();
-                    let up = match button {
-                        0 => LEFT_MOUSE_UP,
-                        1 => RIGHT_MOUSE_UP,
-                        _ => OTHER_MOUSE_UP,
-                    };
-                    let up = click_event(up, button, NSPoint { x, y }, 1, 0, FREES);
-                    if !up.is_null() {
-                        CGEventPost(SESSION_EVENT_TAP, up);
-                        CFRelease(up as *const c_void);
-                    }
+                    free(button);
                     on_main_after(FREE_WAIT, || {
                         if PASSED.with(|p| p.borrow_mut().0.freed()) {
                             post_passed();
@@ -1070,39 +1495,292 @@ mod imp {
         }
     }
 
+    /// The type of the event of `button` going `down` or up.
+    fn button_type(button: isize, down: bool) -> u32 {
+        match (button, down) {
+            (0, true) => LEFT_MOUSE_DOWN,
+            (0, false) => LEFT_MOUSE_UP,
+            (1, true) => RIGHT_MOUSE_DOWN,
+            (1, false) => RIGHT_MOUSE_UP,
+            (_, true) => OTHER_MOUSE_DOWN,
+            (_, false) => OTHER_MOUSE_UP,
+        }
+    }
+
+    /// Takes `button` from the strip its press came to, by a button-up. None
+    /// is posted where the mouse let go already: that comes to the strip.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn free(button: isize) {
+        // SAFETY: made by `click_event`, not let go of yet.
+        let press = PASSED.with(|p| {
+            let of = |(e, id): &(Id, Option<u64>)| unsafe {
+                let own = CGEventGetIntegerValueField(*e, USER_DATA) == OWN_WENT_ON;
+                Some(((*id)?, click_of(*e), own))
+            };
+            (p.borrow().1.iter().filter_map(of).rev()).find(|(_, c, _)| c.button == button)
+        });
+        let Some((id, press, own)) = press else {
+            return;
+        };
+        {
+            // Looked at with the lock held: the mouse's button-up is noted
+            // there before it is asked whether that waits.
+            let mut h = handover();
+            let up = if own {
+                !mouse_holds(button)
+            } else {
+                LET_GO.load(Ordering::SeqCst) & button_bit(button) != 0
+            };
+            if !h.frees(id, press, up, Instant::now()) {
+                return;
+            }
+        }
+        let (x, y) = pointer();
+        // SAFETY: made and let go of here.
+        unsafe {
+            let ty = button_type(button, false);
+            let up = click_event(ty, button, NSPoint { x, y }, 1, 0, FREES);
+            if !up.is_null() {
+                CGEventPost(SESSION_EVENT_TAP, up);
+                CFRelease(up as *const c_void);
+            }
+        }
+    }
+
+    /// Whether a mouse of this computer has `button` down. No button-up
+    /// posted, nor a press that goes on, makes a difference to that.
+    fn mouse_holds(button: isize) -> bool {
+        // SAFETY: a plain query.
+        unsafe { CGEventSourceButtonState(HID_STATE, button as u32) != 0 }
+    }
+
+    /// Whether macOS has `button` down.
+    fn macos_holds(button: isize) -> bool {
+        // SAFETY: a plain query.
+        unsafe { CGEventSourceButtonState(SESSION_STATE, button as u32) != 0 }
+    }
+
+    /// Lets go of the button of `press`, the one `id`, which was just posted,
+    /// when the mouse let go of it meanwhile and that came to macOS first. On
+    /// the main thread, as a press that comes to a strip: after one of the
+    /// same button there is nothing to let go of.
+    fn look_after(id: u64, press: Click, nth: u32) {
+        let button = press.button;
+        // In this order: macOS has the press, and only after that the mouse
+        // lets go of it. And the mouse last, for one pressed again.
+        let macos = macos_holds(button);
+        let settled = handover().settled(id, macos, mouse_holds(button), nth);
+        match settled {
+            Settled::Fine => {}
+            Settled::Again => on_main_after(LOOK, move || look_after(id, press, nth + 1)),
+            Settled::Lost => {
+                let up = Click {
+                    down: false,
+                    at: pointer(),
+                    ..press
+                };
+                post_click(up, false, OWN_WENT_ON);
+                handover().up_came(button);
+                PASSED.with(|p| p.borrow_mut().0.followed(button, false));
+            }
+        }
+    }
+
+    /// What the event `e` of a button is.
+    ///
+    /// # Safety
+    /// `e` is an event of a button.
+    unsafe fn click_of(e: Id) -> Click {
+        // SAFETY: as the caller says.
+        unsafe {
+            let at = CGEventGetLocation(e);
+            Click {
+                button: CGEventGetIntegerValueField(e, BUTTON_NUMBER) as isize,
+                down: button_event(CGEventGetType(e) as usize) == Some(true),
+                at: (at.x, at.y),
+                clicks: CGEventGetIntegerValueField(e, CLICK_STATE),
+                flags: CGEventGetFlags(e),
+            }
+        }
+    }
+
+    /// Posts `c`, of a click that goes on, with a move before it to where it
+    /// was when it is `dragged`.
+    fn post_click(c: Click, dragged: bool, mark: i64) {
+        let at = NSPoint {
+            x: c.at.0,
+            y: c.at.1,
+        };
+        let drag = dragged.then(|| (drag_type(c.button), 0));
+        let click = (button_type(c.button, c.down), c.clicks);
+        for (ty, clicks) in drag.into_iter().chain([click]) {
+            // SAFETY: made and let go of here.
+            unsafe {
+                let e = click_event(ty, c.button, at, clicks, c.flags, mark);
+                if !e.is_null() {
+                    CGEventPost(SESSION_EVENT_TAP, e);
+                    CFRelease(e as *const c_void);
+                }
+            }
+        }
+    }
+
+    /// Looks in `left` whether the main thread posted the press of `button`,
+    /// and does it when not: it hangs, and the click is not to wait for it,
+    /// nor be lost.
+    pub(super) fn post_late_in(button: isize, left: Duration) {
+        let job: Box<Job> = Box::new(Box::new(move || post_late(button)));
+        let nanos = i64::try_from(left.as_nanos()).unwrap_or(i64::MAX);
+        // SAFETY: a queue of the system's, of threads other than the main
+        // one; the context is taken back by `run_job`.
+        unsafe {
+            dispatch_after_f(
+                dispatch_time(0, nanos),
+                dispatch_get_global_queue(QOS_USER_INTERACTIVE, 0),
+                Box::into_raw(job).cast(),
+                run_job,
+            )
+        };
+    }
+
+    /// Posts `c`, from another thread than the one that asks.
+    pub(super) fn post_soon(c: Click) {
+        let job: Box<Job> = Box::new(Box::new(move || post_click(c, false, WENT_ON)));
+        // SAFETY: as in `post_late_in`; DISPATCH_TIME_NOW is 0.
+        unsafe {
+            dispatch_after_f(
+                0,
+                dispatch_get_global_queue(QOS_USER_INTERACTIVE, 0),
+                Box::into_raw(job).cast(),
+                run_job,
+            )
+        };
+    }
+
+    fn post_late(button: isize) {
+        let late = handover().late(button, Instant::now());
+        let (id, press) = match late {
+            None => return,
+            Some(Err(left)) => return post_late_in(button, left),
+            Some(Ok(late)) => late,
+        };
+        let mut pressed = None;
+        let mut next = vec![press];
+        while !next.is_empty() {
+            let mut down = false;
+            for c in next {
+                down = c.down;
+                post_click(c, dragged(&mut pressed, button, down, c.at), WENT_ON);
+            }
+            next = handover().posted(&[id], down);
+        }
+    }
+
+    /// Posts what waits to go on now: the strips go away.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn pass_now() {
+        if PASSED.with(|p| p.borrow().1.is_empty()) {
+            return;
+        }
+        // SAFETY: as the caller says.
+        unsafe {
+            if let Some(button) = PASSED.with(|p| p.borrow_mut().0.due()) {
+                free(button);
+            }
+            PASSED.with(|p| p.borrow_mut().0.freed());
+            post_passed();
+        }
+    }
+
     /// Posts the events of the clicks that go on, in the order they came,
-    /// behind the capture's tap, which had them already.
+    /// behind the capture's tap, which had them already. What the mouse did
+    /// with a button while its press was on its way comes right after that.
     ///
     /// # Safety
     /// Main thread only.
     unsafe fn post_passed() {
-        let (events, held) = PASSED.with(|p| {
-            let (passed, waiting) = &mut *p.borrow_mut();
-            (std::mem::take(waiting), passed.held)
-        });
+        let events = PASSED.with(|p| std::mem::take(&mut p.borrow_mut().1));
         let (x, y) = pointer();
         let mut moved = false;
         // The modifiers held, for the moves put in too.
         let mut flags = 0;
-        for e in events {
-            // SAFETY: made by `click_event`, let go of here.
-            unsafe {
-                let at = CGEventGetLocation(e);
-                moved |= (at.x, at.y) != (x, y);
-                flags = CGEventGetFlags(e);
-                let button = CGEventGetIntegerValueField(e, BUTTON_NUMBER) as isize;
-                let down = button_event(CGEventGetType(e) as usize) == Some(true);
-                if PASSED.with(|p| p.borrow_mut().0.move_first(button, down, (at.x, at.y))) {
-                    let drag = click_event(drag_type(button), button, at, 0, flags, WENT_ON);
-                    if !drag.is_null() {
-                        CGEventPost(SESSION_EVENT_TAP, drag);
-                        CFRelease(drag as *const c_void);
-                    }
+        let mut events: Vec<_> = (events.into_iter())
+            .map(|(e, id)| {
+                // SAFETY: made by `click_event`, let go of here.
+                unsafe {
+                    let c = click_of(e);
+                    let mark = CGEventGetIntegerValueField(e, USER_DATA);
+                    CFRelease(e as *const c_void);
+                    (c, id, mark)
                 }
-                CGEventPost(SESSION_EVENT_TAP, e);
-                CFRelease(e as *const c_void);
+            })
+            .collect();
+        // The mouse may have pressed the button again, and that went to what
+        // is below.
+        let mut buttons: Vec<_> = events.iter().map(|(c, ..)| c.button).collect();
+        buttons.sort_unstable();
+        buttons.dedup();
+        for button in buttons {
+            let pressed = macos_holds(button) && mouse_holds(button);
+            if take_turns(&mut events, button, pressed) {
+                PASSED.with(|p| p.borrow_mut().0.followed(button, true));
             }
         }
+        let mut post = |c: Click, mark: i64| {
+            let first = PASSED.with(|p| p.borrow_mut().0.move_first(c.button, c.down, c.at));
+            post_click(c, first, mark);
+            moved |= c.at != (x, y);
+            flags = c.flags;
+        };
+        // The presses posted here.
+        let mut mine: Vec<(u64, isize)> = Vec::new();
+        for (i, (c, id, mark)) in events.iter().enumerate() {
+            let button = c.button;
+            let mut down = if id.is_some_and(|id| !handover().posts(id)) {
+                // It was late: another thread posts it, and what waits for it.
+                PASSED.with(|p| p.borrow_mut().0.up(button));
+                false
+            } else {
+                mine.extend(id.map(|id| (id, button)));
+                post(*c, *mark);
+                c.down
+            };
+            if events[i + 1..].iter().any(|(c, ..)| c.button == button) {
+                continue;
+            }
+            let ids: Vec<_> = (mine.iter())
+                .filter_map(|(id, b)| (*b == button).then_some(*id))
+                .collect();
+            // Until none is left: what the mouse does after that comes to
+            // macOS behind what is posted here.
+            loop {
+                let mut waits = handover().posted(&ids, down);
+                // A mouse of this client's own was not heard of, and may have
+                // let go before the press was posted: that button-up was lost.
+                if waits.is_empty() && down && *mark == OWN_WENT_ON && !mouse_holds(button) {
+                    handover().up_came(button);
+                    waits.push(Click { down: false, ..*c });
+                }
+                if waits.is_empty() {
+                    break;
+                }
+                for c in waits {
+                    down = c.down;
+                    PASSED.with(|p| p.borrow_mut().0.followed(button, down));
+                    post(c, *mark);
+                }
+            }
+            // It may let go before macOS has the press, too.
+            if let Some(&id) = ids.last().filter(|_| down && *mark == OWN_WENT_ON) {
+                let c = *c;
+                on_main_after(LOOK, move || look_after(id, c, 0));
+            }
+        }
+        let held = PASSED.with(|p| p.borrow().0.held);
         // A press puts the cursor where it was made, a button-up after it
         // does not: back to where it is.
         if moved {
@@ -1702,8 +2380,9 @@ mod imp {
 
         /// A press at `at` came to a strip and goes on to what is below; on
         /// the main thread.
-        fn let_by(&self, at: (f64, f64)) {
-            if self.look().let_by(at) {
+        /// `during`: as in [`Look::let_by`].
+        fn let_by(&self, at: (f64, f64), during: bool) {
+            if self.look().let_by(at, during) {
                 self.take(false);
             }
             // The drag it came after is over, its end was not seen yet.
@@ -1721,11 +2400,12 @@ mod imp {
             // Asked before `look` is locked, as `stir` locks it last.
             let here = self.hold && !self.shared.on_files.away();
             // SAFETY: a plain query.
-            let down = unsafe { msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") } != 0;
+            let buttons = unsafe { msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") };
+            let down = buttons != 0;
             let held = self.hold && self.shared.on_files.near();
             // A press on its way to what is below must find no strip there.
             if PASSED.with(|p| p.borrow().0.step != Step::Idle) {
-                self.let_by(pointer());
+                self.let_by(pointer(), false);
             }
             let (was, pressed) = {
                 let look = self.look();
@@ -1740,6 +2420,8 @@ mod imp {
                 held,
                 drag: self.shared.watch().declines(self.hold),
                 here,
+                passed: PASSED.with(|p| p.borrow().0.goes_on(buttons))
+                    | (HANDING.load(Ordering::SeqCst) && handover().goes_on(buttons)),
             };
             let (taking, next) = {
                 let mut look = self.look();
@@ -1787,6 +2469,15 @@ mod imp {
             if !asks {
                 return;
             }
+            if self.files_dragged() {
+                // SAFETY: on the main thread.
+                unsafe { post_still(at) };
+            }
+        }
+
+        /// Whether files came onto the dragging pasteboard since the button
+        /// went down; on the main thread.
+        fn files_dragged(&self) -> bool {
             // SAFETY: on the main thread.
             let files = unsafe {
                 drag_board(|pb| {
@@ -1794,10 +2485,7 @@ mod imp {
                         && has_files(pb)
                 })
             };
-            if files == Some(true) {
-                // SAFETY: on the main thread.
-                unsafe { post_still(at) };
-            }
+            files == Some(true)
         }
 
         /// Has the strips take the mouse or let it through; on the main
@@ -1849,6 +2537,8 @@ mod imp {
 
         /// Takes the windows away; on the main thread.
         fn close(&self) {
+            // SAFETY: on the main thread.
+            unsafe { pass_now() };
             for (_, w) in self.windows.take() {
                 // SAFETY: on the main thread; made by `open_window`.
                 unsafe { close_window(w.id()) };
@@ -2285,6 +2975,44 @@ mod tests {
     }
 
     #[test]
+    fn the_strips_are_back_once_the_button_that_went_on_during_a_drag_is_up() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        let mut p = Passed::default();
+        let (left, both) = (1, 3);
+        let sight = |down, p: &Passed| Sight {
+            down: down != 0,
+            at: (1919.0, 500.0),
+            passed: p.goes_on(down),
+            ..Sight::default()
+        };
+        let mut l = Look::default();
+        l.stir((1800.0, 500.0), at);
+        assert!(l.look(sight(left, &p), ms(50)));
+        // The right one, held for a while; its button-up goes below by itself.
+        assert!(p.drags(1, both, ms(60)) && p.goes(1, true, ms(60)));
+        assert!(l.let_by((1919.0, 500.0), true) && p.wait());
+        assert!(!l.look(sight(both, &p), ms(65)));
+        assert!(!l.look(sight(left, &p), ms(70)), "its press is on its way");
+        assert_eq!(p.due(), Some(1));
+        assert!(!l.look(sight(left, &p), ms(75)) && p.freed());
+        assert!(!l.look(sight(both, &p), ms(80)));
+        let far = Sight {
+            at: (1919.0, 700.0),
+            ..sight(both, &p)
+        };
+        assert!(!l.look(far, ms(90)) && l.going);
+        // For a drag that is of files only now, with the cursor at rest.
+        assert!(l.look(sight(left, &p), ms(100)), "at rest where it was");
+        assert!(l.look(sight(left, &p), ms(110)));
+        assert!(!l.look(sight(0, &p), ms(120)));
+        // The drag ends first: nothing is to come back.
+        assert!(l.look(far, ms(200)) && l.let_by((1919.0, 700.0), true));
+        assert!(!l.look(sight(0, &p), ms(210)));
+        assert!(!l.look(sight(left, &p), ms(220)));
+    }
+
+    #[test]
     fn a_strip_is_touched_at_its_border_too() {
         let right = cocoa(1919.0, 0.0, 1.0, 1080.0);
         // The last pixel, as macOS tells of it, and the first row.
@@ -2333,6 +3061,217 @@ mod tests {
         assert!(p.drags(1, both, ms(1500)));
     }
 
+    /// An event of `button` as the mouse makes it.
+    fn click(button: isize, down: bool) -> Click {
+        Click {
+            button,
+            down,
+            at: (1919.0, 500.0),
+            clicks: 1,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn what_the_mouse_does_while_a_press_is_on_its_way_comes_after_it() {
+        let now = Instant::now();
+        let (up, down) = (click(2, false), click(2, true));
+        let none: [Click; 0] = [];
+        let mut h = Handover::default();
+        assert_eq!(h.mouse(up, now), Mouse::ToMacos, "no press went on");
+        assert!(!h.goes_on(1));
+        // The strip has the button: the button-up comes there, and is posted
+        // with the press.
+        let id = h.starts(2);
+        assert!(h.goes_on(1) && h.mouse(up, now) == Mouse::ToMacos);
+        assert!(!h.frees(id, down, true, now), "nothing to take from it");
+        assert!(h.posts(id));
+        assert_eq!(h.posted(&[id], false), none);
+        assert!(!h.goes_on(1));
+        // Let go of once the strip let go of it: that waits, and no other.
+        let id = h.starts(2);
+        assert!(h.frees(id, down, false, now));
+        assert_eq!(h.mouse(click(1, false), now), Mouse::ToMacos);
+        assert_eq!(h.mouse(up, now), Mouse::WaitsFor(LATE));
+        assert!(h.posts(id));
+        assert_eq!(h.posted(&[id], true), [up]);
+        assert_eq!(h.posted(&[id], false), none);
+        assert!(!h.goes_on(1));
+        // And pressed again, before it is posted and while it is: all in
+        // their order.
+        let id = h.starts(2);
+        assert!(h.frees(id, down, false, now));
+        assert_eq!(h.mouse(up, now), Mouse::WaitsFor(LATE));
+        assert_eq!(h.mouse(down, now), Mouse::Waits);
+        assert!(h.posts(id));
+        assert_eq!(h.posted(&[id], true), [up, down]);
+        assert_eq!(h.mouse(up, now), Mouse::Waits);
+        assert_eq!(h.posted(&[id], true), [up]);
+        assert_eq!(h.posted(&[id], false), none);
+        assert_eq!(h.mouse(down, now), Mouse::ToMacos, "the mouse has it again");
+        // Held on: the button-up finds its way by itself.
+        let id = h.starts(2);
+        assert!(h.frees(id, down, false, now) && h.posts(id));
+        assert_eq!(h.posted(&[id], true), none);
+        assert!(h.goes_on(1), "macOS does not say yet that it is down");
+        assert!(h.goes_on(5) && h.mouse(up, now) == Mouse::ToMacos && !h.goes_on(5));
+        // It came to the strip once more, and was let go of there.
+        let id = h.starts(2);
+        assert!(h.posts(id) && h.posted(&[id], true).is_empty());
+        let id = h.starts(2);
+        h.up_came(2);
+        assert!(h.goes_on(1), "still to be posted");
+        assert!(h.posts(id) && h.posted(&[id], false).is_empty() && !h.goes_on(5));
+        // Two clicks that came whole, and another button.
+        let ids = [h.starts(1), h.starts(1)];
+        let other = h.starts(2);
+        assert!(h.frees(other, down, false, now) && h.mouse(up, now) != Mouse::ToMacos);
+        assert!(ids.iter().all(|id| h.posts(*id)));
+        assert_eq!(h.posted(&ids, false), none);
+        assert!(h.posts(other));
+        assert_eq!(h.posted(&[other], true), [up]);
+        assert_eq!(h.posted(&[other], false), none);
+        assert!(h.going.is_empty());
+        // Let go of unseen: macOS says so.
+        let id = h.starts(2);
+        assert!(h.posts(id) && h.posted(&[id], true).is_empty());
+        assert!(h.goes_on(5) && !h.goes_on(1));
+    }
+
+    #[test]
+    fn a_click_later_than_the_next_press_does_not_end_that_one() {
+        let (up, down) = ((click(2, false), 0, 0), (click(2, true), 0, 0));
+        let other = (click(1, true), 0, 0);
+        let turns = |events: &[_], pressed| {
+            let mut e = events.to_vec();
+            let now = take_turns(&mut e, 2, pressed);
+            (e, now)
+        };
+        // Over, and pressed again below.
+        assert_eq!(turns(&[down, up], true), (vec![up, down], true));
+        let two = [down, up, other, down, up];
+        let turned = vec![up, down, other, up, down];
+        assert_eq!(turns(&two, true), (turned, true));
+        assert_eq!(turns(&two, false), (two.to_vec(), false));
+        // The next press came between the two that came once more.
+        for pressed in [true, false] {
+            let now = turns(&[down, down, up], pressed);
+            assert_eq!(now, (vec![down, up, down], true));
+        }
+        // As they are to be.
+        for e in [
+            vec![down],
+            vec![up],
+            vec![down, up, down],
+            vec![up, down, up],
+        ] {
+            assert_eq!(turns(&e, true), (e.clone(), false));
+        }
+        assert_eq!(turns(&[down, up], false), (vec![down, up], false));
+        assert_eq!(turns(&[down, down], false).0, [down, down]);
+    }
+
+    #[test]
+    fn macos_has_the_button_up_of_each_press_it_had() {
+        let now = Instant::now();
+        let (up, down) = (click(1, false), click(1, true));
+        let mut h = Handover::default();
+        // What the mouse makes: whether macOS is not to have it, and the rest.
+        let makes = |h: &mut Handover, c| (h.keeps(c), h.mouse(c, now));
+        assert_eq!(makes(&mut h, up), (false, Mouse::ToMacos));
+        // At a strip: macOS had the press, so it has the button-up, too, and
+        // one more once the press is posted.
+        let id = h.starts(1);
+        assert!(h.frees(id, down, false, now));
+        assert_eq!(makes(&mut h, up), (false, Mouse::WaitsFor(LATE)));
+        // Pressed again meanwhile: none of that one.
+        assert_eq!(makes(&mut h, down), (true, Mouse::Waits));
+        assert_eq!(makes(&mut h, up), (true, Mouse::Waits));
+        assert_eq!(makes(&mut h, down), (true, Mouse::Waits));
+        assert!(h.posts(id));
+        assert_eq!(h.posted(&[id], true), [up, down, up, down]);
+        assert!(h.keeps(up), "of the press that was posted");
+        assert_eq!(h.posted(&[id], true), []);
+        // It is down now by a press macOS did not have from the mouse.
+        assert!(!h.keeps(down));
+        assert_eq!(makes(&mut h, up), (true, Mouse::Posted));
+        assert_eq!(makes(&mut h, down), (false, Mouse::ToMacos));
+        // One that waited for nothing.
+        let id = h.starts(1);
+        assert!(h.frees(id, down, false, now) && h.posts(id));
+        assert_eq!(h.posted(&[id], true), []);
+        assert_eq!(makes(&mut h, up), (false, Mouse::ToMacos));
+    }
+
+    #[test]
+    fn a_button_up_that_came_before_its_press_is_made_up_for() {
+        let now = Instant::now();
+        let posted = |h: &mut Handover| {
+            let id = h.starts(2);
+            assert!(h.frees(id, click(2, true), false, now));
+            assert!(h.posts(id));
+            assert_eq!(h.posted(&[id], true), []);
+            id
+        };
+        let mut h = Handover::default();
+        let id = posted(&mut h);
+        // macOS has the press and the mouse holds it: nothing, now or later.
+        assert_eq!(h.settled(id, true, true, 0), Settled::Fine);
+        // Let go of: that may be on its way, and have come then, or not.
+        assert_eq!(h.settled(id, true, false, 0), Settled::Again);
+        assert_eq!(h.settled(id, true, false, 1), Settled::Lost);
+        // Pressed again meanwhile: that one has a button-up of its own.
+        assert_eq!(h.settled(id, true, true, 1), Settled::Fine);
+        // The press is on its way itself, or both came. Not for ever.
+        for mouse in [true, false] {
+            assert_eq!(h.settled(id, false, mouse, 0), Settled::Again);
+            assert_eq!(h.settled(id, false, mouse, LOOKS - 1), Settled::Fine);
+        }
+        // Its button-up was seen, or another press came after it.
+        h.up_came(2);
+        assert_eq!(h.settled(id, true, false, 1), Settled::Fine);
+        let (old, new) = (posted(&mut h), posted(&mut h));
+        assert_eq!(h.settled(old, true, false, 1), Settled::Fine);
+        assert_eq!(h.settled(new, true, false, 1), Settled::Lost);
+    }
+
+    #[test]
+    fn a_click_whose_strip_hangs_is_posted_once_and_by_another_thread() {
+        let now = Instant::now();
+        let (up, down) = (click(1, false), click(1, true));
+        let none: [Click; 0] = [];
+        let mut h = Handover::default();
+        let id = h.starts(1);
+        assert_eq!(h.late(1, now + LATE), None, "the strip has the button");
+        assert!(h.frees(id, down, false, now));
+        assert_eq!(h.late(1, now + LATE), None, "nothing waits");
+        let ms = Duration::from_millis(50);
+        assert_eq!(h.mouse(up, now + ms), Mouse::WaitsFor(LATE - ms));
+        assert_eq!(h.late(2, now + LATE), None);
+        assert_eq!(h.late(1, now + ms), Some(Err(LATE - ms)));
+        assert_eq!(h.late(1, now + LATE), Some(Ok((id, down))));
+        // Only one of the two posts it.
+        assert!(!h.posts(id) && h.late(1, now + LATE).is_none());
+        // What the main thread has of the next click is its own.
+        let next = h.starts(1);
+        assert_eq!(h.posted(&[id], true), [up]);
+        assert_eq!(h.posted(&[id], false), none);
+        assert!(!h.posts(id) && h.posts(next));
+        assert_eq!(h.posted(&[id, next], false), none);
+        assert!(h.going.is_empty());
+        // The main thread was in time.
+        let id = h.starts(1);
+        assert!(h.frees(id, down, false, now) && h.mouse(up, now) != Mouse::ToMacos);
+        assert!(h.posts(id) && h.late(1, now + LATE).is_none());
+        assert_eq!(h.posted(&[id], true), [up]);
+        assert_eq!(h.posted(&[id], false), none);
+        // Held for long as it hangs: both are posted once it is let go of.
+        let id = h.starts(1);
+        assert!(h.frees(id, down, false, now));
+        assert_eq!(h.mouse(up, now + 5 * LATE), Mouse::WaitsFor(Duration::ZERO));
+        assert_eq!(h.late(1, now + 5 * LATE), Some(Ok((id, down))));
+    }
+
     #[test]
     fn a_click_that_came_to_a_strip_goes_on_to_what_is_below() {
         let at = Instant::now();
@@ -2346,13 +3285,13 @@ mod tests {
         l.stir((900.0, 500.0), at);
         assert!(l.look(down(1919.0), ms(50)));
         // Let go and pressed again between two looks: neither was seen.
-        assert!(l.let_by((1919.0, 500.0)));
+        assert!(l.let_by((1919.0, 500.0), false));
         assert!(!l.look(down(1919.0), ms(60)), "the click is not a drag");
         assert!(l.look(down(1900.0), ms(70)), "until it moves");
         // Nothing to tell strips that let the mouse through already.
         let mut l = Look::default();
         l.stir((1919.0, 500.0), at);
-        assert!(!l.let_by((1919.0, 500.0)));
+        assert!(!l.let_by((1919.0, 500.0), false));
 
         let mut p = Passed::default();
         assert!(!p.goes(0, false, at), "the button-up of a drag");

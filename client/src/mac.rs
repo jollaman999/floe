@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dnd::source_mac::Pressed;
+use dnd::source_mac::{Click, Pressed};
 use proto::mac_keys::evdev_to_mac;
 use proto::status::Status;
 
@@ -951,6 +951,17 @@ impl Injector {
                         self.buttons.remove(&code);
                         self.clicks.release(b.number, (self.pos.x, self.pos.y))
                     };
+                    // Of a button whose press goes on from a strip: posted
+                    // there.
+                    if self.pressed.waits(Click {
+                        button: b.number as isize,
+                        down,
+                        at: (self.pos.x, self.pos.y),
+                        clicks,
+                        flags: self.modifiers.flags(),
+                    }) {
+                        return;
+                    }
                     let ty = if down { b.down } else { b.up };
                     let e = CGEventCreateMouseEvent(self.source, ty, self.pos, b.number);
                     if !e.is_null() {

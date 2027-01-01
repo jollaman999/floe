@@ -30,7 +30,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use dnd::source_mac::{Pressed, RELEASE_MARK};
+use dnd::source_mac::{Click, Pressed, RELEASE_MARK};
 use proto::status::Status;
 use proto::{BUTTON_LEFT, BUTTON_RIGHT, Msg};
 
@@ -1068,6 +1068,17 @@ unsafe extern "C" fn tap_callback(
         if let Some(down) = button_goes(ty) {
             let number = unsafe { CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER) };
             swallow = c.let_by.swallows(number, down, swallow);
+            // Of a button whose press goes on from a strip: posted there.
+            if !(down && swallow) {
+                let at = unsafe { CGEventGetLocation(event) };
+                swallow |= c.pressed.waits(Click {
+                    button: number as isize,
+                    down,
+                    at: (at.x, at.y),
+                    clicks: unsafe { CGEventGetIntegerValueField(event, MOUSE_CLICK_STATE) },
+                    flags: unsafe { CGEventGetFlags(event) },
+                });
+            }
         }
         let action = c.flush();
         let calls = std::mem::take(&mut c.sink_out);
