@@ -669,9 +669,16 @@ impl Injector {
     }
 
     /// Lets go of what a lost connection left down, once that is due or as
-    /// this side stops.
+    /// this side stops; forgets it once the user's Floe has it. The server
+    /// may take long to say so: not before the new connection's first motion.
     fn let_go_of_lost(&mut self, stops: bool) {
         let now = Instant::now();
+        if self.state.state.lost().is_some()
+            && self.gate.as_mut().is_some_and(Gate::has_user_taken_over)
+        {
+            self.apply(&mut vec![Cmd::Kept], now);
+            return;
+        }
         if self.state.state.lost().is_some_and(|at| stops || at <= now) {
             log(
                 "the connection was lost, and nothing says that the user's Floe has what is held: letting go of it",

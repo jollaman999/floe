@@ -230,6 +230,8 @@ pub(crate) struct Gate {
     /// The word, and how many of those the server sent on this connection
     /// went in.
     now: Option<(u64, u64)>,
+    /// The last word there was.
+    last: Option<u64>,
     /// Some went in on another desktop or in an administrator's window since
     /// the word: how many is not told any more, as the next count would tell.
     hidden: bool,
@@ -250,6 +252,7 @@ impl Gate {
     /// The server gave `word` after it sent `sent` of them.
     pub(crate) fn stamp(&mut self, word: u64, sent: u64) {
         self.now = Some((word, sent));
+        self.last = Some(word);
         self.hidden = false;
         self.asked = false;
         self.went(0, true);
@@ -272,16 +275,27 @@ impl Gate {
         self.is_asked() && (self.asked || !self.hidden)
     }
 
+    /// The user's Floe asked with the last word, also since [`Gate::leaves`]:
+    /// the server told it what is held here just before.
+    pub(crate) fn has_user_taken_over(&mut self) -> bool {
+        self.asked_with()
+            .is_some_and(|asked| self.last == Some(asked))
+    }
+
     fn is_asked(&mut self) -> bool {
-        let Some(b) = self.board else {
-            return false;
-        };
+        self.asked_with()
+            .is_some_and(|asked| self.now.is_some_and(|(word, _)| word == asked))
+    }
+
+    /// The word the user's Floe asked with last.
+    fn asked_with(&mut self) -> Option<u64> {
+        let b = self.board?;
         let asked = b.closed.load(Ordering::SeqCst);
         if asked != self.seen {
             self.seen = asked;
             b.seen.store(asked, Ordering::SeqCst);
         }
-        self.now.is_some_and(|(word, _)| word == asked)
+        Some(asked)
     }
 
     /// The last input was at `last` before those that [`Gate::goes`] is asked
@@ -534,6 +548,23 @@ mod tests {
         assert!(b.is_at_one_before(word(3)));
         assert!(!g.closed());
         assert!(!b.is_at_one_before(word(3)));
+    }
+
+    #[test]
+    fn a_helper_that_lost_its_connection_sees_that_its_user_took_over() {
+        let (mut g, b) = gate();
+        assert!(!g.has_user_taken_over(), "there was no word");
+        g.stamp(word(1), 0);
+        g.leaves();
+        assert!(!g.has_user_taken_over());
+        went(b, word(1));
+        assert!(g.has_user_taken_over() && !g.closed());
+        // The input came back, and nobody asked since.
+        g.stamp(word(2), 0);
+        assert!(!g.has_user_taken_over());
+        g.leaves();
+        assert!(!g.has_user_taken_over());
+        assert!(!Gate::new(None).has_user_taken_over());
     }
 
     #[test]

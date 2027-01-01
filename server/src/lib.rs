@@ -6831,8 +6831,10 @@ where
                 } else if !helper
                     && takes_late
                     && m.dragging.is_none()
-                    && other.is_some_and(|o| o.hangs)
+                    && other.map_or_else(|| p.presses.iter().any(|p| p.1), |o| o.hangs)
                 {
+                    // One that is gone for the server may be there with what
+                    // it holds all the same: it sees that by this.
                     none_late = p.none_late();
                 }
                 if !helper && p.presses.iter().any(|p| p.1) {
@@ -6848,14 +6850,15 @@ where
                 p.waiting.clear();
             }
         }
+        for &(press, down, _) in &passed {
+            m.out.send(press.note(down));
+        }
+        // By then it has what is held there.
         if let Some(none_late) = none_late {
             m.out.send(none_late);
         }
         if passed.is_empty() && late.is_none() {
             return;
-        }
-        for &(press, down, _) in &passed {
-            m.out.send(press.note(down));
         }
         let mut down: Vec<_> = passed.iter().filter(|p| p.1).map(|p| p.0).collect();
         if let Some(late) = late {
@@ -12501,8 +12504,8 @@ mod tests {
         let (user, _user_say) = answering_own(u);
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let hung = answering_until(h, stopped.clone());
+        let gate = Arc::default();
+        let (_helper, _helper_say) = answering_held(h, &gate, true);
         assert_eq!(next_got(&user), note(HelperNote::On));
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Local(1919, 300)).unwrap();
@@ -12512,8 +12515,7 @@ mod tests {
             script.send(Input::Key(0x42, 0x30, down)).unwrap();
         }
         thread::sleep(PING_QUICK * 3);
-        stopped.store(true, Ordering::Release);
-        let _hung = hung.join().unwrap();
+        let _hangs = lock(&gate);
         let mut entered = false;
         wait_moving(&script, &user, |m| {
             entered |= matches!(m, Msg::Enter { .. });
@@ -12523,6 +12525,46 @@ mod tests {
             }
             matches!(m, Msg::Late { .. })
         });
+    }
+
+    #[test]
+    fn the_users_floe_asks_a_helper_that_is_gone_with_a_key_held() {
+        for held in [true, false] {
+            let (script, addr, watch) = placed_a();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let h = hello_as(addr, "a", 1920, 1080, true).0;
+            let _sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE));
+            let (user, _user_say) = answering_own(u);
+            let (_helper, helper_say) = answering(h);
+            says(&helper_say, note(HelperNote::Hears));
+            says(&helper_say, Msg::Turn { mine: true });
+            assert_eq!(next_got(&user), note(HelperNote::On));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            assert_eq!(next_got(&user), note(HelperNote::Here));
+            script.send(Input::Key(0x42, 0x30, true)).unwrap();
+            if !held {
+                script.send(Input::Key(0x42, 0x30, false)).unwrap();
+            }
+            // That is known to have gone in.
+            thread::sleep(PING_QUICK * 3);
+            lock(&helper_say).shutdown().unwrap();
+            let (mut told, mut asks) = (false, false);
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_millis(500) {
+                script.send(Input::Raw(1, 0)).unwrap();
+                match user.recv_timeout(Duration::from_millis(5)) {
+                    Ok((_, Ok(m))) if m == holds(48, true) => told = true,
+                    Ok((_, Ok(Msg::Late { presses, .. }))) => {
+                        assert!(told && presses.is_empty(), "{held}: {presses:?}");
+                        asks = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((told, asks), (held, held));
+        }
     }
 
     #[test]
