@@ -93,6 +93,7 @@ impl Command for Cmd {
             | Cmd::Turn
             | Cmd::Helped(_)
             | Cmd::LookAgain
+            | Cmd::Doubted
             | Cmd::Stir
             | Cmd::Beside { .. }
             | Cmd::HoldsKey { .. }

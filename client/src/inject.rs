@@ -611,6 +611,10 @@ pub enum Cmd {
     LetGo {
         code: u32,
     },
+    /// What was held as the connection was lost and the server did not tell
+    /// of since this side was entered again goes up: a key or a button held
+    /// all the while would else go up for a moment, and a drag would end.
+    Doubted,
     /// The input helper counts the keys and buttons that go in from now on
     /// (`proto::HelperNote::Word`). `on`: it goes on with the word of a
     /// helper before, `sent` of them being in (`crate::late`).
@@ -719,6 +723,8 @@ pub struct CmdSender {
     tx: Sender<Cmd>,
     backlog: Option<Arc<AtomicUsize>>,
     held: Arc<AtomicU32>,
+    /// The last connection was lost (see [`Cmd::Doubted`]).
+    lost: Arc<AtomicBool>,
     went: Arc<Went>,
 }
 
@@ -858,6 +864,12 @@ impl CmdSender {
         self.went.hung.store(on, Ordering::Release);
     }
 
+    /// The server told of all that is held, on a connection made since: sends
+    /// [`Cmd::Doubted`] if the one before was lost. Whether the injector runs.
+    pub fn all_told(&self) -> bool {
+        !self.lost.swap(false, Ordering::AcqRel) || self.send(Cmd::Doubted).is_ok()
+    }
+
     /// Notes `cmd` as [`CmdSender::send`] does, for one applied without it.
     pub fn follow(&self, cmd: Cmd) {
         match cmd {
@@ -876,7 +888,10 @@ impl CmdSender {
                     .fetch_or(button_bit(button).unwrap_or(0), Ordering::AcqRel);
             }
             Cmd::Leave | Cmd::Disconnected | Cmd::Lost | Cmd::Kept => {
-                self.held.store(0, Ordering::Release)
+                self.held.store(0, Ordering::Release);
+                if cmd == Cmd::Lost {
+                    self.lost.store(true, Ordering::Release);
+                }
             }
             _ => {}
         }
@@ -889,6 +904,7 @@ impl From<Sender<Cmd>> for CmdSender {
             tx,
             backlog: None,
             held: Arc::default(),
+            lost: Arc::default(),
             went: Arc::default(),
         }
     }
@@ -977,6 +993,7 @@ pub fn cmd_channel() -> (CmdSender, CmdReceiver) {
             tx,
             backlog: Some(backlog.clone()),
             held: Arc::default(),
+            lost: Arc::default(),
             went: went.clone(),
         },
         CmdReceiver { rx, backlog, went },
@@ -1933,6 +1950,7 @@ impl Tally {
             | Cmd::Turn
             | Cmd::Helped(_)
             | Cmd::LookAgain
+            | Cmd::Doubted
             | Cmd::Stir
             | Cmd::Beside { .. }
             | Cmd::Kept
@@ -2010,6 +2028,9 @@ pub struct State {
     overdue_at: Option<Instant>,
     /// See [`State::lost`].
     lost: Option<Instant>,
+    /// Those held as the connection was lost that the server did not tell of
+    /// since this side was entered again, until [`Cmd::Doubted`].
+    doubt: BTreeSet<u32>,
     pub ignored: Ignored,
     /// Kept from path to path (see [`State::path`]).
     picked: Vec<usize>,
@@ -2029,6 +2050,7 @@ impl State {
             overdue: BTreeSet::new(),
             overdue_at: None,
             lost: None,
+            doubt: BTreeSet::new(),
             ignored: Ignored::default(),
             picked: Vec::new(),
         }
@@ -2052,6 +2074,21 @@ impl State {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn lost(&self) -> Option<Instant> {
         self.lost
+    }
+
+    /// Whether the server is yet to tell of `code`, held as the connection
+    /// was lost.
+    pub fn doubts(&self, code: u32) -> bool {
+        self.doubt.contains(&code)
+    }
+
+    /// `code` goes up, if it is down.
+    fn release(&mut self, code: u32, out: &mut Vec<Op>) {
+        if self.keys.remove(&code) {
+            out.push(Op::Key { code, down: false });
+        } else if self.buttons.remove(&code) {
+            out.push(Op::Button { code, down: false });
+        }
     }
 
     /// The evdev keys and buttons held.
@@ -2197,10 +2234,28 @@ impl State {
     }
 
     pub fn handle(&mut self, cmd: Cmd, out: &mut Vec<Op>) {
+        if let Cmd::Leave | Cmd::Disconnected | Cmd::Lost | Cmd::Kept = cmd {
+            self.doubt.clear();
+        }
+        // Pressed anew: it was let go of meanwhile.
+        let (code, held) = match cmd {
+            Cmd::Key { code, down } => (Some(code), !down),
+            Cmd::Button { button, down } => (evdev_button(button), !down),
+            Cmd::HoldsKey { code, down } => (Some(code), down),
+            Cmd::HoldsButton { button, down } => (evdev_button(button), down),
+            _ => (None, true),
+        };
+        if self.entered
+            && let Some(code) = code
+            && self.doubt.remove(&code)
+            && !held
+        {
+            self.release(code, out);
+        }
         match cmd {
             Cmd::Enter { x, y } => {
                 if self.lost.take().is_some() {
-                    self.release_all(out);
+                    self.doubt = self.pressed().collect();
                 }
                 self.entered = true;
                 self.away = false;
@@ -2234,6 +2289,11 @@ impl State {
                 }
             }
             Cmd::Turn | Cmd::Helped(_) | Cmd::Word { .. } | Cmd::Ago(_) => {}
+            Cmd::Doubted => {
+                for code in std::mem::take(&mut self.doubt) {
+                    self.release(code, out);
+                }
+            }
             Cmd::Beside { here } => self.away = !self.entered && !here,
             Cmd::Kept => {
                 self.lost = None;
@@ -2464,7 +2524,7 @@ mod tests {
                 down: false,
             },
         ];
-        for next in [Cmd::Kept, enter, Cmd::Leave, Cmd::Disconnected] {
+        for next in [Cmd::Kept, Cmd::Leave, Cmd::Disconnected] {
             let mut state = State::new(one());
             run(&mut state, &[enter, key(true), left(true)]);
             assert_eq!(run(&mut state, &[Cmd::Lost]), []);
@@ -2488,6 +2548,66 @@ mod tests {
         let mut state = State::new(one());
         run(&mut state, &[enter, key(true), key(false), Cmd::Lost]);
         assert_eq!(state.lost(), None);
+    }
+
+    /// The connection alone was lost, and this side is entered again: what is
+    /// held all the while stays down, and nothing goes up twice.
+    #[test]
+    fn what_is_held_across_a_lost_connection_goes_up_once() {
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let button = proto::BUTTON_LEFT;
+        let key = |code, down| Cmd::Key { code, down };
+        let left = |down| Cmd::Button { button, down };
+        let (key_up, left_up) = (
+            |code| Op::Key { code, down: false },
+            Op::Button {
+                code: BTN_LEFT,
+                down: false,
+            },
+        );
+        let again = || {
+            let mut state = State::new(one());
+            run(
+                &mut state,
+                &[enter, key(17, true), key(30, true), left(true), Cmd::Lost],
+            );
+            let ops = run(&mut state, &[enter]);
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op, Op::Key { .. } | Op::Button { .. })),
+                "{ops:?}"
+            );
+            assert!(state.doubts(17) && state.lost().is_none());
+            state
+        };
+        // 17 and the button are held, 30 was let go of meanwhile.
+        let mut state = again();
+        let holds = |code, down| Cmd::HoldsKey { code, down };
+        let told = [
+            holds(17, true),
+            Cmd::HoldsButton { button, down: true },
+            holds(30, false),
+        ];
+        assert_eq!(run(&mut state, &told), [key_up(30)]);
+        assert!(!state.doubts(17));
+        assert_eq!(run(&mut state, &[key(30, false), Cmd::Doubted]), []);
+        assert_eq!(run(&mut state, &[left(false)]), [left_up]);
+        assert_eq!(run(&mut state, &[key(17, false)]), [key_up(17)]);
+        // Its release comes as input.
+        let mut state = again();
+        assert_eq!(run(&mut state, &[key(30, false)]), [key_up(30)]);
+        // Nothing is told of: it goes up once that is waited for.
+        assert_eq!(run(&mut state, &[Cmd::Doubted]), [key_up(17), left_up]);
+        assert_eq!(run(&mut state, &[Cmd::Doubted]), []);
+        // Pressed anew, which Windows would take for a repeat.
+        let mut state = crate::winmap::Repeating::new(again());
+        let mut out = Vec::new();
+        state.handle(key(30, true), &mut out);
+        let down = Op::Key {
+            code: 30,
+            down: true,
+        };
+        assert_eq!(out, [key_up(30), down]);
     }
 
     #[test]

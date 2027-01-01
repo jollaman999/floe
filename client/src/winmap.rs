@@ -622,6 +622,7 @@ impl Repeating {
         if let Cmd::Key { code, down: true } = cmd
             && self.state.entered()
             && self.held.contains(&code)
+            && !self.state.doubts(code)
         {
             self.repeats += 1;
             out.push(Op::Key { code, down: true });
@@ -832,6 +833,17 @@ impl InFront {
                 }
             }
         }
+    }
+
+    /// What was looked at last is there still at `now`, as far as is known:
+    /// counts as a look. False when this helper was held up until then: that
+    /// takes one.
+    pub fn looked(&mut self, now: u32) -> bool {
+        if self.at.is_none() || self.held_up(now).is_some() {
+            return false;
+        }
+        self.at = Some(now);
+        true
     }
 
     /// When this helper was held up until `now`: when it looked last, and
@@ -1107,7 +1119,8 @@ impl Pressed {
 
 /// What this input helper let go of for the one before it, each until its next
 /// press or release: that one had it down when it was ended, and the release
-/// the server may still send for it is done.
+/// the server may still send for it is done. So is that of what was held as
+/// the connection of this one was lost.
 #[derive(Debug, Default)]
 pub struct LetGo(BTreeSet<u32>);
 
@@ -1132,6 +1145,11 @@ impl LetGo {
         down: impl Fn(u32) -> bool,
         out: &mut Vec<Op>,
     ) {
+        if let Cmd::Leave | Cmd::Disconnected = c
+            && state.state.lost().is_some()
+        {
+            self.0.extend(state.state.pressed());
+        }
         let again = self.again(&c, down);
         let from = out.len();
         match paused {
@@ -1567,6 +1585,38 @@ mod tests {
             !go.again(&key(32, false), |c| c == 32),
             "what is down all the same goes up"
         );
+    }
+
+    /// The server says with a `Leave` that nobody holds anything, and then
+    /// tells of the release that was on its way as the connection was lost.
+    #[test]
+    fn what_was_held_as_the_connection_was_lost_goes_up_once() {
+        let key = |down| Cmd::Key { code: 30, down };
+        let holds = Cmd::HoldsKey {
+            code: 30,
+            down: true,
+        };
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        for ended in [Cmd::Leave, Cmd::Disconnected] {
+            let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
+            let (mut go, mut ops) = (LetGo::default(), Vec::new());
+            for c in [enter, key(true), Cmd::Lost, ended, enter, holds, key(false)] {
+                go.handles(&mut r, c, false, |_| false, &mut ops);
+            }
+            let keys = |ops: &[Op]| -> Vec<bool> {
+                let of = |op: &Op| match op {
+                    Op::Key { down, .. } => Some(*down),
+                    _ => None,
+                };
+                ops.iter().filter_map(of).collect()
+            };
+            assert_eq!(keys(&ops), [true, false], "{ended:?}");
+            ops.clear();
+            for c in [key(true), key(false)] {
+                go.handles(&mut r, c, false, |_| false, &mut ops);
+            }
+            assert_eq!(keys(&ops), [true, false], "{ended:?}: the next one");
+        }
     }
 
     #[test]

@@ -96,6 +96,20 @@ pub fn input_desktop() -> Option<String> {
     name
 }
 
+/// [`input_desktop`], which the main loop asks for with every turn it looks
+/// at: one that is not the user's is a switch for what is known of the lock,
+/// told of or not.
+fn desktop_now() -> Option<String> {
+    let name = input_desktop();
+    if !name
+        .as_deref()
+        .is_some_and(|d| d.eq_ignore_ascii_case(turn::USER_DESKTOP))
+    {
+        LOCK.switched();
+    }
+    name
+}
+
 /// The name of the desktop the calling thread is on: the one its
 /// `SendInput` reaches.
 pub(crate) fn thread_desktop() -> Option<String> {
@@ -369,6 +383,15 @@ fn session_locked_within(desktop: Option<&str>, within: Option<Duration>) -> Opt
     LOCK.locked(desktop, told, within, ask_locked)
 }
 
+/// [`session_locked_within`] for the desktop that gets the input, which is
+/// looked at only when it may have switched: the main loop asks often, and
+/// looks at that one with the turn all the same ([`desktop_now`]).
+fn locked_here(within: Option<Duration>) -> Option<bool> {
+    let told = turns().heard.told;
+    LOCK.known(told, within)
+        .or_else(|| session_locked_within(input_desktop().as_deref(), within))
+}
+
 /// How old what is known of the lock may be for the word of the input helper
 /// that the user's own has the input, while the cursor is here: asked that
 /// often, by the thread that puts nothing in.
@@ -615,7 +638,7 @@ impl Turn for UserTurn {
             Who::User {
                 service: self.service.running(),
             },
-            input_desktop().as_deref(),
+            desktop_now().as_deref(),
             on_console(),
         )
     }
@@ -635,7 +658,7 @@ impl Turn for UserTurn {
             return None;
         }
         let front = look_front(Came::Nothing);
-        let own = front.own && session_locked(input_desktop().as_deref()) == Some(false);
+        let own = front.own && locked_here(None) == Some(false);
         own.then_some(front.only)
     }
 
@@ -687,7 +710,7 @@ impl Turn for AgentTurn {
     }
 
     fn mine_helped(&self) -> bool {
-        let desktop = input_desktop().filter(|_| REACHED.load(Ordering::Acquire));
+        let desktop = desktop_now().filter(|_| REACHED.load(Ordering::Acquire));
         let opens = self
             .opens
             .lock()
@@ -722,9 +745,17 @@ impl Turn for AgentTurn {
         // window no higher than the user's own: what is typed there is of the
         // password.
         let within = watched.then_some(LOCK_SURE);
-        let now = on_console()
-            && session_locked_within(input_desktop().as_deref(), within) == Some(false)
-            && !input_raised();
+        // What is in front and under the cursor only when it may have changed:
+        // this is asked ten times a second.
+        static RAISED: Mutex<turn::Looked<Scene>> = Mutex::new(turn::Looked::new());
+        let clear = || {
+            let mut looked = RAISED.lock().unwrap_or_else(|e| e.into_inner());
+            match scene() {
+                Some(s) => looked.find(s, watched, Instant::now(), || !input_raised()),
+                None => !input_raised(),
+            }
+        };
+        let now = on_console() && locked_here(within) == Some(false) && clear();
         Some((now, all_along))
     }
 
@@ -833,6 +864,25 @@ unsafe extern "system" fn on_switch(
     stir();
 }
 
+/// The input helper: how often Windows told of another window in front.
+static FRONTS_THERE: AtomicU32 = AtomicU32::new(0);
+
+/// What the windows in front and under the cursor are as they were by:
+/// the switches of the desktop, the windows that came to the front, the one
+/// there now, and the last input, which may have moved the cursor.
+pub(crate) type Scene = (u64, u32, usize, Option<u32>);
+
+/// That of now; `None` where nothing tells of the switches or the windows.
+pub(crate) fn scene() -> Option<Scene> {
+    let told = turns().heard.told && FRONTS.load(Ordering::Acquire) != 0;
+    // SAFETY: a plain call.
+    let window = || unsafe { GetForegroundWindow() } as usize;
+    told.then(|| {
+        let fronts = FRONTS_THERE.load(Ordering::Acquire);
+        (switches(), fronts, window(), crate::win::last_input())
+    })
+}
+
 /// The input helper: what came to the front, for [`other_came`].
 static CAME_THERE: Mutex<winmap::Came> = Mutex::new(winmap::Came::new());
 
@@ -849,6 +899,7 @@ unsafe extern "system" fn on_helper_front(
     _: u32,
     at: u32,
 ) {
+    FRONTS_THERE.fetch_add(1, Ordering::AcqRel);
     // One that is gone again is not known: not the user's own.
     let own = window_level(window).is_some_and(|l| !turn::raised(l));
     lock_came().came(at, window as usize as u32, own);

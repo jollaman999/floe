@@ -217,17 +217,65 @@ impl Lock {
             self.switched();
             return None;
         }
-        let known = || self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let n = self.switches.load(Ordering::Acquire);
-        let fresh = |at: Instant| within.is_none_or(|within| at.elapsed() < within);
-        if let Some((_, locked, _)) = known().filter(|k| told && k.0 == n && fresh(k.2)) {
+        if let Some(locked) = self.known(told, within) {
             return Some(locked);
         }
         // As old as the question: the answer may be of then.
         let at = Instant::now();
         let locked = ask()?;
-        *known() = Some((n, locked, at));
+        *self.known.lock().unwrap_or_else(PoisonError::into_inner) = Some((n, locked, at));
         Some(locked)
+    }
+
+    /// What [`Lock::locked`] has known since the input desktop switched last,
+    /// without a look which one that is: the user's, as no switch came since.
+    pub(crate) fn known(&self, told: bool, within: Option<Duration>) -> Option<bool> {
+        let known = *self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = self.switches.load(Ordering::Acquire);
+        let fresh = |at: Instant| within.is_none_or(|within| at.elapsed() < within);
+        let known = known.filter(|k| told && k.0 == n && fresh(k.2));
+        known.map(|(_, locked, _)| locked)
+    }
+}
+
+/// What a look at the windows found, for as long as nothing says that it may
+/// be otherwise by now: such a look makes Windows wait for other programs, and
+/// one that rests is to be let rest.
+pub(crate) struct Looked<K> {
+    last: Option<(K, Instant, bool)>,
+}
+
+impl<K: PartialEq> Looked<K> {
+    /// How old what was found may be while it counts, with no word of a change:
+    /// one may be missed.
+    pub(crate) const SURE: Duration = Duration::from_secs(1);
+
+    pub(crate) const fn new() -> Looked<K> {
+        Looked { last: None }
+    }
+
+    /// What `look` finds: by the last time while `key`, which changes with
+    /// whatever may change it, is as it was then, and while it `counts` no
+    /// longer than [`Looked::SURE`]. That something is not so is looked at
+    /// again that often in any case.
+    pub(crate) fn find(
+        &mut self,
+        key: K,
+        counts: bool,
+        now: Instant,
+        look: impl FnOnce() -> bool,
+    ) -> bool {
+        let sure = |at: Instant| now.saturating_duration_since(at) < Self::SURE;
+        if let Some((k, at, found)) = &self.last
+            && *k == key
+            && (sure(*at) || *found && !counts)
+        {
+            return *found;
+        }
+        let found = look();
+        self.last = Some((key, now, found));
+        found
     }
 }
 
@@ -722,6 +770,40 @@ mod tests {
         assert_eq!(lock.locked(user, true, None, || None), None);
         assert_eq!(lock.locked(user, true, None, || Some(false)), Some(false));
         assert_eq!(lock.locked(user, false, None, || Some(true)), Some(true));
+    }
+
+    #[test]
+    fn what_was_found_counts_until_something_changes_or_it_is_old() {
+        let (mut l, t) = (Looked::new(), Instant::now());
+        let after = |ms| t + Duration::from_millis(ms);
+        let never = || panic!("looked again");
+        assert!(l.find(1, true, t, || true));
+        assert!(l.find(1, true, after(900), never));
+        // Something changed, or may have without a word.
+        assert!(!l.find(2, true, after(950), || false));
+        assert!(!l.find(2, true, after(1900), never));
+        assert!(l.find(2, true, after(1950), || true));
+        assert!(!l.find(2, true, after(2950), || false));
+        // While it does not count: what is so is left alone, what is not so is
+        // looked at.
+        assert!(l.find(2, false, after(3950), || true));
+        assert!(l.find(2, false, after(90_000), never));
+        assert!(!l.find(3, false, after(90_001), || false));
+        assert!(l.find(3, false, after(91_001), || true));
+        // It counts again: not by what was found long ago.
+        assert!(!l.find(3, true, after(99_000), || false));
+    }
+
+    #[test]
+    fn what_is_known_of_the_lock_holds_without_a_look_until_the_desktop_switches() {
+        let (lock, user) = (Lock::new(), Some(USER_DESKTOP));
+        assert_eq!(lock.known(true, None), None);
+        assert_eq!(lock.locked(user, true, None, || Some(false)), Some(false));
+        assert_eq!(lock.known(true, None), Some(false));
+        assert_eq!(lock.known(true, Some(Duration::ZERO)), None, "old");
+        assert_eq!(lock.known(false, None), None, "nothing tells of a switch");
+        lock.switched();
+        assert_eq!(lock.known(true, None), None);
     }
 
     /// For what goes to the user's Floe: a switch that nothing told of does not

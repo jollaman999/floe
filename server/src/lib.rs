@@ -5496,6 +5496,9 @@ const COMES_WAIT: Duration = Duration::from_millis(200);
 /// The drag of files from here a user's Floe has the input for, or whose
 /// files it still waits for.
 struct Dragging {
+    /// How many keys and buttons its session was sent before it: the next is
+    /// the press it begins with.
+    from: u64,
     /// Counted from 1, the `DragFiles` that went to it.
     n: u32,
     transfer: u64,
@@ -5931,8 +5934,8 @@ where
 
     /// An input helper of client `name` is about to join. When its network
     /// dropped the connection of the one before, that may be there still:
-    /// with keys, buttons or wheel turns left it is over like one that was
-    /// killed, and the new one joins once the user's Floe has them
+    /// with keys, buttons or wheel turns left, or any held, it is over like
+    /// one that was killed, and the new one joins once the user's Floe has them
     /// ([`Hub::pass_pressed`]). It would have the input back before that.
     /// What is left for no user's Floe, as typed for an administrator's
     /// window, the new one goes on with itself ([`Pressed::carries_on`]).
@@ -5954,7 +5957,7 @@ where
         if let Some(old) = old {
             let id = old.id;
             let for_user = self.leaves_some(id);
-            if !for_user && !self.leaves_for_next(id) {
+            if !for_user && !self.leaves_for_next(id) && !self.holds_some(id) {
                 return;
             }
             log!("client {name:?} connected again: closing its older input helper's connection");
@@ -7278,6 +7281,9 @@ where
             socket,
             edges: None,
         });
+        // Its first keepalive may have come before it joined, with nobody
+        // here to hear of it: the next chance is its first ping, a second on.
+        self.probe(j.id);
         if let Some(s) = slot {
             if self.members.last().is_some_and(|m| m.proven) {
                 self.lost_helpers.retain(|l| l.slot != s);
@@ -7810,6 +7816,7 @@ where
         }
         for id in [id, other] {
             seat |= self.drag_held_up(id);
+            self.drag_dropped(id);
         }
         if seat {
             self.seat_of(id);
@@ -7877,6 +7884,14 @@ where
             .any(|p| p.session == id && p.late_since().is_some())
     }
 
+    /// Whether a key or a button is down by session `id`.
+    fn holds_some(&self, id: u64) -> bool {
+        lock(&self.motions.desk)
+            .pressed
+            .iter()
+            .any(|p| p.session == id && p.presses.iter().any(|&(_, down, _)| down))
+    }
+
     /// [`Hub::leaves_some`] of an input helper of client `name` that is gone.
     fn leaves_some_of(&self, name: &str) -> bool {
         lock(&self.motions.desk)
@@ -7938,6 +7953,28 @@ where
             f.gone = false;
             let helper = f.helper;
             self.gone(helper);
+        }
+    }
+
+    /// The drag of files that went to session `id`, a user's Floe, was let go
+    /// of there, and the client's input helper, which proved itself, does not
+    /// vouch for what is in front: the drop needs no more input, and what is
+    /// typed now is the helper's. Any program of the user can say that it has
+    /// such a drag, and never that it is over.
+    fn drag_dropped(&mut self, id: u64) {
+        let Some(m) = self.members.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let from = m.dragging.as_ref().map_or(0, |d| d.from);
+        // Once the button it begins with went there and is up again.
+        let up = |p: &Pressed| p.session == id && p.sent != from && !p.button();
+        if m.drags_here()
+            && self
+                .proven_helper(&m.name)
+                .is_some_and(|h| !self.vouches(h))
+            && lock(&self.motions.desk).pressed.iter().any(up)
+        {
+            self.drag_passed(Some(id));
         }
     }
 
@@ -8104,7 +8141,12 @@ where
             return;
         };
         m.drags = m.drags.wrapping_add(1);
+        let its = lock(&self.motions.desk);
+        let from = its.pressed.iter().find(|p| p.session == id);
+        let from = from.map_or(0, |p| p.sent);
+        drop(its);
         m.dragging = Some(Dragging {
+            from,
             n: m.drags,
             transfer,
             ended: false,
@@ -12785,6 +12827,33 @@ mod tests {
         }
     }
 
+    /// A program of the client's user in its user's Floe's place has files
+    /// dragged to it, and never says that they are there or dropped: with a UAC
+    /// prompt in front, what is typed after the button is up is the helper's.
+    #[test]
+    fn a_drag_that_is_never_over_does_not_keep_the_input_from_the_helper() {
+        let two = two_clients("endless-drag", false, true);
+        let held = Identity::generate().unwrap();
+        let (h, _socket, _says) = proved_helper_at(&two, &held);
+        let (helper, say) = answering(h);
+        lock(&say).send(&note(HelperNote::Hears)).unwrap();
+        wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&say, Msg::Turn { mine: true });
+        thread::sleep(VOUCH_FIRST);
+        two.drag_onto_a("one.txt");
+        let button = |down| two.script.send(Input::Button(BUTTON_LEFT, down)).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        two.script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        none_within(&helper, 300, |m| matches!(m, Msg::Enter { .. }));
+        button(false);
+        wait_moving(&two.script, &helper, |m| matches!(m, Msg::Enter { .. }));
+        two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        wait_got(&helper, 2, |m| (m == key(48, true)).then_some(()));
+        let to_user = all_within(&two.a, 300);
+        assert!(!to_user.iter().any(|m| matches!(m, Msg::Key { .. })));
+    }
+
     /// The two sides take turns: the user's Floe has the turn and gets the
     /// input once the helper's word holds, also where the keepalive that says
     /// so comes later, or again after a while.
@@ -13560,6 +13629,84 @@ mod tests {
         assert!(p.past(1));
     }
 
+    /// The helper's connection was lost, and its next one is there before the
+    /// server hears of that: what is held all the while stays so.
+    #[test]
+    fn what_is_held_stays_down_as_the_helper_is_back_before_its_old_connection_ended() {
+        let (script, addr, watch, _pins) = placed_a_keeping("held-again");
+        let id = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        let (h, _socket, _says) = proved_helper(addr, &id, true);
+        let (_old, old_say) = answering(h);
+        says(&old_say, note(HelperNote::Hears));
+        says(&old_say, Msg::Turn { mine: true });
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        script.send(Input::Key(0x57, 0x11, true)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+
+        // Just connected, the user's Floe would wait for the helper.
+        thread::sleep(LOST_HELPER_WAIT);
+        let (next, _socket, _says) = proved_helper(addr, &id, true);
+        let (next, say) = answering(next);
+        says(&say, note(HelperNote::Hears));
+        says(&say, Msg::Turn { mine: true });
+        wait_moving(&script, &next, |m| *m == holds(17, true));
+        script.send(Input::Key(0x57, 0x11, false)).unwrap();
+        wait_got(&next, 5, |m| {
+            assert_ne!(m, Msg::Leave);
+            (m == key(17, false)).then_some(())
+        });
+    }
+
+    /// It waits to join until the user's Floe has what the one before left,
+    /// and its first keepalive comes meanwhile.
+    #[test]
+    fn a_helper_heard_before_it_joins_is_probed_as_it_does() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+        let (user, user_say) = answering(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (_helper, _helper_say) = answering_held(h, &gate, false);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&user_say, front_told(0, 1));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        thread::sleep(PING_QUICK * 3);
+        // It hangs with a key, which the user's Floe is asked about and does
+        // not answer for.
+        let _hangs = lock(&gate);
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let next = hello_as(addr, "a", 1920, 1080, true).0;
+        let came = Instant::now();
+        let mut motion = next.motion_receiver(punch_with(&next, addr, takes));
+        let _next = answering(next);
+        loop {
+            let (m, _) = motion.recv().expect("a probe");
+            if (m.x, m.y) == (proto::MOTION_PROBE, proto::MOTION_PROBE) {
+                break;
+            }
+        }
+        assert!(
+            came.elapsed() < PING_INTERVAL / 2,
+            "only after {:?}",
+            came.elapsed()
+        );
+    }
+
     #[test]
     fn a_helper_whose_first_motion_was_lost_takes_the_input_all_the_same() {
         let (script, addr, watch) = placed_a();
@@ -13943,6 +14090,14 @@ mod tests {
         let socket = punch_saying(&h, addr, takes, says.clone());
         thread::sleep(Duration::from_millis(100));
         (h, socket, says)
+    }
+
+    /// [`proved_helper`] of client a of `two`, with a UAC prompt in front.
+    fn proved_helper_at(
+        two: &Two,
+        key: &Identity,
+    ) -> (Conn, UdpSocket, Arc<std::sync::atomic::AtomicI32>) {
+        proved_helper(two.addr, key, false)
     }
 
     /// All that comes to `got` within `ms` milliseconds.
@@ -14400,18 +14555,26 @@ mod tests {
     /// Whether the server closes `c` within `secs` seconds, pings answered.
     fn closed_within(c: &mut Conn, secs: u64) -> bool {
         let deadline = Instant::now() + Duration::from_secs(secs);
-        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = c.send(&Msg::Ping { t_us: 1 });
         while Instant::now() < deadline {
             match c.recv() {
                 Ok(Msg::Ping { t_us }) => {
                     let _ = c.send(&Msg::Pong { t_us });
+                }
+                Ok(Msg::Pong { .. }) => {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = c.send(&Msg::Ping { t_us: 1 });
                 }
                 Ok(_) => {}
                 Err(ProtoError::Io(e))
                     if matches!(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
+                    ) =>
+                {
+                    return false;
+                }
                 Err(_) => return true,
             }
         }
@@ -14451,16 +14614,15 @@ mod tests {
         let (mut next, _socket, _says) = proved_helper(addr, &held, false);
         next.send(&note(HelperNote::Hears)).unwrap();
         next.send(&Msg::Turn { mine: true }).unwrap();
-        next.set_read_timeout(Some(Duration::from_millis(10)))
-            .unwrap();
+        let (next, _next_say) = answering(next);
         let since = Instant::now();
         let mut codes = Vec::new();
         while codes.is_empty() && since.elapsed() < Duration::from_secs(4) {
             script.send(Input::Raw(1, 0)).unwrap();
-            match next.recv() {
-                Ok(Msg::Ping { t_us }) => next.send(&Msg::Pong { t_us }).unwrap(),
-                Ok(Msg::Late { presses, .. }) => codes.extend(presses.iter().map(|p| p.code)),
-                _ => {}
+            for m in all_within(&next, 10) {
+                if let Msg::Late { presses, .. } = m {
+                    codes.extend(presses.iter().map(|p| p.code));
+                }
             }
         }
         assert_eq!(codes, [30, 30], "what the next helper goes on with");
@@ -14556,20 +14718,25 @@ mod tests {
     }
 
     /// Client "a" answers pings until told to stop, as a process that hangs
-    /// with its connection open.
+    /// with its connection open: that is so from the next ping on, which is
+    /// not answered. No read times out, which may lose what came (see
+    /// [`proto::ConnReader::set_read_timeout`]).
     fn answering_until(mut c: Conn, stopped: Arc<AtomicBool>) -> thread::JoinHandle<Conn> {
         thread::spawn(move || {
-            c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-            while !stopped.load(Ordering::Acquire) {
-                match c.recv() {
-                    Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
-                    Ok(Msg::Helper(HelperNote::AskFront(n))) => {
+            c.set_read_timeout(None).unwrap();
+            loop {
+                let m = c.recv().expect("the connection ended");
+                if stopped.load(Ordering::Acquire) {
+                    return c;
+                }
+                match m {
+                    Msg::Ping { t_us } => c.send(&Msg::Pong { t_us }).unwrap(),
+                    Msg::Helper(HelperNote::AskFront(n)) => {
                         c.send(&front_told(n, u32::MAX)).unwrap();
                     }
                     _ => {}
                 }
             }
-            c
         })
     }
 
@@ -15014,17 +15181,20 @@ mod tests {
         let hung = {
             let stopped = stopped.clone();
             thread::spawn(move || {
-                h.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+                // As in [`answering_until`].
+                h.set_read_timeout(None).unwrap();
                 let mut given = None;
-                while !stopped.load(Ordering::Acquire) {
-                    match h.recv() {
-                        Ok(Msg::Ping { t_us }) => h.send(&Msg::Pong { t_us }).unwrap(),
-                        Ok(Msg::Helper(HelperNote::Word { word, .. })) => given = Some(word),
+                loop {
+                    let m = h.recv().expect("the connection ended");
+                    if stopped.load(Ordering::Acquire) {
+                        return (h, given.expect("a word as the cursor enters"));
+                    }
+                    match m {
+                        Msg::Ping { t_us } => h.send(&Msg::Pong { t_us }).unwrap(),
+                        Msg::Helper(HelperNote::Word { word, .. }) => given = Some(word),
                         _ => {}
                     }
                 }
-                h.set_read_timeout(None).unwrap();
-                (h, given.expect("a word as the cursor enters"))
             })
         };
         assert_eq!(next_got(&user), note(HelperNote::On));

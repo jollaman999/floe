@@ -1942,6 +1942,33 @@ const LATE_AFTER: Duration = Duration::from_millis(400);
 /// `Enter` that ends the pause may be as old as what comes after it.
 const LATE_ENTER_AFTER: Duration = Duration::from_millis(1500);
 
+/// Finds when the server told of all that is held, on a new connection of the
+/// input helper: it does so right behind the first `Enter`, and its pings come
+/// on the same channel. Its thread may be at one that is due just then, before
+/// what the `Enter` is followed by: the second one is behind all of that.
+#[derive(Default)]
+struct Told {
+    /// How many pings came since the first `Enter`; `None` before that.
+    pings: Option<u8>,
+}
+
+impl Told {
+    /// Whether `msg` says so: once on each connection.
+    fn by(&mut self, msg: &Msg) -> bool {
+        match (msg, &mut self.pings) {
+            (Msg::Enter { .. }, pings) => {
+                pings.get_or_insert(0);
+                false
+            }
+            (Msg::Ping { .. }, Some(n)) if *n < 2 => {
+                *n += 1;
+                *n == 2
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Finds what is out of date after this side, or its connection, hung: the
 /// input went over to the client's other connection meanwhile, and the keys
 /// before that would go in beside what the user types there now. What comes
@@ -2081,6 +2108,7 @@ fn control_loop(
         entered: None,
     };
     let (mut beat, mut late) = (Beat::default(), Late::default());
+    let mut told = Told::default();
     helped.heard().came(Instant::now());
     let mut ready = VecDeque::new();
     let acks = reader.acks();
@@ -2351,6 +2379,9 @@ fn control_loop(
                 }
             }
             _ => {}
+        }
+        if helped.helper && told.by(&msg) && !cmds.all_told() {
+            return "injector stopped".into();
         }
         match &msg {
             // Unanswered, the server sends the input to the other side.
@@ -3148,6 +3179,31 @@ fn recv_waiting(socket: &UdpSocket, buf: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_not_told_of_is_doubted_only_after_a_lost_connection() {
+        let (tx, rx) = crate::inject::cmd_channel();
+        assert!(tx.all_told());
+        assert_eq!(rx.try_iter().count(), 0);
+        tx.send(Cmd::Lost).unwrap();
+        assert!(tx.all_told() && tx.all_told());
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), [Cmd::Lost, Cmd::Doubted]);
+    }
+
+    #[test]
+    fn the_second_ping_behind_the_first_enter_says_that_all_held_was_told() {
+        let (enter, ping) = (Msg::Enter { x: 1, y: 1 }, Msg::Ping { t_us: 7 });
+        let mut told = Told::default();
+        let mut by = |m: &Msg| told.by(m);
+        assert!(!by(&ping) && !by(&ping), "before it");
+        assert!(!by(&enter) && !by(&ping));
+        assert!(!by(&Msg::Leave) && !by(&enter));
+        assert!(by(&ping));
+        assert!(
+            !by(&ping) && !by(&enter) && !by(&ping) && !by(&ping),
+            "once"
+        );
+    }
 
     #[test]
     fn the_first_motion_from_elsewhere_than_the_keepalives_go_is_told() {

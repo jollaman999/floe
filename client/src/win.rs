@@ -77,6 +77,9 @@ const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the input helper looks for another input desktop.
 const DESKTOP_POLL: Duration = Duration::from_millis(200);
+/// How long what is in front and under the cursor is taken to be there still
+/// with no word of a change, while the cursor is here.
+const SCENE_SURE: Duration = Duration::from_secs(1);
 /// How often the input helper logs what it did with the input (see
 /// [`Tally`]), while it got any.
 const TALLY_EVERY: Duration = Duration::from_secs(2);
@@ -195,6 +198,7 @@ pub(crate) fn start(
             let_go: LetGo::default(),
             gate,
             front: InFront::new(held),
+            scene: None,
             ago: 0,
             off: false,
             first_in: None,
@@ -417,6 +421,8 @@ struct Injector {
     gate: Option<Gate>,
     /// The input helper: what is in front there.
     front: InFront,
+    /// By what that was looked at last ([`Injector::look_front_again`]).
+    scene: Option<(crate::windesk::Scene, Instant)>,
     /// See [`Cmd::Ago`].
     ago: u32,
     /// See [`winmap::only_for_front`].
@@ -550,7 +556,7 @@ fn follow_input(shared: &Shared<Injector>) {
         inj.on_another_desktop();
     }
     if on {
-        inj.look_front(true);
+        inj.look_front_again();
     }
     inj.pause(!injects);
 }
@@ -624,6 +630,22 @@ impl Injector {
         });
         self.paused = paused;
         self.taking |= !paused;
+    }
+
+    /// [`Injector::look_front`] now and then: only when it may have changed, or
+    /// was looked long ago with the cursor here. It counts as looked all the
+    /// same, for how long this helper was held up.
+    fn look_front_again(&mut self) {
+        let (scene, now) = (crate::windesk::scene(), Instant::now());
+        let here = self.state.state.entered();
+        let same = self.scene.is_some_and(|(s, at)| {
+            scene == Some(s) && (!here || now.saturating_duration_since(at) < SCENE_SURE)
+        });
+        if same && self.front.looked(tick()) {
+            return;
+        }
+        self.scene = scene.map(|s| (s, now));
+        self.look_front(true);
     }
 
     /// The input helper: looks what is in front on the calling thread's
