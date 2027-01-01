@@ -135,7 +135,7 @@ use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_ba
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles, Rest};
+use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles, Rest, late_for};
 use crate::source_mac::edge_screens;
 use crate::source_x11::{STRIP, X11Source, parse_uri_list};
 use crate::{Log, Rect as Monitor, Side};
@@ -170,6 +170,9 @@ const HOLE_EDGE: i32 = 4;
 /// How wide the ring around the hole is: as thick as the strips, so a drag
 /// moving several pixels at a time lands on it.
 const RING: i32 = PANEL_STRIP;
+/// How long after an event of a drag on the strips it is taken to go on, as
+/// the cursor comes back from a client where it was let go.
+const JUST_BACK: Duration = Duration::from_secs(1);
 /// How recently a file drag must have been on a toplevel strip for a plain
 /// crossing to count as that drag's (see the module comment).
 const RECENT: Duration = Duration::from_secs(3);
@@ -196,6 +199,8 @@ enum Cmd {
     /// Told back on the sender once the compositor has the drag declined.
     Crossed(Option<SyncSender<()>>),
     EndDrag,
+    /// See [`DragSource::end_unsent`].
+    EndUnsent,
 }
 
 /// What a `wl_display` sync is for.
@@ -350,6 +355,13 @@ impl DragSource for WaylandSource {
             return;
         }
         self.send(Cmd::EndDrag);
+    }
+
+    fn end_unsent(&mut self) {
+        // On Xwayland it ends by itself.
+        if self.xwayland.is_none() {
+            self.send(Cmd::EndUnsent);
+        }
     }
 
     fn catches_up(&self) -> bool {
@@ -547,6 +559,11 @@ struct St {
     seen: Option<Instant>,
     /// [`OnFiles::crossings`] as last looked at.
     crossings: u64,
+    /// On a server on the layer shell: a file drag was on the strips as the
+    /// cursor crossed, and did not go over yet.
+    unsent: bool,
+    /// When an event last told of a drag over the strips.
+    touched: Option<Instant>,
     /// The cursor crossed while a file drag was recent: when.
     crossed: Option<Instant>,
     /// From `crossed` until that drag ends here: declined everywhere.
@@ -624,6 +641,8 @@ impl St {
             prev: None,
             seen: None,
             crossings: 0,
+            unsent: false,
+            touched: None,
             crossed: None,
             declining: false,
             sweeping: None,
@@ -1023,6 +1042,7 @@ impl St {
     fn decline(&mut self, carried: bool) {
         self.declining = true;
         self.crossed = None;
+        self.unsent = false;
         if let Some(o) = &mut self.over {
             if o.reported && !carried {
                 (self.on_files)(Vec::new());
@@ -1051,6 +1071,22 @@ impl St {
         }
     }
 
+    /// The file list of the drag over the strips, or that just left them, is
+    /// still to come.
+    fn awaited(&self) -> bool {
+        let list = self.over.as_ref().and_then(|o| o.list);
+        list.is_some() && list == self.reading.map(|(id, _)| id)
+    }
+
+    /// The drag that left the strips does not count as over them any more:
+    /// its grace is over, and it did not go with the cursor with its list
+    /// still to come.
+    fn left_for_good(&self) -> bool {
+        let wait = late_for(Duration::ZERO, self.awaited(), self.on_files.away());
+        self.left
+            .is_some_and(|(t, grace)| t.elapsed() >= grace.max(wait))
+    }
+
     /// The toplevel's part of a crossing (see the module comment): a file
     /// drag recent on the strips that did not go over with the cursor is
     /// declined and the toplevel sweeps, for as long as the cursor is away
@@ -1067,9 +1103,10 @@ impl St {
                 self.crossed = Some(Instant::now());
             }
         }
-        // Files reported right after the crossing still go over within
-        // `late_drag`: then the hub says `Crossed` first.
-        if self.crossed.is_some_and(|t| t.elapsed() >= self.late_drag) {
+        // Files reported after the crossing still go over within this: then
+        // the hub says `Crossed` first.
+        let late = late_for(self.late_drag, self.awaited(), self.on_files.away());
+        if self.crossed.is_some_and(|t| t.elapsed() >= late) {
             (self.log)(format_args!(
                 "file drag: the cursor crossed without the drag; it ends here declined"
             ));
@@ -1078,6 +1115,36 @@ impl St {
         }
         if self.on_files.away() && self.sweeping.is_some() {
             self.sweeping = Some(Instant::now());
+        }
+    }
+
+    /// On a server on the layer shell: whether a file drag was on the strips
+    /// as the cursor crossed, which then goes over or not.
+    fn note_crossings(&mut self) {
+        let n = self.on_files.crossings();
+        if n != self.crossings {
+            self.crossings = n;
+            self.unsent = !self.declining
+                && (self.over.as_ref().is_some_and(|o| o.files)
+                    || self.seen.is_some_and(|t| t.elapsed() < RECENT));
+        }
+    }
+
+    /// See [`DragSource::end_unsent`]. The toplevel does this by itself
+    /// ([`St::watch_crossings`]).
+    fn end_unsent(&mut self, qh: &QueueHandle<St>) {
+        if !std::mem::take(&mut self.unsent) {
+            return;
+        }
+        self.decline(false);
+        self.sweep(true, qh);
+        // The cursor may have come back just before, and rest by now: no
+        // event tells of the drag again until it moves.
+        if !self.on_files.away()
+            && self.touched.is_some_and(|t| t.elapsed() < JUST_BACK)
+            && let Some(e) = &mut self.escape
+        {
+            e.drag_seen(self.sweeping);
         }
     }
 
@@ -1218,6 +1285,12 @@ impl St {
         while let Ok((id, paths)) = self.lists.try_recv() {
             if self.reading.is_some_and(|(r, _)| r == id) {
                 self.reading = None;
+            }
+            if self.over.as_ref().is_some_and(|o| o.list == Some(id)) {
+                // The hub has a while to take them from now on.
+                let now = Instant::now();
+                self.crossed = self.crossed.map(|_| now);
+                self.left = self.left.map(|(_, grace)| (now, grace));
             }
             if let Some(o) = &mut self.over
                 && o.list == Some(id)
@@ -1752,6 +1825,7 @@ fn run(
                     st.declining = true;
                     st.sweep(true, &qh);
                 }
+                Ok(Cmd::EndUnsent) => st.end_unsent(&qh),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break 'run,
             }
@@ -1767,7 +1841,7 @@ fn run(
         {
             *t = Instant::now();
         }
-        if st.left.is_some_and(|(t, grace)| t.elapsed() >= grace) {
+        if st.left_for_good() {
             st.forget();
         }
         st.ask(&conn);
@@ -1777,6 +1851,8 @@ fn run(
             st.catch_up(&conn, &qh);
         } else if st.toplevel {
             st.watch_crossings(&qh);
+        } else {
+            st.note_crossings();
         }
         if st.place_in() == Some(Duration::ZERO) {
             (st.log)(format_args!(
@@ -2108,6 +2184,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
             st.seen = None;
             st.forget();
         }
+        st.touched = None;
         if st.sweeping.is_some()
             && (!st.toplevel || st.cover.as_ref().is_some_and(|c| c.surface == surface))
         {
@@ -2163,6 +2240,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 x,
                 y,
             } => {
+                st.touched = Some(Instant::now());
                 if let Some(e) = &mut st.escape {
                     e.drag_seen(st.sweeping);
                 }
@@ -2217,6 +2295,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
+                st.touched = Some(Instant::now());
                 if let Some(e) = &mut st.escape {
                     e.drag_seen(st.sweeping);
                 }
@@ -2244,7 +2323,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
             wl_data_device::Event::Drop => {
                 // Never a drop here: the offer goes unfinished, the source
                 // sees `cancelled`.
-                st.seen = None;
+                (st.seen, st.touched) = (None, None);
                 st.forget();
                 if st.sweeping.is_some() || st.declining {
                     st.declining = false;
@@ -2545,6 +2624,7 @@ mod tests {
         at: Mutex<Option<(i32, i32)>>,
         looks: AtomicU32,
         called_off: AtomicU32,
+        crossings: AtomicU32,
     }
 
     impl crate::source::CursorState for Told {
@@ -2552,7 +2632,7 @@ mod tests {
             self.away.load(Ordering::Relaxed)
         }
         fn crossings(&self) -> u64 {
-            0
+            self.crossings.load(Ordering::Relaxed).into()
         }
         fn caught_up(&self, n: u64) {
             self.caught.lock().unwrap().push(n);
@@ -2884,17 +2964,28 @@ mod tests {
         assert!(st.seen.is_none());
     }
 
-    #[test]
-    fn a_drag_called_off_only_after_it_crossed_is_told() {
-        let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
-            return;
-        };
+    /// The compositor at the other end of `to` sends `bytes`.
+    fn tell(
+        bytes: &[u8],
+        to: &mut UnixStream,
+        conn: &Connection,
+        queue: &mut EventQueue<St>,
+        st: &mut St,
+    ) {
+        to.write_all(bytes).unwrap();
+        exchange(conn, queue, None, Some(Duration::from_secs(5))).unwrap();
+        queue.dispatch_pending(st).unwrap();
+    }
+
+    /// A drag of files comes over a strip, its list still to come; returns
+    /// the data device that tells of it.
+    fn files_over_a_strip(
+        to: &mut UnixStream,
+        conn: &Connection,
+        queue: &mut EventQueue<St>,
+        st: &mut St,
+    ) -> u32 {
         let qh = queue.handle();
-        let mut send = |bytes: Vec<u8>, st: &mut St| {
-            to.write_all(&bytes).unwrap();
-            exchange(&conn, &queue, None, Some(Duration::from_secs(5))).unwrap();
-            queue.dispatch_pending(st).unwrap();
-        };
         let word = |v: u32| v.to_ne_bytes();
         let registry = conn.display().get_registry(&qh, ()).id().protocol_id();
         let mut globals = Vec::new();
@@ -2905,7 +2996,7 @@ mod tests {
             let args: [&[u8]; 3] = [&word(name as u32), &string(interface), &word(3)];
             globals.extend(event(registry, 0, &args));
         }
-        send(globals, &mut st);
+        tell(&globals, to, conn, queue, st);
         let seat = st.seat.clone().unwrap();
         let device = st.ddm.as_ref().unwrap().get_data_device(&seat, &qh, ());
         let device = device.id().protocol_id();
@@ -2916,7 +3007,85 @@ mod tests {
         let mut e = event(device, 0, &[&word(offer)]);
         e.extend(event(offer, 0, &[&string(URI_LIST)]));
         e.extend(event(device, 1, &enter));
-        send(e, &mut st);
+        tell(&e, to, conn, queue, st);
+        device
+    }
+
+    #[test]
+    fn a_drag_that_left_waits_for_its_list_while_the_cursor_is_away() {
+        let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+            return;
+        };
+        let device = files_over_a_strip(&mut to, &conn, &mut queue, &mut st);
+        tell(&event(device, 2, &[]), &mut to, &conn, &mut queue, &mut st);
+        let (_, grace) = st.left.expect("it left");
+        let ago = |by| Some((Instant::now().checked_sub(by).unwrap(), grace));
+        st.left = ago(grace * 2);
+        st.crossed = st.left.map(|(t, _)| t);
+        assert!(st.left_for_good(), "the cursor did not cross");
+        told.away.store(true, Ordering::Relaxed);
+        assert!(!st.left_for_good(), "its list may still come");
+        let id = st.over.as_ref().unwrap().list.unwrap();
+        st.lists_tx.send((id, vec![PathBuf::from("/a")])).unwrap();
+        st.take_lists();
+        assert_eq!(told.files.lock().unwrap().len(), 1);
+        // The hub has a while to take them from then on.
+        assert!(!st.left_for_good());
+        assert!(st.crossed.is_some_and(|t| t.elapsed() < grace));
+        st.left = ago(grace * 2);
+        assert!(st.left_for_good(), "nothing to wait for");
+    }
+
+    #[test]
+    fn a_drag_that_did_not_go_over_is_ended_on_the_client_or_just_back() {
+        struct Presses(Arc<AtomicU32>);
+        impl StaleEscape for Presses {
+            fn drag_seen(&mut self, sweeping: Option<Instant>) {
+                let now = u32::from(sweeping.is_some());
+                self.0.fetch_add(now, Ordering::Relaxed);
+            }
+        }
+        // Whether the cursor is back by the time the source is told, and
+        // whether Escape is pressed then.
+        for (on_strip, goes_over, back, presses) in [
+            (true, false, false, 0),
+            (true, false, true, 1),
+            (true, true, true, 0),
+            (false, false, true, 0),
+        ] {
+            let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+                return;
+            };
+            let pressed = Arc::new(AtomicU32::new(0));
+            st.escape = Some(Box::new(Presses(pressed.clone())));
+            if on_strip {
+                files_over_a_strip(&mut to, &conn, &mut queue, &mut st);
+            }
+            st.note_crossings();
+            told.crossings.store(1, Ordering::Relaxed);
+            told.away.store(true, Ordering::Relaxed);
+            st.note_crossings();
+            if goes_over {
+                st.decline(true);
+            }
+            told.away.store(!back, Ordering::Relaxed);
+            st.end_unsent(&queue.handle());
+            let ended = on_strip && !goes_over;
+            assert_eq!(st.sweeping.is_some(), ended, "on the strip: {on_strip}");
+            assert_eq!(pressed.load(Ordering::Relaxed), presses, "back: {back}");
+            // Once.
+            st.sweep(false, &queue.handle());
+            st.end_unsent(&queue.handle());
+            assert!(st.sweeping.is_none());
+        }
+    }
+
+    #[test]
+    fn a_drag_called_off_only_after_it_crossed_is_told() {
+        let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+            return;
+        };
+        let device = files_over_a_strip(&mut to, &conn, &mut queue, &mut st);
         let id = st.over.as_ref().unwrap().list.unwrap();
         st.lists_tx.send((id, vec![PathBuf::from("/a")])).unwrap();
         st.take_lists();
@@ -2925,7 +3094,7 @@ mod tests {
         // It goes on, and is asked again later, on the strip or not.
         st.ask(&conn);
         let q = st.question.as_ref().expect("asked once it crossed").id;
-        send(event(device, 2, &[]), &mut st);
+        tell(&event(device, 2, &[]), &mut to, &conn, &mut queue, &mut st);
         st.answers_tx.send((q, true)).unwrap();
         thread::sleep(ASK_EVERY);
         st.ask(&conn);

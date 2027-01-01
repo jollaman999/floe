@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use crate::Side;
 use crate::drag::Waker;
@@ -604,6 +604,9 @@ pub struct Live {
     /// [`Live::goes_now`] since [`Live::take_passed`].
     passed: AtomicBool,
     waker: Mutex<Option<Waker>>,
+    /// Whether the client of each session takes where a button was made
+    /// (`Msg::ButtonAt`), as far as it told; the session holds the other end.
+    places: Mutex<Vec<(u64, Weak<AtomicBool>)>>,
 }
 
 /// See [`Live::set_pair`].
@@ -638,6 +641,7 @@ impl Live {
             ahead: Mutex::new(None),
             passed: AtomicBool::new(false),
             waker: Mutex::new(None),
+            places: Mutex::default(),
         }
     }
 
@@ -683,6 +687,23 @@ impl Live {
             .rev()
             .find(|p| p.helper == id && p.on && p.user_can)
             .map_or(id, |p| p.user)
+    }
+
+    /// `takes` says from now on whether the client of session `id` takes
+    /// where a button was made.
+    pub(crate) fn tells_places(&self, id: u64, takes: &Arc<AtomicBool>) {
+        let mut places = lock(&self.places);
+        places.retain(|(_, t)| t.strong_count() > 0);
+        places.push((id, Arc::downgrade(takes)));
+    }
+
+    /// Whether the client of session `id` takes where a button was made.
+    pub(crate) fn takes_places(&self, id: u64) -> bool {
+        lock(&self.places)
+            .iter()
+            .find(|(s, _)| *s == id)
+            .and_then(|(_, t)| t.upgrade())
+            .is_some_and(|t| t.load(Ordering::Relaxed))
     }
 
     /// Whether `a` and `b` are the two connections of one client that pass

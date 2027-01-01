@@ -93,8 +93,9 @@ struct Inner {
     local: Option<u64>,
 }
 
-/// Told the transfer id of a crossed drag that is over on the client side.
-pub(crate) type Ender = Box<dyn Fn(u64) + Send + Sync>;
+/// Told the transfer id of a crossed drag that is over on the client side, or
+/// `None` for one that never went over ([`DragState::end_unsent`]).
+pub(crate) type Ender = Box<dyn Fn(Option<u64>) + Send + Sync>;
 
 /// Called as the source reports a file drag over an edge, on the source's
 /// thread; see [`DragState::wake_with`]. Must not wait.
@@ -228,7 +229,15 @@ impl DragState {
             return;
         };
         if let Some(e) = lock(&self.ender).as_ref() {
-            e(id);
+            e(Some(id));
+        }
+    }
+
+    /// The button of a drag that did not go over, and will not, may have gone
+    /// up on a client: tells the ender.
+    pub fn end_unsent(&self) {
+        if let Some(e) = lock(&self.ender).as_ref() {
+            e(None);
         }
     }
 
@@ -707,7 +716,7 @@ mod tests {
         let ended = Arc::new(Mutex::new(Vec::new()));
         {
             let ended = ended.clone();
-            d.set_ender(Some(Box::new(move |id| lock(&ended).push(id))));
+            d.set_ender(Some(Box::new(move |id| lock(&ended).extend(id))));
         }
         d.set_starter(Some(Box::new(|_| Some(5))));
         d.end_local();

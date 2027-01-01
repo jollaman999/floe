@@ -9,6 +9,8 @@ use proto::{
     BUTTON_FORWARD, BUTTON_LEFT, Combo, Cross, Crossing, Frac, HelperNote, Mods, Msg, SUBPIXELS,
 };
 
+use dnd::source::LATE_LIST;
+
 use crate::Side;
 use crate::crossing;
 use crate::drag::{DragState, RemoteDrag, Waker};
@@ -201,11 +203,14 @@ pub struct Engine {
     /// [`Engine::take_waiting_click`]).
     waiting_click: bool,
     /// After a crossing in which no button was seen: until when a file drag
-    /// the source reports is still carried over (see [`LATE_DRAG`]).
+    /// the source reports is still carried over (see [`LATE`]).
     late_drag: Option<Instant>,
-    /// Meanwhile the left button went up: that drag is dropped as it is
+    /// Meanwhile the left button went up: that drag is dropped there as it is
     /// carried over.
-    late_up: bool,
+    late_up: Option<LateUp>,
+    /// The cursor crossed in such a way, and no drag was carried over since:
+    /// one let go on the client would go on on the server ([`Engine::end_unsent`]).
+    unsent: bool,
     /// Keys and buttons let go on a client the cursor left for another client
     /// while still held: their releases are swallowed.
     orphan_keys: Vec<u32>,
@@ -363,6 +368,30 @@ impl Desktop {
 /// after the crossing.
 pub const LATE_DRAG: Duration = Duration::from_millis(300);
 
+/// How long the engine waits for that drag: the sources on Linux wait longer
+/// for the list of a drag they know of, and report no other after
+/// [`LATE_DRAG`].
+const LATE: Duration = match cfg!(target_os = "linux") {
+    true => LATE_LIST,
+    false => LATE_DRAG,
+};
+
+/// How far from where its button went up the cursor may be, in pixels of the
+/// client on each axis, for a file drag reported only then to be dropped on a
+/// client that does not take where a button was made: it drops where the
+/// cursor is.
+const LATE_DROP: u32 = 5;
+
+/// Where the button of a drag not reported yet went up on the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LateUp {
+    v: (i32, i32),
+    frac: Frac,
+    /// A key, button or wheel went to the client since: another window or
+    /// folder may be there now.
+    input_since: bool,
+}
+
 fn bit(button: u8) -> u32 {
     1 << u32::from(button)
 }
@@ -491,7 +520,8 @@ impl Engine {
             sink_clicks: 0,
             waiting_click: false,
             late_drag: None,
-            late_up: false,
+            late_up: None,
+            unsent: false,
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
             source_scale_pct: 100,
@@ -1350,8 +1380,9 @@ impl Engine {
                     && self.drag_over.is_none()
                     && self.drag.is_some() =>
                 {
-                    self.late_drag = Some(Instant::now() + LATE_DRAG);
-                    self.late_up = false;
+                    self.late_drag = Some(Instant::now() + LATE);
+                    self.late_up = None;
+                    self.unsent = true;
                 }
                 None => {}
             }
@@ -1401,25 +1432,85 @@ impl Engine {
     /// A file drag the source reported just after a crossing in which no
     /// button was seen: carried over now, as if it had been there before
     /// (its press is the left button's). Only before any button went down
-    /// on the client and within [`LATE_DRAG`].
+    /// on the client and within [`LATE`]. One whose button went up meanwhile
+    /// drops where that was, and the cursor goes on from where it is.
     fn carry_late_drag(&mut self, out: &mut Vec<Out>) {
         let Some(until) = self.late_drag else {
             return;
         };
-        if Instant::now() > until || self.held_buttons != 0 || !self.is_remote() {
+        let Mode::Remote(r) = self.mode else {
             self.late_drag = None;
+            return;
+        };
+        if Instant::now() > until || (self.held_buttons != 0 && self.late_up.is_none()) {
+            self.late_drag = None;
+            if self.late_up.is_some() {
+                self.end_unsent();
+            }
             return;
         }
         if !self.drag.as_ref().is_some_and(|d| d.file_drag()) {
             return;
         }
         self.late_drag = None;
-        if let Some(m) = self.drag.as_ref().and_then(|d| d.cross()) {
-            self.to_drags_session(out);
-            self.carry_own(m, out);
-            if self.late_up {
-                self.on_button(BUTTON_LEFT, false, out);
-            }
+        let up = self.late_up;
+        let went_on = up.filter(|u| (u.v, u.frac) != (r.v, r.frac));
+        if let Some(why) = up.and_then(|u| self.no_late_drop(u, r)) {
+            log!("file drag: let go before its files were known, and not dropped: {why}");
+            self.end_unsent();
+            return;
+        }
+        let Some(m) = self.drag.as_ref().and_then(|d| d.cross()) else {
+            return;
+        };
+        self.late_up = None;
+        self.unsent = false;
+        self.to_drags_session(out);
+        if let Some(u) = went_on {
+            out.push(Out::Motion(u.v.0, u.v.1, u.frac));
+        }
+        self.carry_own(m, out);
+        if up.is_some() {
+            self.on_button(BUTTON_LEFT, false, out);
+        }
+        if let (Some(_), Mode::Remote(r)) = (went_on, self.mode) {
+            out.push(Out::Motion(r.v.0, r.v.1, r.frac));
+        }
+    }
+
+    /// A drag let go on the client does not go over any more: the system here
+    /// did not see its button-up, and has to end it. Told at once, for its
+    /// drop target to be there when the cursor comes back.
+    fn end_unsent(&mut self) {
+        self.late_up = None;
+        if std::mem::take(&mut self.unsent)
+            && let Some(d) = &self.drag
+        {
+            d.end_unsent();
+        }
+    }
+
+    /// Why a drag let go as `up` says cannot drop there any more, with the
+    /// cursor as in `r`.
+    fn no_late_drop(&self, up: LateUp, r: Remote) -> Option<&'static str> {
+        let near = |a: i32, b: i32| a.abs_diff(b) <= LATE_DROP;
+        if up.input_since {
+            Some(
+                "a key, button or wheel went to the client since, and may have changed what is there",
+            )
+        } else if !(near(up.v.0, r.v.0) && near(up.v.1, r.v.1))
+            && !self.live.takes_places(self.live.drags_by(r.id))
+        {
+            Some("the cursor went on, and this client does not take where a button went up")
+        } else {
+            None
+        }
+    }
+
+    /// A key, button or wheel goes to the client.
+    fn late_input(&mut self) {
+        if let Some(up) = &mut self.late_up {
+            up.input_since = true;
         }
     }
 
@@ -1801,6 +1892,7 @@ impl Engine {
         }
         let pos = self.held_keys.iter().position(|h| h.vk == vk);
         if down {
+            self.late_input();
             // A press of a key already down is the system's auto repeat: it is
             // sent again. A Windows client passes it on, since nothing repeats
             // injected keys there; Linux and macOS clients drop it and let the
@@ -1952,6 +2044,7 @@ impl Engine {
             return true;
         }
         if down {
+            self.late_input();
             if self.held_buttons == 0 {
                 self.remote.pressed();
                 self.remote_off = false;
@@ -1977,7 +2070,17 @@ impl Engine {
         }
         self.local_buttons &= !b;
         // Maybe of a drag the source has yet to report.
-        self.late_up |= self.late_drag.is_some() && button == BUTTON_LEFT;
+        if let (Mode::Remote(r), true, BUTTON_LEFT) = (&self.mode, self.unsent, button) {
+            if self.late_drag.is_none() {
+                self.end_unsent();
+            } else if self.late_up.is_none() {
+                self.late_up = Some(LateUp {
+                    v: r.v,
+                    frac: r.frac,
+                    input_since: false,
+                });
+            }
+        }
         false
     }
 
@@ -1989,6 +2092,7 @@ impl Engine {
             return false;
         }
         if dx != 0 || dy != 0 {
+            self.late_input();
             out.push(Out::Send(Msg::Wheel { dx, dy }));
         }
         true
@@ -2127,6 +2231,10 @@ impl Engine {
         self.drag_over = None;
         self.mode = Mode::Local;
         self.remote.set_on(None);
+        if self.late_up.is_some() {
+            self.end_unsent();
+        }
+        self.unsent = false;
         if let Some(d) = &self.drag {
             d.set_away(false);
         }
@@ -3945,7 +4053,7 @@ pub(crate) mod tests {
             let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
             {
                 let ended = ended.clone();
-                d.set_ender(Some(Box::new(move |id| ended.lock().unwrap().push(id))));
+                d.set_ender(Some(Box::new(move |id| ended.lock().unwrap().extend(id))));
             }
             let r = RemoteDrag::new();
             let (e, _s) = row();
@@ -4671,7 +4779,7 @@ pub(crate) mod tests {
             let ended = Arc::new(std::sync::Mutex::new(Vec::new()));
             {
                 let ended = ended.clone();
-                d.set_ender(Some(Box::new(move |id| ended.lock().unwrap().push(id))));
+                d.set_ender(Some(Box::new(move |id| ended.lock().unwrap().extend(id))));
             }
             let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
             let mut out = Vec::new();
@@ -5093,6 +5201,153 @@ pub(crate) mod tests {
         };
         assert!(button(true).is_some(), "{out:?}");
         assert!(button(true) < button(false), "still held: {out:?}");
+    }
+
+    #[test]
+    fn a_late_file_drag_drops_where_its_button_went_up_or_not_at_all() {
+        let left = |down| {
+            Out::Send(Msg::Button {
+                button: BUTTON_LEFT,
+                down,
+            })
+        };
+        // How far the cursor went on, what went to the client since, and
+        // whether that takes where a button was made.
+        enum Since {
+            Nothing,
+            Click,
+            Key,
+            Wheel,
+        }
+        for (moved, since, takes, drops) in [
+            (0, Since::Nothing, true, true),
+            (40, Since::Nothing, true, true),
+            (40, Since::Click, true, false),
+            (0, Since::Key, true, false),
+            (0, Since::Wheel, true, false),
+            (3, Since::Nothing, false, true),
+            (40, Since::Nothing, false, false),
+        ] {
+            let d = drag_state(true);
+            let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+            let told = Arc::new(AtomicBool::new(takes));
+            e.live.tells_places(1, &told);
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            e.on_raw_motion(300, 0, &mut out);
+            let Mode::Remote(up) = e.mode else {
+                panic!("on the client");
+            };
+            e.on_button(BUTTON_LEFT, false, &mut out);
+            e.on_raw_motion(moved, 0, &mut out);
+            match since {
+                Since::Nothing => {}
+                Since::Click => {
+                    e.on_button(BUTTON_LEFT, true, &mut out);
+                    e.on_button(BUTTON_LEFT, false, &mut out);
+                }
+                Since::Key => {
+                    e.on_key(0x41, 0x1e, false, true, &mut out);
+                }
+                Since::Wheel => {
+                    e.on_wheel(0, 120, &mut out);
+                }
+            }
+            out.clear();
+            d.set_files(vec!["/src/a.txt".into()]);
+            e.files_told(&mut out);
+            let Mode::Remote(now) = e.mode else {
+                panic!("still on the client");
+            };
+            assert_eq!(now.v, (up.v.0 + moved, up.v.1));
+            if !drops {
+                assert_eq!(out, [], "moved {moved}, takes places: {takes}");
+                continue;
+            }
+            let at = |r: Remote| Out::Motion(r.v.0, r.v.1, r.frac);
+            if moved != 0 {
+                assert_eq!(out.remove(0), at(up), "first to where it was let go");
+                assert_eq!(out.pop(), Some(at(now)), "and then back");
+            }
+            assert!(
+                matches!(out[0], Out::Send(Msg::DragFiles { .. })),
+                "{out:?}"
+            );
+            assert_eq!(out[1..], [left(true), left(false)]);
+        }
+    }
+
+    #[test]
+    fn a_drag_let_go_on_the_client_that_never_goes_over_is_ended_here() {
+        enum Then {
+            /// Let go, then its files come, after this many clicks.
+            Files(u8),
+            /// Let go, and no files in time.
+            TooLate,
+            /// Let go only after that time.
+            LetGoLate,
+            /// Let go and back at once.
+            Back,
+            StillHeld,
+        }
+        for (then, ends, by_then) in [
+            (Then::Files(0), 0, 0),
+            (Then::Files(1), 1, 1),
+            (Then::TooLate, 1, 1),
+            (Then::LetGoLate, 1, 1),
+            (Then::Back, 0, 1),
+            (Then::StillHeld, 0, 0),
+        ] {
+            let d = drag_state(true);
+            let unsent = Arc::new(AtomicU64::new(0));
+            let n = unsent.clone();
+            d.set_ender(Some(Box::new(move |id| {
+                n.fetch_add(u64::from(id.is_none()), Ordering::Relaxed);
+            })));
+            let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            if !matches!(then, Then::StillHeld | Then::LetGoLate) {
+                e.on_button(BUTTON_LEFT, false, &mut out);
+            }
+            let past = Some(Instant::now() - Duration::from_millis(1));
+            match then {
+                Then::Files(clicks) => {
+                    for _ in 0..clicks {
+                        e.on_button(BUTTON_LEFT, true, &mut out);
+                        e.on_button(BUTTON_LEFT, false, &mut out);
+                    }
+                    d.set_files(vec!["/src/a.txt".into()]);
+                    e.files_told(&mut out);
+                }
+                Then::TooLate => e.late_drag = past,
+                Then::LetGoLate => {
+                    e.late_drag = past;
+                    e.on_raw_motion(5, 0, &mut out);
+                    e.on_button(BUTTON_LEFT, false, &mut out);
+                }
+                Then::Back | Then::StillHeld => {}
+            }
+            e.on_raw_motion(5, 0, &mut out);
+            assert_eq!(unsent.load(Ordering::Relaxed), ends, "on the client");
+            // An ordinary click there is nothing of it.
+            e.on_button(BUTTON_LEFT, true, &mut out);
+            e.on_button(BUTTON_LEFT, false, &mut out);
+            e.on_raw_motion(-100, 0, &mut out);
+            assert!(!e.is_remote());
+            assert_eq!(unsent.load(Ordering::Relaxed), by_then, "back here");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_list_a_while_late_still_goes_over() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        let waits = e.late_drag.unwrap() - Instant::now();
+        assert!(waits > Duration::from_secs(2), "only {waits:?}");
     }
 
     #[test]

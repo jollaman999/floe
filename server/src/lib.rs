@@ -674,6 +674,9 @@ pub(crate) enum Event {
     /// To the hub: the drag that crossed as transfer `id` is over on the
     /// client side; the local drag has to end.
     DragEnded(u64),
+    /// To the hub: the button of a drag that did not go over, and will not,
+    /// may have gone up on a client; the local drag has to end.
+    DragUnsent,
     /// To the hub: the file copy `id` to the client of `session` (`None`
     /// when it went nowhere) ended; `Ok` when all of it was sent.
     DragSent(Option<u64>, u64, Result<(), String>),
@@ -5490,6 +5493,11 @@ where
                         s.end_drag();
                     }
                 }
+                Event::DragUnsent => {
+                    if let Some(s) = &mut self.source {
+                        s.end_unsent();
+                    }
+                }
                 Event::DragSent(session, id, r) => self.drag_sent(session, id, r),
                 Event::DragCancelFrom(session, id) => {
                     if self.left.contains(&(id, session)) {
@@ -6518,6 +6526,7 @@ where
                 j.name
             ),
         }
+        (self.shared.live).tells_places(j.id, &j.motion.strokes);
         self.motions.insert(j.id, j.motion);
         let socket = j.socket.keep();
         // A client refused for its version before came back updated.
@@ -7835,7 +7844,7 @@ where
             .collect();
         let tx = self.tx.clone();
         self.drag.set_ender(Some(Box::new(move |id| {
-            let _ = tx.send(Event::DragEnded(id));
+            let _ = tx.send(id.map_or(Event::DragUnsent, Event::DragEnded));
         })));
         let mut source = drag::open_source();
         match source.start(edges, self.drag.on_files()) {

@@ -108,7 +108,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles};
+use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles, late_for};
 use crate::{Log, Rect, Side};
 
 /// How thick a drop target strip is, in pixels. The capture crosses on the
@@ -490,6 +490,8 @@ struct Over {
     uri_list: bool,
     /// The `text/uri-list` was asked for.
     asked: bool,
+    /// It did not come or get refused yet.
+    awaited: bool,
     /// Its `text/uri-list` as far as it came, while it comes in pieces.
     pieces: Option<Pieces>,
     /// Its paths went to the hub.
@@ -508,6 +510,7 @@ impl Over {
             strip,
             uri_list: false,
             asked: false,
+            awaited: false,
             pieces: None,
             reported: false,
             carried: false,
@@ -685,6 +688,9 @@ impl Xdnd {
                     | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
                     | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
             )
+            .map_err(|e| e.to_string())?
+            // From here on no drag that starts is missed.
+            .check()
             .map_err(|e| e.to_string())?;
         // On Xwayland they come only while the pointer is on an X window.
         if x.wayland.is_none() {
@@ -884,7 +890,7 @@ impl Xdnd {
         if !o.uri_list || o.asked {
             return;
         }
-        o.asked = true;
+        (o.asked, o.awaited) = (true, true);
         let (a, strip) = (&self.atoms, o.strip);
         let _ = self
             .conn
@@ -996,6 +1002,7 @@ impl Xdnd {
     /// Reports the files in `list`, that of the drag `o`.
     fn listed(&self, o: &mut Over, list: &[u8], declining: bool, on_files: &OnFiles) {
         let paths = parse_uri_list(list);
+        o.awaited = false;
         if !paths.is_empty() && !declining {
             o.reported = true;
             (self.log)(format_args!(
@@ -1103,9 +1110,11 @@ impl Xdnd {
         if wl.crossed.is_none() && left.is_some() && !just_left(left, now) {
             wl.gone(on_files);
         }
-        // Files reported right after the crossing still go over within
-        // `late_drag`: then the hub says `Crossed` first.
-        if wl.crossed.is_some_and(|t| t.elapsed() >= late_drag) {
+        // Files reported after the crossing still go over within this: then
+        // the hub says `Crossed` first.
+        let asked = over.as_ref().or(wl.left.as_ref().map(|(_, o)| o));
+        let late = late_for(late_drag, asked.is_some_and(|o| o.awaited), on_files.away());
+        if wl.crossed.is_some_and(|t| t.elapsed() >= late) {
             // Asked about a drag no strip saw, with no answer: there may be none.
             if wl.left.as_ref().is_some_and(|(_, o)| o.is_unseen())
                 && wl.seen.is_none_or(|t| t.elapsed() >= RECENT)
@@ -1485,6 +1494,7 @@ impl Xdnd {
                             uri_list: types.contains(&self.atoms.uri_list)
                                 && !types.contains(&self.atoms.own),
                             asked: false,
+                            awaited: false,
                             pieces: None,
                             reported: false,
                             carried: false,
@@ -1614,9 +1624,15 @@ impl Xdnd {
                         continue;
                     };
                     match self.read_list(e.requestor) {
-                        Ok(List::Whole(list)) => self.listed(o, &list, declining, on_files),
+                        Ok(List::Whole(list)) => {
+                            self.listed(o, &list, declining, on_files);
+                            wl.list_came();
+                        }
                         Ok(List::InPieces) => o.pieces = Some(Pieces::new()),
-                        Err(why) => (self.log)(format_args!("file drag: {why}")),
+                        Err(why) => {
+                            o.awaited = false;
+                            (self.log)(format_args!("file drag: {why}"));
+                        }
                     }
                 }
                 XEvent::PropertyNotify(e)
@@ -1627,16 +1643,22 @@ impl Xdnd {
                         continue;
                     };
                     match self.read_piece(o) {
-                        Ok(Some(list)) => self.listed(o, &list, declining, on_files),
+                        Ok(Some(list)) => {
+                            self.listed(o, &list, declining, on_files);
+                            wl.list_came();
+                        }
                         Ok(None) => {}
                         Err(why) => {
-                            o.pieces = None;
+                            (o.pieces, o.awaited) = (None, false);
                             (self.log)(format_args!("file drag: {why}"));
                         }
                     }
                 }
-                XEvent::SelectionNotify(_) => {
+                XEvent::SelectionNotify(e) => {
                     // The source refused the conversion: not files after all.
+                    if let Some(o) = wl.asker(&mut over, e.requestor) {
+                        o.awaited = false;
+                    }
                 }
                 _ => {}
             }
@@ -1722,6 +1744,12 @@ impl Wl {
         if self.left.take().is_some_and(|(_, o)| o.reported) {
             on_files(Vec::new());
         }
+    }
+
+    /// The file list of a drag that went by the strips came: the hub has a
+    /// while to take it from now on.
+    fn list_came(&mut self) {
+        self.crossed = self.crossed.map(|_| Instant::now());
     }
 
     /// The drag that `window` asked the file list of: the one over the
@@ -2837,6 +2865,43 @@ mod tests {
                 };
                 assert!(middle.strip(Duration::ZERO).is_none(), "a cover: {what}");
             }
+            source.stop();
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn a_list_long_in_coming_still_goes_over_while_the_cursor_is_away() {
+        let wait = Duration::from_secs(3);
+        for back in [false, true] {
+            let (mut source, cursor, reports) = serving();
+            let d = Dragger::open();
+            let (strip, req) = d.drag();
+            d.leave(strip, true);
+            cursor.set_away(true);
+            thread::sleep(LATE * 2);
+            if back {
+                cursor.set_away(false);
+                thread::sleep(LATE / 3);
+            }
+            d.put(&req, b"file:///tmp/a\r\n");
+            d.notify(&req);
+            match back {
+                false => {
+                    assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+                    // The hub has a while to take it from then on.
+                    let taken_back = reports.recv_timeout(LATE / 2);
+                    assert!(taken_back.is_err(), "{taken_back:?}");
+                    source.crossed();
+                    assert!(reports.recv_timeout(LATE * 2).is_err());
+                }
+                true => {
+                    let told = reports.recv_timeout(LATE);
+                    assert!(told.is_err(), "of a drag that ended here: {told:?}");
+                }
+            }
+            d.button(false);
             source.stop();
         }
     }

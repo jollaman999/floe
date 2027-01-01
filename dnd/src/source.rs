@@ -27,6 +27,23 @@ pub const NEAR_BORDER: i32 = 200;
 /// it brings up at the border could take the press, or a short click there.
 pub const PRESS_LANDED: Duration = Duration::from_millis(40);
 
+/// How long after the cursor crossed the files of its drag still go over with
+/// it when the drag's program was asked for them by then: a file manager just
+/// opened takes its time to answer for the first time (1.8 s was seen on a
+/// busy computer).
+pub const LATE_LIST: Duration = Duration::from_secs(3);
+
+/// How long a source on Wayland waits after a crossing for the files of a
+/// drag before it has the drag declined: `late_drag`, and [`LATE_LIST`] with
+/// its list `awaited`, while the cursor is `away`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn late_for(late_drag: Duration, awaited: bool, away: bool) -> Duration {
+    match awaited && away {
+        true => late_drag.max(LATE_LIST),
+        false => late_drag,
+    }
+}
+
 /// When a source is to look at once, rather than at its next regular look:
 /// as the cursor comes near a border with a button held.
 #[derive(Debug, Default)]
@@ -305,6 +322,13 @@ pub trait DragSource: Send {
     /// drop target, never letting it fall onto another window. Called once
     /// per crossed drag.
     fn end_drag(&mut self);
+
+    /// The button went up on a client and no drag went over, nor will: one the
+    /// source knows to have been on an edge as the
+    /// cursor crossed is ended as by `end_drag`, as the local system did not
+    /// see its button-up. Does nothing by default, for a source that ends it
+    /// by itself.
+    fn end_unsent(&mut self) {}
 
     /// Stops watching and removes what `start` made.
     fn stop(&mut self);
