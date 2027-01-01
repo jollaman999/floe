@@ -2061,12 +2061,21 @@ mod tests {
     #[test]
     fn a_client_is_refused_while_the_first_session_is_opened() {
         let status = Status::new();
-        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = free.local_addr().unwrap();
-        drop(free);
-        let r = open_first(addr, &status, |_| {
-            Ok(std::net::TcpStream::connect(addr).map(|_| ()))
-        });
+        // Another test may have the UDP port of a free TCP one, or take it.
+        let (addr, r) = (0..20)
+            .find_map(|_| {
+                let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = free.local_addr().unwrap();
+                let udp = std::net::UdpSocket::bind(addr);
+                drop((free, udp.ok()?));
+                let r = open_first(addr, &status, |_| {
+                    Ok(std::net::TcpStream::connect(addr).map(|_| ()))
+                });
+                let taken = matches!(&r, Err(ServerError::Port { source, .. })
+                    if source.kind() == std::io::ErrorKind::AddrInUse);
+                (!taken).then_some((addr, r))
+            })
+            .expect("a port no other test has");
         let refused = r.unwrap().unwrap().unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
         // And the ports are there to be bound after it.
