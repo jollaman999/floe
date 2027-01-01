@@ -354,7 +354,7 @@ impl<T> Queue<T> {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::{CStr, OsStr, c_char, c_void};
     use std::os::unix::ffi::OsStrExt;
     use std::path::{Path, PathBuf};
@@ -410,6 +410,16 @@ mod imp {
                 },
             }
         }
+    }
+
+    /// CFRunLoopObserverContext.
+    #[repr(C)]
+    struct ObserverContext {
+        version: isize,
+        info: *mut c_void,
+        retain: *const c_void,
+        release: unsafe extern "C" fn(*const c_void),
+        describe: *const c_void,
     }
 
     /// Opaque structures only used by address.
@@ -476,6 +486,24 @@ mod imp {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         fn CFRelease(cf: *const c_void);
+        fn CFRunLoopGetCurrent() -> *const c_void;
+        fn CFRunLoopCopyCurrentMode(run_loop: *const c_void) -> *const c_void;
+        fn CFRunLoopStop(run_loop: *const c_void);
+        fn CFRunLoopWakeUp(run_loop: *const c_void);
+        fn CFRunLoopAddObserver(
+            run_loop: *const c_void,
+            observer: *const c_void,
+            mode: *const c_void,
+        );
+        fn CFRunLoopObserverCreate(
+            allocator: *const c_void,
+            activities: usize,
+            repeats: u8,
+            order: isize,
+            call: unsafe extern "C" fn(*const c_void, usize, *mut c_void),
+            context: *const ObserverContext,
+        ) -> *const c_void;
+        fn CFRunLoopObserverInvalidate(observer: *const c_void);
     }
 
     // libdispatch and libpthread, both in libSystem.
@@ -573,6 +601,13 @@ mod imp {
     const WRITE_UNKNOWN: isize = 512;
     /// The type of a promised file whose name says no other.
     const ANY_DATA: &str = "public.data";
+    /// The mode CoreFoundation runs the thread's loop in while it waits for an
+    /// answer of the pasteboard server, for up to 60 s.
+    const PASTEBOARD_MODE: &CStr = c"__kCFPasteboardPrivateMode";
+    // CFRunLoopActivity.
+    const LOOP_ENTRY: usize = 1 << 0;
+    const LOOP_BEFORE_WAITING: usize = 1 << 5;
+    const LOOP_EXIT: usize = 1 << 7;
     /// The name of a promised file the drag does not know (any more).
     const UNKNOWN_NAME: &str = "file";
     /// How long `begin` waits for the main thread to start the drag when
@@ -1188,8 +1223,87 @@ mod imp {
         Ok((p, i, dir, name))
     }
 
+    /// Lets a wait for the pasteboard server that this call came in the middle
+    /// of look again whether its answer is there, once it is to go on.
+    ///
+    /// The drop asks for the name of a promised file through that server, and
+    /// macOS answers on the main thread even while that waits for an answer to
+    /// a question of its own (as about the input method, which it asks right
+    /// after a drag). To give the name it then runs the same mode once more,
+    /// and that inner run takes the signal meant for the wait around it, which
+    /// sleeps on for the rest of its 60 s with its answer there: no drag
+    /// starts until then. A wait that is stopped looks for the answer, and
+    /// goes on when there is none yet.
+    ///
+    /// It is stopped as it is about to sleep, where it would not look: a stop
+    /// asked for in here is seen only after the next thing that wakes it, and
+    /// the inner run takes its wake-up too. A macOS that names the mode
+    /// otherwise waits as it did: nothing else is ever stopped.
+    fn wake_wait_around() {
+        // SAFETY: plain calls about the loop of this thread; the mode, a
+        // string like any NSString, and the observer are released here. The
+        // loop keeps the observer, and that its depth, until it is done.
+        unsafe {
+            let run_loop = CFRunLoopGetCurrent();
+            let mode = CFRunLoopCopyCurrentMode(run_loop);
+            if mode.is_null() {
+                return;
+            }
+            let _pool = Pool::new();
+            let waits = ns_string(&PASTEBOARD_MODE.to_string_lossy());
+            if msg!(u8; mode as Id, c"isEqualToString:", waits => Id) != 0 {
+                let context = ObserverContext {
+                    version: 0,
+                    info: Box::into_raw(Box::new(Cell::new(0u32))) as *mut c_void,
+                    retain: null_mut(),
+                    release: free_depth,
+                    describe: null_mut(),
+                };
+                let activities = LOOP_ENTRY | LOOP_BEFORE_WAITING | LOOP_EXIT;
+                let observer =
+                    CFRunLoopObserverCreate(null_mut(), activities, 1, 0, wait_goes_on, &context);
+                if !observer.is_null() {
+                    CFRunLoopAddObserver(run_loop, observer, mode);
+                    CFRelease(observer);
+                }
+            }
+            CFRelease(mode);
+        }
+    }
+
+    unsafe extern "C" fn free_depth(depth: *const c_void) {
+        // SAFETY: made by `wake_wait_around`, released once by the observer.
+        drop(unsafe { Box::from_raw(depth as *mut Cell<u32>) });
+    }
+
+    /// What the loop does after [`wake_wait_around`]: stops the wait that was
+    /// around it as that is about to sleep. `depth`: the runs inside it.
+    unsafe extern "C" fn wait_goes_on(
+        observer: *const c_void,
+        activity: usize,
+        depth: *mut c_void,
+    ) {
+        // SAFETY: the observer's own, which it keeps while it is called.
+        let depth = unsafe { &*(depth as *const Cell<u32>) };
+        match (activity, depth.get()) {
+            (LOOP_ENTRY, n) => depth.set(n + 1),
+            (LOOP_EXIT, n) if n > 0 => depth.set(n - 1),
+            (LOOP_BEFORE_WAITING, n) if n > 0 => {}
+            // SAFETY: on the thread of the loop, which holds the observer.
+            _ => unsafe {
+                if activity == LOOP_BEFORE_WAITING {
+                    let run_loop = CFRunLoopGetCurrent();
+                    CFRunLoopStop(run_loop);
+                    CFRunLoopWakeUp(run_loop);
+                }
+                CFRunLoopObserverInvalidate(observer);
+            },
+        }
+    }
+
     /// `filePromiseProvider:fileNameForType:`.
     unsafe extern "C" fn promise_name(this: Id, _sel: Sel, provider: Id, _type: Id) -> Id {
+        wake_wait_around();
         let name = promised_by(this).and_then(|p| {
             // SAFETY: a provider made by `start_session`.
             let i = unsafe { slot(provider) }?;
@@ -2361,6 +2475,215 @@ mod imp {
                 let url = msg!(Id; class(c"NSURL"), c"fileURLWithPath:", path_string(path) => Id);
                 assert_eq!(url_path(url).as_deref(), Some(path));
                 assert_eq!(url_path(null_mut()), None);
+            }
+        }
+
+        /// A wait for the pasteboard server, as macOS waits for it: a run of the
+        /// loop that ends with `signal`, until `came`.
+        struct Wait {
+            signal: *const c_void,
+            came: Cell<bool>,
+            mode: *const c_void,
+            /// When the answer comes: in the run inside, or this long after.
+            late: Option<Duration>,
+        }
+
+        #[repr(C)]
+        struct SourceContext {
+            version: isize,
+            info: *mut c_void,
+            calls: [*const c_void; 7],
+            perform: unsafe extern "C" fn(*mut c_void),
+        }
+
+        #[repr(C)]
+        struct TimerContext {
+            version: isize,
+            info: *mut c_void,
+            calls: [*const c_void; 3],
+        }
+
+        unsafe extern "C" {
+            fn CFRunLoopSourceCreate(
+                allocator: *const c_void,
+                order: isize,
+                context: *const SourceContext,
+            ) -> *const c_void;
+            fn CFRunLoopAddSource(
+                run_loop: *const c_void,
+                source: *const c_void,
+                mode: *const c_void,
+            );
+            fn CFRunLoopSourceSignal(source: *const c_void);
+            fn CFRunLoopSourceInvalidate(source: *const c_void);
+            fn CFRunLoopTimerCreate(
+                allocator: *const c_void,
+                at: f64,
+                every: f64,
+                flags: usize,
+                order: isize,
+                call: unsafe extern "C" fn(*const c_void, *mut c_void),
+                context: *const TimerContext,
+            ) -> *const c_void;
+            fn CFRunLoopAddTimer(
+                run_loop: *const c_void,
+                timer: *const c_void,
+                mode: *const c_void,
+            );
+            fn CFAbsoluteTimeGetCurrent() -> f64;
+            fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, after_source: u8) -> i32;
+        }
+
+        unsafe extern "C" fn nothing(_info: *mut c_void) {}
+
+        unsafe extern "C" fn kept(_info: *const c_void) {}
+
+        unsafe extern "C" fn answer(_timer: *const c_void, wait: *mut c_void) {
+            unsafe {
+                let wait = &*(wait as *const Wait);
+                wait.came.set(true);
+                CFRunLoopSourceSignal(wait.signal);
+            }
+        }
+
+        /// Calls `call` with `wait` on this thread's loop in `after`.
+        unsafe fn on_timer(
+            wait: *mut c_void,
+            after: Duration,
+            call: unsafe extern "C" fn(*const c_void, *mut c_void),
+        ) {
+            let context = TimerContext {
+                version: 0,
+                info: wait,
+                calls: [null_mut(); 3],
+            };
+            unsafe {
+                let at = CFAbsoluteTimeGetCurrent() + after.as_secs_f64();
+                let timer = CFRunLoopTimerCreate(null_mut(), at, 0.0, 0, 0, call, &context);
+                let mode = (*(wait as *const Wait)).mode;
+                CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, mode);
+                CFRelease(timer);
+            }
+        }
+
+        /// The drop asks for the name of a file, for which macOS runs the
+        /// loop once more, inside the wait.
+        unsafe extern "C" fn drop_asks(_timer: *const c_void, wait: *mut c_void) {
+            unsafe {
+                promise_name(null_mut(), sel(c"x"), null_mut(), null_mut());
+                let w = &*(wait as *const Wait);
+                match w.late {
+                    None => answer(null_mut(), wait),
+                    Some(late) => on_timer(wait, late, answer),
+                }
+                CFRunLoopRunInMode(w.mode, 0.1, 1);
+            }
+        }
+
+        unsafe extern "C" fn drop_asks_first(
+            _observer: *const c_void,
+            _activity: usize,
+            wait: *mut c_void,
+        ) {
+            unsafe { drop_asks(null_mut(), wait) };
+        }
+
+        /// How long a wait in `mode` lasts, `most` if nothing ends it, that a
+        /// drop asks in the middle of: before it sleeps (`first`), or once it
+        /// did. The next wait there is not stopped.
+        fn wait_with_a_drop(
+            mode: &CStr,
+            first: bool,
+            late: Option<Duration>,
+            most: Duration,
+        ) -> Duration {
+            let _pool = Pool::new();
+            // SAFETY: made, used and released on this thread, whose loop runs
+            // here only.
+            unsafe {
+                let source = SourceContext {
+                    version: 0,
+                    info: null_mut(),
+                    calls: [null_mut(); 7],
+                    perform: nothing,
+                };
+                let wait = Wait {
+                    signal: CFRunLoopSourceCreate(null_mut(), 0, &source),
+                    came: Cell::new(false),
+                    mode: ns_string(mode.to_str().unwrap()) as *const c_void,
+                    late,
+                };
+                let info = &raw const wait as *mut c_void;
+                let run_loop = CFRunLoopGetCurrent();
+                CFRunLoopAddSource(run_loop, wait.signal, wait.mode);
+                if first {
+                    const BEFORE_TIMERS: usize = 1 << 1;
+                    let context = ObserverContext {
+                        version: 0,
+                        info,
+                        retain: null_mut(),
+                        release: kept,
+                        describe: null_mut(),
+                    };
+                    let asks = CFRunLoopObserverCreate(
+                        null_mut(),
+                        BEFORE_TIMERS,
+                        0,
+                        0,
+                        drop_asks_first,
+                        &context,
+                    );
+                    CFRunLoopAddObserver(run_loop, asks, wait.mode);
+                    CFRelease(asks);
+                } else {
+                    on_timer(info, Duration::from_millis(50), drop_asks);
+                }
+                let t = Instant::now();
+                let end = t + most;
+                while !wait.came.get() && Instant::now() < end {
+                    let left = end.saturating_duration_since(Instant::now());
+                    CFRunLoopRunInMode(wait.mode, left.as_secs_f64(), 1);
+                }
+                let took = t.elapsed();
+                assert!(wait.came.get(), "after {took:?}");
+                const TIMED_OUT: i32 = 3;
+                assert_eq!(CFRunLoopRunInMode(wait.mode, 0.2, 1), TIMED_OUT);
+                // Left there, it is equal to that of the next wait, which the
+                // loop then does not take.
+                CFRunLoopSourceInvalidate(wait.signal);
+                CFRelease(wait.signal);
+                took
+            }
+        }
+
+        /// What a wait for the pasteboard server lasts at most here: far more
+        /// than one that is seen to end, on a slow Mac too.
+        const MOST: Duration = Duration::from_secs(30);
+
+        #[test]
+        fn a_wait_for_the_pasteboard_server_sees_its_answer_though_a_drop_asked_in_it() {
+            for first in [false, true] {
+                let took = wait_with_a_drop(PASTEBOARD_MODE, first, None, MOST);
+                assert!(took < MOST / 2, "{first} {took:?}");
+            }
+        }
+
+        #[test]
+        fn a_wait_for_the_pasteboard_server_goes_on_when_a_drop_asked_before_its_answer() {
+            let late = Duration::from_millis(600);
+            for first in [false, true] {
+                let took = wait_with_a_drop(PASTEBOARD_MODE, first, Some(late), MOST);
+                assert!(took >= late, "{first} {took:?}");
+                assert!(took < MOST / 2, "{first} {took:?}");
+            }
+        }
+
+        #[test]
+        fn a_drop_that_asks_outside_such_a_wait_stops_no_loop() {
+            let most = Duration::from_secs(1);
+            for first in [false, true] {
+                let took = wait_with_a_drop(c"FloeTestMode", first, None, most);
+                assert!(took >= most, "{first} {took:?}");
             }
         }
     }
