@@ -6152,8 +6152,9 @@ mod tests {
         // Its turn: it connects at once, not after the reconnect delay.
         turn.0.store(true, Ordering::Release);
         let asked = Instant::now();
-        let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected");
+        let reached = reached_within(&listener, RECONNECT_DELAY).expect("not connected");
         assert!(asked.elapsed() < RECONNECT_DELAY, "{:?}", asked.elapsed());
+        let mut conn = welcomed(reached);
 
         // The turn ends: the connection stays for the grace from when the
         // client finds it ended, then goes.
@@ -7742,8 +7743,9 @@ mod tests {
         // The remote session ends: it connects at once.
         remote.store(false, Ordering::Release);
         let asked = Instant::now();
-        let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected");
+        let reached = reached_within(&listener, RECONNECT_DELAY).expect("not connected");
         assert!(asked.elapsed() < RECONNECT_DELAY, "{:?}", asked.elapsed());
+        let mut conn = welcomed(reached);
         assert!(!status.remote_session());
 
         // Remote again: the connection goes within a few looks, not after
