@@ -24,9 +24,9 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -38,9 +38,9 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Entry, Root};
 use crate::mac_logic::{
-    Accum, Aside, Holds, Input, Jump, KEY_CAPS_LOCK, LetBy, Put, Seen, SinkCall, Stamp, WheelUnits,
-    button_number, button_of, desktop, engine_key, let_go, modifier_down, modifiers_down,
-    monitor_at, moves_sink, source_size,
+    Accum, Aside, Holds, Input, Jump, KEY_CAPS_LOCK, LetBy, Put, Seen, SinkCall, Stamp, Ups,
+    WheelUnits, button_number, button_of, desktop, engine_key, let_go, modifier_down,
+    modifiers_down, monitor_at, moves_sink, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -233,8 +233,11 @@ const EVENTS: [u32; 14] = [
 
 /// How long the run loop waits before the capture thread looks for a stop.
 const LOOP_SLICE: f64 = 0.1;
-/// What `CFRunLoopRunInMode` returns once stopped, and after it handled a
-/// source.
+/// Seconds of a run that only something coming is to end.
+const FOR_GOOD: f64 = 1.0e10;
+/// What `CFRunLoopRunInMode` returns with nothing to run for, once stopped,
+/// and after it handled a source.
+const RUN_FINISHED: i32 = 1;
 const RUN_STOPPED: i32 = 2;
 const RUN_HANDLED_SOURCE: i32 = 4;
 /// How many events at most the capture takes before it looks at a file drag
@@ -547,6 +550,7 @@ impl Ctx {
     /// `event` is the event the tap was called with.
     unsafe fn follow_holds(&mut self, ty: u32, event: CGEventRef) {
         let int = |field| unsafe { CGEventGetIntegerValueField(event, field) };
+        let at = unsafe { CGEventGetTimestamp(event) };
         let of = match ty {
             KEY_DOWN | KEY_UP => {
                 let key = Input::Key(int(KEYBOARD_KEYCODE) as u16);
@@ -562,6 +566,7 @@ impl Ctx {
         if self.holds.in_doubt(of.is_none() && ty != SCROLL_WHEEL) {
             let seen = Seen {
                 from: int(SOURCE_PROCESS),
+                at,
                 drag: match ty {
                     MOUSE_MOVED => Some(None),
                     LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
@@ -579,8 +584,14 @@ impl Ctx {
             self.went_up(up);
         }
         if let Some((input, down)) = of {
-            self.holds.goes(input, down, int(SOURCE_PROCESS));
+            self.holds.goes(input, down, int(SOURCE_PROCESS), at);
         }
+    }
+
+    /// Lets go of what [`UPS`] has as up since, while the tap was off.
+    fn up_unseen(&mut self) {
+        let up = self.holds.up_unseen(stamp(), &crate::lock(&UPS));
+        self.went_up(up);
     }
 
     /// The button-ups and key releases `up`, which the tap did not see.
@@ -1056,14 +1067,14 @@ fn log_screens(monitors: &[Rect]) {
 }
 
 /// The tap was off, and is on again: lets go of the keys that may have gone up
-/// meanwhile. The buttons and modifiers wait for the next event, which tells
-/// (see [`Holds`]).
+/// meanwhile. The run loop does so with the mouse buttons that did, as
+/// [`UPS`] has them, or the next event tells (see [`Holds`]).
 ///
 /// A key held on the client is let go of whether it is up or not, since
 /// nothing tells: the auto repeat of the last one pressed has it down again.
 fn tap_was_off() {
     let done = with_ctx(|c| {
-        let up = c.holds.tap_was_off(|key| {
+        let up = c.holds.tap_was_off(stamp(), |key| {
             let (vk, scan, ext) = engine_key(key);
             match c.engine.key_on_client(vk, scan, ext) {
                 Some(true) => true,
@@ -1078,6 +1089,78 @@ fn tap_was_off() {
     if let Some((action, calls, sink)) = done {
         have_done(action, calls, &sink);
     }
+}
+
+/// What the mouse buttons were last let go of, as [`listen_ups`] hears.
+static UPS: Mutex<Ups> = Mutex::new(Ups::new());
+
+/// Notes in [`UPS`] which mouse buttons go up, until `stop`. macOS turns the
+/// capture's tap off when an answer is late, as on a busy Mac; a button let go
+/// of then would stay held here until the mouse moves again. This tap is asked
+/// for nothing but that, on a thread of its own that waits for nothing. It
+/// lets every event by, yet is of the kind that may change them: that takes
+/// the permission the other one has, where a tap that only listens may need
+/// Input Monitoring too, and would hear nothing without it. The thread wakes
+/// for such an event alone, and for the run loop `told` gets being stopped.
+fn listen_ups(stop: &AtomicBool, told: mpsc::Sender<RunLoop>) {
+    let mask = 1u64 << LEFT_MOUSE_UP | 1u64 << RIGHT_MOUSE_UP | 1u64 << OTHER_MOUSE_UP;
+    // SAFETY: the callback matches the signature the tap calls; no user data.
+    // Everything made is let go of on this thread.
+    unsafe {
+        let tap = CGEventTapCreate(
+            HID_EVENT_TAP,
+            HEAD_INSERT_EVENT_TAP,
+            TAP_OPTION_DEFAULT,
+            mask,
+            ups_callback,
+            null_mut(),
+        );
+        if tap.is_null() {
+            log!("no second event tap: a button let go of while the first is off is up later");
+            return;
+        }
+        let source = CFMachPortCreateRunLoopSource(null(), tap, 0);
+        if !source.is_null() {
+            let run_loop = CFRunLoopGetCurrent();
+            CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
+            TAP.with(|t| t.set(tap));
+            CGEventTapEnable(tap, true);
+            let _ = told.send(RunLoop::current());
+            while !stop.load(Ordering::Acquire)
+                && CFRunLoopRunInMode(kCFRunLoopDefaultMode, FOR_GOOD, 0) != RUN_FINISHED
+            {
+            }
+            TAP.with(|t| t.set(null_mut()));
+            CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
+            CFRelease(source);
+        }
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+    }
+}
+
+unsafe extern "C" fn ups_callback(
+    _proxy: CGEventTapProxy,
+    ty: u32,
+    event: CGEventRef,
+    _user: *mut c_void,
+) -> CGEventRef {
+    if ty == TAP_DISABLED_BY_TIMEOUT || ty == TAP_DISABLED_BY_USER_INPUT {
+        let tap = TAP.with(|t| t.get());
+        if !tap.is_null() {
+            // SAFETY: the tap of this thread, still installed.
+            unsafe { CGEventTapEnable(tap, true) };
+        }
+        return event;
+    }
+    // SAFETY: the event the tap was called with.
+    unsafe {
+        let int = |field| CGEventGetIntegerValueField(event, field);
+        let input = Input::Button(int(MOUSE_BUTTON_NUMBER));
+        let (from, at) = (int(SOURCE_PROCESS), CGEventGetTimestamp(event));
+        crate::lock(&UPS).add(input, from, at);
+    }
+    event
 }
 
 unsafe extern "C" fn tap_callback(
@@ -1258,6 +1341,11 @@ fn capture_thread(
     unsafe { CGEventTapEnable(tap, true) };
     let _ = ready.send(Ok(()));
     log!("input capture started");
+    let (until, (told, ups_loop)) = (stop.clone(), mpsc::channel());
+    let ups = thread::Builder::new()
+        .name("button-ups".into())
+        .spawn(move || listen_ups(&until, told))
+        .inspect_err(|e| log!("cannot start the thread that hears of button-ups: {e}"));
 
     let mut next = Instant::now() + HOUSEKEEPING_EVERY;
     // Said once: without the permission the tap stays off.
@@ -1278,6 +1366,7 @@ fn capture_thread(
         }
         // Also when not woken: a stop between two runs ends neither.
         if let Some((action, calls)) = with_ctx(|c| {
+            c.up_unseen();
             let action = c.files_told();
             (action, std::mem::take(&mut c.sink_out))
         }) {
@@ -1323,6 +1412,13 @@ fn capture_thread(
         CFMachPortInvalidate(tap);
         CFRelease(source);
         CFRelease(tap);
+    }
+    if let (Ok(ups), Ok(run_loop)) = (ups, ups_loop.recv()) {
+        // Again until it ends: a stop before its run began ends nothing.
+        while !ups.is_finished() {
+            run_loop.stop();
+            thread::sleep(Duration::from_millis(1));
+        }
     }
     let released = with_ctx(|c| {
         let was_remote = c.engine.is_remote();
