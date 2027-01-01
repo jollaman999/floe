@@ -66,6 +66,8 @@ const CLOSED: &str = "the portal closed the remote desktop session";
 enum Req {
     /// Escape, asked for at that time.
     Escape(Instant),
+    /// Presses and lets go of the key with this evdev code, asked for then.
+    Tap(Instant, i32),
     /// A mouse button, by evdev code. `told` hears how it went.
     Button {
         code: u32,
@@ -174,6 +176,15 @@ pub(crate) static MAY_ASKS: Mutex<Vec<thread::ThreadId>> = Mutex::new(Vec::new()
 pub(crate) fn escape(at: Instant) {
     if let Some(w) = WORKER.get() {
         w.send(Req::Escape(at));
+    }
+}
+
+/// Presses and lets go of the key with the evdev `code`, unless more than
+/// [`STALE`] passed since `at` by the time it goes. Does nothing without the
+/// keyboard, or with no session open.
+pub(crate) fn tap(code: u32, at: Instant) {
+    if let (Some(w), Ok(code)) = (WORKER.get(), i32::try_from(code)) {
+        w.send(Req::Tap(at, code));
     }
 }
 
@@ -463,8 +474,8 @@ impl Retry {
 
 /// What a session puts in.
 trait Inputs {
-    /// Presses and lets go of Escape.
-    fn escape(&self) -> Result<(), String>;
+    /// Presses and lets go of the key with the evdev `code`.
+    fn tap(&self, code: i32) -> Result<(), String>;
     /// Puts the button with evdev `code` in.
     fn button(&self, code: u32, down: bool) -> Result<(), String>;
     /// Moves the pointer by (dx, dy) pixels.
@@ -556,12 +567,22 @@ impl Worker {
                 let Some(session) = self.session.as_ref().filter(|_| fresh(at.elapsed())) else {
                     return;
                 };
-                match session.escape() {
+                match session.tap(KEY_ESC) {
                     Ok(()) => log!("file drag: Escape pressed to end the drag on the server"),
                     Err(e) => {
                         drop(self.ended(&e));
                         self.reopen();
                     }
+                }
+            }
+            Req::Tap(at, code) => {
+                let Some(session) = &self.session else { return };
+                if self.granted & KEYBOARD == 0 || !fresh(at.elapsed()) {
+                    return;
+                }
+                if let Err(e) = session.tap(code) {
+                    drop(self.ended(&e));
+                    self.reopen();
                 }
             }
             Req::Button { code, down, told } => {
@@ -788,7 +809,7 @@ impl Session {
 }
 
 impl Inputs for Session {
-    fn escape(&self) -> Result<(), String> {
+    fn tap(&self, code: i32) -> Result<(), String> {
         for state in [1u32, 0] {
             let none: HashMap<&str, Variant> = HashMap::new();
             self.conn
@@ -797,7 +818,7 @@ impl Inputs for Session {
                     PORTAL_PATH,
                     Some(REMOTE_DESKTOP),
                     "NotifyKeyboardKeycode",
-                    &(&self.path, none, KEY_ESC, state),
+                    &(&self.path, none, code, state),
                 )
                 .map_err(portal::call_err("NotifyKeyboardKeycode"))?;
         }
@@ -1347,7 +1368,7 @@ mod tests {
         /// Takes longer over a press than its caller waits.
         struct Slow;
         impl Inputs for Slow {
-            fn escape(&self) -> Result<(), String> {
+            fn tap(&self, _: i32) -> Result<(), String> {
                 Ok(())
             }
             fn motion(&self, _: i32, _: i32) -> Result<(), String> {
@@ -1375,7 +1396,7 @@ mod tests {
         static PUT: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
         struct Puts;
         impl Inputs for Puts {
-            fn escape(&self) -> Result<(), String> {
+            fn tap(&self, _: i32) -> Result<(), String> {
                 Ok(())
             }
             fn motion(&self, _: i32, _: i32) -> Result<(), String> {

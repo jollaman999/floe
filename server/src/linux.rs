@@ -683,6 +683,9 @@ struct Active {
     /// How far the pointer moved since the click was asked for, which the
     /// cursor has yet to follow.
     slid: (f32, f32),
+    /// The keys (evdev codes) that went down since then and are no one's so
+    /// far ([`typed_to_no_one`]), in order.
+    typed: Vec<u32>,
 }
 
 /// A capture that started at `pt` on the edge of the monitor `zone`.
@@ -850,6 +853,19 @@ struct Kept {
     /// The capture, and where it was to put the cursor.
     id: u32,
     warp: (i32, i32),
+}
+
+/// evdev codes of the keys the desktop keeps count of itself while the
+/// capture goes on, and acts on: the modifiers and the locks, and Escape,
+/// whose going up ends a drag.
+const KEPT_BY_DESKTOP: [u32; 12] = [1, 29, 42, 54, 56, 58, 69, 70, 97, 100, 125, 126];
+
+/// Whether the key with evdev `code`, which the capture got while the cursor
+/// was back on the server already, is lost: it went down, the engine did not
+/// take it, and the desktop does not count it. KWin gives neither it nor its
+/// going up to a window then.
+fn typed_to_no_one(code: u32, down: bool, taken: bool) -> bool {
+    down && !taken && !KEPT_BY_DESKTOP.contains(&code)
 }
 
 /// Where the cursor goes that was to go to `warp` and moved by `slid` since,
@@ -1045,6 +1061,7 @@ impl Capturer {
             clicked: Clicked::default(),
             kept: None,
             slid: (0.0, 0.0),
+            typed: Vec::new(),
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
@@ -1242,6 +1259,19 @@ impl Capturer {
             if let Err(e) = (self.portal).release(Some(k.id), Some((f64::from(x), f64::from(y)))) {
                 log!("releasing the capture: {e}");
             }
+            // Typed to the capture, with the cursor here already: they go
+            // in now, each once and let go of at once.
+            let typed = std::mem::take(&mut a.typed);
+            if !typed.is_empty() {
+                log!(
+                    "file drag from a client: {} key(s) pressed while the capture went on go in now",
+                    typed.len()
+                );
+            }
+            let now = Instant::now();
+            for code in typed {
+                remote_desktop::tap(code, now);
+            }
         }
         crate::sink::KEEPS.free();
     }
@@ -1251,6 +1281,7 @@ impl Capturer {
         if let Some(a) = &mut self.active
             && a.kept.take().is_some()
         {
+            a.typed.clear();
             crate::sink::KEEPS.free();
         }
     }
@@ -1578,6 +1609,7 @@ impl Capturer {
         {
             a.clicked.wait(buttons, now + CLICK_WAIT);
             a.slid = (0.0, 0.0);
+            a.typed.clear();
             for button in held(buttons) {
                 // One that late might come after the capture.
                 remote_desktop::click(button, now + CLICK_WAIT / 2);
@@ -1863,7 +1895,11 @@ impl Capturer {
                     self.stats.keys += 1;
                     let down = k.state == ei::keyboard::KeyState::Press;
                     // libei keys are evdev codes, which `Msg::Key` carries as is.
-                    a.engine.on_evdev_key(k.key, down, &mut self.out);
+                    let taken = a.engine.on_evdev_key(k.key, down, &mut self.out);
+                    let waits = a.clicked.until.is_some() || a.kept.is_some();
+                    if waits && typed_to_no_one(k.key, down, taken) && !a.typed.contains(&k.key) {
+                        a.typed.push(k.key);
+                    }
                 }
             }
             _ => {}
@@ -1918,6 +1954,18 @@ mod tests {
         };
         assert_eq!(comes_back(&[Out::SinkUp(1), start]), Some(2));
         assert_eq!(comes_back(&[Out::SinkUp(1)]), None);
+    }
+
+    #[test]
+    fn a_key_pressed_while_the_capture_goes_on_is_typed_after_it_unless_the_desktop_has_it() {
+        const KEY_A: u32 = 30;
+        assert!(typed_to_no_one(KEY_A, true, false));
+        assert!(!typed_to_no_one(KEY_A, false, false), "its going up");
+        assert!(!typed_to_no_one(KEY_A, true, true), "the engine's");
+        // Escape, Ctrl, Shift, Alt, Meta, and the locks.
+        for code in [1, 29, 42, 54, 56, 97, 100, 125, 126, 58, 69, 70] {
+            assert!(!typed_to_no_one(code, true, false), "{code}");
+        }
     }
 
     #[test]
