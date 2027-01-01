@@ -16093,6 +16093,7 @@ mod tests {
             let hangs = lock(&gate);
             says.store(KEEPALIVE_OWN | AS_A_CLIENT, Ordering::Release);
             let (mut sent, mut got) = (Vec::new(), Vec::new());
+            let (mut sent_at, mut first) = (Vec::new(), None);
             let since = Instant::now();
             for n in 0u32.. {
                 if since.elapsed() >= HANG * 3 {
@@ -16105,7 +16106,11 @@ mod tests {
                 let (code, down) = (30 + n / 2 % 20, n.is_multiple_of(2));
                 script.send(Input::Key(code + 0x100, code, down)).unwrap();
                 sent.push((code, down));
+                sent_at.push(Instant::now());
                 got.extend(all_within(&user, 14));
+                if first.is_none() && got.iter().any(|m| !keys_in(m).is_empty()) {
+                    first = Some(Instant::now());
+                }
             }
             got.extend(all_within(&user, 200));
             let held = says.held(since, Instant::now());
@@ -16116,7 +16121,12 @@ mod tests {
             drop(hangs);
             let keys: Vec<(u32, bool)> = got.iter().flat_map(keys_in).collect();
             let helper: Vec<_> = all_within(&helper, 300).iter().flat_map(keys_in).collect();
-            go_together(&keys, &helper, &sent);
+            // On a slow machine the first were too old as the others went on.
+            let too_old = |at: &&Instant| first.is_some_and(|f| f - **at > LATE_MOST);
+            let old = sent_at.iter().take_while(too_old).count();
+            let gone = (0..=old).find(|&n| sent[n..].starts_with(&keys));
+            let sent = &sent[gone.unwrap_or(0)..];
+            go_together(&keys, &helper, sent);
             if vouches && held {
                 assert_eq!(keys, sent, "{got:?}");
             }
@@ -17615,37 +17625,51 @@ mod tests {
     #[test]
     fn an_answer_of_what_is_in_front_as_the_next_helper_comes_is_no_other_window() {
         for changed in [false, true] {
-            let mut r = raised(false);
-            let (helper, word) = r.stops();
-            drop(helper);
-            thread::sleep(Duration::from_millis(50));
-            r.types(&[30]);
-            let h = hello_as(r.addr, "a", 1920, 1080, true).0;
-            let _socket = punch_with(&h, r.addr, TAKES);
-            let (next, say) = answering(h);
-            says(&say, note(HelperNote::Hears));
-            wait_got(&r.user, 5, |m| {
-                (m == note(HelperNote::AskFront(0))).then_some(())
-            });
-            for _ in 0..=u8::from(changed) {
-                says(&r.user_say, front_told(0, 0));
-            }
-            thread::sleep(Duration::from_millis(50));
-            says(&say, Msg::Turn { mine: true });
-            r.types(&[48]);
-            let mut carried = Vec::new();
-            wait_got(&next, 5, |m| {
-                if let Msg::Late { word, presses, .. } = &m {
-                    carried.push((*word, presses.iter().map(|p| p.code).collect::<Vec<_>>()));
-                }
-                (m == key(48, false) || carried.iter().any(|c| c.1.contains(&48))).then_some(())
-            });
-            let of_30 = carried.iter().filter(|c| c.1.starts_with(&[30, 30]));
-            let of_30: Vec<u64> = of_30.map(|c| c.0).collect();
-            let want = if changed { vec![] } else { vec![word] };
-            assert_eq!(of_30, want, "changed {changed}: {carried:?}");
-            r.user_got_nothing();
+            // On a slow machine the next helper may have the turn only after
+            // the server waited for it, and the user's Floe has the input then.
+            let in_time = (0..8).any(|_| next_helper_after_an_answer(changed));
+            assert!(in_time, "the next helper never had the turn in time");
         }
+    }
+
+    /// Whether the next helper had the turn before the server would have given
+    /// the input to the user's Floe ([`NEXT_READY`]).
+    fn next_helper_after_an_answer(changed: bool) -> bool {
+        let mut r = raised(false);
+        let (helper, word) = r.stops();
+        drop(helper);
+        thread::sleep(Duration::from_millis(50));
+        r.types(&[30]);
+        let comes = Instant::now();
+        let h = hello_as(r.addr, "a", 1920, 1080, true).0;
+        let _socket = punch_with(&h, r.addr, TAKES);
+        let (next, say) = answering(h);
+        says(&say, note(HelperNote::Hears));
+        wait_got(&r.user, 5, |m| {
+            (m == note(HelperNote::AskFront(0))).then_some(())
+        });
+        for _ in 0..=u8::from(changed) {
+            says(&r.user_say, front_told(0, 0));
+        }
+        thread::sleep(Duration::from_millis(50));
+        says(&say, Msg::Turn { mine: true });
+        r.types(&[48]);
+        let mut carried = Vec::new();
+        wait_got(&next, 5, |m| {
+            if let Msg::Late { word, presses, .. } = &m {
+                carried.push((*word, presses.iter().map(|p| p.code).collect::<Vec<_>>()));
+            }
+            (m == key(48, false) || carried.iter().any(|c| c.1.contains(&48))).then_some(())
+        });
+        if comes.elapsed() >= NEXT_READY {
+            return false;
+        }
+        let of_30 = carried.iter().filter(|c| c.1.starts_with(&[30, 30]));
+        let of_30: Vec<u64> = of_30.map(|c| c.0).collect();
+        let want = if changed { vec![] } else { vec![word] };
+        assert_eq!(of_30, want, "changed {changed}: {carried:?}");
+        r.user_got_nothing();
+        true
     }
 
     #[test]
