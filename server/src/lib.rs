@@ -1677,6 +1677,20 @@ impl Sessions {
         }
     }
 
+    /// A drag of files is on at session `id`, of client `on`, or over there
+    /// if that is none ([`Pressed::dragging`]). How many it was sent so far.
+    fn drags(&self, id: u64, on: Option<&str>) -> u64 {
+        let mut desk = lock(&self.desk);
+        let p = match on {
+            Some(name) => Some(desk.of(id, name)),
+            None => desk.pressed.iter_mut().find(|p| p.session == id),
+        };
+        p.map_or(0, |p| {
+            p.dragging = on.is_some();
+            p.sent
+        })
+    }
+
     /// The next input helper is waited for in place of session `id`, or not
     /// any more ([`Pressed::held`]).
     fn waits_for_next(&self, id: u64, waits: bool) {
@@ -5121,6 +5135,12 @@ struct Pressed {
     worded: Option<u64>,
     /// It is known to be the user's Floe's.
     user: bool,
+    /// A drag of files is on there.
+    dragging: bool,
+    /// The last of them sent during a drag of files: Windows may not have
+    /// heard of those, though they went in (see [`Pressed::went_in`]). 0 for
+    /// none.
+    doubted: u64,
     /// When each of `presses` was pressed.
     began: BTreeMap<Press, Instant>,
     /// Since when the next input helper is waited for in place of this one,
@@ -5169,6 +5189,9 @@ impl Pressed {
             return;
         }
         self.sent += 1;
+        if self.dragging {
+            self.doubted = self.sent;
+        }
         let mut late = LatePress {
             code: 0,
             button: None,
@@ -5250,10 +5273,18 @@ impl Pressed {
         }
     }
 
-    /// The first `n` of those counted went in.
+    /// The first `n` of those counted went in. What was let go of during a
+    /// drag of files is kept for the input helper, which has the input next,
+    /// unless more goes in there before, however the drag ended by now:
+    /// Windows drops what the user's Floe puts in while a window of more
+    /// rights is in front, and tells it nothing of that.
     fn went_in(&mut self, n: u64) {
         self.known = n;
-        self.presses.retain(|&(_, down, at)| down || at > n);
+        if n > self.doubted {
+            self.doubted = 0;
+        }
+        let doubted = self.doubted;
+        (self.presses).retain(|&(_, down, at)| down || at > n || at <= doubted);
         let presses = &self.presses;
         self.began
             .retain(|press, _| presses.iter().any(|p| p.0 == *press));
@@ -6095,6 +6126,7 @@ where
                         && m.dragging.as_ref().is_some_and(|d| d.n <= n)
                     {
                         m.dragging = None;
+                        self.motions.drags(id, None);
                         self.seat_of(id);
                     }
                 }
@@ -6932,8 +6964,10 @@ where
         // Called off where the input does not stay: nothing to wait for.
         if let Msg::DragCancel { transfer_id } = &msg {
             for m in self.members.iter_mut().filter(|m| Some(m.id) == target) {
-                if m.hangs || !m.claims {
-                    m.dragging.take_if(|d| d.transfer == *transfer_id);
+                if (m.hangs || !m.claims)
+                    && (m.dragging.take_if(|d| d.transfer == *transfer_id)).is_some()
+                {
+                    self.motions.drags(m.id, None);
                 }
             }
         }
@@ -8087,6 +8121,7 @@ where
             );
         }
         m.dragging = None;
+        self.motions.drags(id, None);
         m.out.send(Msg::DragCancel { transfer_id });
         if !ended {
             self.stop_dragged(id, transfer_id);
@@ -8186,10 +8221,7 @@ where
             return;
         };
         m.drags = m.drags.wrapping_add(1);
-        let its = lock(&self.motions.desk);
-        let from = its.pressed.iter().find(|p| p.session == id);
-        let from = from.map_or(0, |p| p.sent);
-        drop(its);
+        let from = self.motions.drags(id, Some(&m.name));
         m.dragging = Some(Dragging {
             from,
             n: m.drags,
@@ -12857,10 +12889,51 @@ mod tests {
         two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
         wait_got(&helper, 5, |m| (m == note(HelperNote::Here)).then_some(()));
         assert!(matches!(next_got(&helper), Msg::Enter { .. }));
+        // It looks whether Windows heard of what was let go of there.
+        let let_go = |press: Press| press.note(false);
+        assert_eq!(next_got(&helper), let_go(Press::Button(BUTTON_LEFT)));
+        assert_eq!(next_got(&helper), let_go(Press::Key(30)));
         assert_eq!(next_got(&helper), key(48, true));
+        // Once: it is no drag any more.
+        two.script.send(Input::Key(0x42, 0x30, false)).unwrap();
+        assert_eq!(next_got(&helper), key(48, false));
         assert_eq!(next_got(&two.a), note(HelperNote::Kept));
         assert_eq!(next_got(&two.a), note(HelperNote::Here));
         none_within(&two.a, 100, is_input);
+    }
+
+    /// Windows may have dropped what the user's Floe let go of in a drag: the
+    /// helper is told of it also where the drag is over before that is known to
+    /// have gone in, and where the user's Floe is gone then.
+    #[test]
+    fn what_was_let_go_of_in_a_drag_is_told_to_the_helper_however_the_drag_ends() {
+        for gone in [false, true] {
+            let two = two_clients(&format!("helped-drag-end-{gone}"), false, true);
+            let (helper, _say, _socket) = helper_of_a(&two);
+            two.drag_onto_a("one.txt");
+            // The release is there, and the answers to the pings behind it
+            // come after the word that the drag is over.
+            let gate = lock(&two.a_gate);
+            two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            if !gone {
+                two.say_a(note(HelperNote::DragDone(1)));
+                thread::sleep(Duration::from_millis(50));
+            }
+            drop(gate);
+            thread::sleep(2 * PING_QUICK);
+            if gone {
+                two.say_a(Msg::Bye);
+                wait_for("the end of a", || two.a.try_iter().any(|(_, m)| m.is_err()));
+            }
+            two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
+            let mut told = false;
+            wait_got(&helper, 5, |m| {
+                told |= m == Press::Button(BUTTON_LEFT).note(false);
+                (m == key(48, true)).then_some(())
+            });
+            assert!(told, "gone {gone}: the button may be down there still");
+        }
     }
 
     /// Files dragged onto a client whose input helper proved itself go to its
@@ -12935,7 +13008,12 @@ mod tests {
             two.say_a(note(HelperNote::DragDone(1)));
             thread::sleep(Duration::from_millis(200));
             two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
-            wait_got(&helper, 5, |m| (m == key(48, true)).then_some(()));
+            let mut told = false;
+            wait_got(&helper, 5, |m| {
+                told |= m == Press::Button(BUTTON_LEFT).note(false);
+                (m == key(48, true)).then_some(())
+            });
+            assert!(told, "{word:?}: the button may be down there still");
             let after = all_within(&two.a, 100);
             assert!(!after.iter().any(tells_input), "{word:?}: {after:?}");
         }
@@ -13939,8 +14017,20 @@ mod tests {
         assert_eq!(p.presses.len(), 2);
         p.went_in(5);
         assert_eq!(p.presses, [(b, true, 5)], "what is down stays");
+        // What was let go of in a drag stays until more went in, the drag over
+        // or not as that is known to have gone in.
+        p.dragging = true;
+        p.takes(&left(false), None);
+        p.dragging = false;
+        p.went_in(6);
+        assert_eq!(p.presses, [(b, false, 6)]);
+        p.takes(&left(true), None);
+        p.takes(&key(31, true), None);
+        p.takes(&key(31, false), None);
+        p.went_in(9);
+        assert_eq!(p.presses, [(b, true, 7)]);
         p.left();
-        assert_eq!(p.presses, [(b, false, 5)]);
+        assert_eq!(p.presses, [(b, false, 7)]);
         assert!(!p.button());
     }
 
@@ -18807,6 +18897,8 @@ mod tests {
         a: Got,
         a_id: u64,
         a_say: Arc<Mutex<ConnWriter>>,
+        /// Held, a hangs ([`answering_held`]).
+        a_gate: Arc<Mutex<()>>,
         /// a's keepalives said it takes `Msg::Helper`.
         _a_socket: UdpSocket,
         a_files: Option<(clip::files::Files, Copies)>,
@@ -18850,7 +18942,8 @@ mod tests {
         let (a, a_id) = hello_session(addr, "a", 1920, 1080);
         let (b, b_id) = hello_session(addr, "b", 1920, 1080);
         let a_socket = punch_with(&a, addr, KEEPALIVE_HELPER);
-        let (a, a_say) = answering(a);
+        let a_gate = Arc::default();
+        let (a, a_say) = answering_held(a, &a_gate, false);
         let (b, b_say) = answering(b);
         wait_for("two clients", || watch.get().clients.len() == 2);
         let a_files = a_channel.then(|| file_channel(addr, a_id, &t.0.join("a")));
@@ -18869,6 +18962,7 @@ mod tests {
             a,
             a_id,
             a_say,
+            a_gate,
             _a_socket: a_socket,
             a_files,
             b_files,
