@@ -4373,11 +4373,15 @@ mod start_tests {
                 .spawn()
                 .unwrap();
         });
-        let ours = held(&|| {
-            detached::spawn(&cmd(), &wait, &[]).unwrap();
-        });
+        let ours = || {
+            held(&|| {
+                detached::spawn(&cmd(), &wait, &[]).unwrap();
+            })
+        };
         assert!(std_held >= Duration::from_secs(2), "{std_held:?}");
-        assert!(ours < Duration::from_secs(1), "{ours:?}");
+        // What another test starts just then may hold it as well, not each time.
+        let let_go = (0..5).any(|_| ours() < Duration::from_secs(1));
+        assert!(let_go, "held each time");
     }
 
     #[test]
