@@ -199,6 +199,9 @@ pub struct Engine {
     /// After a crossing in which no button was seen: until when a file drag
     /// the source reports is still carried over (see [`LATE_DRAG`]).
     late_drag: Option<Instant>,
+    /// Meanwhile the left button went up: that drag is dropped as it is
+    /// carried over.
+    late_up: bool,
     /// Keys and buttons let go on a client the cursor left for another client
     /// while still held: their releases are swallowed.
     orphan_keys: Vec<u32>,
@@ -479,6 +482,7 @@ impl Engine {
             sink_clicks: 0,
             waiting_click: false,
             late_drag: None,
+            late_up: false,
             orphan_keys: Vec::new(),
             orphan_buttons: 0,
             source_scale_pct: 100,
@@ -1327,6 +1331,7 @@ impl Engine {
                     && self.drag.is_some() =>
                 {
                     self.late_drag = Some(Instant::now() + LATE_DRAG);
+                    self.late_up = false;
                 }
                 None => {}
             }
@@ -1392,6 +1397,9 @@ impl Engine {
         if let Some(m) = self.drag.as_ref().and_then(|d| d.cross()) {
             self.to_drags_session(out);
             self.carry_own(m, out);
+            if self.late_up {
+                self.on_button(BUTTON_LEFT, false, out);
+            }
         }
     }
 
@@ -1936,6 +1944,8 @@ impl Engine {
             return true;
         }
         self.local_buttons &= !b;
+        // Maybe of a drag the source has yet to report.
+        self.late_up |= self.late_drag.is_some() && button == BUTTON_LEFT;
         false
     }
 
@@ -4914,6 +4924,29 @@ pub(crate) mod tests {
                 down: false
             })]
         );
+    }
+
+    #[test]
+    fn a_late_file_drag_whose_button_went_up_meanwhile_is_dropped() {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        // Thrown over and let go before the source knew of the files.
+        e.on_button(BUTTON_LEFT, false, &mut out);
+        out.clear();
+        d.set_files(vec!["/src/a.txt".into()]);
+        e.on_raw_motion(5, 0, &mut out);
+        let button = |down| {
+            out.iter().position(|o| {
+                *o == Out::Send(Msg::Button {
+                    button: BUTTON_LEFT,
+                    down,
+                })
+            })
+        };
+        assert!(button(true).is_some(), "{out:?}");
+        assert!(button(true) < button(false), "still held: {out:?}");
     }
 
     #[test]
