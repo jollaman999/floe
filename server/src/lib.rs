@@ -16923,7 +16923,8 @@ mod tests {
                 for down in [true, false] {
                     script.send(Input::Key(code + 0x100, code, down)).unwrap();
                     sent.push((code, down));
-                    thread::sleep(Duration::from_millis(3));
+                    // Not as many in all as would no longer go on ([`MAX_LATE`]).
+                    thread::sleep(Duration::from_millis(5));
                 }
             };
             let mut stopped = false;
