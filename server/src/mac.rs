@@ -1067,7 +1067,7 @@ fn log_screens(monitors: &[Rect]) {
 }
 
 /// The tap was off, and is on again: lets go of the keys that may have gone up
-/// meanwhile. The run loop does so with the mouse buttons that did, as
+/// meanwhile. The run loop does so with the mouse buttons and modifiers that did, as
 /// [`UPS`] has them, or the next event tells (see [`Holds`]).
 ///
 /// A key held on the client is let go of whether it is up or not, since
@@ -1091,19 +1091,20 @@ fn tap_was_off() {
     }
 }
 
-/// What the mouse buttons were last let go of, as [`listen_ups`] hears.
+/// When the mouse buttons and modifiers last went up, as [`listen_ups`] hears.
 static UPS: Mutex<Ups> = Mutex::new(Ups::new());
 
-/// Notes in [`UPS`] which mouse buttons go up, until `stop`. macOS turns the
-/// capture's tap off when an answer is late, as on a busy Mac; a button let go
-/// of then would stay held here until the mouse moves again. This tap is asked
+/// Notes in [`UPS`] which mouse buttons and modifiers go up, until `stop`.
+/// macOS turns the capture's tap off when an answer is late, as on a busy Mac;
+/// one let go of then would stay held here until the next event. This tap is asked
 /// for nothing but that, on a thread of its own that waits for nothing. It
 /// lets every event by, yet is of the kind that may change them: that takes
 /// the permission the other one has, where a tap that only listens may need
 /// Input Monitoring too, and would hear nothing without it. The thread wakes
 /// for such an event alone, and for the run loop `told` gets being stopped.
 fn listen_ups(stop: &AtomicBool, told: mpsc::Sender<RunLoop>) {
-    let mask = 1u64 << LEFT_MOUSE_UP | 1u64 << RIGHT_MOUSE_UP | 1u64 << OTHER_MOUSE_UP;
+    let mask = [LEFT_MOUSE_UP, RIGHT_MOUSE_UP, OTHER_MOUSE_UP, FLAGS_CHANGED];
+    let mask = mask.iter().fold(0u64, |m, t| m | (1u64 << t));
     // SAFETY: the callback matches the signature the tap calls; no user data.
     // Everything made is let go of on this thread.
     unsafe {
@@ -1156,7 +1157,15 @@ unsafe extern "C" fn ups_callback(
     // SAFETY: the event the tap was called with.
     unsafe {
         let int = |field| CGEventGetIntegerValueField(event, field);
-        let input = Input::Button(int(MOUSE_BUTTON_NUMBER));
+        let input = if ty == FLAGS_CHANGED {
+            let key = int(KEYBOARD_KEYCODE) as u16;
+            if modifier_down(key, CGEventGetFlags(event)) != Some(false) {
+                return event;
+            }
+            Input::Key(key)
+        } else {
+            Input::Button(int(MOUSE_BUTTON_NUMBER))
+        };
         let (from, at) = (int(SOURCE_PROCESS), CGEventGetTimestamp(event));
         crate::lock(&UPS).add(input, from, at);
     }
