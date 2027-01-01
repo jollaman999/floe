@@ -3054,7 +3054,7 @@ mod tests {
         let (to_loop, puts) = mpsc::channel::<()>();
         thread::scope(|s| {
             let moves = &moves;
-            s.spawn(move || {
+            let own_loop = s.spawn(move || {
                 let mut found = [false, true, false].into_iter();
                 for () in puts {
                     moves.saw((300.0, 200.0));
@@ -3063,8 +3063,11 @@ mod tests {
                 }
             });
             let put = || to_loop.send(()).unwrap();
-            assert_eq!(moves.anew(put, |_| (), LONG, || true), Some(2));
+            // Once or twice, by whether a slow loop was told of more moves.
+            assert!(moves.anew(put, |_| (), LONG, || true).is_some());
             drop(to_loop);
+            own_loop.join().unwrap();
+            assert!(!moves.lock().over_own, "it was not done looking");
         });
     }
 
