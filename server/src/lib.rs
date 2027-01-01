@@ -6008,9 +6008,10 @@ const MAX_EARLY_FILES: usize = 16;
 #[cfg(test)]
 static HEARD: Mutex<Vec<(std::path::PathBuf, Instant)>> = Mutex::new(Vec::new());
 
-/// Hubs to stop once as a keepalive vouches again ([`Event::VouchesAgain`]),
-/// by the file each keeps the input helpers' keys in: it tells the first that it
-/// is there, and goes on once the other is told or gone.
+/// Hubs to stop once as a keepalive vouches again ([`Event::VouchesAgain`]) or
+/// as a helper says that another window is in front ([`Hub::own_from`]), by the
+/// file each keeps the input helpers' keys in: it tells the first that it is
+/// there, and goes on once the other is told or gone.
 #[cfg(test)]
 type Stops = Vec<(std::path::PathBuf, mpsc::Sender<()>, mpsc::Receiver<()>)>;
 #[cfg(test)]
@@ -9099,6 +9100,12 @@ where
         let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&name);
         let keeps = own && self.members.iter().find(user).is_some_and(Member::keeps);
         self.motions.keeps(&name, keeps);
+        if !own {
+            // Before all else: what is typed goes there without the hub.
+            self.mutes();
+            #[cfg(test)]
+            self.stops();
+        }
         self.seat_of(id);
         #[cfg(test)]
         self.heard(own);
@@ -16315,6 +16322,41 @@ mod tests {
             }
             stopped
         })
+    }
+
+    /// As an input helper that proved itself and does not have the input yet
+    /// says that another window is in front, no key goes to the user's Floe any
+    /// more, which has the input, however long the hub takes for the rest.
+    #[test]
+    fn no_key_goes_to_the_users_floe_once_the_hub_heard_of_another_window() {
+        let (script, addr, watch, pins) = placed_a_keeping("heard");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        let (h, _socket, _says) = proved_helper(addr, &held, true);
+        let (_helper, say) = answering_own(h);
+        let press = |code| {
+            for down in [true, false] {
+                script.send(Input::Key(code + 0x100, code, down)).unwrap();
+            }
+        };
+        press(30);
+        wait_got(&user, 5, |m| (m == key(30, false)).then_some(()));
+
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel();
+        lock(&STOPS).push((pins.0.clone(), there, goes_on));
+        says(&say, note(HelperNote::Own(false)));
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+        press(31);
+        let got = all_within(&user, 200);
+        drop(go_on);
+        let keys: Vec<_> = got.iter().flat_map(keys_in).collect();
+        assert!(keys.is_empty(), "{got:?}");
     }
 
     /// What puts the input in hangs in the helper, as in `SendInput`, while
