@@ -5598,6 +5598,11 @@ struct Member {
     /// It does not answer ([`Pulse::behind`]): its client's other connection
     /// has the input meanwhile.
     hangs: bool,
+    /// An input helper that proved itself hangs, and its word did not hold
+    /// any more meanwhile ([`Hub::vouches`]): what it was sent goes in by it
+    /// alone, so it has the input until it answers again, whatever its
+    /// keepalives say before that.
+    lapsed: bool,
     /// It is [`BEHIND`] the other, and does not hang yet.
     behind: bool,
     /// How often it is pinged.
@@ -7268,6 +7273,7 @@ where
             hears: false,
             pulse: j.pulse,
             hangs: false,
+            lapsed: false,
             behind: false,
             pinged: PING_INTERVAL,
             drags: 0,
@@ -7810,6 +7816,7 @@ where
                 );
             }
         }
+        self.lapse();
         self.quicken();
         if let Some(id) = back {
             self.tell_overdue(id);
@@ -7820,6 +7827,15 @@ where
         }
         if seat {
             self.seat_of(id);
+        }
+    }
+
+    /// See [`Member::lapsed`].
+    fn lapse(&mut self) {
+        let lapsed = |h: &Member| h.hangs && h.proven && (h.lapsed || !self.vouches(h));
+        let lapsed: Vec<bool> = self.members.iter().map(lapsed).collect();
+        for (m, lapsed) in self.members.iter_mut().zip(lapsed) {
+            m.lapsed = lapsed;
         }
     }
 
@@ -8198,6 +8214,7 @@ where
             told.push(m.id);
             m.helped = on;
             m.hangs = false;
+            m.lapsed = false;
             m.behind = false;
             m.rate = None;
             m.own = false;
@@ -8835,7 +8852,7 @@ where
         // yet to say that it has the turn: the cursor leaves for no claim of
         // the other's.
         let proven = legs.iter().find(|m| m.helper && m.proven).copied();
-        let vouched = proven.is_none_or(|h| self.vouches(h));
+        let vouched = proven.is_none_or(|h| !h.lapsed && self.vouches(h));
         let want = match (want, proven) {
             // But for a drag of files, which only the user's Floe drops: it
             // has that one's moves and buttons ([`Hub::mutes`]).
@@ -14390,6 +14407,58 @@ mod tests {
         wait_got(&helper, 5, |m| (m == key(30, false)).then_some(()));
         let to_liar = all_within(&liar, 200);
         assert!(!to_liar.iter().any(tells_input), "{to_liar:?}");
+    }
+
+    /// A helper that was kept from running for longer than [`LATE_MOST`] says
+    /// in its keepalives that the user's own windows are in front before it
+    /// answers for what it was sent: that is too old for the user's Floe by
+    /// then, and goes in by the helper, as the input does that comes meanwhile.
+    #[test]
+    fn a_helper_that_ran_again_has_the_input_until_what_it_was_sent_is_in() {
+        let (script, addr, watch, _pins) = placed_a_keeping("ran-again");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        let (mut h, _socket, runs) = proved_helper(addr, &held, true);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (helper, _helper_say) = answering_held(h, &gate, false);
+        thread::sleep(Duration::from_millis(300));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        thread::sleep(PING_QUICK * 4);
+        let _ = all_within(&user, 0);
+
+        let type_it = |scan, code| {
+            script.send(Input::Key(scan, code, true)).unwrap();
+            script.send(Input::Key(scan, code, false)).unwrap();
+        };
+        let stopped = lock(&gate);
+        runs.store(-1, Ordering::Release);
+        thread::sleep(Duration::from_millis(100));
+        for _ in 0..7 {
+            type_it(0x41, 0x1E);
+            thread::sleep(Duration::from_millis(200));
+        }
+        // It runs again: what waited goes in, which takes it a while.
+        runs.store(KEEPALIVE_OWN, Ordering::Release);
+        thread::sleep(Duration::from_millis(300));
+        type_it(0x42, 0x30);
+        thread::sleep(Duration::from_millis(100));
+        drop(stopped);
+        let mut downs = Vec::new();
+        wait_got(&helper, 5, |m| {
+            if let Msg::Key { code, down: true } = m {
+                downs.push(code);
+            }
+            (m == key(48, false)).then_some(())
+        });
+        assert_eq!(downs, [30, 30, 30, 30, 30, 30, 30, 48]);
+        let to_user = all_within(&user, 200);
+        assert!(!to_user.iter().any(tells_input), "{to_user:?}");
     }
 
     /// The placement is for any client: a program of the client's user
