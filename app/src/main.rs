@@ -129,6 +129,13 @@ fn main() -> ExitCode {
         unsafe { std::env::remove_var(settings_ui::WINDOW_FAILED) };
     }
     #[cfg(target_os = "linux")]
+    if let Some(signal) = std::env::var_os(settings_ui::WINDOW_CRASHED) {
+        // SAFETY: no other thread exists yet in this process.
+        unsafe { std::env::remove_var(settings_ui::WINDOW_CRASHED) };
+        let info = std::env::args().nth(1).is_some_and(|a| a == "info");
+        return settings_ui::window_crashed(info, &signal.to_string_lossy());
+    }
+    #[cfg(target_os = "linux")]
     x_authority();
     #[cfg(windows)]
     attach_parent_console();
@@ -1100,7 +1107,10 @@ fn run_until_done(
             if let Some(line) = failures.say(&line, Instant::now()) {
                 proto::logln!("{line}");
             }
-            status.set_error(e);
+            // What the run said of this error itself stays: what kind it is.
+            if status.snapshot().error != *e {
+                status.set_error(e);
+            }
             let until = Instant::now() + RUN_RETRY;
             while Instant::now() < until && !reload.load(Ordering::Acquire) {
                 if exit.load(Ordering::Acquire) || status.quit_requested() {

@@ -8338,6 +8338,7 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
         E::NeedsAccess.text(lang).to_string(),
         E::NeedsAccessInput.text(lang).to_string(),
         cannot_connect,
+        E::PortForbidden.text(lang).to_string(),
     ]
 }
 
@@ -8347,7 +8348,10 @@ pub fn tray_labels_in(lang: Lang) -> [String; tray::LABEL_COUNT] {
 pub fn cannot_connect(why: proto::status::Failure, lang: Lang) -> Option<String> {
     use proto::status::Failure;
     let why = match why {
-        Failure::Other | Failure::NeedsAccess | Failure::NeedsAccessInput => return None,
+        Failure::Other
+        | Failure::NeedsAccess
+        | Failure::NeedsAccessInput
+        | Failure::PortForbidden => return None,
         Failure::Refused => T::WhyRefused,
         Failure::TimedOut => T::WhyTimedOut,
         Failure::Unreachable => T::WhyUnreachable,
@@ -9304,6 +9308,44 @@ impl Backend {
 /// that failed on the first line, then what it said, a line each.
 pub const WINDOW_FAILED: &str = "FLOE_WINDOW_FAILED";
 
+/// Set for the program run in the place of a window's process that crashed
+/// before it drew the window ([`proto::crash`]): the signal it crashed of.
+#[cfg(target_os = "linux")]
+pub const WINDOW_CRASHED: &str = "FLOE_WINDOW_CRASHED";
+
+/// The frames after which the graphics driver has shown that it draws the
+/// window: a frame is drawn after the app made it.
+#[cfg(target_os = "linux")]
+const FRAMES_DRAWN: u32 = 3;
+
+/// Says that the settings window (the info window with `info`) did not open
+/// as its process crashed of `signal`, in that process's place.
+#[cfg(target_os = "linux")]
+pub fn window_crashed(info: bool, signal: &str) -> ExitCode {
+    let name = if info { "info" } else { "settings" };
+    let errors = [format!(
+        "the process crashed as it opened the window ({signal})"
+    )];
+    eprintln!("floe: cannot open the {name} window: {}", errors[0]);
+    let no_code = !proto::crash::may_make_code();
+    if no_code {
+        eprintln!("floe: {}", E::NoCodeMade.text(Lang::En));
+    }
+    tell_not_opened(info, &errors, no_code);
+    ExitCode::FAILURE
+}
+
+/// Has a crash of this process say so ([`window_crashed`]) until the result
+/// is dropped or the window is drawn.
+#[cfg(target_os = "linux")]
+fn tell_a_crash() -> Option<proto::crash::Instead> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    proto::exe::current_exe()
+        .and_then(|exe| proto::crash::instead(&exe, &args, WINDOW_CRASHED))
+        .inspect_err(|e| eprintln!("floe: a crash of the window will not be told: {e}"))
+        .ok()
+}
+
 /// What [`WINDOW_FAILED`] said when this process started.
 static FAILED_BEFORE: std::sync::OnceLock<(Backend, String)> = std::sync::OnceLock::new();
 
@@ -9642,7 +9684,7 @@ fn closed(display: &Display, drawn: bool, info: bool, result: Result<(), Vec<Str
     let errors = with_failed_before(display.failed_before.as_deref(), errors);
     let name = if info { "info" } else { "settings" };
     eprintln!("floe: cannot open the {name} window: {}", errors.join("; "));
-    tell_not_opened(info, &errors);
+    tell_not_opened(info, &errors, false);
     ExitCode::FAILURE
 }
 
@@ -9844,6 +9886,8 @@ fn open_kept<A: Redrawn>(
     let making_loop = std::rc::Rc::new(std::cell::Cell::new(false));
     let making = making_loop.clone();
     options.event_loop_builder = Some(Box::new(move |_| making.set(true)));
+    #[cfg(target_os = "linux")]
+    let _told = tell_a_crash();
     #[cfg(windows)]
     {
         if options.renderer == eframe::Renderer::Glow
@@ -9876,6 +9920,8 @@ fn open_kept<A: Redrawn>(
                     place,
                     again: &again,
                     remote: remote_session(),
+                    #[cfg(target_os = "linux")]
+                    frames: 0,
                     // Only Windows has sessions that move.
                     _session: cfg!(windows)
                         .then(|| {
@@ -9911,6 +9957,9 @@ struct Kept<'a, A: Redrawn> {
     /// changes when it moves, and OpenGL may stop drawing (Remote Desktop has
     /// no OpenGL 2.0 of its own).
     remote: bool,
+    /// The frames made, up to [`FRAMES_DRAWN`].
+    #[cfg(target_os = "linux")]
+    frames: u32,
     /// Has the window drawn when the session moves.
     _session: Option<Watch<bool>>,
 }
@@ -9936,6 +9985,13 @@ impl<A: Redrawn> eframe::App for Kept<'_, A> {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let Some(app) = &mut self.app {
             app.ui(ui, frame);
+        }
+        #[cfg(target_os = "linux")]
+        if self.frames < FRAMES_DRAWN {
+            self.frames += 1;
+            if self.frames == FRAMES_DRAWN {
+                proto::crash::over();
+            }
         }
         let ctx = ui.ctx().clone();
         self.after_frame(&ctx, remote_session);
@@ -9967,11 +10023,13 @@ fn remote_session() -> bool {
 
 /// What says that the settings window (the info window with `info`) could
 /// not open, in `lang`: a title and the text under it. `errors` are what
-/// each way of drawing it said; `settings` is the settings file.
+/// each way of drawing it said; `no_code`: the system lets no program make
+/// code as it runs, which drew nothing; `settings` is the settings file.
 fn not_opened_text(
     lang: Lang,
     info: bool,
     errors: &[String],
+    no_code: bool,
     settings: Option<&Path>,
 ) -> (String, String) {
     let title = if info {
@@ -9987,6 +10045,9 @@ fn not_opened_text(
     {
         parts.push(E::NoOpenGl.text(lang).to_string());
     }
+    if no_code {
+        parts.push(E::NoCodeMade.text(lang).to_string());
+    }
     if !info {
         let file = settings.map_or_else(|| "floe.conf".into(), |p| p.display().to_string());
         parts.push(E::SetUpInFile.fill(lang, &file, ""));
@@ -9996,8 +10057,8 @@ fn not_opened_text(
 }
 
 /// Says that a window could not open, where no window opens: a message box
-/// on Windows, a notification elsewhere.
-fn tell_not_opened(info: bool, errors: &[String]) {
+/// on Windows, a notification elsewhere. `no_code` as in [`not_opened_text`].
+fn tell_not_opened(info: bool, errors: &[String], no_code: bool) {
     let path = config::path();
     let lang = path
         .as_deref()
@@ -10005,7 +10066,7 @@ fn tell_not_opened(info: bool, errors: &[String]) {
         .and_then(|(c, _)| c.language)
         .and_then(|c| Lang::from_code(&c))
         .unwrap_or_else(crate::i18n::detect);
-    let (title, body) = not_opened_text(lang, info, errors, path.as_deref());
+    let (title, body) = not_opened_text(lang, info, errors, no_code, path.as_deref());
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -12880,6 +12941,8 @@ mod tests {
             place: &place,
             again: &again,
             remote: false,
+            #[cfg(target_os = "linux")]
+            frames: 0,
             _session: None,
         };
         kept.after_frame(&ctx, || false);
@@ -12906,7 +12969,7 @@ mod tests {
         let gl = vec!["egui_glow: OpenGL: egui_glow requires opengl 2.0+. ".to_string()];
         let file = Path::new("/cfg/floe/floe.conf");
         for lang in Lang::ALL {
-            let (title, body) = not_opened_text(lang, false, &gl, Some(file));
+            let (title, body) = not_opened_text(lang, false, &gl, false, Some(file));
             assert_eq!(title, E::NoSettingsWindow.text(lang));
             // That no other way drew it either, where there is one.
             assert_eq!(
@@ -12918,7 +12981,7 @@ mod tests {
             assert!(body.contains("floe pair --save"), "{lang:?}: {body}");
             assert!(body.ends_with(&gl[0]), "{lang:?}: {body}");
             // The info window: why, without how to set Floe up.
-            let (title, body) = not_opened_text(lang, true, &gl, Some(file));
+            let (title, body) = not_opened_text(lang, true, &gl, false, Some(file));
             assert_eq!(title, E::NoInfoWindow.text(lang));
             assert_eq!(
                 body.contains(E::NoOpenGl.text(lang)),
@@ -12926,12 +12989,16 @@ mod tests {
                 "{lang:?}: {body}"
             );
             assert!(!body.contains("floe pair"), "{lang:?}: {body}");
+            // Where the system lets no program make code, that first.
+            let (_, body) = not_opened_text(lang, false, &gl, true, Some(file));
+            assert!(body.contains(E::NoCodeMade.text(lang)), "{lang:?}: {body}");
+            assert!(body.contains("/cfg/floe/floe.conf"), "{lang:?}: {body}");
         }
         // Another failure: what was said, without the words on OpenGL.
         let other = vec!["no display".to_string(), "no adapter".to_string()];
-        let (_, body) = not_opened_text(Lang::En, true, &other, None);
+        let (_, body) = not_opened_text(Lang::En, true, &other, false, None);
         assert_eq!(body, "no display\nno adapter");
-        let (_, body) = not_opened_text(Lang::En, false, &other, None);
+        let (_, body) = not_opened_text(Lang::En, false, &other, false, None);
         assert!(body.contains("in the settings file floe.conf:"), "{body}");
     }
 

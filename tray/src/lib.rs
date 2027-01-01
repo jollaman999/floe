@@ -439,6 +439,7 @@ pub fn failure_label(f: Failure) -> Option<usize> {
         Failure::NotFloe => 16,
         Failure::NeedsAccess => 17,
         Failure::NeedsAccessInput => 18,
+        Failure::PortForbidden => 20,
     })
 }
 
@@ -455,8 +456,9 @@ pub const CANNOT_CONNECT: usize = 19;
 /// answer, unreachable, closed, another secret, not Floe; on macOS, waiting
 /// for Accessibility (a client) and for Input Monitoring too (a server); and
 /// any other failure to connect, `{why}` standing for what the system said
-/// (`{peer}`, if a label has it, stands for the server).
-pub const LABEL_COUNT: usize = 20;
+/// (`{peer}`, if a label has it, stands for the server); and for a server,
+/// that the system does not let it use its port.
+pub const LABEL_COUNT: usize = 21;
 const ENGLISH: [&str; LABEL_COUNT] = [
     "Settings",
     "About Floe",
@@ -481,6 +483,7 @@ const ENGLISH: [&str; LABEL_COUNT] = [
      Settings > Privacy & Security > Accessibility, and Input Monitoring too; it goes on by \
      itself",
     "Cannot connect ({why})",
+    "The system does not let Floe use its port: ask its administrator",
 ];
 
 static LABELS: std::sync::OnceLock<[String; LABEL_COUNT]> = std::sync::OnceLock::new();
@@ -763,6 +766,7 @@ mod tests {
             Failure::NotFloe,
             Failure::NeedsAccess,
             Failure::NeedsAccessInput,
+            Failure::PortForbidden,
         ];
         let mut used: Vec<usize> = all.iter().filter_map(|&f| failure_label(f)).collect();
         used.push(CANNOT_CONNECT);

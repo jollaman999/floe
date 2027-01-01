@@ -63,6 +63,8 @@ pub mod child;
 mod clipparts;
 mod combo;
 mod conn;
+#[cfg(target_os = "linux")]
+pub mod crash;
 mod crypto;
 mod error;
 pub mod exe;

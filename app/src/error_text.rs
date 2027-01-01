@@ -219,11 +219,13 @@ pub enum E {
     NoInfoWindow,
     NoOpenGl,
     SetUpInFile,
+    PortForbidden,
+    NoCodeMade,
 }
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 198] = [
+    const ALL: [E; 200] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -422,6 +424,8 @@ impl E {
         E::NoInfoWindow,
         E::NoOpenGl,
         E::SetUpInFile,
+        E::PortForbidden,
+        E::NoCodeMade,
     ];
 
     fn all(self) -> [&'static str; 8] {
@@ -2465,6 +2469,41 @@ impl E {
                 "El controlador gráfico de este equipo no admite OpenGL 2.0, y dibujar la ventana \
                  de otra forma tampoco funcionó. Puede ocurrir en Escritorio remoto y en máquinas \
                  virtuales.",
+            ],
+            E::PortForbidden => [
+                "The system does not let Floe use its port: ask its administrator",
+                "시스템이 Floe 의 포트 사용을 막고 있습니다: 관리자에게 문의하세요",
+                "システムが Floe のポート使用を許可していません: 管理者にお問い合わせください",
+                "系统不允许 Floe 使用它的端口：请联系管理员",
+                "系統不允許 Floe 使用它的連接埠：請聯絡管理員",
+                "Das System lässt Floe den Port nicht nutzen: Administrator fragen",
+                "Le système refuse à Floe son port : voyez son administrateur",
+                "El sistema no permite a Floe usar su puerto: consulte al administrador",
+            ],
+            E::NoCodeMade => [
+                "The security policy of this system (on SELinux, deny_execmem) keeps programs from \
+                 making code as they run, which drawing a window without a graphics card needs. \
+                 The administrator of this computer can tell more.",
+                "이 시스템의 보안 정책(SELinux 에서는 deny_execmem)이 프로그램이 실행 중에 코드를 \
+                 만드는 것을 막고 있습니다. 그래픽 카드 없이 창을 그리려면 그것이 필요합니다. \
+                 자세한 것은 이 컴퓨터의 관리자에게 문의하세요.",
+                "このシステムのセキュリティポリシー (SELinux では deny_execmem) は、プログラムが実行中に\
+                 コードを作ることを禁じています。グラフィックカードなしでウィンドウを描くにはそれが必要\
+                 です。詳しくはこのコンピューターの管理者にお問い合わせください。",
+                "此系统的安全策略(在 SELinux 中为 deny_execmem)禁止程序在运行时生成代码，而没有显卡时\
+                 绘制窗口需要这样做。详情请咨询这台电脑的管理员。",
+                "此系統的安全性原則(在 SELinux 中為 deny_execmem)禁止程式在執行時產生程式碼，而沒有\
+                 顯示卡時繪製視窗需要這樣做。詳情請洽這台電腦的管理員。",
+                "Die Sicherheitsrichtlinie dieses Systems (bei SELinux deny_execmem) verbietet \
+                 Programmen, zur Laufzeit Code zu erzeugen; ohne Grafikkarte braucht das Zeichnen \
+                 eines Fensters das. Näheres weiß der Administrator dieses Computers.",
+                "La politique de sécurité de ce système (deny_execmem sous SELinux) empêche les \
+                 programmes de créer du code pendant leur exécution, ce qu'il faut pour dessiner \
+                 une fenêtre sans carte graphique. L'administrateur de cet ordinateur peut en dire \
+                 plus.",
+                "La política de seguridad de este sistema (deny_execmem en SELinux) impide que los \
+                 programas creen código mientras se ejecutan, algo necesario para dibujar una \
+                 ventana sin tarjeta gráfica. El administrador de este equipo puede decirle más.",
             ],
             E::SetUpInFile => [
                 "Floe can be set up without the window, in the settings file {a}:\n\

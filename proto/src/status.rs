@@ -38,9 +38,9 @@ pub enum LinkState {
     Error,
 }
 
-/// What a client's [`LinkState::Error`] is, so the windows and the tray can
-/// say it in the user's language; [`Snapshot::error`] says it in English,
-/// for the log and the details.
+/// What a [`LinkState::Error`] is, a client's mostly, so the windows and the
+/// tray can say it in the user's language; [`Snapshot::error`] says it in
+/// English, for the log and the details.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Failure {
     /// Anything else: the error text is shown.
@@ -65,6 +65,8 @@ pub enum Failure {
     /// macOS: waiting for Accessibility and Input Monitoring to be allowed
     /// (a server).
     NeedsAccessInput,
+    /// A server: the system does not let this account receive on the port.
+    PortForbidden,
 }
 
 /// The English error of a client that cannot connect to `server`, for
@@ -236,9 +238,9 @@ impl Status {
         self.set(LinkState::Error, None, error);
     }
 
-    /// Client: it could not connect, for the reason `failure`, which
-    /// `error` says in full; the peer stays as it was. It stays so until the
-    /// next state is set.
+    /// It could not connect (a client) or receive (a server), for the reason
+    /// `failure`, which `error` says in full; the peer stays as it was. It
+    /// stays so until the next state is set.
     pub fn set_failed(&self, failure: Failure, error: &str) {
         self.set_link(LinkState::Error, None, error, failure);
     }

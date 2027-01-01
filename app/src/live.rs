@@ -519,7 +519,7 @@ fn link_line(s: &Snapshot) -> String {
 }
 
 /// Each [`Failure`] but `Other` and its code in the status file.
-const FAILURES: [(Failure, &str); 9] = [
+const FAILURES: [(Failure, &str); 10] = [
     (Failure::Refused, "refused"),
     (Failure::TimedOut, "timed-out"),
     (Failure::Unreachable, "unreachable"),
@@ -529,6 +529,7 @@ const FAILURES: [(Failure, &str); 9] = [
     (Failure::ServerChanged, "server-changed"),
     (Failure::NeedsAccess, "needs-access"),
     (Failure::NeedsAccessInput, "needs-access-input"),
+    (Failure::PortForbidden, "port-forbidden"),
 ];
 
 /// The state of the whole status file `text`, as [`status_text`] wrote it;
@@ -1185,6 +1186,23 @@ mod tests {
     }
 
     #[test]
+    fn a_port_the_system_forbids_is_said_in_every_language_and_given_in_full() {
+        let s = Status::new();
+        let error = "cannot receive on 0.0.0.0:24900 (TCP): Permission denied (os error 13)";
+        s.set_failed(Failure::PortForbidden, error);
+        let text = status_text(tray::Role::Server, &s.snapshot(), "", 0);
+        for lang in Lang::ALL {
+            let r = running_of(text.trim(), lang).unwrap();
+            assert!(!r.status.contains("os error"), "{lang:?}: {r:?}");
+            assert!(!r.status.ends_with('\u{2026}'), "cut: {lang:?}: {r:?}");
+            assert_eq!(r.detail.as_deref(), Some(error), "{lang:?}");
+            assert_eq!(r.title, r.status, "{lang:?}");
+        }
+        let ko = running_of(text.trim(), Lang::Ko).unwrap();
+        assert!(ko.status.contains("포트"), "{ko:?}");
+    }
+
+    #[test]
     fn waiting_for_a_permission_is_said_in_the_window_language() {
         let s = Status::new();
         let waited = s.wait_for_permission(
@@ -1239,9 +1257,12 @@ mod tests {
             run(Lang::En).title,
             "Cannot connect (closed while connecting) \u{b7} 10.0.0.1:24900"
         );
-        let connecting = FAILURES
-            .iter()
-            .filter(|(f, _)| !matches!(f, Failure::NeedsAccess | Failure::NeedsAccessInput));
+        let connecting = FAILURES.iter().filter(|(f, _)| {
+            !matches!(
+                f,
+                Failure::NeedsAccess | Failure::NeedsAccessInput | Failure::PortForbidden
+            )
+        });
         for &(f, _) in connecting {
             let text = text(f);
             for lang in Lang::ALL {

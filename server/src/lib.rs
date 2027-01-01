@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 
 use clip::age::Moment;
 use clip::{ClipError, Clipboard, Formats};
-use proto::status::{Rate, Status};
+use proto::status::{Failure, Rate, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, HelperNote, Identity, InputPeer,
     InputSender, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_STROKES,
@@ -121,6 +121,13 @@ pub struct ServerConfig {
 #[derive(Debug)]
 pub enum ServerError {
     Io(io::Error),
+    /// The port to receive on could not be had.
+    Port {
+        addr: SocketAddr,
+        /// UDP, which carries the motion; else TCP.
+        udp: bool,
+        source: io::Error,
+    },
     Proto(ProtoError),
     /// The client broke the session protocol (e.g. the first message was not `Hello`).
     Protocol(String),
@@ -139,6 +146,17 @@ impl fmt::Display for ServerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "i/o error: {e}"),
+            Self::Port { addr, udp, source } => {
+                let over = if *udp { "UDP" } else { "TCP" };
+                write!(f, "cannot receive on {addr} ({over}): {source}")?;
+                if source.kind() == io::ErrorKind::PermissionDenied {
+                    f.write_str(
+                        "; the system does not let this account use the port (its security \
+                         policy, such as SELinux, or a port it keeps for itself)",
+                    )?;
+                }
+                Ok(())
+            }
             Self::Proto(e) => write!(f, "protocol error: {e}"),
             Self::Protocol(m) => write!(f, "client error: {m}"),
             Self::Capture(m) => write!(f, "input capture failed: {m}"),
@@ -152,7 +170,7 @@ impl fmt::Display for ServerError {
 impl std::error::Error for ServerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(e) => Some(e),
+            Self::Io(e) | Self::Port { source: e, .. } => Some(e),
             Self::Proto(e) => Some(e),
             _ => None,
         }
@@ -376,7 +394,7 @@ static PORTS: Mutex<Option<(SocketAddr, TcpListener, UdpSocket)>> = Mutex::new(N
 pub(crate) fn held_ports(
     addr: SocketAddr,
     status: &Status,
-) -> io::Result<Option<(TcpListener, UdpSocket)>> {
+) -> Result<Option<(TcpListener, UdpSocket)>, ServerError> {
     let mut held = lock(&PORTS);
     if !held.as_ref().is_some_and(|(a, _, _)| *a == addr) {
         *held = None;
@@ -397,14 +415,31 @@ pub(crate) fn held_ports(
 pub(crate) fn bind_ports(
     addr: SocketAddr,
     status: &Status,
-) -> io::Result<Option<(TcpListener, UdpSocket)>> {
+) -> Result<Option<(TcpListener, UdpSocket)>, ServerError> {
+    bind_ports_by(addr, status, TcpListener::bind, UdpSocket::bind)
+}
+
+/// [`bind_ports`], with what binds each of the two. A port the system does
+/// not let this account use is told in `status`.
+fn bind_ports_by(
+    addr: SocketAddr,
+    status: &Status,
+    tcp: impl Fn(SocketAddr) -> io::Result<TcpListener>,
+    udp: impl Fn(SocketAddr) -> io::Result<UdpSocket>,
+) -> Result<Option<(TcpListener, UdpSocket)>, ServerError> {
     let until = Instant::now() + BIND_WAIT;
+    let failed = |addr, udp| move |source| ServerError::Port { addr, udp, source };
+    let both = || {
+        let l = tcp(addr).map_err(failed(addr, false))?;
+        let at = l.local_addr()?;
+        let u = udp(at).map_err(failed(at, true))?;
+        Ok((l, u))
+    };
     loop {
-        let r = TcpListener::bind(addr)
-            .and_then(|l| Ok((UdpSocket::bind(l.local_addr()?)?, l)))
-            .map(|(u, l)| (l, u));
-        match r {
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until => {
+        match both() {
+            Err(ServerError::Port { source: e, .. })
+                if e.kind() == io::ErrorKind::AddrInUse && Instant::now() < until =>
+            {
                 if status.quit_requested() {
                     log!("quit while {addr} is in use");
                     return Ok(None);
@@ -415,7 +450,14 @@ pub(crate) fn bind_ports(
                 proto::sock::expedite(&u);
                 return Ok(Some((l, u)));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let ServerError::Port { source, .. } = &e
+                    && source.kind() == io::ErrorKind::PermissionDenied
+                {
+                    status.set_failed(Failure::PortForbidden, &e.to_string());
+                }
+                return Err(e);
+            }
         }
     }
 }
@@ -10030,6 +10072,40 @@ mod tests {
             status.request_quit();
             assert!(ended.recv_timeout(Duration::from_secs(5)).unwrap().unwrap());
         });
+    }
+
+    #[test]
+    fn a_port_the_system_forbids_is_named_and_told_at_once() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        // What SELinux answers the bind of a confined user.
+        let no = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let started = Instant::now();
+        let status = Status::new();
+        let e = bind_ports_by(addr, &status, |_| Err(no()), UdpSocket::bind).unwrap_err();
+        let said = e.to_string();
+        assert!(
+            said.starts_with("cannot receive on 127.0.0.1:0 (TCP): "),
+            "{said}"
+        );
+        assert!(said.contains("does not let this account"), "{said}");
+        let s = status.snapshot();
+        assert_eq!((s.failure, s.error), (Failure::PortForbidden, said));
+        // TCP may be let and UDP not: the port TCP got is the one named.
+        let status = Status::new();
+        let e = bind_ports_by(addr, &status, TcpListener::bind, |_| Err(no())).unwrap_err();
+        assert!(
+            matches!(&e, ServerError::Port { addr, udp: true, .. } if addr.port() != 0),
+            "{e:?}"
+        );
+        assert!(e.to_string().contains(" (UDP): "), "{e}");
+        assert_eq!(status.snapshot().failure, Failure::PortForbidden);
+        // Another failure is not taken for one: its words are the system's.
+        let status = Status::new();
+        let gone = |_| Err(io::ErrorKind::AddrNotAvailable.into());
+        let e = bind_ports_by(addr, &status, gone, UdpSocket::bind).unwrap_err();
+        assert!(!e.to_string().contains("this account"), "{e}");
+        assert_eq!(status.snapshot().failure, Failure::Other);
+        assert!(started.elapsed() < BIND_WAIT / 2, "waited for none of them");
     }
 
     #[cfg(unix)]
