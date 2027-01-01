@@ -189,8 +189,10 @@ pub enum HelperNote {
     Leaves { forget: bool },
 }
 
-/// Most keys and buttons in `Msg::Late`.
-pub const MAX_LATE: usize = 64;
+/// Most keys and buttons in `Msg::Late`: a key held down repeats thirty times
+/// a second, and what is typed until a side that hangs is known to must fit, as
+/// all of it goes on or none.
+pub const MAX_LATE: usize = 256;
 
 /// Most wheel turns in `Msg::Late`, next to those: one that runs on tells of a
 /// thousand a second.
