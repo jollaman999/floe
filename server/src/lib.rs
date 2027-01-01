@@ -11607,8 +11607,11 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
         script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        let mut got = input_until(&p.user, &key(30, false), 300);
+        // That all went in is told too where the server heard so in time.
+        got.retain(|m| !matches!(m, Msg::Late { presses, .. } if presses.is_empty()));
         assert_eq!(
-            input_until(&p.user, &key(30, false), 300),
+            got,
             [
                 note(HelperNote::Off),
                 Msg::Enter { x: 0, y: 300 },
