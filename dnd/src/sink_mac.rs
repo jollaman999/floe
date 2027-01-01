@@ -205,7 +205,7 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MacDragSink, carrying, restart_with, see_move, stop_copies_with};
+pub use imp::{MacDragSink, carrying, move_goes_in, restart_with, see_move, stop_copies_with};
 
 /// What the loop of a drag told of the mouse, for who waits for that. macOS
 /// waits for the button-up without end when that comes before the loop saw the
@@ -223,7 +223,27 @@ struct Seen {
     /// How many moves it saw, and where the last one was.
     moves: u64,
     at: (f64, f64),
+    /// When the first move it did not see yet went in.
+    went_in: Option<Instant>,
+    /// It saw one late ([`LATE`]), and the mouse did not come anew to what is
+    /// under it since ([`Moves::anew`]).
+    late: bool,
+    /// The mouse is over the drag's own window.
+    over_own: bool,
 }
+
+/// From a move to the drag's loop seeing it, when the program under the mouse
+/// may have been too slow to answer. macOS waits 250 ms for that one, then
+/// tells it that the drag left and came again. A program that hears of this
+/// while it still works on the first time forgets the drag: what is dropped
+/// on it is lost, and the drag does not end.
+#[cfg(any(target_os = "macos", test))]
+const LATE: Duration = Duration::from_millis(200);
+
+/// Between two moves put in for the drag's own window to come under the mouse
+/// or go from it: the window server is told of the window on its own way.
+#[cfg(any(target_os = "macos", test))]
+const MOVE_AGAIN: Duration = Duration::from_millis(50);
 
 #[cfg(any(target_os = "macos", test))]
 impl Moves {
@@ -233,6 +253,9 @@ impl Moves {
                 began: false,
                 moves: 0,
                 at: (0.0, 0.0),
+                went_in: None,
+                late: false,
+                over_own: false,
             }),
             told: Condvar::new(),
         }
@@ -244,16 +267,37 @@ impl Moves {
 
     /// A drag is to come, whose loop does not run yet.
     fn next(&self) {
-        self.lock().began = false;
+        let mut seen = self.lock();
+        (seen.began, seen.went_in) = (false, None);
+        (seen.late, seen.over_own) = (false, false);
     }
 
     fn began(&self) {
-        self.lock().began = true;
+        let mut seen = self.lock();
+        // What is under the mouse is told of the drag without a move too.
+        (seen.began, seen.went_in) = (true, Some(Instant::now()));
+        drop(seen);
+        self.told.notify_all();
+    }
+
+    /// A move goes in, for the loop to see.
+    fn goes_in(&self) {
+        let mut seen = self.lock();
+        if seen.began {
+            seen.went_in.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// The mouse came over the drag's own window, or left it.
+    fn over_own(&self, over: bool) {
+        self.lock().over_own = over;
         self.told.notify_all();
     }
 
     fn saw(&self, at: (f64, f64)) {
         let mut seen = self.lock();
+        let after = seen.went_in.take().map(|t| t.elapsed());
+        seen.late |= after.is_some_and(|t| t >= LATE);
         (seen.moves, seen.at) = (seen.moves + 1, at);
         self.told.notify_all();
     }
@@ -264,10 +308,26 @@ impl Moves {
         self.told.notify_all();
     }
 
+    /// Waits while `f` holds and the drag is `going`, for up to `wait`.
+    fn wait_while<'a>(
+        &self,
+        seen: MutexGuard<'a, Seen>,
+        wait: Duration,
+        going: &impl Fn() -> bool,
+        f: impl Fn(&Seen) -> bool,
+    ) -> MutexGuard<'a, Seen> {
+        self.told
+            .wait_timeout_while(seen, wait, |s| f(s) && going())
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
     /// Waits for the drag's loop to run, for up to `begins` while it is
     /// `going`, then has `put` move the mouse to `at` until the loop saw it
-    /// there, for up to `wait`: the user may have moved on, and the loop is
-    /// told of the last move alone. False when it did not.
+    /// there twice in a row, for up to `wait`: the user may have moved on, and
+    /// the loop is told of the last move alone. It tells of a move before it
+    /// looks what is there, so the second one says that it is done with that.
+    /// False when it did not.
     fn after(
         &self,
         at: (f64, f64),
@@ -277,27 +337,84 @@ impl Moves {
         going: impl Fn() -> bool,
     ) -> bool {
         let there = |p: (f64, f64)| (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0;
-        let wait_while = |seen, wait, f: &dyn Fn(&Seen) -> bool| {
-            self.told
-                .wait_timeout_while(seen, wait, |s| f(s) && going())
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-        };
-        let mut seen = wait_while(self.lock(), begins, &|s| !s.began);
+        let mut seen = self.wait_while(self.lock(), begins, &going, |s| !s.began);
         let from = Instant::now();
+        let mut was_there = false;
         while going() {
             let (before, left) = (seen.moves, wait.saturating_sub(from.elapsed()));
             if left.is_zero() {
                 return false;
             }
             drop(seen);
+            self.goes_in();
             put();
-            seen = wait_while(self.lock(), left, &|s| s.moves == before);
-            if seen.moves != before && there(seen.at) {
-                return true;
+            seen = self.wait_while(self.lock(), left, &going, |s| s.moves == before);
+            if seen.moves != before {
+                if was_there && there(seen.at) {
+                    return true;
+                }
+                was_there = there(seen.at);
             }
         }
         true
+    }
+
+    /// Has the mouse come anew to what is under it if the loop saw a move
+    /// late ([`LATE`]), as often as that is late again, for up to `wait`:
+    /// `cover` puts the drag's own window under it (true) or takes it away,
+    /// `put` moves the mouse to where it is. A program that forgot the drag
+    /// so gets it again, before the button goes up. The same when the mouse is
+    /// still over that window from the press that began the drag, where the
+    /// drop would be lost. How often that was; `None` when it was so to the
+    /// end.
+    fn anew(
+        &self,
+        put: impl Fn(),
+        cover: impl Fn(bool),
+        wait: Duration,
+        going: impl Fn() -> bool,
+    ) -> Option<u32> {
+        let from = Instant::now();
+        let left = || wait.saturating_sub(from.elapsed());
+        let mut times = 0;
+        let mut seen = self.lock();
+        while (seen.late || seen.over_own) && going() {
+            let late = std::mem::take(&mut seen.late);
+            for over in [true, false] {
+                if over && !late {
+                    continue;
+                }
+                drop(seen);
+                cover(over);
+                seen = self.lock();
+                while seen.over_own != over && going() {
+                    if left().is_zero() {
+                        drop(seen);
+                        // Not to be in the way of the drop.
+                        cover(false);
+                        return None;
+                    }
+                    drop(seen);
+                    self.goes_in();
+                    put();
+                    seen = self.wait_while(self.lock(), MOVE_AGAIN, &going, |s| s.over_own != over);
+                }
+            }
+            // The first move that is seen now is on what was under the
+            // window, and the second one says that it was told.
+            for _ in 0..2 {
+                let before = seen.moves;
+                drop(seen);
+                self.goes_in();
+                put();
+                seen = self.wait_while(self.lock(), left(), &going, |s| s.moves == before);
+            }
+            times += 1;
+            if left().is_zero() {
+                return None;
+            }
+        }
+        Some(times)
     }
 }
 
@@ -445,7 +562,9 @@ mod imp {
 
     // Linked for the classes used by name (NSWindow, NSDraggingItem, ...).
     #[link(name = "AppKit", kind = "framework")]
-    unsafe extern "C" {}
+    unsafe extern "C" {
+        static NSPasteboardTypeFileURL: Id;
+    }
 
     #[link(name = "Foundation", kind = "framework")]
     unsafe extern "C" {
@@ -737,7 +856,51 @@ mod imp {
     pub fn see_move(at: (f64, f64), put: impl Fn(), wait: Duration) -> bool {
         // SAFETY: a plain query.
         let at = flip_point(at, unsafe { main_height() });
-        MOVES.after(at, put, PRESS_WAIT_MAX, wait, carrying)
+        let seen = MOVES.after(at, &put, PRESS_WAIT_MAX, wait, carrying);
+        match MOVES.anew(put, |over| cover(at, over), wait, carrying) {
+            Some(0) => {}
+            Some(n) => log(format!(
+                "file drag: what is under the cursor was slow to answer, or the drag's own window in front of it: came to it anew {n} time(s)"
+            )),
+            None => log("file drag: what is under the cursor does not answer"),
+        }
+        seen
+    }
+
+    /// A move of the mouse is let by that the drag going on here is to see.
+    pub fn move_goes_in() {
+        if carrying() {
+            MOVES.goes_in();
+        }
+    }
+
+    /// Puts the window of the drag going on under the mouse at `at`, or has
+    /// the mouse go by it again.
+    fn cover(at: (f64, f64), over: bool) {
+        on_main(move || {
+            let Some(window) = CURRENT.with(|c| c.borrow().as_ref().map(|c| c.window)) else {
+                return;
+            };
+            // SAFETY: on the main thread; the window of the drag going on.
+            unsafe {
+                if over {
+                    let small: NSRect = around(at, START_WINDOW).into();
+                    msg!((); window, c"setFrame:display:", small => NSRect, 1u8 => u8);
+                }
+                msg!((); window, c"setIgnoresMouseEvents:", u8::from(!over) => u8);
+            }
+        });
+    }
+
+    /// A drag came over the drag's own window, or left it ([`Moves::anew`]).
+    /// Nothing is dropped there.
+    unsafe extern "C" fn over_own(_this: Id, _sel: Sel, _info: Id) -> usize {
+        MOVES.over_own(true);
+        0
+    }
+
+    unsafe extern "C" fn left_own(_this: Id, _sel: Sel, _info: Id) {
+        MOVES.over_own(false);
     }
 
     /// The drag's loop runs.
@@ -1502,6 +1665,20 @@ mod imp {
                     moved as *const c_void,
                     c"v@:@{CGPoint=dd}".as_ptr(),
                 );
+                let over: unsafe extern "C" fn(Id, Sel, Id) -> usize = over_own;
+                let left: unsafe extern "C" fn(Id, Sel, Id) = left_own;
+                class_addMethod(
+                    cls,
+                    sel(c"draggingEntered:"),
+                    over as *const c_void,
+                    c"Q@:@".as_ptr(),
+                );
+                class_addMethod(
+                    cls,
+                    sel(c"draggingExited:"),
+                    left as *const c_void,
+                    c"v@:@".as_ptr(),
+                );
                 objc_registerClassPair(cls);
             });
             class(VIEW_CLASS)
@@ -1651,6 +1828,10 @@ mod imp {
                 close(window);
                 return Err("cannot make the drag view".into());
             }
+            // What the drag carries, for it to come over this ([`over_own`]).
+            let types = msg!(Id; class(c"NSFilePromiseReceiver"), c"readableDraggedTypes");
+            let types = msg!(Id; types, c"arrayByAddingObject:", NSPasteboardTypeFileURL => Id);
+            msg!((); view, c"registerForDraggedTypes:", types => Id);
             msg!((); window, c"setContentView:", view => Id);
             // The window keeps the view.
             msg!((); view, c"release");
@@ -2350,6 +2531,9 @@ mod imp {
                     c"draggingSession:endedAtPoint:operation:",
                     c"draggingSession:willBeginAtPoint:",
                     c"draggingSession:movedToPoint:",
+                    c"draggingEntered:",
+                    c"draggingExited:",
+                    c"registerForDraggedTypes:",
                     c"beginDraggingSessionWithItems:event:source:",
                     c"mouseDown:",
                     c"mouseDragged:",
@@ -2692,6 +2876,7 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc;
     use std::thread;
 
     use super::*;
@@ -2735,10 +2920,12 @@ mod tests {
         let puts = AtomicU32::new(0);
         let put = || match puts.fetch_add(1, Ordering::Relaxed) {
             0 | 1 => moves.saw((240.0, 200.0)),
+            3 => moves.saw((260.0, 200.0)),
             _ => moves.saw((300.4, 200.0)),
         };
         assert!(moves.after(at, put, LONG, LONG, || true));
-        assert_eq!(puts.load(Ordering::Relaxed), 3);
+        // There once is not enough: what is there may not be told yet.
+        assert_eq!(puts.load(Ordering::Relaxed), 6);
         // The drag ends meanwhile.
         let going = AtomicBool::new(true);
         thread::scope(|s| {
@@ -2773,6 +2960,98 @@ mod tests {
                 moves.saw(at);
             };
             assert!(moves.after(at, put, LONG, LONG, || true));
+        });
+    }
+
+    /// What is under the mouse may have forgotten the drag when a move was
+    /// seen late: the mouse goes over the drag's own window and off it.
+    #[test]
+    fn the_mouse_comes_anew_to_what_was_slow_to_answer() {
+        const LONG: Duration = Duration::from_secs(20);
+        let at = (300.0, 200.0);
+        let moves = Moves::new();
+        let covered = AtomicBool::new(false);
+        let cover = |over| covered.store(over, Ordering::Relaxed);
+        let puts = AtomicU32::new(0);
+        // The window server takes two moves to know of the window.
+        let put = || {
+            if puts.fetch_add(1, Ordering::Relaxed) % 3 == 2 {
+                moves.over_own(covered.load(Ordering::Relaxed));
+            }
+            moves.saw(at);
+        };
+        moves.next();
+        moves.began();
+        put();
+        // In time: nothing is done.
+        puts.store(0, Ordering::Relaxed);
+        let none = |_: bool| unreachable!("it was not late");
+        assert_eq!(moves.anew(put, none, LONG, || true), Some(0));
+        assert_eq!(puts.load(Ordering::Relaxed), 0);
+        // Late, as of a move of the user's own: once is enough.
+        moves.goes_in();
+        thread::sleep(LATE);
+        moves.saw(at);
+        assert_eq!(moves.anew(put, cover, LONG, || true), Some(1));
+        assert!(!covered.load(Ordering::Relaxed) && !moves.lock().over_own);
+        assert_eq!(moves.anew(put, none, LONG, || true), Some(0));
+        // The answer to the coming anew is late too: again.
+        let slow = AtomicBool::new(true);
+        let was = AtomicBool::new(false);
+        let put = || {
+            let over = covered.load(Ordering::Relaxed);
+            if was.swap(over, Ordering::Relaxed) && !over && slow.swap(false, Ordering::Relaxed) {
+                thread::sleep(LATE);
+            }
+            moves.over_own(over);
+            moves.saw(at);
+        };
+        moves.lock().late = true;
+        assert_eq!(moves.anew(put, cover, LONG, || true), Some(2));
+        // The window of the press is still there: only out of the way.
+        let gone = |over: bool| {
+            assert!(!over);
+            cover(over);
+        };
+        moves.over_own(true);
+        assert_eq!(moves.anew(put, gone, LONG, || true), Some(1));
+        assert!(!moves.lock().over_own);
+        // No answer at all: the button goes up all the same, with the window
+        // out of the way.
+        moves.lock().late = true;
+        let wait = Duration::from_millis(20);
+        assert_eq!(moves.anew(|| (), cover, wait, || true), None);
+        assert!(!covered.load(Ordering::Relaxed));
+        // The drag ended.
+        assert!(moves.anew(|| (), cover, LONG, || false).is_some());
+        // The next one starts afresh.
+        moves.next();
+        assert!(!moves.lock().late);
+    }
+
+    /// The loop tells of a move before it looks what is there: that the
+    /// mouse is over the drag's own window once more comes after the move.
+    #[test]
+    fn the_mouse_is_off_the_own_window_only_once_the_loop_looked() {
+        const LONG: Duration = Duration::from_secs(20);
+        let moves = Moves::new();
+        moves.next();
+        moves.began();
+        moves.over_own(true);
+        let (to_loop, puts) = mpsc::channel::<()>();
+        thread::scope(|s| {
+            let moves = &moves;
+            s.spawn(move || {
+                let mut found = [false, true, false].into_iter();
+                for () in puts {
+                    moves.saw((300.0, 200.0));
+                    thread::sleep(Duration::from_millis(10));
+                    moves.over_own(found.next().unwrap_or(false));
+                }
+            });
+            let put = || to_loop.send(()).unwrap();
+            assert_eq!(moves.anew(put, |_| (), LONG, || true), Some(2));
+            drop(to_loop);
         });
     }
 

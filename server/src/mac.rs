@@ -1067,8 +1067,9 @@ unsafe fn sink_button_event(
 static SINK_LEFT: AtomicBool = AtomicBool::new(false);
 
 /// Longest the button-up of the sink's drag waits for the drag to see where
-/// the mouse is ([`dnd::sink_mac::see_move`]). The calls for the sink wait as
-/// long, behind it; the capture goes on.
+/// the mouse is ([`dnd::sink_mac::see_move`]), and as long again for what is
+/// there to answer. The calls for the sink wait as long, behind it; the
+/// capture goes on.
 const SEE_MOVE_WAIT: Duration = Duration::from_secs(3);
 
 /// Where the mouse button that went up last did, until [`went_up_at`] asks.
@@ -1134,6 +1135,12 @@ unsafe fn for_sink(ty: u32, event: CGEventRef) {
             CGEventSetType(event, LEFT_MOUSE_DRAGGED);
             CGEventSetIntegerValueField(event, MOUSE_BUTTON_NUMBER, 0);
         }
+    }
+    if matches!(
+        ty,
+        MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED
+    ) {
+        dnd::sink_mac::move_goes_in();
     }
 }
 
