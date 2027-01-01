@@ -2254,14 +2254,58 @@ mod tests {
         assert!(!asked, "a session was opened for a server that cannot run");
     }
 
+    /// A port nothing gets that asks the system for any port: the `n`th, by
+    /// this process, of those outside `any`, the range the system gives out
+    /// for a bind to port 0 and for a connection (all of them when that
+    /// leaves too few).
+    fn port_of_its_own(any: (u16, u16), n: u16) -> u16 {
+        let (first, count) = [
+            (1024, any.0.saturating_sub(1025)),
+            (any.1, u16::MAX - any.1),
+        ]
+        .into_iter()
+        .map(|(before, count)| (u32::from(before) + 1, u32::from(count)))
+        .max_by_key(|r| r.1)
+        .filter(|r| r.1 >= 1000)
+        .unwrap_or((1025, 64510));
+        let nth = std::process::id()
+            .wrapping_mul(7919)
+            .wrapping_add(u32::from(n) * 101);
+        (first + nth % count) as u16
+    }
+
+    #[test]
+    fn a_port_of_its_own_is_one_the_system_gives_to_nobody() {
+        for n in 0..2000 {
+            let p = port_of_its_own((32768, 60999), n);
+            assert!((1025..32768).contains(&p), "{p}");
+            let p = port_of_its_own((1024, 49151), n);
+            assert!(p > 49151, "{p}");
+            assert!(port_of_its_own((1024, 65535), n) > 1024);
+        }
+        let near = |n| port_of_its_own((32768, 60999), n);
+        assert_ne!(near(0), near(1));
+    }
+
     #[test]
     fn a_client_is_refused_while_the_first_session_is_opened() {
         let status = Status::new();
-        // Another test may have the UDP port of a free TCP one, or take it.
+        // Whatever binds port 0 while the ports are let go of here (most
+        // tests do, on this address or on all of them) would take the
+        // client, as would the client itself, connecting from the port it
+        // connects to: so a port the system does not give out.
+        let any = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .ok()
+            .and_then(|s| {
+                let mut ends = s.split_whitespace().map(str::parse);
+                Some((ends.next()?.ok()?, ends.next()?.ok()?))
+            })
+            .unwrap_or((32768, 60999));
+        // Something else may have it, or its UDP port, or take either.
         let (addr, r) = (0..20)
-            .find_map(|_| {
-                let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                let addr = free.local_addr().unwrap();
+            .find_map(|n| {
+                let addr = SocketAddr::from(([127, 0, 0, 1], port_of_its_own(any, n)));
+                let free = std::net::TcpListener::bind(addr).ok()?;
                 let udp = std::net::UdpSocket::bind(addr);
                 drop((free, udp.ok()?));
                 let r = open_first(addr, &status, |_| {
@@ -2271,7 +2315,7 @@ mod tests {
                     if source.kind() == std::io::ErrorKind::AddrInUse);
                 (!taken).then_some((addr, r))
             })
-            .expect("a port no other test has");
+            .expect("a port nothing else has");
         let refused = r.unwrap().unwrap().unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
         // And the ports are there to be bound after it.
