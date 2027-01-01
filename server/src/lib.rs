@@ -1686,6 +1686,10 @@ impl Sessions {
         };
         p.map_or(0, |p| {
             p.dragging = on.is_some();
+            // The button went there before the drag was known to.
+            if p.dragging && p.button() {
+                p.doubted = p.sent;
+            }
             p.sent
         })
     }
@@ -5151,6 +5155,8 @@ struct Pressed {
     /// heard of those, though they went in (see [`Pressed::went_in`]). 0 for
     /// none.
     doubted: u64,
+    /// When the input left it, until more goes there.
+    left: Option<Instant>,
     /// When each of `presses` was pressed.
     began: BTreeMap<Press, Instant>,
     /// Those of them that an earlier session was sent, which the user's Floe may
@@ -5200,6 +5206,7 @@ impl Pressed {
             return;
         }
         self.sent += 1;
+        self.left = None;
         if self.dragging {
             self.doubted = self.sent;
         }
@@ -5291,6 +5298,7 @@ impl Pressed {
         for p in &mut self.presses {
             p.1 = false;
         }
+        self.left = Some(Instant::now());
     }
 
     /// The first `n` of those counted went in. What was let go of during a
@@ -8064,6 +8072,49 @@ where
         }
     }
 
+    /// The input left the user's Floe of the client of session `id`, which
+    /// knows, and nothing is on its way to its input helper: that one lets go
+    /// now of what the user's Floe let go of in a drag and is down still
+    /// ([`Pressed::went_in`]). The cursor may not go there again for long, and
+    /// as it does, a button down is a new one. Kept all the same, for the next
+    /// helper.
+    fn tell_doubted(&self, id: u64) {
+        let of = |id: Option<u64>| self.members.iter().find(|m| Some(m.id) == id);
+        let (Some(h), Some(u)) = (
+            of(self.beside(id, true)).or(of(Some(id)).filter(|m| m.helper)),
+            of(self.beside(id, false)).or(of(Some(id)).filter(|m| !m.helper)),
+        ) else {
+            return;
+        };
+        let there = matches!(self.watch.get().cursor, layout::Cursor::Client(_))
+            && self.target == Some(u.id);
+        if h.hangs || !h.hears || !h.late.load(Ordering::Acquire) || there {
+            return;
+        }
+        let answered = lock(&u.pulse).answered;
+        if !lock(&h.pulse).waiting.is_empty() {
+            return;
+        }
+        let mut desk = lock(&self.motions.desk);
+        let Some(p) = desk.pressed.iter_mut().find(|p| p.session == u.id) else {
+            return;
+        };
+        let knows = |left: Instant| answered.is_some_and(|(at, _)| at > left);
+        if p.known < p.doubted || !p.left.is_some_and(knows) {
+            return;
+        }
+        p.left = None;
+        let to = p.doubted;
+        let mut told = false;
+        for &(press, ..) in p.presses.iter().filter(|p| !p.1 && p.2 <= to) {
+            h.out.send(press.note(false));
+            told = true;
+        }
+        if told {
+            h.out.send(Msg::Helper(HelperNote::Kept));
+        }
+    }
+
     /// Client `id`, which takes `Msg::Helper`, answered a ping: what it was
     /// sent before that went in. Looks whether its client's other
     /// connection still answers too, and whether a drag there is held up.
@@ -8087,6 +8138,7 @@ where
             p.heard(passed);
             p.went_in(presses);
         }
+        self.tell_doubted(id);
         let Some(other) = self.beside(id, !m.helper) else {
             return;
         };
@@ -13383,6 +13435,37 @@ mod tests {
                 (m == key(48, true)).then_some(())
             });
             assert!(told, "gone {gone}: the button may be down there still");
+        }
+    }
+
+    /// The cursor leaves as Windows may have dropped what the user's Floe let
+    /// go of in a drag, or lets go of as it leaves: the helper looks at it then,
+    /// not once the cursor is there again.
+    #[test]
+    fn what_was_let_go_of_in_a_drag_is_told_to_the_helper_as_the_cursor_leaves() {
+        for held in [false, true] {
+            let two = two_clients(&format!("helped-drag-left-{held}"), false, true);
+            let h = hello_as(two.addr, "a", 1920, 1080, true).0;
+            let _socket = punch_with(&h, two.addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+            let (helper, say) = answering(h);
+            lock(&say).send(&note(HelperNote::Hears)).unwrap();
+            wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            says(&say, Msg::Turn { mine: true });
+            two.drag_onto_a("one.txt");
+            if !held {
+                two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            }
+            let told = |m: &Msg| *m == Press::Button(BUTTON_LEFT).note(false);
+            none_within(&helper, 2 * PING_QUICK.as_millis() as u64, |m| {
+                tells_input(m)
+            });
+            two.script.send(Input::Raw(-5000, 0)).unwrap();
+            wait_got(&two.a, 5, |m| (m == Msg::Leave).then_some(()));
+            wait_got(&helper, 4, |m| {
+                assert!(!matches!(m, Msg::Enter { .. }), "held {held}");
+                told(&m).then_some(())
+            });
+            assert_eq!(next_got(&helper), note(HelperNote::Kept));
         }
     }
 
