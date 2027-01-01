@@ -8112,10 +8112,18 @@ pub(crate) mod tests {
         let paste = Arc::new(FakePaste::default());
         b.paste_to(Some(paste.clone()));
         slowed(&b);
+        // The sender is held at the drag's first piece until the copy for
+        // the clipboard is listed behind it, so its offer goes before the
+        // rest of the drag's however long this thread takes: the folder of
+        // a drag's copy that is in goes when the next copy starts.
+        let (held, go) = stuck_sending(&a);
         assert!(a.send_as(drag, vec![src.join("big.bin")]));
         until_listed(&a);
+        held.recv_timeout(Duration::from_secs(10)).unwrap();
         coming_in(&b, &[drag], |t| !t.entries.is_empty());
         let clip = a.send(vec![src.join("small.txt")]).unwrap();
+        until_listed(&a);
+        go.send(()).unwrap();
         assert_eq!(
             ends_of(&sent, &[drag, clip]),
             [Finished::Sent { id: drag }, Finished::Sent { id: clip }]
