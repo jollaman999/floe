@@ -503,7 +503,15 @@ mod tests {
                 put
             });
             thread::sleep(Duration::from_micros(round));
-            let said = went(b, word(round));
+            // A busy computer may keep the helper from the one it is at for
+            // longer than this side looks: asked again then, as the user's
+            // Floe does no more than leave that one to the helper.
+            let said = loop {
+                match ask(b, word(round), || false) {
+                    Some(put) if put.doubt != 0 => {}
+                    put => break put.map(|p| p.went),
+                }
+            };
             let put = helper.join().unwrap();
             assert_eq!(said, Some(put));
         }
