@@ -350,7 +350,8 @@ pub fn leftovers(
         .collect();
     for &(code, was_held) in taken {
         if let Some((_, vk)) = BUTTONS.iter().find(|(c, _)| *c == code) {
-            if !held.contains(&code) && down(*vk) {
+            // One the other side holds is its to let go of.
+            if !was_held && !held.contains(&code) && down(*vk) {
                 inputs_of(&Op::Button { code, down: false }, &no_desk, &mut out);
             }
             continue;
@@ -1983,6 +1984,8 @@ mod tests {
             leftovers(&gone(&[97, BTN_LEFT]), &none, vk_of, all),
             [up(0xA3, 0x1D, true), left_up]
         );
+        // Pressed anew on the other side: that one's.
+        assert_eq!(leftovers(&[(BTN_LEFT, true)], &none, vk_of, all), []);
         // Pressed here since: this side's to let go of.
         let held = BTreeSet::from([30, BTN_LEFT]);
         assert_eq!(leftovers(&gone(&[30, BTN_LEFT]), &held, vk_of, all), []);

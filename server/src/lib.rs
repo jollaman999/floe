@@ -1478,6 +1478,25 @@ struct Desk {
     /// the input for a drag of files, and the input helper does not say that
     /// it may be theirs ([`Hub::mutes`]).
     mute: Vec<u64>,
+    /// The buttons an input helper was told of as let go of
+    /// ([`HelperNote::HoldsButton`]) and did not answer for yet.
+    unheard: Vec<Unheard>,
+}
+
+/// An input helper looks at what it is told is up this long after it heard,
+/// and somewhat more (`client::winmap::Taken`).
+const LOOKED: Duration = Duration::from_millis(400);
+
+/// A button input helper `helper` of client `name` was told is up. It looks at
+/// that a moment later, and one that hangs only as it gets on: pressed anew on
+/// the user's Floe by then, it would be let go of ([`Desk::presses_anew`]).
+struct Unheard {
+    name: String,
+    helper: u64,
+    button: u8,
+    at: Instant,
+    /// It answered since.
+    heard: bool,
 }
 
 struct Open {
@@ -1488,6 +1507,42 @@ struct Open {
 }
 
 impl Desk {
+    /// Input helper `m` was just told that `presses` are up there.
+    fn told_up(&mut self, m: &Member, presses: &[Press]) {
+        // An older one lets go of what it is told is down.
+        if !m.helper || !m.late.load(Ordering::Acquire) {
+            return;
+        }
+        for press in presses {
+            if let Press::Button(button) = *press {
+                (self.unheard).retain(|u| u.helper != m.id || u.button != button);
+                self.unheard.push(Unheard {
+                    name: m.name.clone(),
+                    helper: m.id,
+                    button,
+                    at: Instant::now(),
+                    heard: false,
+                });
+            }
+        }
+    }
+
+    /// The input helper that is yet to look whether the button `msg` presses on
+    /// session `id`, its client's user's Floe, was let go of before.
+    fn presses_anew(&self, id: u64, name: &str, msg: &Msg) -> Option<(u64, Press)> {
+        if self.unheard.is_empty() {
+            return None;
+        }
+        let Some((press @ Press::Button(button), true)) = Press::of(msg) else {
+            return None;
+        };
+        let its = |u: &&Unheard| {
+            let yet = !u.heard || u.at.elapsed() < LOOKED;
+            yet && u.button == button && u.helper != id && u.name.eq_ignore_ascii_case(name)
+        };
+        self.unheard.iter().find(its).map(|u| (u.helper, press))
+    }
+
     /// What session `id`, of client `name`, was sent down.
     fn of(&mut self, id: u64, name: &str) -> &mut Pressed {
         let i = match self.pressed.iter().position(|p| p.session == id) {
@@ -1634,6 +1689,11 @@ impl Sessions {
             HELD.fetch_add(1, Ordering::Relaxed);
             return Err(msg);
         };
+        // The hub tells its helper first.
+        let of = desk.open.as_ref().filter(|o| o.id == id);
+        if of.is_some_and(|o| desk.presses_anew(id, &o.name, &msg).is_some()) {
+            return Err(msg);
+        }
         let Desk { open, .. } = &mut *desk;
         let Some(open) = open.take_if(|o| o.id == id) else {
             return Err(msg);
@@ -7662,6 +7722,10 @@ where
         if !known && (!counted || !self.members.iter().any(placed)) {
             return;
         }
+        if let Some((helper, press)) = desk.presses_anew(id, self.name_of(id), msg) {
+            (desk.unheard).retain(|u| u.helper != helper || Press::Button(u.button) != press);
+            self.send_to(helper, press.note(true));
+        }
         let p = desk.of(id, self.name_of(id));
         if counted {
             p.takes(msg, None);
@@ -7875,7 +7939,8 @@ where
         if helper {
             // It may hang or be gone before it heard.
             let told = Some((id, Instant::now()));
-            let up = passed.iter().filter(|p| !p.1).map(|p| p.0).collect();
+            let up: Vec<Press> = passed.iter().filter(|p| !p.1).map(|p| p.0).collect();
+            desk.told_up(m, &up);
             leaves_down(&mut self.left_down, &name, up, told);
         }
         // By then it has what is held there.
@@ -7974,7 +8039,7 @@ where
         if !m.notes.load(Ordering::Acquire) {
             return;
         }
-        let desk = lock(&self.motions.desk);
+        let mut desk = lock(&self.motions.desk);
         let held = |press: Press| {
             let its = |&(p, down, _): &(Press, bool, u64), of| p == press && (down || of == id);
             let of = |p: &&Pressed| p.name.eq_ignore_ascii_case(&m.name);
@@ -7991,6 +8056,7 @@ where
         for press in &left {
             m.out.send(press.note(false));
         }
+        desk.told_up(m, &left);
         // After they were sent: a ping from before that says nothing of them.
         let told = Some((id, Instant::now()));
         for l in &mut self.left_down {
@@ -8105,14 +8171,15 @@ where
         }
         p.left = None;
         let to = p.doubted;
-        let mut told = false;
-        for &(press, ..) in p.presses.iter().filter(|p| !p.1 && p.2 <= to) {
+        let up = p.presses.iter().filter(|p| !p.1 && p.2 <= to);
+        let up: Vec<Press> = up.map(|p| p.0).collect();
+        for press in &up {
             h.out.send(press.note(false));
-            told = true;
         }
-        if told {
+        if !up.is_empty() {
             h.out.send(Msg::Helper(HelperNote::Kept));
         }
+        desk.told_up(h, &up);
     }
 
     /// Client `id`, which takes `Msg::Helper`, answered a ping: what it was
@@ -8129,6 +8196,13 @@ where
             let pulse = lock(&m.pulse);
             (pulse.answered, pulse.passed())
         };
+        if let Some((sent, _)) = answered {
+            let mut desk = lock(&self.motions.desk);
+            desk.unheard.retain_mut(|u| {
+                u.heard |= u.helper == id && u.at < sent;
+                !u.heard || u.at.elapsed() < LOOKED
+            });
+        }
         if let Some((_, presses)) = answered
             && let Some(p) = lock(&self.motions.desk)
                 .pressed
@@ -8754,6 +8828,7 @@ where
             self.shared.live.set(s, None);
         }
         self.motions.remove(m.id);
+        (lock(&self.motions.desk).unheard).retain(|u| u.helper != m.id);
         if !replaced {
             let held = self.seat_held.take_if(|h| m.slot == Some(h.slot));
             if self.target == Some(m.id) || held.is_some_and(|h| self.target == Some(h.helper)) {
@@ -13435,6 +13510,49 @@ mod tests {
                 (m == key(48, true)).then_some(())
             });
             assert!(told, "gone {gone}: the button may be down there still");
+        }
+    }
+
+    /// The helper hangs as it is told that the button of a drag is up, and
+    /// another drag begins before it gets on: it hears that the button is down
+    /// again before it looks. Else it lets go of it, and the files are dropped.
+    #[test]
+    fn a_button_pressed_anew_is_told_to_a_helper_that_is_yet_to_look_whether_it_is_up() {
+        for hangs in [true, false] {
+            let two = two_clients(&format!("helped-drag-anew-{hangs}"), false, true);
+            let h = hello_as(two.addr, "a", 1920, 1080, true).0;
+            let _socket = punch_with(&h, two.addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+            let gate = Arc::default();
+            let (helper, say) = answering_held(h, &gate, false);
+            lock(&say).send(&note(HelperNote::Hears)).unwrap();
+            wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            says(&say, Msg::Turn { mine: true });
+            let id = two.drag_onto_a("one.txt");
+            two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            thread::sleep(2 * PING_QUICK);
+            let held = hangs.then(|| lock(&gate));
+            two.say_a(Msg::DragLanded {
+                transfer_id: id,
+                taken: true,
+            });
+            two.say_a(note(HelperNote::DragDone(1)));
+            thread::sleep(Duration::from_millis(50));
+            two.script.send(Input::Raw(1, 0)).unwrap();
+            thread::sleep(if hangs { Duration::ZERO } else { 2 * LOOKED });
+            two.script.send(Input::Raw(-5000, 0)).unwrap();
+            two.drag_onto_a("two.txt");
+            wait_got(&two.a, 5, |m| (m == left(true)).then_some(()));
+            drop(held);
+            let told = all_within(&helper, 300)
+                .into_iter()
+                .filter_map(|m| match m {
+                    Msg::Helper(HelperNote::HoldsButton { button, down }) => Some((button, down)),
+                    _ => None,
+                });
+            let up = (BUTTON_LEFT, false);
+            let all = [up, (BUTTON_LEFT, true)];
+            let all = if hangs { &all[..] } else { &all[..1] };
+            assert_eq!(told.collect::<Vec<_>>(), all);
         }
     }
 
