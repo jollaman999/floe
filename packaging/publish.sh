@@ -137,7 +137,8 @@ $title.
 
 Floe shares one mouse and keyboard between Windows, macOS and Linux computers on the same network. Move the cursor past the edge of one screen and it carries on across the next computer's. The clipboard is shared too, and files can be dragged across. It is open source (Apache-2.0).
 
-The package is the portable exe from the GitHub release, for x64 and arm64: https://github.com/$owner/floe/releases/tag/v$ver
+The package is the single exe from the GitHub release, for x64 and arm64: https://github.com/$owner/floe/releases/tag/v$ver
+There is no separate installer, so the manifest type is portable. Once started, Floe sets itself up from its own window: the input helper, after a UAC prompt, and starting at login.
 
 ## ✅ Checklist
 
