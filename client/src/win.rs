@@ -184,6 +184,7 @@ pub(crate) fn start(
             failures: 0,
             paused: agent,
             agent,
+            extra: if agent { proto::HELPER_INPUT } else { 0 },
             whole: false,
             whole_until_left: false,
             taking: false,
@@ -310,15 +311,9 @@ unsafe extern "system" fn add_monitor(_: HMONITOR, _: HDC, r: *mut RECT, data: L
     1
 }
 
-/// Tells a button of this process from one of the input helper's (see
+/// `extra`: what tells a mouse input of the input helper from others (see
 /// [`crate::stray`]).
-fn made_here(record: &mut INPUT) {
-    if record.r#type == INPUT_MOUSE {
-        record.Anonymous.mi.dwExtraInfo = crate::stray::OURS;
-    }
-}
-
-fn to_win(i: &Input) -> INPUT {
+fn to_win(i: &Input, extra: usize) -> INPUT {
     match *i {
         Input::Mouse {
             dx,
@@ -334,7 +329,7 @@ fn to_win(i: &Input) -> INPUT {
                     mouseData: data,
                     dwFlags: flags,
                     time: 0,
-                    dwExtraInfo: 0,
+                    dwExtraInfo: extra,
                 },
             },
         },
@@ -393,6 +388,8 @@ struct Injector {
     paused: bool,
     /// This is the input helper.
     agent: bool,
+    /// See [`to_win`].
+    extra: usize,
     /// The server has the input helper take all of this client's input
     /// ([`Cmd::Helped`]); ended while the input is here, it goes on until
     /// that leaves (`whole_until_left`).
@@ -721,7 +718,7 @@ impl Injector {
             "putting right {} key(s) and button(s) the other side left up or down",
             inputs.len()
         ));
-        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        let records = self.records(&inputs);
         self.send(&records);
     }
 
@@ -749,7 +746,7 @@ impl Injector {
             self.note.holds(self.state.state.pressed());
             return;
         }
-        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        let records = self.records(&inputs);
         self.send(&records);
     }
 
@@ -934,21 +931,29 @@ impl Injector {
             }
             if let Some((_, at)) = made.iter().find(|(ops, _)| ops.contains(&i)) {
                 times.push((first..inputs.len(), *at));
+                // The helper these were to go in at may get on by now: a move
+                // it was at comes between two inputs of one `SendInput` too.
+                if let (Op::Button { .. }, Some(at)) = (op, self.last_put) {
+                    for input in &mut inputs[first..] {
+                        *input = winmap::placed(*input, at, &self.layout.desk);
+                    }
+                }
             }
         }
         if inputs.is_empty() {
             self.note.holds(self.state.state.pressed());
             return;
         }
-        let mut records: Vec<INPUT> = inputs.iter().map(to_win).collect();
-        if crate::stray::armed() {
-            records.iter_mut().for_each(made_here);
-        }
+        let mut records = self.records(&inputs);
         for (some, at) in times {
             records[some].iter_mut().for_each(|r| made_at(r, at));
         }
         self.send(&records);
         self.state.state.went_in(batch, since);
+    }
+
+    fn records(&self, inputs: &[Input]) -> Vec<INPUT> {
+        inputs.iter().map(|i| to_win(i, self.extra)).collect()
     }
 
     /// `SendInput`, logging when it starts and stops failing. For the input
@@ -1124,9 +1129,11 @@ impl MoveNow for Injector {
 
     fn helper_put_in(word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
         // What is in front now may not be what they were made for.
-        let made = Duration::from_millis(presses.first()?.ago_ms.into());
-        if crate::windesk::own_front().is_none_or(|own| own.one < made) {
-            return None;
+        if let Some(p) = presses.first() {
+            let made = Duration::from_millis(p.ago_ms.into());
+            if crate::windesk::own_front().is_none_or(|own| own.one < made) {
+                return None;
+            }
         }
         crate::board::put_in(word, first, presses, |p| {
             let code = match p.button {
@@ -1149,7 +1156,7 @@ impl MoveNow for Injector {
     /// motion, with no allocation. A failed `SendInput` (another desktop is
     /// active) is logged and not retried, as in `apply`.
     fn move_now(&mut self, p: Pos) -> bool {
-        if self.gate.as_ref().is_some_and(Gate::closed) {
+        if self.gate.as_mut().is_some_and(Gate::closed) {
             return true;
         }
         if self.state.state.held() != 0 {
@@ -1172,7 +1179,7 @@ impl MoveNow for Injector {
             y: y as f32,
         };
         if winmap::inputs_of(&op, &self.layout.desk, &mut self.inputs) {
-            let record = [to_win(&self.inputs[0])];
+            let record = [to_win(&self.inputs[0], self.extra)];
             self.send(&record);
         }
         self.log_stats();
@@ -1187,7 +1194,7 @@ impl MoveNow for Injector {
     /// that come next: a window that is behind goes on to where the cursor
     /// is.
     fn path_now(&mut self, points: &[Pos]) -> bool {
-        if self.gate.as_ref().is_some_and(Gate::closed) {
+        if self.gate.as_mut().is_some_and(Gate::closed) {
             return true;
         }
         if !self.takes_direct() {
@@ -1236,7 +1243,7 @@ impl MoveNow for Injector {
                 if apart {
                     input = winmap::uncoalesced(input);
                 }
-                records.push(to_win(&input));
+                records.push(to_win(&input, self.extra));
                 self.moves += 1;
                 self.status.count_motion();
             }

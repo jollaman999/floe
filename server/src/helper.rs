@@ -962,6 +962,8 @@ mod tests {
             "too long ago"
         );
         assert!(!ours(0));
+        // A client's, on the same computer.
+        assert!(!ours(proto::HELPER_INPUT));
         assert!(ours(INJECTED));
         assert!(ours(INJECTED_SINK));
     }

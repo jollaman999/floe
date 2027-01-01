@@ -8,7 +8,9 @@
 //! while it puts some in, nobody knows of these: what the system has down
 //! tells once it is gone, and until then they are left to it. A button takes
 //! Windows 20 ms, so that is not rare: one alone goes in here, if what the
-//! helper is at can be kept from going in later (`crate::stray`).
+//! helper is at can be kept from going in later (`crate::stray`). So is a
+//! move it is at, which would come between the cursor's place and a button
+//! put in here, or leave the cursor where it was long ago.
 //!
 //! Closing takes the word that the server gave the helper over its own
 //! connection, new each time the input comes to it. Nobody else can stop the
@@ -28,6 +30,10 @@ pub(crate) struct Board {
     closed: AtomicU64,
     /// See [`told`].
     count: AtomicU64,
+    /// The last word the helper saw in `closed`. It puts one batch in after
+    /// the other and looks before each: none from before is on its way by
+    /// then.
+    seen: AtomicU64,
 }
 
 /// [`Board::count`] while some go in, or when it is not told: how many go in,
@@ -58,9 +64,10 @@ const LOOKS_FOR: Duration = Duration::from_millis(50);
 const MOVES_AFTER: Duration = Duration::from_millis(200);
 
 impl Board {
-    /// All the helper tells.
-    pub(crate) fn count(&self) -> u64 {
-        self.count.load(Ordering::SeqCst)
+    /// Whether the helper has yet to see that it was asked with `word`: what
+    /// it is at, if anything, was on its way before that.
+    pub(crate) fn is_at_one_before(&self, word: u64) -> bool {
+        self.closed.load(Ordering::SeqCst) == word && self.seen.load(Ordering::SeqCst) != word
     }
 
     /// Whether some go in, and how many.
@@ -168,6 +175,24 @@ pub(crate) fn went_in(
     Some(put.went + went as u64)
 }
 
+/// Whether the helper may be at a button of `presses` that still goes in
+/// there, as [`went_in`] has it.
+pub(crate) fn leaves_button(
+    put: Put,
+    first: u64,
+    presses: &[LatePress],
+    went: Option<u64>,
+) -> bool {
+    let at = (put.went + 1).saturating_sub(first);
+    let at = usize::try_from(at).unwrap_or(usize::MAX);
+    went != Some(put.went)
+        && presses
+            .iter()
+            .skip(at)
+            .take(put.doubt as usize)
+            .any(|p| p.button.is_some())
+}
+
 /// The helper's side: the keys and buttons it puts in, from one
 /// [`Gate::stamp`] on.
 #[derive(Debug, Default)]
@@ -181,6 +206,8 @@ pub(crate) struct Gate {
     hidden: bool,
     /// Asked as the count was told: no more go in.
     asked: bool,
+    /// What [`Board::seen`] has.
+    seen: u64,
 }
 
 impl Gate {
@@ -212,14 +239,20 @@ impl Gate {
 
     /// The user's Floe asked: what is here still is not to go in. Not when
     /// it was not told how many did: then it leaves all of them to this side.
-    pub(crate) fn closed(&self) -> bool {
+    pub(crate) fn closed(&mut self) -> bool {
         self.is_asked() && (self.asked || !self.hidden)
     }
 
-    fn is_asked(&self) -> bool {
-        self.board
-            .zip(self.now)
-            .is_some_and(|(b, (word, _))| b.closed.load(Ordering::SeqCst) == word)
+    fn is_asked(&mut self) -> bool {
+        let Some(b) = self.board else {
+            return false;
+        };
+        let asked = b.closed.load(Ordering::SeqCst);
+        if asked != self.seen {
+            self.seen = asked;
+            b.seen.store(asked, Ordering::SeqCst);
+        }
+        self.now.is_some_and(|(word, _)| word == asked)
     }
 
     /// `n` are to go in now; false when they are not to. The count is told
@@ -384,6 +417,54 @@ mod tests {
         went(b, word(11));
         g.stamp(word(11), 300);
         assert!(!g.goes(1, true));
+    }
+
+    #[test]
+    fn a_helper_is_at_a_move_from_before_it_was_asked_until_it_looks_again() {
+        let (mut g, b) = gate();
+        g.stamp(word(1), 0);
+        assert!(!g.closed(), "a move goes in");
+        assert!(!b.is_at_one_before(word(1)), "nobody asked");
+        assert_eq!(went(b, word(1)), Some(0));
+        assert!(b.is_at_one_before(word(1)), "it says nothing of that move");
+        assert!(g.closed());
+        assert!(!b.is_at_one_before(word(1)));
+
+        // Asked as it is at a button, and again with the next word.
+        g.leaves();
+        g.stamp(word(2), 0);
+        assert!(g.goes(1, true));
+        b.closed.store(word(2), Ordering::SeqCst);
+        assert!(b.is_at_one_before(word(2)));
+        g.went(1, true);
+        assert!(b.is_at_one_before(word(2)), "it has yet to look");
+        assert!(!g.goes(1, true));
+        assert!(!b.is_at_one_before(word(2)));
+
+        // The input left it before it was asked: what it puts in next is new.
+        g.stamp(word(3), 0);
+        g.leaves();
+        went(b, word(3));
+        assert!(b.is_at_one_before(word(3)));
+        assert!(!g.closed());
+        assert!(!b.is_at_one_before(word(3)));
+    }
+
+    #[test]
+    fn a_button_left_to_the_helper_is_told_from_keys_and_from_one_caught() {
+        let presses = [key(30, true), button(true), button(false), key(30, false)];
+        let left = |went, doubt, to| {
+            let put = Put {
+                went,
+                doubt,
+                gone: false,
+            };
+            leaves_button(put, 5, &presses, to)
+        };
+        assert!(!left(5, 1, Some(5)), "it goes in here");
+        assert!(left(5, 1, Some(6)) && left(4, 2, None) && left(5, 2, Some(7)));
+        assert!(!left(4, 1, Some(5)) && !left(7, 1, Some(8)) && !left(4, 1, None));
+        assert!(!left(4, 0, Some(4)));
     }
 
     #[test]

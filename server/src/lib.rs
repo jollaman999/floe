@@ -4842,6 +4842,16 @@ impl Pressed {
         }
     }
 
+    /// [`Pressed::late`] when all are known to have gone in.
+    fn none_late(&self) -> Option<Msg> {
+        let word = self.word.filter(|_| self.worded.is_none())?;
+        (self.known == self.sent).then(|| Msg::Late {
+            word,
+            first: self.sent + 1 - self.base,
+            presses: Vec::new(),
+        })
+    }
+
     /// When the first of [`Pressed::late`] was sent, if there are any.
     fn late_since(&self) -> Option<Instant> {
         self.word.filter(|_| self.worded.is_none())?;
@@ -6732,7 +6742,7 @@ where
         // on a UAC prompt or the lock screen are not for it.
         let takes_late = m.late.load(Ordering::Acquire) && (helper || m.claims);
         let front = self.front.take().filter(|f| f.user == id);
-        let mut late = None;
+        let (mut late, mut none_late) = (None, None);
         let mut catches_up = None;
         let mut desk = lock(&self.motions.desk);
         if helper && takes_late {
@@ -6795,6 +6805,12 @@ where
                         // What it says of them is said there.
                         p.presses.retain(|&(.., at)| at < first);
                     }
+                } else if !helper
+                    && takes_late
+                    && m.dragging.is_none()
+                    && other.is_some_and(|o| o.hangs)
+                {
+                    none_late = p.none_late();
                 }
                 if !helper && p.presses.iter().any(|p| p.1) {
                     self.forgets.push(Forgets {
@@ -6808,6 +6824,9 @@ where
                 began.append(&mut p.began);
                 p.waiting.clear();
             }
+        }
+        if let Some(none_late) = none_late {
+            m.out.send(none_late);
         }
         if passed.is_empty() && late.is_none() {
             return;
@@ -12380,6 +12399,40 @@ mod tests {
             }
             assert!(since.elapsed() < Duration::from_secs(20), "never");
         }
+    }
+
+    #[test]
+    fn a_helper_that_hangs_with_nothing_left_to_put_in_is_asked_all_the_same() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE));
+        let (user, _user_say) = answering_own(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let hung = answering_until(h, stopped.clone());
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::Here));
+        // Both went in before it hangs.
+        for down in [true, false] {
+            script.send(Input::Key(0x42, 0x30, down)).unwrap();
+        }
+        thread::sleep(PING_QUICK * 3);
+        stopped.store(true, Ordering::Release);
+        let _hung = hung.join().unwrap();
+        let mut entered = false;
+        wait_moving(&script, &user, |m| {
+            entered |= matches!(m, Msg::Enter { .. });
+            if let Msg::Late { first, presses, .. } = m {
+                assert_eq!((*first, presses.len()), (3, 0));
+                assert!(entered, "the cursor has its place by then");
+            }
+            matches!(m, Msg::Late { .. })
+        });
     }
 
     #[test]

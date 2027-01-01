@@ -110,6 +110,11 @@ pub use trail::{BUTTON_COUNTS, Spot};
 /// goes up, add the release that speaks it to [`RELEASES`].
 pub const PROTOCOL_VERSION: u16 = 8;
 
+/// `dwExtraInfo` of what an input helper puts in with the mouse on Windows,
+/// for its user's Floe to tell it. Not what a server marks its own input with:
+/// the hooks of one on the same computer pass that by, and drop button-ups.
+pub const HELPER_INPUT: usize = 0x466C_6F68;
+
 /// The most characters of the Floe version a peer says it runs that are kept.
 pub const APP_MAX: usize = 64;
 

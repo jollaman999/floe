@@ -1629,7 +1629,8 @@ impl Injecting<'_> {
         let pointer = self.pointer;
         let decide = &mut |o: &mut Order, now: &mut Vec<Cmd>| {
             now.clear();
-            let mut moved = false;
+            // With none of them, a move of the helper may have come since.
+            let mut moved = steps.is_empty();
             for step in steps {
                 if let Step::Goes(p) = step {
                     now.push(Cmd::Ago(p.ago_ms.max(1)));
@@ -2055,6 +2056,13 @@ fn control_loop(
                 .then(|| direct.and_then(|d| d.helper_put_in(*word, *first, presses)))
                 .flatten();
             let steps = late::steps(*first, presses, went);
+            if presses.is_empty() {
+                // Only its moves may still come.
+                if went.is_some() && !inject.late(&steps) {
+                    return "injector stopped".into();
+                }
+                continue;
+            }
             let goes = steps.iter().filter(|s| matches!(s, Step::Goes(_)));
             log(format!(
                 "the input helper had yet to answer for {} key(s) and button(s): {}",
@@ -5413,6 +5421,20 @@ mod tests {
             ]
         );
         assert!(SETTLED.load(Ordering::Acquire), "before the cursor moved");
+        // With none left, a move of the helper may have taken the cursor
+        // elsewhere since it entered.
+        conn.send(&Msg::Late {
+            word: 7,
+            first: 8,
+            presses: Vec::new(),
+        })
+        .unwrap();
+        conn.send(&Msg::Ping { t_us: 10 }).unwrap();
+        while conn.recv().unwrap() != (Msg::Pong { t_us: 10 }) {}
+        assert_eq!(
+            cmd_rx.try_iter().collect::<Vec<_>>(),
+            [Cmd::Ago(0), Cmd::Motion(Pos::new(1, 2))]
+        );
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }

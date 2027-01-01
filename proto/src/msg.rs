@@ -419,7 +419,8 @@ pub enum Msg {
     /// buttons that one had yet to answer for, oldest first, at most
     /// [`MAX_LATE`]. The first is number `first` of those sent
     /// to it. Those it did not put in go in here: it says how many it did to
-    /// who knows its `word` ([`HelperNote::Word`]).
+    /// who knows its `word` ([`HelperNote::Word`]). None of them when it had
+    /// answered for all: no move it is still at is to go in either.
     Late {
         word: u64,
         first: u64,

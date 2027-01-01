@@ -390,6 +390,36 @@ pub fn uncoalesced(input: Input) -> Input {
     }
 }
 
+/// `input`, a press or a release of a button, at (`x`, `y`) whatever moved the
+/// cursor before it: one record moves it there and presses. Two do not keep
+/// another program's move out, not in one `SendInput` either.
+pub fn placed(input: Input, (x, y): (i32, i32), desk: &Rect) -> Input {
+    let mut at = Vec::new();
+    let (x, y) = (x as f32, y as f32);
+    inputs_of(&Op::MoveTo { x, y }, desk, &mut at);
+    match (input, &at[..]) {
+        (
+            Input::Mouse {
+                dx: 0,
+                dy: 0,
+                data,
+                flags,
+            },
+            &[
+                Input::Mouse {
+                    dx, dy, flags: to, ..
+                },
+            ],
+        ) => Input::Mouse {
+            dx,
+            dy,
+            data,
+            flags: flags | to,
+        },
+        _ => input,
+    }
+}
+
 /// How far, in pixels, a stroke may pass from the line through the moves kept
 /// apart ([`uncoalesced`]) before one more is: more than the steps of a
 /// slanting line on whole pixels do.
@@ -1391,6 +1421,49 @@ mod tests {
                     p,
                     "65535 {origin} {size} {p}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_is_pressed_and_let_go_of_where_it_was() {
+        // A monitor left of the main one.
+        let desk = Rect {
+            x: -1920,
+            y: 0,
+            w: 4480,
+            h: 1440,
+        };
+        let one = |op: Op| {
+            let mut out = Vec::new();
+            assert!(inputs_of(&op, &desk, &mut out));
+            assert_eq!(out.len(), 1);
+            out[0]
+        };
+        for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA] {
+            for (down, (x, y)) in [(true, (-1900, 7)), (false, (2559, 1439))] {
+                let button = one(Op::Button { code, down });
+                let to = one(Op::MoveTo {
+                    x: x as f32,
+                    y: y as f32,
+                });
+                let (
+                    Input::Mouse { data, flags, .. },
+                    Input::Mouse {
+                        dx, dy, flags: how, ..
+                    },
+                ) = (button, to)
+                else {
+                    panic!("{button:?}, {to:?}");
+                };
+                let want = Input::Mouse {
+                    dx,
+                    dy,
+                    data,
+                    flags: flags | how,
+                };
+                assert_eq!(placed(button, (x, y), &desk), want);
+                assert_ne!(how & MOUSEEVENTF_VIRTUALDESK, 0);
             }
         }
     }

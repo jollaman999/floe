@@ -1,5 +1,5 @@
 //! Where the input helper of a session keeps, for the user's Floe there, how
-//! many keys and buttons went in ([`crate::late::Board`]): 16 bytes of shared
+//! many keys and buttons went in ([`crate::late::Board`]): 24 bytes of shared
 //! memory. It can be read, and the helper stopped, while the helper hangs or
 //! once it is gone. Only the helper keeps its name, so that goes with it.
 //!
@@ -216,10 +216,13 @@ pub(crate) fn put_in(
 ) -> Option<u64> {
     let board = opened()?;
     let put = late::ask(&board, word, || gone(NAME, &board))?;
-    // Before it is read whether the system has the button down.
-    let count = board.count();
-    let catches = |p: &LatePress| crate::stray::catch(&board, count, p.down);
-    late::went_in(put, first, presses, pressed, catches)
+    let caught = !put.gone && crate::stray::catch_moves(&board, word);
+    let catches = |_: &LatePress| caught && crate::stray::catch_presses();
+    let went = late::went_in(put, first, presses, pressed, catches);
+    if caught && late::leaves_button(put, first, presses, went) {
+        crate::stray::let_moves();
+    }
+    went
 }
 
 #[cfg(test)]
