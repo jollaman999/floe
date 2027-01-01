@@ -12228,7 +12228,29 @@ mod tests {
         wait_for("the client", || watch.get().clients.len() == 1);
         let mut h = hello_as(addr, "a", 1920, 1080, true).0;
         let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
-        let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+        // The user's Floe says that it gets on all the while, as busy as it
+        // is; the helper once it does.
+        let mut senders =
+            [&u, &h].map(|c| c.motion_sender(UdpSocket::bind("127.0.0.1:0").unwrap(), addr));
+        let (ended, helper_on) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        for s in &mut senders {
+            s.send(takes, 0).unwrap();
+        }
+        let beating = {
+            let (ended, helper_on) = (ended.clone(), helper_on.clone());
+            thread::spawn(move || {
+                while !ended.load(Ordering::Acquire) {
+                    senders[0].send(takes, KEEPALIVE_BEAT).unwrap();
+                    if helper_on.load(Ordering::Acquire) {
+                        senders[1].send(takes, KEEPALIVE_BEAT).unwrap();
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            })
+        };
         // Takes a while over what the helper left.
         let puts_in = Arc::new(AtomicBool::new(false));
         let (user, user_say) = {
@@ -12281,11 +12303,13 @@ mod tests {
             }
             matches!(m, Msg::Late { .. })
         });
+        helper_on.store(true, Ordering::Release);
         let (helper, _helper_say) = answering(h);
         let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
         // The one from before it hung.
         wait_got(&helper, 5, |m| (m == note(HelperNote::Kept)).then_some(m));
-        for _ in 0..30 {
+        // Longer than a side that does not get on is waited for.
+        for _ in 0..100 {
             script.send(Input::Raw(1, 0)).unwrap();
             none_within(&helper, 10, enters);
         }
@@ -12300,6 +12324,8 @@ mod tests {
         }
         puts_in.store(false, Ordering::Release);
         wait_moving(&script, &helper, enters);
+        ended.store(true, Ordering::Release);
+        beating.join().unwrap();
     }
 
     #[test]
