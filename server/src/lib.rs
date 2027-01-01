@@ -2946,6 +2946,17 @@ mod motion_tests {
         got
     }
 
+    /// How many positions went out, once `n` did: one that comes as the
+    /// thread re-sends an older one is left to it, and it may be a while
+    /// until that one runs on a busy computer.
+    fn sent_by_now(out: &MotionOut, n: u64) -> u64 {
+        let until = Instant::now() + Duration::from_secs(5);
+        while out.sent() < n && Instant::now() < until {
+            thread::sleep(Duration::from_micros(200));
+        }
+        out.sent()
+    }
+
     /// The datagrams that come to `sock` until none comes for its read
     /// timeout, as they came.
     /// In the order they went out: some systems (WSL 2) now and then turn
@@ -2970,7 +2981,7 @@ mod motion_tests {
         out.send(4, 7, (32, 0));
         out.send(4, 7, (32, 0));
         // Fractions alone changed: not sent at all.
-        assert_eq!(out.sent(), 3);
+        assert_eq!(sent_by_now(&out, 3), 3);
         let got = datagrams(&sock);
         // As a receiver of 0.2.2 or older reads them.
         let mut filter = MotionFilter::new(client.udp_rx_key());
@@ -3000,7 +3011,7 @@ mod motion_tests {
         out.send(3, 7, (0, 0));
         out.send(3, 7, (128, 0));
         out.send(4, 7, (32, 5));
-        assert_eq!(out.sent(), 3);
+        assert_eq!(sent_by_now(&out, 3), 3);
         let mut filter = MotionFilter::new(client.udp_rx_key());
         let mut got = Vec::new();
         for d in datagrams(&sock) {
@@ -3018,7 +3029,7 @@ mod motion_tests {
         let (mut out, _client) = motion_out(&sock);
         out.send(3, 7, (0, 0));
         out.send(3, 7, (1, 0));
-        assert_eq!(out.sent(), 1);
+        assert_eq!(sent_by_now(&out, 1), 1);
         // Its keepalive said so after the lookup: the flag is shared.
         lock(&out.targets.targets)
             .get(&1)
@@ -3026,11 +3037,11 @@ mod motion_tests {
             .fine
             .store(true, Ordering::Relaxed);
         out.send(3, 7, (2, 0));
-        assert_eq!(out.sent(), 2);
+        assert_eq!(sent_by_now(&out, 2), 2);
         out.select(1);
         out.send(3, 7, (3, 0));
         out.send(3, 7, (4, 0));
-        assert_eq!(out.sent(), 4);
+        assert_eq!(sent_by_now(&out, 4), 4);
     }
 
     /// When the last position goes out again, counted from when it went out:
@@ -3254,7 +3265,7 @@ mod motion_tests {
             out.send(x, 7, (0, 0));
         }
         out.flush_newest();
-        assert_eq!(out.sent(), 1);
+        assert_eq!(sent_by_now(&out, 1), 1);
         out.flush();
         assert_eq!(out.sent(), 1, "it went out before");
         // As many as come in a moment are no backlog.
@@ -3262,14 +3273,14 @@ mod motion_tests {
             out.send(x, 8, (0, 0));
         }
         out.flush_newest();
-        assert_eq!(out.sent(), 1 + FEW as u64);
+        assert_eq!(sent_by_now(&out, 1 + FEW as u64), 1 + FEW as u64);
         // A client without trails gets a stroke's positions one by one.
         button(&mut out, true);
         for x in 51..=60 {
             out.send(x, 7, (0, 0));
         }
         out.flush_newest();
-        assert_eq!(out.sent(), 11 + FEW as u64);
+        assert_eq!(sent_by_now(&out, 11 + FEW as u64), 11 + FEW as u64);
         let mut got = xs(&arrivals(&mut rx, &out, 0));
         got.dedup();
         let few = 1..=FEW as i32;
@@ -3294,7 +3305,10 @@ mod motion_tests {
                 out.flush_newest();
             }
         }
-        assert_eq!(out.sent(), 1000 / (TRAIL_MOST as u64 / 2));
+        assert_eq!(
+            sent_by_now(&out, 1000 / (TRAIL_MOST as u64 / 2)),
+            1000 / (TRAIL_MOST as u64 / 2)
+        );
         out.flush();
         let sent = datagrams(&sock);
         for lost in [None, Some(0), Some(1)] {
@@ -3681,7 +3695,7 @@ mod motion_tests {
         out.send(5, 6, (0, 0));
         out.flush();
         log_through(None);
-        assert_eq!(out.sent(), 1);
+        assert_eq!(sent_by_now(&out, 1), 1);
         assert!(logged.try_recv().is_err(), "logged here");
         // The thread takes it with the first re-send.
         let resent = || out.shared.resent.load(Ordering::Relaxed) > 0;
