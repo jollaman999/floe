@@ -5199,6 +5199,16 @@ pub(crate) mod tests {
             }
         }
 
+        /// Waits until no button is held back: [`HeldBack::now`] is true too
+        /// while a thread of the drag has it locked.
+        fn holds_nothing_back(&self) {
+            let deadline = Instant::now() + THREAD_WAIT;
+            while self.ctl.held_back().now() {
+                assert!(Instant::now() < deadline, "still held back");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
         /// Waits until the drag dropped last is over.
         fn ended_drop(&self) {
             let deadline = Instant::now() + THREAD_WAIT;
@@ -5664,12 +5674,7 @@ pub(crate) mod tests {
                 "cancel"
             };
             assert_eq!(a.ended(), ["begin", end], "{how}");
-            // Its threads may still have it locked.
-            let deadline = Instant::now() + THREAD_WAIT;
-            while a.ctl.held_back().now() {
-                assert!(Instant::now() < deadline, "{how}");
-                thread::sleep(Duration::from_millis(1));
-            }
+            a.holds_nothing_back();
         }
     }
 
@@ -5687,7 +5692,7 @@ pub(crate) mod tests {
             assert!((a.ctl.watcher())(&received(42)));
             a.go.send(Ok(())).unwrap();
             a.settled();
-            assert!(!a.ctl.held_back().now());
+            a.holds_nothing_back();
             assert_eq!(a.ctl.cmd(DOWN), Some(DOWN), "its press goes in now");
             a.held(UP, 8);
             assert!(a.injected().is_empty(), "the drag does not follow yet");

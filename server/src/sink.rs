@@ -2566,16 +2566,14 @@ mod tests {
             }
             assert_eq!(*lock(&placed), [5, 10, 10, 20, 20].map(at));
             let until = Instant::now() + wait;
-            while q.gate.as_ref().unwrap().held_back.now() {
-                assert!(Instant::now() < until);
-                thread::sleep(Duration::from_millis(1));
+            // A press that meets the drag's timer at work is held once more.
+            while q.holds(BUTTON_RIGHT, true) {
+                assert!(Instant::now() < until, "over");
+                assert!(q.holds(BUTTON_RIGHT, false));
+                for (button, down) in right {
+                    assert_eq!(put.recv_timeout(wait).unwrap(), (button, down));
+                }
             }
-            let through = || q.waiting.load(Ordering::Acquire) == 0;
-            while !through() {
-                assert!(Instant::now() < until);
-                thread::sleep(Duration::from_millis(1));
-            }
-            assert!(!q.holds(BUTTON_RIGHT, true), "over");
             assert!(!q.holds(BUTTON_RIGHT, false), "over");
         }
     }
