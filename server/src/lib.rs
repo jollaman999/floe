@@ -5020,6 +5020,9 @@ struct Hub<F, C> {
     /// connection, until the cursor enters a client again.
     passed: Option<u64>,
     overdue: Vec<Overdue>,
+    /// What the input helpers of clients may have left down as both their
+    /// connections were lost (see [`Hub::tell_left`]).
+    left_down: Vec<Overdue>,
     forgets: Vec<Forgets>,
     front: Option<Front>,
     /// How many [`Front`] there were.
@@ -5112,6 +5115,7 @@ where
             turns: 0,
             passed: None,
             overdue: Vec::new(),
+            left_down: Vec::new(),
             forgets: Vec::new(),
             front: None,
             fronts: 0,
@@ -6065,6 +6069,7 @@ where
         let id = m.id;
         if entered {
             self.pass_pressed(id);
+            self.tell_left(id);
         }
         if let Some(c) = cursor {
             self.cursor_to(c);
@@ -6551,6 +6556,37 @@ where
             && let Some(m) = self.members.iter_mut().find(|m| m.id == id)
         {
             m.catches_up = catches_up;
+        }
+    }
+
+    /// The cursor entered the input helper `id`: what its client had down as
+    /// both its connections were lost is not any more. One that was still
+    /// there let go of it on its own, but one killed meanwhile did not, and a
+    /// 0.4.x one after it does not know. It looks which of them are down. A
+    /// newer one lets go of what was left by itself, and tells it from what is
+    /// held at the PC.
+    fn tell_left(&mut self, id: u64) {
+        let Some(m) = self.members.iter().find(|m| m.id == id && m.helper) else {
+            return;
+        };
+        let mut left = Vec::new();
+        self.left_down.retain(|l| {
+            let its = l.name.eq_ignore_ascii_case(&m.name);
+            if its {
+                left.extend(&l.presses);
+            }
+            !its
+        });
+        if m.late.load(Ordering::Acquire) {
+            return;
+        }
+        left.sort_unstable();
+        left.dedup();
+        let desk = lock(&self.motions.desk);
+        let its = desk.pressed.iter().find(|p| p.session == id);
+        left.retain(|l| !its.is_some_and(|p| p.presses.iter().any(|p| p.0 == *l)));
+        for press in left {
+            m.out.send(press.note(false));
         }
     }
 
@@ -7096,9 +7132,21 @@ where
             }
         }
         if !replaced {
-            lock(&self.motions.desk)
-                .pressed
-                .retain(|p| !p.name.eq_ignore_ascii_case(&m.name));
+            let mut presses = Vec::new();
+            lock(&self.motions.desk).pressed.retain(|p| {
+                let its = p.name.eq_ignore_ascii_case(&m.name);
+                if its {
+                    presses.extend(p.presses.iter().map(|p| p.0));
+                }
+                !its
+            });
+            if m.notes.load(Ordering::Acquire) && !presses.is_empty() {
+                self.left_down.push(Overdue {
+                    name: m.name.clone(),
+                    helper: true,
+                    presses,
+                });
+            }
             self.overdue
                 .retain(|o| !o.name.eq_ignore_ascii_case(&m.name));
         }
@@ -11204,6 +11252,48 @@ mod tests {
                 key(30, false)
             ]
         );
+    }
+
+    #[test]
+    fn a_new_0_4_helper_looks_at_what_was_down_as_both_were_gone() {
+        for takes in [KEEPALIVE_HELPER, KEEPALIVE_HELPER | KEEPALIVE_LATE] {
+            let (script, addr, watch) = placed_a();
+            let p = pair(addr, &watch, takes, takes);
+            says(&p.helper_say, Msg::Turn { mine: true });
+            script.send(Input::Local(1919, 300)).unwrap();
+            script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
+            input_until(&p.helper, &left(true), 0);
+            // The one killed let go of nothing.
+            lock(&p.helper_say).shutdown().unwrap();
+            lock(&p.user_say).shutdown().unwrap();
+            wait_for("both to go", || watch.get().clients.is_empty());
+            script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+
+            let p = pair(addr, &watch, takes, takes);
+            says(&p.helper_say, Msg::Turn { mine: true });
+            let enter = Msg::Enter { x: 0, y: 300 };
+            let its = |got: Vec<Msg>| -> Vec<Msg> {
+                let at = got.iter().position(|m| *m == enter).unwrap();
+                let word = |m: &Msg| matches!(m, Msg::Helper(HelperNote::Word { .. }));
+                got[at..].iter().filter(|m| !word(m)).cloned().collect()
+            };
+            script.send(Input::Local(1919, 300)).unwrap();
+            let got = its(input_until(&p.helper, &enter, 300));
+            // A newer one sees to it by itself.
+            let all = [enter.clone(), holds(30, false), holds_left(false)];
+            let told = if takes == KEEPALIVE_HELPER { 3 } else { 1 };
+            assert_eq!(got, all[..told], "{takes}");
+            // Once.
+            script.send(Input::Raw(-3000, 0)).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            script.send(Input::Local(1919, 300)).unwrap();
+            let got = its(input_until(&p.helper, &enter, 300));
+            assert_eq!(got, all[..1], "{takes}");
+            let user = input_of(&p.user, 0);
+            assert!(!user.contains(&holds(30, false)), "{user:?}");
+        }
     }
 
     #[test]
