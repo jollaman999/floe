@@ -577,7 +577,9 @@ where
     let pins = cfg.helpers.clone().map(HelperPins);
     #[cfg(test)]
     let slept = tests::SLEPT.with_borrow(Clone::clone);
+    let motions = Motions::default();
     let hub = {
+        let hub_motions = motions.clone();
         let tx = hub_tx.clone();
         let status = status.clone();
         thread::Builder::new().name("hub".into()).spawn(move || {
@@ -585,6 +587,7 @@ where
             let mut hub = Hub::new(plan, tx, watch, status, start_capture, open_clipboard);
             hub.files_root = files_root;
             hub.pins = pins;
+            hub.motions = hub_motions;
             #[cfg(test)]
             {
                 hub.slept = slept;
@@ -606,6 +609,7 @@ where
         pins: cfg.helpers.clone().map(HelperPins),
         hub: hub_tx,
         punchers: Arc::default(),
+        motions,
     });
     serving.punch = Some({
         let (punchers, stop) = (net.punchers.clone(), serving.stop.clone());
@@ -1478,6 +1482,12 @@ struct Desk {
     /// the input for a drag of files, and the input helper does not say that
     /// it may be theirs ([`Hub::mutes`]).
     mute: Vec<u64>,
+    /// The input helpers that said that another window is in front, and of
+    /// which client, which the hub did not get to yet: its user's Floe hears
+    /// of no key pressed now either.
+    other: Vec<(u64, String)>,
+    /// The sessions that are input helpers.
+    helpers: Vec<u64>,
     /// The buttons an input helper was told of as let go of
     /// ([`HelperNote::HoldsButton`]) and did not answer for yet.
     unheard: Vec<Unheard>,
@@ -1561,8 +1571,15 @@ impl Desk {
         &mut self.pressed[i]
     }
 
+    /// Whether `id` is the user's Floe of client `name`, and the input helper
+    /// there just said that another window is in front.
+    fn says_other(&self, id: u64, name: &str) -> bool {
+        let of = |(_, n): &(u64, String)| n.eq_ignore_ascii_case(name);
+        self.other.iter().any(of) && !self.helpers.contains(&id)
+    }
+
     /// Whether `msg`, for session `id` of client `name`, does not go there
-    /// ([`Desk::dead`], [`Desk::mute`]).
+    /// ([`Desk::dead`], [`Desk::mute`], [`Desk::other`]).
     fn drops(&mut self, id: Option<u64>, name: &str, msg: &Msg) -> bool {
         if matches!(msg, Msg::Leave | Msg::Turn { mine: false }) {
             self.dead.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
@@ -1579,7 +1596,7 @@ impl Desk {
             };
             let mutes = down
                 && matches!(press, Press::Key(code) if code != KEY_ESC)
-                && id.is_some_and(|id| self.mute.contains(&id))
+                && id.is_some_and(|id| self.mute.contains(&id) || self.says_other(id, name))
                 && !self.pressed.iter().any(told);
             if mutes {
                 self.dead.push((name.to_owned(), press));
@@ -4513,6 +4530,8 @@ pub(crate) struct Net {
     pins: Option<HelperPins>,
     hub: mpsc::Sender<Event>,
     punchers: Punchers,
+    /// The hub's ([`Hub::motions`]).
+    motions: Motions,
 }
 
 /// Tells the hub that a connection is at its handshake, and when that ended
@@ -4732,8 +4751,10 @@ pub(crate) fn session(
     }
     let reader_thread = {
         let (hub, name, answers) = (hub.clone(), name.clone(), pulse.clone());
+        let motions = net.motions.clone();
         thread::spawn(move || {
             let mut joiner = ClipJoiner::new();
+            let mut proves = proven;
             loop {
                 let event = match reader.recv() {
                     // Its place was behind another message ([`proto::Tail`]):
@@ -4819,12 +4840,18 @@ pub(crate) fn session(
                         // One that had to prove itself did before.
                         if helper && !proven {
                             let fp = HelperProof { key, sig }.proves(&binding, &name);
+                            proves |= fp.is_some();
                             let _ = hub.send(Event::ProofFrom(id, fp));
                         }
                         continue;
                     }
                     Ok(Msg::Helper(HelperNote::Own(own))) => {
                         lock(&answers).unheard += 1;
+                        if proves && !own {
+                            // What is typed goes out without the hub, which
+                            // may be at something else.
+                            lock(&motions.desk).other.push((id, name.clone()));
+                        }
                         let _ = hub.send(Event::OwnFrom(id, own));
                         continue;
                     }
@@ -6008,12 +6035,25 @@ const MAX_EARLY_FILES: usize = 16;
 #[cfg(test)]
 static HEARD: Mutex<Vec<(std::path::PathBuf, Instant)>> = Mutex::new(Vec::new());
 
-/// Hubs to stop once as a keepalive vouches again ([`Event::VouchesAgain`]) or
-/// as a helper says that another window is in front ([`Hub::own_from`]), by the
-/// file each keeps the input helpers' keys in: it tells the first that it is
-/// there, and goes on once the other is told or gone.
+/// Where a test stops a hub: as a keepalive vouches again
+/// ([`Event::VouchesAgain`]), or before it hears that a helper said that another
+/// window is in front ([`Hub::own_from`]).
 #[cfg(test)]
-type Stops = Vec<(std::path::PathBuf, mpsc::Sender<()>, mpsc::Receiver<()>)>;
+#[derive(Clone, Copy, PartialEq)]
+enum StopsAt {
+    Vouches,
+    Other,
+}
+
+/// Hubs to stop once, by the file each keeps the input helpers' keys in: it
+/// tells the first that it is there, and goes on once the other is told or gone.
+#[cfg(test)]
+type Stops = Vec<(
+    std::path::PathBuf,
+    StopsAt,
+    mpsc::Sender<()>,
+    mpsc::Receiver<()>,
+)>;
 #[cfg(test)]
 static STOPS: Mutex<Stops> = Mutex::new(Vec::new());
 
@@ -6390,7 +6430,7 @@ where
                 Event::OwnFrom(id, own) => self.own_from(id, own),
                 Event::VouchesAgain(id) => {
                     #[cfg(test)]
-                    self.stops();
+                    self.stops(StopsAt::Vouches);
                     self.vouches_again(id)
                 }
                 Event::LeavesFrom(id, forget) => self.leaves_from(id, forget),
@@ -7561,6 +7601,9 @@ where
             ),
         }
         (self.shared.live).tells_places(j.id, &j.motion.strokes);
+        if j.helper {
+            lock(&self.motions.desk).helpers.push(j.id);
+        }
         self.motions.insert(j.id, j.motion);
         let socket = j.socket.keep();
         // A client refused for its version before came back updated.
@@ -8849,7 +8892,11 @@ where
             self.shared.live.set(s, None);
         }
         self.motions.remove(m.id);
-        (lock(&self.motions.desk).unheard).retain(|u| u.helper != m.id);
+        {
+            let mut desk = lock(&self.motions.desk);
+            desk.unheard.retain(|u| u.helper != m.id);
+            desk.helpers.retain(|&h| h != m.id);
+        }
         if !replaced {
             let held = self.seat_held.take_if(|h| m.slot == Some(h.slot));
             if self.target == Some(m.id) || held.is_some_and(|h| self.target == Some(h.helper)) {
@@ -9078,6 +9125,20 @@ where
     /// The input helper `id` says whether what is typed may go to its
     /// client's user's Floe; only one that proved itself is heard.
     fn own_from(&mut self, id: u64, own: bool) {
+        #[cfg(test)]
+        if !own {
+            self.stops(StopsAt::Other);
+        }
+        self.own_told(id, own);
+        if !own {
+            let other = &mut lock(&self.motions.desk).other;
+            if let Some(i) = other.iter().position(|o| o.0 == id) {
+                other.remove(i);
+            }
+        }
+    }
+
+    fn own_told(&mut self, id: u64, own: bool) {
         let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
             return;
         };
@@ -9103,8 +9164,6 @@ where
         if !own {
             // Before all else: what is typed goes there without the hub.
             self.mutes();
-            #[cfg(test)]
-            self.stops();
         }
         self.seat_of(id);
         #[cfg(test)]
@@ -9122,14 +9181,14 @@ where
 
     /// See [`STOPS`].
     #[cfg(test)]
-    fn stops(&self) {
+    fn stops(&self, at: StopsAt) {
         let mine = |s: &mut Stops| {
             let pins = self.pins.as_ref()?;
-            let i = s.iter().position(|(file, ..)| *file == pins.0)?;
+            let i = s.iter().position(|s| s.0 == pins.0 && s.1 == at)?;
             Some(s.swap_remove(i))
         };
         let stop = mine(&mut lock(&STOPS));
-        if let Some((_, there, goes_on)) = stop {
+        if let Some((_, _, there, goes_on)) = stop {
             let _ = there.send(());
             let _ = goes_on.recv();
         }
@@ -11650,6 +11709,7 @@ mod tests {
             pins: None,
             hub,
             punchers: Arc::default(),
+            motions: Arc::default(),
         };
         (net, listener, rx)
     }
@@ -16292,7 +16352,7 @@ mod tests {
 
             let (there, is_there) = mpsc::channel();
             let (go_on, goes_on) = mpsc::channel();
-            lock(&STOPS).push((pins.0.clone(), there, goes_on));
+            lock(&STOPS).push((pins.0.clone(), StopsAt::Vouches, there, goes_on));
             hangs.store(true, Ordering::Release);
             let since = Instant::now();
             let mut sent = Vec::new();
@@ -16336,9 +16396,9 @@ mod tests {
 
     /// As an input helper that proved itself and does not have the input yet
     /// says that another window is in front, no key goes to the user's Floe any
-    /// more, which has the input, however long the hub takes for the rest.
+    /// more, which has the input, however long it takes until the hub gets to it.
     #[test]
-    fn no_key_goes_to_the_users_floe_once_the_hub_heard_of_another_window() {
+    fn no_key_goes_to_the_users_floe_once_the_server_heard_of_another_window() {
         let (script, addr, watch, pins) = placed_a_keeping("heard");
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
@@ -16359,7 +16419,7 @@ mod tests {
 
         let (there, is_there) = mpsc::channel();
         let (go_on, goes_on) = mpsc::channel();
-        lock(&STOPS).push((pins.0.clone(), there, goes_on));
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Other, there, goes_on));
         says(&say, note(HelperNote::Own(false)));
         is_there.recv_timeout(Duration::from_secs(5)).unwrap();
         press(31);
