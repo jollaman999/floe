@@ -42,6 +42,10 @@
 //! on every platform.
 
 use std::collections::BTreeMap;
+#[cfg(any(target_os = "macos", test))]
+use std::sync::{Condvar, Mutex, MutexGuard};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 
 use clip::files::Entry;
 
@@ -201,7 +205,76 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MacDragSink, carrying, stop_copies_with};
+pub use imp::{MacDragSink, carrying, see_move, stop_copies_with};
+
+/// The moves a drag was told of, for who waits for one. macOS waits for the
+/// button-up without end when that comes before the drag's loop saw the mouse
+/// where it is: it takes the button-up for a move alone.
+#[cfg(any(target_os = "macos", test))]
+struct Moves {
+    /// How many, and where the last one was.
+    seen: Mutex<(u64, (f64, f64))>,
+    told: Condvar,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Moves {
+    /// How long a move to another place may have been the one waited for,
+    /// with the mouse moved on since: the drag is told of the last one alone.
+    const NEXT: Duration = Duration::from_millis(100);
+
+    const fn new() -> Moves {
+        Moves {
+            seen: Mutex::new((0, (0.0, 0.0))),
+            told: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, (u64, (f64, f64))> {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn saw(&self, at: (f64, f64)) {
+        let mut seen = self.lock();
+        *seen = (seen.0 + 1, at);
+        self.told.notify_all();
+    }
+
+    /// The drag is over: who waits is to look again whether one goes on.
+    fn over(&self) {
+        drop(self.lock());
+        self.told.notify_all();
+    }
+
+    /// Has `put` move the mouse to `at`, and waits for the drag to see that
+    /// for up to `wait` while it is `going`. False when it saw no move at all.
+    fn after(
+        &self,
+        at: (f64, f64),
+        put: impl FnOnce(),
+        wait: Duration,
+        going: impl Fn() -> bool,
+    ) -> bool {
+        if !going() {
+            return true;
+        }
+        let there = |p: (f64, f64)| (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0;
+        let before = self.lock().0;
+        put();
+        let none = |seen: &mut (u64, _)| seen.0 == before && going();
+        let (seen, _) = self
+            .told
+            .wait_timeout_while(self.lock(), wait, none)
+            .unwrap_or_else(|e| e.into_inner());
+        if seen.0 == before {
+            return !going();
+        }
+        // It may be one from before `put`.
+        let elsewhere = |seen: &mut (u64, _)| !there(seen.1) && going();
+        let _seen = self.told.wait_timeout_while(seen, Moves::NEXT, elsewhere);
+        true
+    }
+}
 
 /// Most files of a drop written at once. Each has two files open and a
 /// thread, and macOS lets a program have 256 files open unless told
@@ -269,8 +342,9 @@ mod imp {
     use std::time::{Duration, Instant};
 
     use super::{
-        COVER_WINDOW, CocoaRect, Fill, ICON, Promise, QuartzRect, Queue, START_WINDOW, around,
-        fill_asked, fill_cancelled, fill_ended, flip_point, operations, promises, start_area,
+        COVER_WINDOW, CocoaRect, Fill, ICON, Moves, Promise, QuartzRect, Queue, START_WINDOW,
+        around, fill_asked, fill_cancelled, fill_ended, flip_point, operations, promises,
+        start_area,
     };
     use crate::Log;
     use crate::sink::{CANCEL_WAIT, DragSink, Landing};
@@ -557,6 +631,22 @@ mod imp {
         CARRYING.load(Ordering::Acquire)
     }
 
+    static MOVES: Moves = Moves::new();
+
+    /// Has the drag going on here see the mouse at `at`, in the coordinates of
+    /// events, which `put` moves it to, before its button goes up: for up to
+    /// `wait` ([`Moves::after`]). True at once when no files are dragged.
+    pub fn see_move(at: (f64, f64), put: impl FnOnce(), wait: Duration) -> bool {
+        // SAFETY: a plain query.
+        let at = flip_point(at, unsafe { main_height() });
+        MOVES.after(at, put, wait, carrying)
+    }
+
+    /// The drag's loop saw the mouse move.
+    unsafe extern "C" fn session_moved(_this: Id, _sel: Sel, _session: Id, at: NSPoint) {
+        MOVES.saw((at.x, at.y));
+    }
+
     /// A drag going on, for [`carrying`] and the core, which waits for it to
     /// be over ([`DragSink::ending`]).
     struct Going {
@@ -574,6 +664,7 @@ mod imp {
         /// Before the core hears of it and lets the next buttons in.
         fn drop(&mut self) {
             CARRYING.store(false, Ordering::Release);
+            MOVES.over();
         }
     }
 
@@ -1183,6 +1274,7 @@ mod imp {
                 }
                 let ops: unsafe extern "C" fn(Id, Sel, Id, isize) -> usize = source_operations;
                 let ended: unsafe extern "C" fn(Id, Sel, Id, NSPoint, usize) = session_ended;
+                let moved: unsafe extern "C" fn(Id, Sel, Id, NSPoint) = session_moved;
                 let down: unsafe extern "C" fn(Id, Sel, Id) = mouse_down;
                 let first: unsafe extern "C" fn(Id, Sel, Id) -> u8 = accepts_first_mouse;
                 for name in [c"mouseDown:", c"mouseDragged:"] {
@@ -1205,6 +1297,12 @@ mod imp {
                     sel(c"draggingSession:endedAtPoint:operation:"),
                     ended as *const c_void,
                     c"v@:@{CGPoint=dd}Q".as_ptr(),
+                );
+                class_addMethod(
+                    cls,
+                    sel(c"draggingSession:movedToPoint:"),
+                    moved as *const c_void,
+                    c"v@:@{CGPoint=dd}".as_ptr(),
                 );
                 objc_registerClassPair(cls);
             });
@@ -1901,6 +1999,7 @@ mod imp {
                 for name in [
                     c"draggingSession:sourceOperationMaskForDraggingContext:",
                     c"draggingSession:endedAtPoint:operation:",
+                    c"draggingSession:movedToPoint:",
                     c"beginDraggingSessionWithItems:event:source:",
                     c"mouseDown:",
                     c"mouseDragged:",
@@ -2033,6 +2132,10 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -2055,6 +2158,49 @@ mod tests {
                 h: 64.0
             }
         );
+    }
+
+    #[test]
+    fn a_button_up_waits_for_the_drag_to_see_the_mouse_there() {
+        const LONG: Duration = Duration::from_secs(20);
+        const SHORT: Duration = Duration::from_millis(20);
+        let at = (300.0, 200.0);
+        let moves = Moves::new();
+        let none = || unreachable!("no drag goes on");
+        assert!(moves.after(at, none, LONG, || false));
+        // None comes: the button goes up all the same.
+        moves.saw(at);
+        assert!(!moves.after(at, || (), SHORT, || true), "that was before");
+        // One from before the one waited for comes first.
+        let from = Instant::now();
+        let seen = thread::scope(|s| {
+            let put = || {
+                s.spawn(|| {
+                    thread::sleep(SHORT);
+                    moves.saw((240.0, 200.0));
+                    thread::sleep(SHORT);
+                    moves.saw((300.4, 200.0));
+                });
+            };
+            let seen = moves.after(at, put, LONG, || true);
+            (seen, moves.lock().0, from.elapsed())
+        });
+        assert!(seen.0 && seen.1 == 3 && seen.2 >= 2 * SHORT, "{seen:?}");
+        // The user moved on: that one is enough.
+        assert!(moves.after(at, || moves.saw((10.0, 10.0)), LONG, || true));
+        // The drag ends meanwhile.
+        let going = AtomicBool::new(true);
+        thread::scope(|s| {
+            let put = || {
+                s.spawn(|| {
+                    thread::sleep(SHORT);
+                    going.store(false, Ordering::Release);
+                    moves.over();
+                });
+            };
+            assert!(moves.after(at, put, LONG, || going.load(Ordering::Acquire)));
+        });
+        assert!(from.elapsed() < LONG);
     }
 
     #[test]

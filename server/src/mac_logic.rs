@@ -171,6 +171,16 @@ impl LetBy {
     }
 }
 
+/// Whether a move that macOS gets, dragging with the button of macOS number
+/// `drag`, is to go as one of the left button. A file drag that came over from
+/// a client is `carried` with that one, `put_in` for whatever button the user
+/// holds, and macOS hands the moves of any other to the window under the
+/// cursor: the drag sees none. A `put_in` button whose release went missing
+/// changes no move once the drag is over.
+pub fn moves_sink(drag: Option<i64>, put_in: bool, carried: bool) -> bool {
+    put_in && carried && drag.is_some_and(|number| number != 0)
+}
+
 /// A mouse button by its macOS number, or a key by its macOS code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Input {
@@ -657,6 +667,20 @@ mod tests {
         assert!(!l.swallows(1, true, false));
         assert!(l.swallows(1, true, true) && l.swallows(1, false, true));
         assert!(l.swallows(40, true, true) && l.swallows(-1, false, true));
+    }
+
+    #[test]
+    fn only_the_moves_of_a_drag_from_a_client_become_ones_of_the_left_button() {
+        for other in [1, 2, 4] {
+            assert!(moves_sink(Some(other), true, true));
+            // The drag is over, its button-up went in or not: called off, not
+            // begun, or the client is gone. The user's own right drag stays.
+            assert!(!moves_sink(Some(other), true, false));
+            assert!(!moves_sink(Some(other), false, false));
+            // Another drag is made ready, its press not in yet.
+            assert!(!moves_sink(Some(other), false, true));
+        }
+        assert!(!moves_sink(Some(0), true, true) && !moves_sink(None, true, true));
     }
 
     /// The capture as far as the buttons and keys go, with the engine.

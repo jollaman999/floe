@@ -40,7 +40,7 @@ use crate::layout::{self, Entry, Root};
 use crate::mac_logic::{
     Accum, Aside, Holds, Input, Jump, KEY_CAPS_LOCK, LetBy, Put, Seen, SinkCall, Stamp, WheelUnits,
     button_number, button_of, desktop, engine_key, let_go, modifier_down, modifiers_down,
-    monitor_at, source_size,
+    monitor_at, moves_sink, source_size,
 };
 use crate::pointer;
 use crate::{Capture, CaptureParams, Event, MotionOut, ServerError, SinkSlot};
@@ -111,6 +111,7 @@ unsafe extern "C" {
     ) -> CGEventRef;
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
+    fn CGEventSetType(event: CGEventRef, ty: u32);
     fn CGEventTapPostEvent(proxy: CGEventTapProxy, event: CGEventRef);
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
     fn CGEventGetDoubleValueField(event: CGEventRef, field: u32) -> f64;
@@ -829,16 +830,59 @@ unsafe fn sink_button_event(button: u8, down: bool) -> Result<CGEventRef, String
     }
 }
 
+/// Whether the left button is in down for the server sink's drag.
+static SINK_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Longest the button-up of the sink's drag waits for the drag to see where
+/// the mouse is ([`dnd::sink_mac::see_move`]). The calls for the sink wait as
+/// long, behind it; the capture goes on.
+const SEE_MOVE_WAIT: Duration = Duration::from_secs(3);
+
 /// Puts `button` (`BUTTON_*`) in down or up where the cursor is, for the
 /// server sink's drag: posted after the capture's tap, which so lets it by.
 pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
-    // SAFETY: the event is posted and released here.
+    let left = button == BUTTON_LEFT;
+    // SAFETY: the events are posted and released here.
     unsafe {
         let e = sink_button_event(button, down)?;
+        if left && !down {
+            let move_there = || {
+                let m = move_to_up(LEFT_MOUSE_UP, e);
+                if !m.is_null() {
+                    CGEventPost(SESSION_EVENT_TAP, m);
+                    CFRelease(m);
+                }
+            };
+            let at = CGEventGetLocation(e);
+            if !dnd::sink_mac::see_move((at.x, at.y), move_there, SEE_MOVE_WAIT) {
+                log!("file drag from a client: it saw no move before its button goes up");
+            }
+        }
+        if left {
+            SINK_LEFT.store(down, Ordering::Release);
+        }
         CGEventPost(SESSION_EVENT_TAP, e);
         CFRelease(e);
     }
     Ok(())
+}
+
+/// Makes a move with a button held one of the left button where the sink's
+/// drag is to see it ([`moves_sink`]).
+///
+/// # Safety
+/// `event`, of type `ty`, is the event the tap was called with, and let by.
+unsafe fn for_sink(ty: u32, event: CGEventRef) {
+    // SAFETY: as the caller says.
+    unsafe {
+        let drag = matches!(ty, RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED)
+            .then(|| CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER));
+        let put_in = SINK_LEFT.load(Ordering::Acquire);
+        if moves_sink(drag, put_in, dnd::sink_mac::carrying()) {
+            CGEventSetType(event, LEFT_MOUSE_DRAGGED);
+            CGEventSetIntegerValueField(event, MOUSE_BUTTON_NUMBER, 0);
+        }
+    }
 }
 
 /// Where the cursor is; `None` when that cannot be read.
@@ -1099,7 +1143,12 @@ unsafe extern "C" fn tap_callback(
                     CFRelease(first);
                 }
             }
-            if swallow { null_mut() } else { event }
+            if swallow {
+                return null_mut();
+            }
+            // SAFETY: as above.
+            unsafe { for_sink(ty, event) };
+            event
         }
         None => event,
     }
