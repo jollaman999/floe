@@ -15,7 +15,11 @@
 //! - `%ProgramData%\floe` is made anew, for SYSTEM and Administrators
 //!   alone, and holds the helper's settings (`agent.conf`: the server, the
 //!   pairing string with the server's key, the client's name, as the user's
-//!   settings have them) and its log (`agent.log`);
+//!   settings have them), its log (`agent.log`) and its key (`helper.key`),
+//!   with which it proves to the server that it is the helper: a program of
+//!   the user's that knows the pairing string cannot pass for it. The key
+//!   stays when the folder is made anew, as the server knows the helper by
+//!   it, and goes when the helper is taken away, which it tells the server;
 //! - the service `Floe` (LocalSystem, started at boot) is registered and
 //!   started. It keeps one `floe agent` running as SYSTEM in the session at
 //!   the console, started again when it ends or the console session changes.
@@ -72,6 +76,30 @@ const VERSION_FILE: &str = "floe.version";
 /// Beside the helper's program: the version of the helper that runs, as
 /// it wrote it when it started.
 const RUNNING_FILE: &str = "floe.running";
+/// The input helper's key in its folder, which only SYSTEM and Administrators
+/// read: it proves to the server that it is the helper the service started,
+/// not a program of the user's that knows the pairing secret
+/// (`proto::HelperNote::Proof`). Kept when the helper is installed again or
+/// updated: the server knows the helper of a client by it.
+const HELPER_KEY: &str = "helper.key";
+/// Put in the helper's folder before the helper is taken away: it then tells
+/// the server to forget its key (`proto::HelperNote::Leaves`).
+const FORGET_FILE: &str = "helper.forget";
+/// More than a key is long (PKCS #8 of Ed25519 is 83 bytes): no more than
+/// this is carried over from the folder that was there.
+const HELPER_KEY_MOST: u64 = 1024;
+
+/// The key in the helper's folder `dir` that was there, to be put in the one
+/// made anew: `read` reads it, and is asked only when that folder was `ours`.
+/// A user's folder could hold a key the user knows.
+fn kept_key(ours: bool, read: impl FnOnce() -> std::io::Result<Vec<u8>>) -> Option<Vec<u8>> {
+    if !ours {
+        return None;
+    }
+    read()
+        .ok()
+        .filter(|key| !key.is_empty() && key.len() as u64 <= HELPER_KEY_MOST)
+}
 /// Beside the user's settings: a hash of the helper's settings as last
 /// given, to tell when they are out of date.
 const GIVEN_FILE: &str = "helper.sum";
@@ -569,6 +597,30 @@ fn running_version(dir: &Path) -> Option<String> {
     read(RUNNING_FILE).filter(|r| read(VERSION_FILE).as_ref() == Some(r))
 }
 
+/// In the helper's program folder, which users read, while the server the
+/// helper connects to knows another input helper's key for this client, and
+/// so does not take this one (`proto::HelperNote::Proven`): the settings
+/// window says so. It says nothing of the key.
+const OTHER_KEY_FILE: &str = "floe.otherkey";
+
+/// Notes in the helper's program folder `dir` whether the server knows
+/// another input helper than this one (`other`).
+fn note_other_key(dir: &Path, other: bool) -> std::io::Result<()> {
+    let at = dir.join(OTHER_KEY_FILE);
+    if other {
+        return std::fs::write(at, b"");
+    }
+    match std::fs::remove_file(at) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether the helper noted so in `dir` ([`note_other_key`]).
+fn other_key(dir: &Path) -> bool {
+    dir.join(OTHER_KEY_FILE).exists()
+}
+
 /// Notes in the helper's program folder `dir` that a helper of this
 /// program runs.
 fn note_running(dir: &Path) -> std::io::Result<()> {
@@ -601,6 +653,7 @@ fn on_state(running: bool, version: Option<String>, stale: bool, want: &str) -> 
         other_version,
         stale,
         bad_folder: false,
+        other_key: false,
     }
 }
 
@@ -728,6 +781,9 @@ pub struct State {
     pub stale: bool,
     /// The service starts no helper: its folder is missing or a user's.
     pub bad_folder: bool,
+    /// The server knows another input helper's key for this client, and does
+    /// not take this one until it was made to forget that.
+    pub other_key: bool,
 }
 
 /// Whether the settings `cfg` want the helper: on unless they say
@@ -757,6 +813,9 @@ pub enum Gap {
     BadFolder,
     /// Turned on, but its service does not run.
     Stopped,
+    /// Turned on and running, but the server knows another helper of this
+    /// client by its key: mended there, in the server's settings.
+    OtherKey,
     /// Turned on, with another version or build than this program.
     OtherVersion,
     /// Not wanted, but still turned on.
@@ -771,6 +830,7 @@ pub fn gap(wanted: bool, s: &State) -> Option<Gap> {
         (true, false) => Some(Gap::NotInstalled),
         (true, true) if s.bad_folder => Some(Gap::BadFolder),
         (true, true) if !s.running => Some(Gap::Stopped),
+        (true, true) if s.other_key => Some(Gap::OtherKey),
         (true, true) if s.other_version => Some(Gap::OtherVersion),
         (true, true) => None,
         (false, on) => on.then_some(Gap::StillOn),
@@ -1045,6 +1105,7 @@ mod win {
         );
         State {
             bad_folder: matches!(service, Ok(SERVICE_PAUSED)),
+            other_key: other_key(&program_dir()),
             ..on_state(running, running_version(&program_dir()), stale, &want)
         }
     }
@@ -1461,6 +1522,12 @@ mod win {
     /// Not logged: the log goes with the folder.
     fn uninstall() -> u32 {
         let r = (|| -> Result<(), String> {
+            // The helper tells the server to forget its key as it ends: the
+            // key goes with the folder. Only in a folder of ours.
+            let dir = data_dir();
+            if ours(&dir).is_ok() {
+                let _ = fs::write(dir.join(FORGET_FILE), b"");
+            }
             stop_service()?;
             delete_service()?;
             // The settings there hold the pairing secret: they go even when
@@ -1504,11 +1571,44 @@ mod win {
     /// Makes the helper's folder anew, for SYSTEM and Administrators alone.
     /// One that was there goes first, whoever made it: a user who made it
     /// would own it, and could change its permissions back.
+    /// The helper's key that was there stays ([`HELPER_KEY`]).
     fn fresh_data_dir() -> Result<(), String> {
-        let dir = data_dir();
-        remove_dir(&dir)?;
-        make_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        ours(&dir)
+        fresh_dir(&data_dir())
+    }
+
+    /// [`fresh_data_dir`] of the folder `dir`.
+    fn fresh_dir(dir: &Path) -> Result<(), String> {
+        let at = dir.join(HELPER_KEY);
+        let key = kept_key(ours(dir).is_ok(), || read_key_file(&at));
+        remove_dir(dir)?;
+        make_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        ours(dir)?;
+        if let Some(key) = key {
+            // Without it the helper makes a new one, which the server that
+            // knows the one before does not take: said, not failed.
+            if let Err(e) = crate::live::write_private(&at, &key) {
+                log(format!("{}: {e}", at.display()));
+            }
+        }
+        Ok(())
+    }
+
+    /// The key file at `at`, which is a plain file, not a link to one.
+    fn read_key_file(at: &Path) -> io::Result<Vec<u8>> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        let f = fs::File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(at)?;
+        let meta = f.metadata()?;
+        if meta.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.len() > HELPER_KEY_MOST
+        {
+            return Err(io::Error::other("not a key file"));
+        }
+        let mut key = Vec::new();
+        io::Read::read_to_end(&mut io::Read::take(f, HELPER_KEY_MOST), &mut key)?;
+        Ok(key)
     }
 
     /// Makes the folder `dir` with [`DIR_SDDL`] from the start: no user can
@@ -2451,15 +2551,47 @@ mod win {
                 return ExitCode::FAILURE;
             }
         };
+        // The folder is ours, or its settings were not read.
+        let at = data_dir().join(HELPER_KEY);
+        let proof = match proto::Identity::load_or_create(&at) {
+            Ok(key) => {
+                // For an administrator to hold against what the server shows.
+                say(&format!("this input helper's key: {}", key.fingerprint()));
+                // Not known of this run yet.
+                let _ = note_other_key(&dir, false);
+                // It is not taken away, whatever was begun before.
+                let _ = std::fs::remove_file(data_dir().join(FORGET_FILE));
+                let at = dir.clone();
+                let hears = move |known: bool| {
+                    let _ = note_other_key(&at, !known);
+                };
+                let proof = client::HelperKey::new(key).hearing(hears);
+                Some(std::sync::Arc::new(proof))
+            }
+            Err(e) => {
+                say(&format!(
+                    "{}: {e}: the server is not told which input helper this is",
+                    at.display()
+                ));
+                None
+            }
+        };
         let status = std::sync::Arc::new(proto::status::Status::new());
-        let quit = status.clone();
-        on_stop(Box::new(move || quit.request_quit()));
+        let (quit, leaves) = (status.clone(), proof.clone());
+        on_stop(Box::new(move || {
+            if let Some(proof) = leaves
+                && data_dir().join(FORGET_FILE).exists()
+            {
+                proof.forget();
+            }
+            quit.request_quit()
+        }));
         let held = std::env::args().nth(3).and_then(|name| {
             held_memory(&name)
                 .inspect_err(|e| say(&format!("cannot note what is held down: {e}")))
                 .ok()
         });
-        match client::run_agent(cfg, status, held) {
+        match client::run_agent(cfg, status, held, proof) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 say(&e.to_string());
@@ -2520,6 +2652,43 @@ mod win {
             fs::remove_dir_all(&to).unwrap();
             assert!(said.unwrap_err().contains("is a link"));
             assert!(ours(&link).is_err(), "nothing there");
+        }
+
+        #[test]
+        fn the_helpers_key_stays_when_its_folder_is_made_anew_but_not_a_users() {
+            let dir = free("key-kept");
+            let admin = as_administrator();
+            if admin {
+                make_dir(&dir).unwrap();
+            } else {
+                fs::create_dir(&dir).unwrap();
+            }
+            let at = dir.join(HELPER_KEY);
+            let key = proto::Identity::load_or_create(&at).unwrap().fingerprint();
+            fs::write(dir.join(AGENT_CONF), "x").unwrap();
+            let made = fresh_dir(&dir);
+            if !admin {
+                // Not made as a user: the folder is gone, with a key the user
+                // could have put there.
+                assert!(made.is_err() && !at.exists());
+                eprintln!("skipped: not run as administrator");
+                return;
+            }
+            made.unwrap();
+            let kept = proto::Identity::load_or_create(&at).unwrap().fingerprint();
+            let conf = dir.join(AGENT_CONF).exists();
+            // A link in its place is not followed.
+            let other = free("key-other");
+            fs::create_dir(&other).unwrap();
+            fs::write(other.join("k"), "not a key").unwrap();
+            fs::remove_file(&at).unwrap();
+            let linked = std::os::windows::fs::symlink_file(other.join("k"), &at).is_ok();
+            let read = read_key_file(&at);
+            fs::remove_dir_all(&dir).unwrap();
+            fs::remove_dir_all(&other).unwrap();
+            assert_eq!(kept, key, "the server knows the helper by it");
+            assert!(!conf, "all else is made anew");
+            assert!(!linked || read.is_err(), "a link is not read");
         }
 
         #[test]
@@ -2787,6 +2956,19 @@ mod tests {
         };
         assert_eq!(gap(true, &both), Some(Gap::Stopped));
         assert_eq!(gap(true, &other), Some(Gap::OtherVersion));
+        // The server does not take this helper: said before its version,
+        // and not while it is stopped.
+        let refused = State {
+            other_key: true,
+            ..other.clone()
+        };
+        assert_eq!(gap(true, &refused), Some(Gap::OtherKey));
+        let refused_stopped = State {
+            other_key: true,
+            ..stopped.clone()
+        };
+        assert_eq!(gap(true, &refused_stopped), Some(Gap::Stopped));
+        assert_eq!(gap(false, &refused), Some(Gap::StillOn));
         assert_eq!(gap(false, &off), None);
         assert_eq!(gap(false, &declined), None);
         assert_eq!(gap(false, &runs), Some(Gap::StillOn));
@@ -3113,6 +3295,34 @@ mod tests {
             .expect("owned by Administrators, nothing inherited");
         let granted: Vec<&str> = aces.trim_matches(['(', ')']).split(")(").collect();
         assert_eq!(granted, ["A;OICI;FA;;;SY", "A;OICI;FA;;;BA"]);
+    }
+
+    #[test]
+    fn the_helper_notes_for_the_settings_window_that_the_server_knows_another_key() {
+        let d = temp_dir("other-key");
+        assert!(!other_key(&d));
+        note_other_key(&d, false).unwrap();
+        note_other_key(&d, true).unwrap();
+        note_other_key(&d, true).unwrap();
+        assert!(other_key(&d));
+        assert_eq!(std::fs::read(d.join(OTHER_KEY_FILE)).unwrap(), b"");
+        note_other_key(&d, false).unwrap();
+        assert!(!other_key(&d));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_helpers_key_is_kept_only_from_a_folder_of_ours() {
+        let key = || Ok(vec![7; 83]);
+        assert_eq!(kept_key(true, key), Some(vec![7; 83]));
+        assert_eq!(
+            kept_key(false, || panic!("a user's folder is not read")),
+            None
+        );
+        assert_eq!(kept_key(true, || Err(std::io::Error::other("none"))), None);
+        assert_eq!(kept_key(true, || Ok(Vec::new())), None);
+        let long = vec![0; HELPER_KEY_MOST as usize + 1];
+        assert_eq!(kept_key(true, || Ok(long)), None);
     }
 
     #[test]

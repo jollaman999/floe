@@ -109,6 +109,58 @@ pub struct ClientConfig {
     pub name: String,
 }
 
+/// The key of a Windows client's input helper, which only SYSTEM and
+/// Administrators read. The helper proves with it to the server that it is
+/// the helper its service started (`proto::HelperNote::Proof`): the server
+/// then sends what is typed for a UAC prompt, the lock screen or an
+/// administrator's window to nobody else under this client's name, whoever
+/// knows the pairing secret.
+pub struct HelperKey {
+    key: proto::Identity,
+    /// The helper is taken away: the server is to forget the key.
+    forget: std::sync::atomic::AtomicBool,
+    /// Hears whether the server takes the key, each time it says so.
+    hears: Option<Box<dyn Fn(bool) + Send + Sync>>,
+}
+
+impl HelperKey {
+    pub fn new(key: proto::Identity) -> HelperKey {
+        HelperKey {
+            key,
+            forget: std::sync::atomic::AtomicBool::new(false),
+            hears: None,
+        }
+    }
+
+    /// `hears` is called with whether the server takes this key (false: it
+    /// knows another one for this client), each time a server says so.
+    pub fn hearing(mut self, hears: impl Fn(bool) + Send + Sync + 'static) -> HelperKey {
+        self.hears = Some(Box::new(hears));
+        self
+    }
+
+    /// The helper is taken away for good: as it ends, it tells the server to
+    /// forget its key.
+    pub fn forget(&self) {
+        self.forget
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn forgets(&self) -> bool {
+        self.forget.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn key(&self) -> &proto::Identity {
+        &self.key
+    }
+
+    pub(crate) fn told(&self, known: bool) {
+        if let Some(hears) = &self.hears {
+            hears(known);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     /// This platform has no injector.
@@ -261,6 +313,7 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
             grace: session::TURN_GRACE,
             drags: true,
             helper: false,
+            proof: None,
             remote: &remote_session,
         };
         let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);
@@ -290,6 +343,7 @@ pub fn run_agent(
     cfg: ClientConfig,
     status: Arc<Status>,
     held: Option<&'static HeldPage>,
+    proof: Option<Arc<HelperKey>>,
 ) -> Result<(), ClientError> {
     proto::prio::keep_fine_timer();
     let (events_tx, events) = std::sync::mpsc::channel();
@@ -305,6 +359,7 @@ pub fn run_agent(
         grace: session::TURN_GRACE,
         drags: false,
         helper: true,
+        proof,
         remote: &|| false,
     };
     let r = session::serve_with(&cfg, screen, &inj, &status, &events_tx, &events, &mode);

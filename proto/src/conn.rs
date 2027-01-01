@@ -12,7 +12,7 @@ use crate::crypto::{
     PakeContext, RANDOM_LEN, SessionKeys, TAG_LEN,
 };
 use crate::error::ProtoError;
-use crate::identity::{Fingerprint, Identity, PUBLIC_LEN, SIGNATURE_LEN, ServerKey};
+use crate::identity::{BINDING_LEN, Fingerprint, Identity, PUBLIC_LEN, SIGNATURE_LEN, ServerKey};
 use crate::input::{InputPeer, InputReader, InputSender};
 use crate::motion::{MotionKey, MotionReceiver, MotionSender};
 use crate::msg::Msg;
@@ -29,6 +29,16 @@ const HELLO_LEN: usize = MAGIC.len() + 2 + RANDOM_LEN;
 /// keep the hellos from ever coming twice. Whoever changes it on the way makes
 /// the confirm values fail, as they cover the hellos.
 const AES_MARK: [u8; 8] = *b"\xf1oe-aes\x01";
+/// Stands in place of eight other bytes of a server's hello random and says
+/// that it takes an input helper's proof ([`Conn::helper_proof`]). A client
+/// that does not know it reads random bytes; a server from before 0.5.0 holds
+/// it by chance once in 2^64 connections. Sixteen bytes are random still.
+const PROOF_MARK: [u8; 8] = *b"\xf1oe-prf\x01";
+/// Where it is.
+const PROOF_AT: usize = RANDOM_LEN - AES_MARK.len() - PROOF_MARK.len();
+/// Put before the transcript for the value an input helper's proof is of
+/// ([`Conn::binding`]).
+const BIND_LABEL: &[u8] = b"floe v8 helper proof binding\0";
 const PEEK_PAUSE: Duration = Duration::from_millis(10);
 /// The handshake's last flight: the server's key and its signature over the
 /// transcript, sealed with the session's identity key.
@@ -117,6 +127,10 @@ pub struct Conn {
     input_rx: MotionKey,
     cipher: Cipher,
     server_key: Option<ServerKey>,
+    /// See [`Conn::binding`].
+    binding: [u8; CONFIRM_LEN],
+    /// The server's hello said that it takes an input helper's proof.
+    takes_proof: bool,
 }
 
 /// Receiving half of a [`Conn`], for use on its own thread.
@@ -426,6 +440,7 @@ impl Conn {
         let mut flight = [0u8; IDENTITY_LEN];
         stream.read_exact(&mut flight)?;
         let server_key = read_identity_flight(&keys, &t, &mut flight)?;
+        let binding = keys.confirm(BIND_LABEL, &t);
         let got = server_key.fingerprint();
         if let Some(&expected) = expect
             && got != expected
@@ -442,6 +457,8 @@ impl Conn {
             cipher,
         )?;
         conn.server_key = Some(server_key);
+        conn.binding = binding;
+        conn.takes_proof = server_random[PROOF_AT..][..PROOF_MARK.len()] == PROOF_MARK;
         Ok(conn)
     }
 
@@ -479,7 +496,10 @@ impl Conn {
         if client_hello[..4] != magic {
             return Err(ProtoError::BadMagic);
         }
-        let server_random = hello_random(aes && marked(&client_hello))?;
+        let mut server_random = hello_random(aes && marked(&client_hello))?;
+        if channel == Channel::Control {
+            server_random[PROOF_AT..][..PROOF_MARK.len()].copy_from_slice(&PROOF_MARK);
+        }
         let server_hello = hello_bytes(magic, &server_random);
         // Sent before the version is checked so that a client of another
         // version can tell the user which one this server speaks.
@@ -512,7 +532,8 @@ impl Conn {
         // Only to a client that proved it holds the secret: no one else
         // learns which key this server has.
         stream.write_all(&last(&keys, &t)?)?;
-        Conn::new(
+        let binding = keys.confirm(BIND_LABEL, &t);
+        let mut conn = Conn::new(
             stream,
             keys.tcp_c2s,
             keys.tcp_s2c,
@@ -520,7 +541,9 @@ impl Conn {
             keys.udp_c2s,
             (keys.input_s2c, keys.input_c2s),
             cipher,
-        )
+        )?;
+        conn.binding = binding;
+        Ok(conn)
     }
 
     fn new(
@@ -553,6 +576,33 @@ impl Conn {
             input_rx: MotionKey::new(input_rx),
             cipher,
             server_key: None,
+            binding: [0; CONFIRM_LEN],
+            takes_proof: false,
+        })
+    }
+
+    /// A value both ends of this connection have and nobody else: made of
+    /// its handshake with the session's keys. What is signed with it
+    /// ([`Conn::helper_proof`]) is good for this connection alone.
+    pub fn binding(&self) -> [u8; BINDING_LEN] {
+        self.binding
+    }
+
+    /// The client's side: whether the server takes an input helper's proof,
+    /// `HelperNote::Own` and `HelperNote::Leaves`, and answers with
+    /// `HelperNote::Proven`. One from before 0.5.0 does not know them.
+    pub fn takes_helper_proof(&self) -> bool {
+        self.takes_proof
+    }
+
+    /// What the input helper of client `name` sends right after its `Hello`
+    /// to a server that takes it: proof that it holds the key `helper`, which
+    /// the programs of the client's user cannot read.
+    pub fn helper_proof(&self, helper: &Identity, name: &str) -> Msg {
+        let proof = helper.prove_helper(&self.binding, name);
+        Msg::Helper(crate::HelperNote::Proof {
+            key: proof.key,
+            sig: proof.sig,
         })
     }
 
@@ -968,6 +1018,56 @@ mod tests {
             server.send(&Msg::Leave).unwrap();
             assert_eq!(client.recv().unwrap(), Msg::Leave);
         }
+    }
+
+    #[test]
+    fn a_helpers_proof_is_of_one_connection_and_told_only_to_a_server_that_takes_it() {
+        use crate::{HelperNote, HelperProof};
+        let helper = Identity::generate().unwrap();
+        let (client, server) = pair("pw", "pw", Channel::Control);
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
+        assert!(client.takes_helper_proof());
+        assert_eq!(client.binding(), server.binding());
+        assert_ne!(client.binding(), [0; BINDING_LEN]);
+        client.send(&client.helper_proof(&helper, "Desk")).unwrap();
+        let Msg::Helper(HelperNote::Proof { key, sig }) = server.recv().unwrap() else {
+            panic!("no proof");
+        };
+        let proof = HelperProof { key, sig };
+        assert_eq!(
+            proof.proves(&server.binding(), "Desk"),
+            Some(helper.fingerprint())
+        );
+        // Sent again on another connection of the same secret, it proves
+        // nothing there: that is what a program of the user could do.
+        let (other, other_server) = pair("pw", "pw", Channel::Control);
+        let (other, other_server) = (other.unwrap(), other_server.unwrap());
+        assert_ne!(other.binding(), client.binding());
+        assert_eq!(proof.proves(&other_server.binding(), "Desk"), None);
+        // A file channel is not asked for one.
+        let (files, _) = pair("pw", "pw", Channel::Files);
+        assert!(!files.unwrap().takes_helper_proof());
+    }
+
+    #[test]
+    fn a_server_from_before_the_proof_is_not_told_of_it() {
+        // Its hello's random is all random.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let id = Identity::generate().unwrap();
+            let mut conn = Conn::server(stream, "pw", &id).unwrap();
+            conn.takes_proof = false;
+            conn
+        });
+        let client = Conn::client(TcpStream::connect(addr).unwrap(), "pw", None).unwrap();
+        let _server = server.join().unwrap();
+        assert!(client.takes_helper_proof(), "this one's does say so");
+        let mut random = crypto::random().unwrap();
+        random[RANDOM_LEN - AES_MARK.len()..].copy_from_slice(&AES_MARK);
+        assert_ne!(random[PROOF_AT..][..PROOF_MARK.len()], PROOF_MARK);
+        assert_eq!(hello_random(true).unwrap()[PROOF_AT..].len(), 16);
     }
 
     #[test]

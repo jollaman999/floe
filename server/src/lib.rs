@@ -34,10 +34,11 @@ use clip::age::Moment;
 use clip::{ClipError, Clipboard, Formats};
 use proto::status::{Failure, Rate, Status};
 use proto::{
-    ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, HelperNote, Identity, InputPeer,
-    InputSender, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_LATE,
-    KEEPALIVE_STROKES, LastHeard, LatePress, LateWheel, MAX_LATE, MAX_LATE_WHEEL,
-    MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError, Spot,
+    ClipJoiner, ClipSender, Conn, ConnWriter, Fingerprint, Form, Frac, HelperNote, HelperPins,
+    HelperProof, Identity, InputPeer, InputSender, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS,
+    KEEPALIVE_HELPER, KEEPALIVE_LATE, KEEPALIVE_OWN, KEEPALIVE_STROKES, LastHeard, LatePress,
+    LateWheel, MAX_LATE, MAX_LATE_WHEEL, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg,
+    PROTOCOL_VERSION, ProtoError, Spot,
 };
 
 use crate::layout::Plan;
@@ -116,6 +117,10 @@ pub struct ServerConfig {
     pub identity: Arc<Identity>,
     /// Where each client screen sits.
     pub clients: Vec<Placement>,
+    /// The file of the input helpers this server knows ([`HelperPins`]);
+    /// `None` for a server that keeps nothing: it takes any connection that
+    /// says it is a client's input helper, as one from before 0.5.0 does.
+    pub helpers: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -258,6 +263,32 @@ const HANG: Duration = Duration::from_millis(500);
 /// client's other connection has to come for a side to have stopped: several
 /// may be lost in a row.
 const QUIET: Duration = Duration::from_millis(400);
+/// How long a connection that says it is the input helper of a client whose
+/// helper is known has to prove it ([`HelperNote::Proof`]): the first
+/// message after its `Hello`.
+const PROOF_WAIT: Duration = Duration::from_secs(2);
+/// How old the last keepalive with [`KEEPALIVE_OWN`] of an input helper may
+/// be for its word to hold still: a client sends one every two seconds, and
+/// more often while it is pinged often. Of one that hangs, [`QUIET`] is it:
+/// one that is kept from running cannot say that a UAC prompt or the lock
+/// screen came, and is not taken to have.
+const VOUCH_IDLE: Duration = Duration::from_millis(2500);
+/// How long an input helper that proved itself has to say what is in front
+/// ([`HelperNote::Own`]) before it is taken to have said that the user's own
+/// windows are not: until then its client's user's Floe keeps the input it
+/// has, as the helper connects again while the cursor is there.
+const VOUCH_FIRST: Duration = Duration::from_secs(1);
+/// See [`Hub::vouch_for`].
+const VOUCH_SETTLE: Duration = Duration::from_secs(1);
+/// How long a user's Floe that connects waits for the input helper of its
+/// client that proved itself and was lost ([`LostHelper`]). That one connects
+/// again at once as it hears of the lost connection, which may be later, and
+/// every two seconds as long as it does not get through: the user's Floe, which
+/// waits two seconds first, is mostly back after it, and else waits for the
+/// rest of those two.
+const LOST_HELPER_WAIT: Duration = Duration::from_secs(5);
+/// How many input helpers that are gone the hub keeps the last word of.
+const VOUCH_LEFT_KEPT: usize = 8;
 /// See [`Hub::drag_held_up`].
 const DRAG_END_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// How long nothing more of the files of a drag, with its buttons up, comes in
@@ -543,6 +574,7 @@ where
     }
     let (hub_tx, hub_rx) = mpsc::channel();
     let files_root = filelink::incoming_root();
+    let pins = cfg.helpers.clone().map(HelperPins);
     #[cfg(test)]
     let slept = tests::SLEPT.with_borrow(Clone::clone);
     let hub = {
@@ -552,6 +584,7 @@ where
             proto::prio::raise_current_thread_aside("hub");
             let mut hub = Hub::new(plan, tx, watch, status, start_capture, open_clipboard);
             hub.files_root = files_root;
+            hub.pins = pins;
             #[cfg(test)]
             {
                 hub.slept = slept;
@@ -570,6 +603,7 @@ where
         udp: udp.try_clone_private()?,
         secret: cfg.secret.clone(),
         identity: cfg.identity.clone(),
+        pins: cfg.helpers.clone().map(HelperPins),
         hub: hub_tx,
         punchers: Arc::default(),
     });
@@ -655,8 +689,9 @@ pub(crate) enum Event {
     Target(u64),
     /// An input helper of the client of this name, there, finished the
     /// handshake, and joins once the sender is dropped: what the one before
-    /// it had yet to put in goes to the user's Floe first.
-    Comes(String, IpAddr, mpsc::Sender<()>),
+    /// it had yet to put in goes to the user's Floe first. Whether it proved
+    /// to hold the key known for that client's helper.
+    Comes(String, IpAddr, bool, mpsc::Sender<()>),
     /// A connection from this address is at its handshake, and is not any
     /// more without having joined.
     Coming(IpAddr),
@@ -727,6 +762,19 @@ pub(crate) enum Event {
     /// To the hub: motion gets to client `session`, an input helper
     /// ([`HelperNote::Hears`]).
     Hears(u64),
+    /// To the hub: the input helper `session` sent a proof; the key it
+    /// proves it holds, `None` for one that proves nothing
+    /// ([`HelperNote::Proof`]).
+    ProofFrom(u64, Option<Fingerprint>),
+    /// To the hub: the input helper `session` says whether what is typed may
+    /// go to the client's user's Floe ([`HelperNote::Own`]).
+    OwnFrom(u64, bool),
+    /// To the hub: a keepalive of the input helper `session` vouches again
+    /// ([`KEEPALIVE_OWN`]), after the last one was taken for too old.
+    VouchesAgain(u64),
+    /// To the hub: the input helper `session` goes on its own, for good if
+    /// so ([`HelperNote::Leaves`]).
+    LeavesFrom(u64, bool),
     /// To the hub: the files of a copy to client `session` are all in there,
     /// or do not come any more ([`HelperNote::FilesIn`]).
     FilesInFrom(u64, u64),
@@ -809,6 +857,10 @@ pub(crate) struct Joined {
     app: String,
     /// The connection is the client's input helper's (`Msg::Hello`).
     helper: bool,
+    /// It proved to hold the key known for the client's input helper.
+    proven: bool,
+    /// See [`Member::stays`].
+    stays: Arc<AtomicBool>,
     /// Where it comes from.
     ip: IpAddr,
     size: edge::Size,
@@ -1422,6 +1474,10 @@ struct Desk {
     /// user's Floe was not to be told of it ([`Desk::withholds`]): nothing of
     /// it goes there until it is up here.
     dead: Vec<(String, Press)>,
+    /// The sessions, users' Floes, that hear of no key pressed now: they have
+    /// the input for a drag of files, and the input helper does not say that
+    /// it may be theirs ([`Hub::mutes`]).
+    mute: Vec<u64>,
 }
 
 struct Open {
@@ -1450,8 +1506,9 @@ impl Desk {
         &mut self.pressed[i]
     }
 
-    /// Whether `msg`, for client `name`, does not go there ([`Desk::dead`]).
-    fn drops(&mut self, name: &str, msg: &Msg) -> bool {
+    /// Whether `msg`, for session `id` of client `name`, does not go there
+    /// ([`Desk::dead`], [`Desk::mute`]).
+    fn drops(&mut self, id: Option<u64>, name: &str, msg: &Msg) -> bool {
         if matches!(msg, Msg::Leave | Msg::Turn { mine: false }) {
             self.dead.retain(|(n, _)| !n.eq_ignore_ascii_case(name));
         }
@@ -1460,7 +1517,19 @@ impl Desk {
         };
         let same = |(n, p): &(String, Press)| *p == press && n.eq_ignore_ascii_case(name);
         let Some(i) = self.dead.iter().position(same) else {
-            return false;
+            // Escape calls the drag off, and tells of nothing that is typed.
+            let told = |p: &Pressed| {
+                let down = |(q, down, _): &(Press, bool, u64)| *q == press && *down;
+                Some(p.session) == id && p.presses.iter().any(down)
+            };
+            let mutes = down
+                && matches!(press, Press::Key(code) if code != KEY_ESC)
+                && id.is_some_and(|id| self.mute.contains(&id))
+                && !self.pressed.iter().any(told);
+            if mutes {
+                self.dead.push((name.to_owned(), press));
+            }
+            return mutes;
         };
         if !down {
             self.dead.swap_remove(i);
@@ -1571,7 +1640,7 @@ impl Sessions {
             return Err(msg);
         };
         let sent = match try_lock(&open.out.inputs) {
-            Some(_) if desk.drops(&open.name, &msg) => Ok(()),
+            Some(_) if desk.drops(Some(id), &open.name, &msg) => Ok(()),
             Some(mut inputs) => {
                 desk.of(id, &open.name).takes(&msg, at);
                 open.out.queue(&mut inputs, msg);
@@ -4314,8 +4383,16 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
         let notes = m.x & KEEPALIVE_HELPER != 0;
         let taken = p.notes.swap(notes, Ordering::AcqRel) != notes;
         p.late.store(m.x & KEEPALIVE_LATE != 0, Ordering::Release);
-        if m.y == KEEPALIVE_BEAT {
-            lock(&p.pulse).beat = Some(Instant::now());
+        let mut again = false;
+        if m.y & (KEEPALIVE_BEAT | KEEPALIVE_OWN) != 0 {
+            let (mut pulse, now) = (lock(&p.pulse), Instant::now());
+            if m.y & KEEPALIVE_BEAT != 0 {
+                pulse.beat = Some(now);
+            }
+            if m.y & KEEPALIVE_OWN != 0 {
+                pulse.own_at = Some(now);
+                again = std::mem::take(&mut pulse.own_lapsed);
+            }
         }
         let mut addr = p.peer.addr.lock().unwrap_or_else(|e| e.into_inner());
         if *addr != src {
@@ -4327,6 +4404,9 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
         // Once motion gets there: the hub sends some at once ([`Hub::probe`]).
         if taken {
             let _ = p.hub.send(Event::HelperTaken(id));
+        }
+        if again {
+            let _ = p.hub.send(Event::VouchesAgain(id));
         }
         drop(punchers);
         for line in said {
@@ -4340,6 +4420,9 @@ pub(crate) struct Net {
     udp: UdpSocket,
     secret: String,
     identity: Arc<Identity>,
+    /// The input helpers known, to ask one for its proof before the hub
+    /// hears of it.
+    pins: Option<HelperPins>,
     hub: mpsc::Sender<Event>,
     punchers: Punchers,
 }
@@ -4374,6 +4457,48 @@ impl Drop for Coming<'_> {
     }
 }
 
+/// Whether the connection `conn`, which said `Hello` under `name`, proved to
+/// be that client's input helper; an error says why it is none, and is to be
+/// closed. Where a helper's key is known for the name (`pins`), one that says
+/// it is the helper has to prove so with its first message: a program of the
+/// client's user holds the pairing secret too. Where none is known yet, the
+/// hub takes the first proof that comes ([`Event::ProofFrom`]). That it was
+/// taken is for the caller to say, through the [`Outlet`]: the client counts
+/// it among the messages after `Welcome`.
+fn proof_of(
+    conn: &mut Conn,
+    pins: Option<&HelperPins>,
+    name: &str,
+    helper: bool,
+) -> Result<bool, String> {
+    let Some(pins) = pins.filter(|_| helper) else {
+        return Ok(false);
+    };
+    let known = match pins.expected(name) {
+        Ok(Some(known)) => known,
+        Ok(None) => return Ok(false),
+        Err(e) => return Err(format!("cannot read the input helpers known ({e})")),
+    };
+    let _ = conn.set_read_timeout(Some(PROOF_WAIT));
+    let proved = match conn.recv() {
+        Ok(Msg::Helper(HelperNote::Proof { key, sig })) => {
+            HelperProof { key, sig }.proves(&conn.binding(), name)
+        }
+        _ => return Err("it did not prove it, and the helper of that client does".into()),
+    };
+    if proved == Some(known) {
+        return Ok(true);
+    }
+    let _ = conn.send(&Msg::Helper(HelperNote::Proven(false)));
+    Err(match proved {
+        Some(other) => format!(
+            "its key is {other}, and the one known for that client is {known}. If Windows was \
+             set up anew there, have this server forget the helper it knows"
+        ),
+        None => "its proof does not hold".into(),
+    })
+}
+
 /// Serves one accepted connection until it ends, as one of the clients `hub`
 /// keeps track of. `ticket` is finished once the client said Hello.
 pub(crate) fn session(
@@ -4400,6 +4525,15 @@ pub(crate) fn session(
         app,
         helper,
     } = greet(&mut conn, id)?;
+    let binding = conn.binding();
+    let proven = match proof_of(&mut conn, net.pins.as_ref(), &name, helper) {
+        Ok(proven) => proven,
+        Err(why) => {
+            ticket.finish();
+            log!("client {name:?}: closed a connection that says it is its input helper: {why}");
+            return Ok(());
+        }
+    };
     conn.set_read_timeout(None)?;
     if !ticket.finish() {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "the handshake took too long").into());
@@ -4420,6 +4554,7 @@ pub(crate) fn session(
     let notes = Arc::new(AtomicBool::new(false));
     let late = Arc::new(AtomicBool::new(false));
     let pulse: Arc<Mutex<Pulse>> = Arc::default();
+    let stays: Arc<AtomicBool> = Arc::default();
     let aside = LastHeard::new();
     let (tx, rx) = mpsc::channel();
     let out = Outlet {
@@ -4427,6 +4562,9 @@ pub(crate) fn session(
         tx: tx.clone(),
         marks: Arc::default(),
     };
+    if proven {
+        out.send(Msg::Helper(HelperNote::Proven(true)));
+    }
     let motion = MotionTarget {
         sender,
         peer: peer.clone(),
@@ -4459,7 +4597,12 @@ pub(crate) fn session(
     if helper {
         let (ready, is_ready) = mpsc::channel();
         if hub
-            .send(Event::Comes(name.clone(), client_ip.to_canonical(), ready))
+            .send(Event::Comes(
+                name.clone(),
+                client_ip.to_canonical(),
+                proven,
+                ready,
+            ))
             .is_ok()
         {
             let _ = is_ready.recv_timeout(COMES_WAIT);
@@ -4476,6 +4619,8 @@ pub(crate) fn session(
         name: name.clone(),
         app,
         helper,
+        proven,
+        stays: stays.clone(),
         ip: client_ip.to_canonical(),
         size: client_size,
         scale_pct,
@@ -4582,6 +4727,22 @@ pub(crate) fn session(
                         let _ = hub.send(Event::Hears(id));
                         continue;
                     }
+                    Ok(Msg::Helper(HelperNote::Proof { key, sig })) => {
+                        // One that had to prove itself did before.
+                        if helper && !proven {
+                            let fp = HelperProof { key, sig }.proves(&binding, &name);
+                            let _ = hub.send(Event::ProofFrom(id, fp));
+                        }
+                        continue;
+                    }
+                    Ok(Msg::Helper(HelperNote::Own(own))) => {
+                        let _ = hub.send(Event::OwnFrom(id, own));
+                        continue;
+                    }
+                    Ok(Msg::Helper(HelperNote::Leaves { forget })) => {
+                        let _ = hub.send(Event::LeavesFrom(id, forget));
+                        continue;
+                    }
                     Ok(Msg::Helper(HelperNote::FilesIn(copy))) => {
                         let _ = hub.send(Event::FilesInFrom(id, copy));
                         continue;
@@ -4615,7 +4776,7 @@ pub(crate) fn session(
         (&mut writer, &out.inputs),
         &clip,
         (&heard, &aside),
-        &pulse,
+        (&pulse, &stays),
         (&name, helper),
     );
     let _ = writer.shutdown();
@@ -4666,13 +4827,13 @@ const HELD_UP: &str = "held-up";
 /// queued ([`Outlet`]), for a client that takes them in datagrams; what is
 /// sent again goes from here. The client is gone once [`SILENCE_TIMEOUT`] passes
 /// without a byte from it, or [`HELD_UP_TIMEOUT`] while it is still heard
-/// `aside`, in datagrams.
+/// `aside`, in datagrams; but see `stays` ([`Member::stays`]).
 fn pump(
     rx: &mpsc::Receiver<Event>,
     (writer, inputs): (&mut ConnWriter, &Mutex<InputSender>),
     clip: &ClipSlot,
     (heard, aside): (&LastHeard, &LastHeard),
-    pulse: &Mutex<Pulse>,
+    (pulse, stays): (&Mutex<Pulse>, &AtomicBool),
     (name, helper): (&str, bool),
 ) -> Result<(), ServerError> {
     proto::prio::raise_current_thread_aside("control out");
@@ -4744,7 +4905,10 @@ fn pump(
         if now >= next_ping {
             let silent = heard.since();
             let gone = aside.since() > SILENCE_TIMEOUT || silent > HELD_UP_TIMEOUT;
-            if silent > SILENCE_TIMEOUT && gone {
+            // Not an input helper that proved itself while its client's
+            // user's Floe is heard: it is kept from running, and a program
+            // of the user that can do so is not given its place for it.
+            if silent > SILENCE_TIMEOUT && gone && !stays.load(Ordering::Acquire) {
                 log!(
                     "client {name:?} sent nothing for {:.1} s",
                     silent.as_secs_f64()
@@ -4788,6 +4952,10 @@ struct Pulse {
     back: Option<Instant>,
     /// When its last beat came ([`KEEPALIVE_BEAT`]).
     beat: Option<Instant>,
+    /// When its last keepalive with [`KEEPALIVE_OWN`] came.
+    own_at: Option<Instant>,
+    /// The hub took that for too old: it is to hear of the next.
+    own_lapsed: bool,
     /// The client said `Bye`, or its connection ended; the hub hears of it
     /// ([`Event::Gone`]) a moment later. One that only stopped answering is
     /// still connected.
@@ -5236,6 +5404,7 @@ struct Forgets {
 /// An input helper hangs or is gone, and its client's user's Floe was asked what is in
 /// front there before it gets what that one had yet to answer for: what was
 /// typed for an administrator's window is none of its.
+#[derive(Clone)]
 struct Front {
     helper: u64,
     user: u64,
@@ -5274,6 +5443,47 @@ struct SeatHeld {
 /// How long the next input helper is waited for once it joined, until it
 /// takes the input: it has to hear the motion and say that it can.
 const NEXT_READY: Duration = Duration::from_secs(1);
+
+/// What an input helper that proved itself says of its client: since when
+/// the input desktop was the user's with none but the user's own windows in
+/// front (`None`: it is not), and until when that is known. What was typed
+/// between the two may go to the client's user's Floe, and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Vouched {
+    since: Option<Instant>,
+    through: Option<Instant>,
+}
+
+impl Vouched {
+    /// Whether what was typed at `at` may go to the user's Floe.
+    fn covers(&self, at: Instant) -> bool {
+        self.since.is_some_and(|s| s <= at) && self.through.is_some_and(|t| at <= t)
+    }
+
+    /// `front`, as the user's Floe told it, held to that: what the user's
+    /// Floe says alone is what any program of the user can say.
+    fn holds(&self, front: &mut Front) {
+        let held = |told: Option<Option<Instant>>| match (told, self.since) {
+            (Some(told), Some(since)) => Some(Some(told.map_or(since, |t| t.max(since)))),
+            _ => None,
+        };
+        front.own_since = held(front.own_since);
+        front.only_since = held(front.only_since);
+    }
+}
+
+/// The connection of an input helper that proved itself ended, `at` then, and
+/// it did not say that it goes ([`HelperNote::Leaves`]). When the network was
+/// gone, which a program of the client's user can bring about, that program may
+/// be back first, in the place of the client's user's Floe: what connects there
+/// gets the input once the helper had time to be back.
+struct LostHelper {
+    slot: usize,
+    at: Instant,
+}
+
+/// The evdev code of Escape.
+const KEY_ESC: u32 = 1;
 
 /// How long the input waits for that answer.
 const FRONT_WAIT: Duration = Duration::from_millis(50);
@@ -5326,6 +5536,23 @@ struct Member {
     /// connections of the client, next to its user's Floe's (see
     /// [`turn_holder`]). Neither the clipboard nor files go to it.
     helper: bool,
+    /// An input helper that proved to hold the key known for its client
+    /// ([`HelperNote::Proof`]): no program of the client's user is it. While
+    /// one is connected, what is typed goes to the client's user's Floe only
+    /// as long as this one says it may ([`Hub::vouches`]).
+    proven: bool,
+    /// It said so last ([`HelperNote::Own`]), and since when.
+    vouch_own: bool,
+    own_since: Option<Instant>,
+    /// When it proved itself, until it first said whether they are.
+    vouch_due: Option<Instant>,
+    /// Since when it is pinged often.
+    quick_since: Option<Instant>,
+    /// It said that it goes ([`HelperNote::Leaves`]).
+    leaves: bool,
+    /// Its connection is not ended for its silence: it proved itself, and
+    /// its client's user's Floe is connected (see [`pump`]).
+    stays: Arc<AtomicBool>,
     /// Where it comes from: a helper's connection, and a file channel,
     /// come from where the client's user's Floe does.
     ip: IpAddr,
@@ -5396,6 +5623,11 @@ struct Member {
 }
 
 impl Member {
+    /// A drag of files goes on there, and has the input.
+    fn drags_here(&self) -> bool {
+        self.helped && self.dragging.as_ref().is_some_and(|d| !d.passed)
+    }
+
     /// It says it can inject, and answers.
     fn can_take(&self) -> bool {
         self.claims && !self.hangs
@@ -5575,6 +5807,14 @@ struct Hub<F, C> {
     /// The connections that are at their handshake: where from, and since
     /// when.
     coming: Vec<(IpAddr, Instant)>,
+    /// The input helpers known ([`ServerConfig::helpers`]).
+    pins: Option<HelperPins>,
+    /// What the input helpers that proved themselves and are gone said last
+    /// of what was in front there, by their session.
+    vouch_left: Vec<(u64, Vouched)>,
+    lost_helpers: Vec<LostHelper>,
+    /// What [`Desk::mute`] holds.
+    muted: Vec<u64>,
     /// How many [`Front`] there were.
     fronts: u32,
     /// An input helper that waits to join until this session, its client's
@@ -5675,6 +5915,10 @@ where
             front: None,
             seat_held: None,
             coming: Vec::new(),
+            pins: None,
+            vouch_left: Vec::new(),
+            lost_helpers: Vec::new(),
+            muted: Vec::new(),
             fronts: 0,
             comes: None,
             tx,
@@ -5692,8 +5936,13 @@ where
     /// ([`Hub::pass_pressed`]). It would have the input back before that.
     /// What is left for no user's Floe, as typed for an administrator's
     /// window, the new one goes on with itself ([`Pressed::carries_on`]).
-    fn comes(&mut self, name: &str, ip: IpAddr, ready: mpsc::Sender<()>) {
+    fn comes(&mut self, name: &str, ip: IpAddr, proven: bool, ready: mpsc::Sender<()>) {
         let of = |m: &&Member| m.name.eq_ignore_ascii_case(name);
+        // One that did not prove itself ends none that did, whatever the
+        // key known by now: it is not let in either ([`Hub::join`]).
+        if !proven && self.proven_helper(name).is_some() {
+            return;
+        }
         let Some(user) = self.members.iter().filter(of).find(|m| !m.helper) else {
             return;
         };
@@ -5756,6 +6005,10 @@ where
             self.open_desk(std::mem::take(&mut passed_on));
             self.gone_unanswered();
             self.seat_held_over();
+            self.hold_proven();
+            self.vouch_over();
+            self.mutes();
+            self.lost_over();
             let event = match self.retry_in() {
                 None => rx.recv().ok(),
                 Some(wait) => match rx.recv_timeout(wait) {
@@ -5780,7 +6033,7 @@ where
                     passed_on = true;
                 }
                 Event::Target(id) => self.goes_to(id),
-                Event::Comes(name, ip, ready) => self.comes(&name, ip, ready),
+                Event::Comes(name, ip, proven, ready) => self.comes(&name, ip, proven, ready),
                 Event::Coming(from) => self.coming.push((from, Instant::now())),
                 Event::CameNot(from) => self.came(from),
                 Event::Joined(j) => {
@@ -5805,6 +6058,10 @@ where
                         self.seat_of(id);
                     }
                 }
+                Event::ProofFrom(id, key) => self.proof_from(id, key),
+                Event::OwnFrom(id, own) => self.own_from(id, own),
+                Event::VouchesAgain(id) => self.seat_of(id),
+                Event::LeavesFrom(id, forget) => self.leaves_from(id, forget),
                 Event::DragDoneFrom(id, n) => {
                     if let Some(m) = self.members.iter_mut().find(|m| m.id == id)
                         && m.dragging.as_ref().is_some_and(|d| d.n <= n)
@@ -5829,7 +6086,9 @@ where
                     }
                     if let Some(m) = self.members.iter_mut().find(|m| m.id == id && m.helped) {
                         m.own = !own[0].is_zero();
-                        self.motions.keeps(&m.name, m.keeps());
+                        let (name, keeps) = (m.name.clone(), m.keeps());
+                        let keeps = keeps && self.proven_helper(&name).is_none_or(|h| h.vouch_own);
+                        self.motions.keeps(&name, keeps);
                         if self.seat_held.is_some() {
                             self.seat_of(id);
                         }
@@ -6589,7 +6848,7 @@ where
             (Msg::DragCancel { .. } | Msg::DragSend { .. }, Some(t)) => self.user_of(t).or(Some(t)),
             (_, t) => t,
         };
-        if lock(&self.motions.desk).drops(&self.target_name, &msg) {
+        if lock(&self.motions.desk).drops(target, &self.target_name, &msg) {
             return;
         }
         let (mut dragged, mut relayed, mut called_off) = (None, None, None);
@@ -6832,7 +7091,22 @@ where
     }
 
     fn join(&mut self, j: Joined) {
+        // One that has yet to prove itself takes the place of none that did,
+        // nor any where a helper's key is known by now: it had none to prove
+        // as it said `Hello`, and connects again.
+        if j.helper && !j.proven {
+            let known = self.pins.as_ref().map(|p| p.expected(&j.name));
+            let proven = self.proven_helper(&j.name).is_some();
+            if proven || !matches!(known, None | Some(Ok(None))) {
+                log!(
+                    "client {:?}: closed a connection that says it is its input helper, and did not prove it",
+                    j.name
+                );
+                return;
+            }
+        }
         if j.helper
+            && !j.proven
             && let Some(user) = self
                 .members
                 .iter()
@@ -6849,6 +7123,28 @@ where
         }
         let plan = self.shared.plan.clone();
         let slot = plan.slot_for(&j.name);
+        // Nor does one of another name, which a placement for any client has
+        // the place of: any program there can say that name. But for a helper
+        // that was known before that one. The client there, were it pushed out,
+        // would be back in two seconds and push this one out.
+        let place = |m: &&Member| slot.is_some() && m.slot == slot && m.proven;
+        let its = self.members.iter().filter(place);
+        if let Some(h) = its.clone().find(|m| {
+            let known = |p: &HelperPins| p.known_before(&j.name, &m.name);
+            let before = j.proven
+                && self
+                    .pins
+                    .as_ref()
+                    .is_some_and(|p| known(p).unwrap_or(false));
+            !m.name.eq_ignore_ascii_case(&j.name) && !lock(&m.pulse).ended && !before
+        }) {
+            log!(
+                "client {:?}: closed: client {:?} has its place, and its input helper is connected. Name the clients in the layout to have both",
+                j.name,
+                h.name
+            );
+            return;
+        }
         // The older connection of this very client, of the same kind (its
         // user's Floe, or its input helper), its input helper's from
         // elsewhere than its user's Floe, and any other client in the same
@@ -6857,7 +7153,9 @@ where
         let mut from = None;
         while let Some(i) = self.members.iter().position(|m| {
             let same = m.name.eq_ignore_ascii_case(&j.name);
-            let stray = !j.helper && m.helper && m.ip != j.ip;
+            // Not one that proved itself: whoever holds the pairing secret
+            // can connect as the user's Floe from another address.
+            let stray = !j.helper && m.helper && m.ip != j.ip && !m.proven;
             (same && (m.helper == j.helper || stray)) || (!same && slot.is_some() && m.slot == slot)
         }) {
             let old = &self.members[i];
@@ -6938,6 +7236,13 @@ where
             name: j.name,
             app: j.app,
             helper: j.helper,
+            proven: j.proven,
+            vouch_own: false,
+            own_since: None,
+            vouch_due: j.proven.then(Instant::now),
+            quick_since: None,
+            leaves: false,
+            stays: j.stays,
             ip: j.ip,
             joined: Instant::now(),
             size: j.size,
@@ -6974,6 +7279,9 @@ where
             edges: None,
         });
         if let Some(s) = slot {
+            if self.members.last().is_some_and(|m| m.proven) {
+                self.lost_helpers.retain(|l| l.slot != s);
+            }
             self.seat(s);
             self.home_if_gone(s);
             self.recovery.joined(Instant::now());
@@ -7004,6 +7312,12 @@ where
             .iter()
             .any(|o| o.id != id && o.slot.is_some() && o.slot == slot);
         self.holds_gone_seat(i);
+        let m = &self.members[i];
+        if let Some(slot) = slot.filter(|_| m.proven && !m.leaves) {
+            self.lost_helpers.retain(|l| l.slot != slot);
+            let at = Instant::now();
+            self.lost_helpers.push(LostHelper { slot, at });
+        }
         self.take_out(i, twin);
         if twin && let Some(s) = slot {
             self.seat(s);
@@ -7109,8 +7423,14 @@ where
         };
         let members = &self.members;
         let of = |id| members.iter().find(|m| m.id == id);
+        let mut front = self.front.clone();
+        if let Some(f) = &mut front
+            && let Some(v) = self.vouched(f.helper)
+        {
+            v.holds(f);
+        }
         self.left_down
-            .extend(desk.withholds(&name, self.front.as_ref(), of));
+            .extend(desk.withholds(&name, front.as_ref(), of));
     }
 
     /// The cursor entered session `id`: what the server had the client's
@@ -7132,7 +7452,12 @@ where
         // The user's Floe only while it is on the desktop in front: keys typed
         // on a UAC prompt or the lock screen are not for it.
         let takes_late = m.late.load(Ordering::Acquire) && (helper || m.claims);
-        let front = self.front.take().filter(|f| f.user == id);
+        let mut front = self.front.take().filter(|f| f.user == id);
+        // What the client's helper that proved itself said, it there or gone.
+        let vouched = front.as_ref().and_then(|f| self.vouched(f.helper));
+        if let (Some(f), Some(v)) = (&mut front, &vouched) {
+            v.holds(f);
+        }
         let (mut late, mut none_late) = (None, None);
         let mut catches_up = None;
         let mut desk = lock(&self.motions.desk);
@@ -7154,7 +7479,7 @@ where
             let same = |o: &&Member| !o.helper && o.name.eq_ignore_ascii_case(&m.name);
             let user = self.members.iter().find(same);
             let p = desk.of(id, &m.name);
-            p.keeps = user.is_some_and(Member::keeps);
+            p.keeps = user.is_some_and(Member::keeps) && (!m.proven || m.vouch_own);
             p.counts_anew(word, &m.out);
             p.worded = None;
         };
@@ -7195,9 +7520,15 @@ where
                 // What was not for the user's Floe is for the next helper, which
                 // looks itself at what is in front.
                 let next = carries && carried.is_none() && left(p);
+                // Nor what came after a helper that proved itself last said
+                // that the user's own windows are in front.
+                let said = self.vouched(p.session);
+                let last = p.waiting.back().map(|w| w.at);
+                let covered = said.is_none_or(|v| last.is_some_and(|at| v.covers(at)));
                 let user = !helper
                     && m.dragging.is_none()
                     && other.is_none_or(|o| o.hangs)
+                    && covered
                     && p.late_since().is_some_and(own);
                 if takes_late && (next || user) {
                     let first = p.waiting.front().map(|w| w.n);
@@ -7746,7 +8077,9 @@ where
             .iter()
             .find(|m| on_client && Some(m.id) == self.target)
             .and_then(|m| m.slot);
-        let there = |m: &Member| m.helped && slot.is_some() && m.slot == slot;
+        // One that proved itself also while the two take turns: its word is
+        // looked at as closely then ([`Hub::vouches`]).
+        let there = |m: &Member| (m.helped || m.proven) && slot.is_some() && m.slot == slot;
         let quick = if self.members.iter().any(|m| there(m) && m.behind) {
             PING_BEHIND
         } else {
@@ -7755,6 +8088,9 @@ where
         for m in &mut self.members {
             let every = if there(m) { quick } else { PING_INTERVAL };
             if m.pinged != every {
+                if (every < PING_INTERVAL) != (m.pinged < PING_INTERVAL) {
+                    m.quick_since = (every < PING_INTERVAL).then(Instant::now);
+                }
                 m.pinged = every;
                 let _ = m.out.tx.send(Event::PingEvery(every));
             }
@@ -7896,6 +8232,20 @@ where
     /// client takes its place: its placement and the cursor are left for
     /// [`Hub::seat`] to hand over ([`layout::Live::hand_over`]).
     fn take_out(&mut self, i: usize, replaced: bool) {
+        // Its last word holds for what it was sent until now: it would have
+        // said so had another window come, unless it was kept from it.
+        if let Some(mut said) = self.vouched(self.members[i].id) {
+            if self.vouches(&self.members[i]) {
+                said.through = Some(Instant::now());
+            }
+            self.vouch_left.retain(|(id, _)| {
+                self.members.iter().any(|m| m.id == *id) || self.shared.live.can(*id)
+            });
+            if self.vouch_left.len() == VOUCH_LEFT_KEPT {
+                self.vouch_left.remove(0);
+            }
+            self.vouch_left.push((self.members[i].id, said));
+        }
         let m = self.members.remove(i);
         // What it had been given it lets go of itself, or it is gone.
         self.forgets.retain(|f| f.to != m.id);
@@ -7987,6 +8337,271 @@ where
         }
     }
 
+    /// The input helper of client `name` that proved itself, while it is
+    /// connected.
+    fn proven_helper(&self, name: &str) -> Option<&Member> {
+        let its = |m: &&Member| m.helper && m.proven && m.name.eq_ignore_ascii_case(name);
+        self.members.iter().find(its)
+    }
+
+    /// Whether the input helper `h`, which proved itself, says now that
+    /// what is typed may go to its client's user's Floe: it said so last
+    /// ([`HelperNote::Own`]), and its keepalives still do
+    /// ([`KEEPALIVE_OWN`]). One that is kept from running says nothing more,
+    /// and its last word does not hold for long.
+    fn vouches(&self, h: &Member) -> bool {
+        if let Some(since) = h.vouch_due {
+            let its = |(other, u): (&Member, &Member)| other.id == h.id && !u.drags_here();
+            return since.elapsed() <= VOUCH_FIRST && self.seated_by_word().any(its);
+        }
+        if !h.vouch_own {
+            return false;
+        }
+        let fresh = |at: Instant| at.elapsed() <= Self::vouch_for(h);
+        let mut pulse = lock(&h.pulse);
+        let holds = pulse.own_at.is_some_and(fresh);
+        pulse.own_lapsed |= !holds;
+        holds
+    }
+
+    /// Has no key go to a user's Floe that its client's input helper, which
+    /// proved itself, does not vouch for: one may have the input all the same,
+    /// for a drag of files ([`Desk::mute`]).
+    fn mutes(&mut self) {
+        let its = |h: &Member| {
+            let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&h.name);
+            self.members.iter().find(user).map(|u| u.id)
+        };
+        let proven = self.members.iter().filter(|h| h.helper && h.proven);
+        let mute: Vec<u64> = proven
+            .filter(|h| !self.vouches(h))
+            .filter_map(its)
+            .collect();
+        if self.muted != mute {
+            lock(&self.motions.desk).mute.clone_from(&mute);
+            self.muted = mute;
+        }
+    }
+
+    /// For how long a keepalive of `h` holds ([`VOUCH_IDLE`]). While the two
+    /// take turns nothing tells that it hangs: once it had a second to answer
+    /// the quick pings, its keepalives come as often as from one that does.
+    fn vouch_for(h: &Member) -> Duration {
+        let settled = |since: Instant| since.elapsed() >= VOUCH_SETTLE;
+        if h.hangs || !h.helped && h.quick_since.is_some_and(settled) {
+            QUIET
+        } else {
+            VOUCH_IDLE
+        }
+    }
+
+    /// What session `helper` said of what is in front at its client, if it
+    /// is an input helper that proved itself, there or gone.
+    fn vouched(&self, helper: u64) -> Option<Vouched> {
+        let there = self.members.iter().find(|m| m.id == helper);
+        match there {
+            Some(h) if h.proven => Some(Vouched {
+                since: h.own_since.filter(|_| h.vouch_own),
+                through: lock(&h.pulse).own_at.filter(|_| h.vouch_own),
+            }),
+            Some(_) => None,
+            None => {
+                let left = self.vouch_left.iter().rev();
+                left.clone().find(|(id, _)| *id == helper).map(|(_, v)| *v)
+            }
+        }
+    }
+
+    /// The input helper `id` sent a proof that holds for `key`, or none that
+    /// holds: where no helper's key is known for its client yet, this one is
+    /// from now on.
+    fn proof_from(&mut self, id: u64, key: Option<Fingerprint>) {
+        let Some(i) = self.members.iter().position(|m| m.id == id && m.helper) else {
+            return;
+        };
+        if self.members[i].proven {
+            return;
+        }
+        let name = self.members[i].name.clone();
+        let Some(pins) = &self.pins else {
+            // Nothing is kept here: it is taken as before.
+            return;
+        };
+        let taken = match (key, pins.expected(&name)) {
+            (Some(key), Ok(None)) => match pins.remember(&name, key) {
+                Ok(()) => {
+                    log!(
+                        "client {name:?}: its input helper's key is {key}; from now on only the helper that holds it is taken for that client"
+                    );
+                    true
+                }
+                Err(e) => {
+                    log!("client {name:?}: cannot note its input helper's key: {e}");
+                    return;
+                }
+            },
+            (Some(key), Ok(Some(known))) => key == known,
+            _ => false,
+        };
+        let m = &mut self.members[i];
+        m.out.send(Msg::Helper(HelperNote::Proven(taken)));
+        if !taken {
+            log!(
+                "client {name:?}: closing a connection that says it is its input helper: its proof does not hold for the key known"
+            );
+            let _ = m.socket.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        m.proven = true;
+        m.vouch_due = Some(Instant::now());
+        let slot = m.slot;
+        self.lost_helpers.retain(|l| Some(l.slot) != slot);
+        self.seat_of(id);
+    }
+
+    /// The input helper `id` says whether what is typed may go to its
+    /// client's user's Floe; only one that proved itself is heard.
+    fn own_from(&mut self, id: u64, own: bool) {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id && m.proven) else {
+            return;
+        };
+        if m.vouch_own == own && m.vouch_due.is_none() {
+            return;
+        }
+        m.vouch_due = None;
+        m.vouch_own = own;
+        m.own_since = own.then(Instant::now);
+        if own {
+            // As good as a keepalive that says so, the first of which comes
+            // later.
+            lock(&m.pulse).own_at = m.own_since;
+        }
+        let name = m.name.clone();
+        let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&name);
+        let keeps = own && self.members.iter().find(user).is_some_and(Member::keeps);
+        self.motions.keeps(&name, keeps);
+        self.seat_of(id);
+    }
+
+    /// The input helper `id` goes on its own: with `forget` its key is not
+    /// known any more, and the next helper of that client is taken.
+    fn leaves_from(&mut self, id: u64, forget: bool) {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id && m.proven) else {
+            return;
+        };
+        m.leaves = true;
+        if !forget {
+            return;
+        }
+        match self.pins.as_ref().map(|p| p.forget(&m.name)) {
+            Some(Ok(())) => log!(
+                "client {:?}: its input helper is turned off; its key is forgotten",
+                m.name
+            ),
+            Some(Err(e)) => log!(
+                "client {:?}: cannot forget its input helper's key: {e}",
+                m.name
+            ),
+            None => {}
+        }
+    }
+
+    /// Keeps the connection of each input helper that proved itself while
+    /// its client's user's Floe is connected ([`Member::stays`]).
+    fn hold_proven(&mut self) {
+        for h in self.members.iter().filter(|m| m.helper) {
+            let user = |u: &Member| !u.helper && u.name.eq_ignore_ascii_case(&h.name);
+            let stays = h.proven && self.members.iter().any(user);
+            if h.stays.load(Ordering::Relaxed) != stays {
+                h.stays.store(stays, Ordering::Release);
+            }
+        }
+    }
+
+    /// The user's Floe of a client has the input by the word of its input
+    /// helper, and that word does not hold any more: the input goes back.
+    fn vouch_over(&mut self) {
+        if !self.members.iter().any(|m| m.proven) {
+            return;
+        }
+        let over: Vec<usize> = self
+            .seated_by_word()
+            .filter(|(h, u)| !u.drags_here() && !self.vouches(h))
+            .filter_map(|(_, u)| u.slot)
+            .collect();
+        for slot in over {
+            self.seat(slot);
+            self.settle();
+        }
+    }
+
+    /// Until when the user's Floe `u` waits for the input helper of its
+    /// client, when that one was lost as this one connected or before
+    /// ([`LostHelper`]).
+    fn waits_for_lost(&self, u: &Member) -> Option<Instant> {
+        let of = |l: &&LostHelper| Some(l.slot) == u.slot;
+        let lost = self.lost_helpers.iter().find(of).filter(|_| !u.helper)?;
+        let with = lost.at <= u.joined + LOST_HELPER_WAIT;
+        with.then(|| lost.at.max(u.joined) + LOST_HELPER_WAIT)
+    }
+
+    /// When [`Hub::lost_over`] has something to do.
+    fn lost_until(&self) -> Option<Instant> {
+        self.members
+            .iter()
+            .filter_map(|u| self.waits_for_lost(u))
+            .min()
+    }
+
+    /// An input helper that was lost did not come back in time: its client's
+    /// user's Floe has the input from now on.
+    fn lost_over(&mut self) {
+        let over = |u: &&Member| {
+            let until = self.waits_for_lost(u);
+            until.is_some_and(|until| until <= Instant::now())
+        };
+        let Some(slot) = self.members.iter().find(over).and_then(|u| u.slot) else {
+            return;
+        };
+        self.lost_helpers.retain(|l| l.slot != slot);
+        self.seat(slot);
+        self.settle();
+    }
+
+    /// When [`Hub::vouch_over`] has to look again, at the latest.
+    fn vouch_until(&self) -> Option<Instant> {
+        if !self.members.iter().any(|m| m.proven) {
+            return None;
+        }
+        let until = |(h, u): (&Member, &Member)| {
+            // It has the input for a drag, without the word already.
+            if self.muted.contains(&u.id) && u.drags_here() {
+                return None;
+            }
+            if let Some(since) = h.vouch_due {
+                return Some(since + VOUCH_FIRST);
+            }
+            let at = lock(&h.pulse).own_at?;
+            Some(at + Self::vouch_for(h))
+        };
+        self.seated_by_word().filter_map(until).min()
+    }
+
+    /// Each input helper that proved itself whose client's user's Floe has
+    /// the input, with that one.
+    fn seated_by_word(&self) -> impl Iterator<Item = (&Member, &Member)> {
+        let seated = self.shared.live.read();
+        let has = move |u: &Member| {
+            let there = u.slot.and_then(|s| seated.get(s).copied().flatten());
+            !u.helper && there.is_some_and(|p| p.id == u.id)
+        };
+        let proven = self.members.iter().filter(|h| h.helper && h.proven);
+        proven.filter_map(move |h| {
+            let its = |u: &&Member| u.slot == h.slot && has(u);
+            self.members.iter().find(its).map(|u| (h, u))
+        })
+    }
+
     /// Whether the input helper `h`, with the input, is to keep it though it
     /// hangs or is gone: see [`SeatHeld`].
     fn keeps_seat(&self, h: &Member, slot: usize) -> bool {
@@ -7994,12 +8609,12 @@ where
             && h.helped
             && h.late.load(Ordering::Acquire)
             && self.target == Some(h.id)
-            && self.user_cannot(slot)
+            && self.user_cannot(h, slot)
     }
 
     /// Whether the user's Floe of the client in `slot` could put in nothing
     /// now. Not with a drag of files, which is its own.
-    fn user_cannot(&self, slot: usize) -> bool {
+    fn user_cannot(&self, h: &Member, slot: usize) -> bool {
         let user = self
             .members
             .iter()
@@ -8007,7 +8622,10 @@ where
         user.is_some_and(|u| {
             // An older one does not say what is in front.
             let tells = u.late.load(Ordering::Acquire);
-            u.dragging.is_none() && (!u.claims || tells && !u.own)
+            let left = u.dragging.is_none() && (!u.claims || tells && !u.own);
+            // Nor is the user's Floe's own word enough where the helper
+            // proved itself.
+            left || (h.proven && !self.vouches(h))
         })
     }
 
@@ -8168,6 +8786,22 @@ where
             false => turn_holder(&states),
         }
         .map(|i| legs[i]);
+        // Where the client's input helper proved itself, its user's Floe has
+        // the input only while the helper says it may: what the user's Floe
+        // says itself, any program of the user can say. One that hangs keeps
+        // the input then, and puts it in as it gets on. So does one that has
+        // yet to say that it has the turn: the cursor leaves for no claim of
+        // the other's.
+        let proven = legs.iter().find(|m| m.helper && m.proven).copied();
+        let vouched = proven.is_none_or(|h| self.vouches(h));
+        let want = match (want, proven) {
+            // But for a drag of files, which only the user's Floe drops: it
+            // has that one's moves and buttons ([`Hub::mutes`]).
+            (Some(w), Some(_)) if w.drags_here() && w.can_take() => Some(w),
+            (Some(w), Some(h)) if !w.helper && !vouched => Some(h),
+            (Some(w), None) if self.waits_for_lost(w).is_some_and(|t| Instant::now() < t) => None,
+            (want, _) => want,
+        };
         if let Some(h) = legs.iter().find(|m| m.helper)
             && let Some(u) = legs.iter().find(|m| !m.helper)
             && (helped || self.shared.live.paired(h.id, u.id))
@@ -8176,7 +8810,8 @@ where
                 helper: h.id,
                 user: u.id,
                 helper_can: h.can_take() && !catches_up,
-                user_can: u.can_take(),
+                user_can: u.can_take() && vouched,
+                user_drags: u.can_take(),
                 on: helped,
             });
         }
@@ -8285,7 +8920,13 @@ where
         let retry = next.filter(|_| self.capture.is_none() && self.placed());
         let asked = self.front.as_ref().filter(|f| f.gone);
         let held = self.seat_held.as_ref().and_then(|h| self.waits_until(h));
-        let until = [retry, asked.map(|f| f.asked + FRONT_WAIT), held];
+        let until = [
+            retry,
+            asked.map(|f| f.asked + FRONT_WAIT),
+            held,
+            self.vouch_until(),
+            self.lost_until(),
+        ];
         let next = until.into_iter().flatten().min()?;
         Some(next.saturating_duration_since(Instant::now()))
     }
@@ -9158,6 +9799,7 @@ mod tests {
             secret: SECRET.into(),
             identity: Arc::new(Identity::generate().unwrap()),
             clients,
+            helpers: None,
         }
     }
 
@@ -10162,6 +10804,7 @@ mod tests {
             udp,
             secret: SECRET.into(),
             identity: Arc::new(Identity::generate().unwrap()),
+            pins: None,
             hub,
             punchers: Arc::default(),
         };
@@ -12064,6 +12707,107 @@ mod tests {
         none_within(&two.a, 100, is_input);
     }
 
+    /// Files dragged onto a client whose input helper proved itself go to its
+    /// user's Floe, whatever the helper says of what is in front there: only
+    /// that one drops them. What is typed meanwhile goes there only by the
+    /// helper's word, all but Escape, which calls the drag off.
+    #[test]
+    fn a_drag_goes_to_the_users_floe_of_a_proven_helper_and_keys_only_by_its_word() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Word {
+            /// It said that the user's own windows are in front, and its first
+            /// keepalive that says so came after that.
+            Own,
+            /// It said nothing of it yet.
+            None,
+            /// It did, and its keepalives do not any more.
+            Lapsed,
+            /// An administrator's window is in front.
+            Raised,
+        }
+        for word in [Word::Own, Word::None, Word::Lapsed, Word::Raised] {
+            let two = two_clients(&format!("proven-drag-{word:?}"), false, true);
+            let held = Identity::generate().unwrap();
+            let mut h = hello_as(two.addr, "a", 1920, 1080, true).0;
+            h.send(&h.helper_proof(&held, "a")).unwrap();
+            assert!(told_proven(&mut h).unwrap());
+            if word != Word::None {
+                let own = note(HelperNote::Own(word != Word::Raised));
+                h.send(&own).unwrap();
+            }
+            let says_own = Arc::new(std::sync::atomic::AtomicI32::new(0));
+            let _socket = punch_saying(&h, two.addr, KEEPALIVE_HELPER, says_own.clone());
+            let (helper, say) = answering(h);
+            lock(&say).send(&note(HelperNote::Hears)).unwrap();
+            wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            says(&say, Msg::Turn { mine: true });
+            thread::sleep(Duration::from_millis(300));
+            if matches!(word, Word::Own | Word::Lapsed) {
+                says_own.store(KEEPALIVE_OWN, Ordering::Release);
+            }
+            thread::sleep(VOUCH_FIRST);
+            if word == Word::Lapsed {
+                says_own.store(0, Ordering::Release);
+                thread::sleep(VOUCH_IDLE + Duration::from_millis(500));
+            }
+            let id = two.drag_onto_a("one.txt");
+            for (vk, scan) in [(0x41, 0x1E), (0x1B, 0x01), (0x41, 0x1E)] {
+                two.script.send(Input::Key(vk, scan, true)).unwrap();
+                two.script.send(Input::Key(vk, scan, false)).unwrap();
+            }
+            two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+            let got = all_within(&two.a, 400);
+            let got: Vec<&Msg> = got.iter().filter(|m| Press::of(m).is_some()).collect();
+            let button = |down| Msg::Button {
+                button: BUTTON_LEFT,
+                down,
+            };
+            let typed = [key(30, true), key(30, false)];
+            let typed = if word == Word::Own { &typed[..] } else { &[] };
+            let mut want = vec![button(true)];
+            want.extend_from_slice(typed);
+            want.extend([key(1, true), key(1, false)]);
+            want.extend_from_slice(typed);
+            want.push(button(false));
+            assert_eq!(got, want.iter().collect::<Vec<_>>(), "{word:?}");
+
+            // Dropped: what is typed is the helper's again.
+            two.say_a(Msg::DragLanded {
+                transfer_id: id,
+                taken: true,
+            });
+            two.say_a(note(HelperNote::DragDone(1)));
+            thread::sleep(Duration::from_millis(200));
+            two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
+            wait_got(&helper, 5, |m| (m == key(48, true)).then_some(()));
+            let after = all_within(&two.a, 100);
+            assert!(!after.iter().any(tells_input), "{word:?}: {after:?}");
+        }
+    }
+
+    /// The two sides take turns: the user's Floe has the turn and gets the
+    /// input once the helper's word holds, also where the keepalive that says
+    /// so comes later, or again after a while.
+    #[test]
+    fn the_users_floe_gets_its_turn_as_the_helpers_word_comes_late_or_again() {
+        let (script, addr, watch, _pins) = placed_a_keeping("word-late");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES);
+        let (user, user_say) = answering(u);
+        says(&user_say, Msg::Turn { mine: true });
+        let (h, _socket, vouches) = proved_helper(addr, &held, true);
+        let (helper, _helper_say) = answering(h);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        vouches.store(0, Ordering::Release);
+        let entered = |m: &Msg| matches!(m, Msg::Enter { .. });
+        wait_moving(&script, &helper, entered);
+        vouches.store(KEEPALIVE_OWN, Ordering::Release);
+        wait_moving(&script, &user, entered);
+    }
+
     #[test]
     fn what_is_held_as_a_drag_ends_stays_down_on_the_side_that_has_the_input() {
         let two = two_clients("helped-drag-held", false, true);
@@ -13102,6 +13846,731 @@ mod tests {
             _ => None,
         };
         got.try_iter().filter_map(word).collect()
+    }
+
+    /// [`placed_a`] for a server that keeps the input helpers it knows, in a
+    /// file of this test's (`name`).
+    fn placed_a_keeping(name: &str) -> (mpsc::Sender<Input>, SocketAddr, Running, HelperPins) {
+        placed_keeping(name, Some("a".into()))
+    }
+
+    /// [`placed_a_keeping`] with the one placement for client `client`, or for
+    /// any.
+    fn placed_keeping(
+        name: &str,
+        client: Option<String>,
+    ) -> (mpsc::Sender<Input>, SocketAddr, Running, HelperPins) {
+        let dir = std::env::temp_dir().join(format!("floe-helpers-{name}-{}", std::process::id()));
+        let file = dir.join("known_helpers");
+        let _ = std::fs::remove_file(&file);
+        let (script, inputs) = mpsc::channel();
+        let mut cfg = config(vec![Placement {
+            name: client,
+            ..Placement::unnamed(Side::Right)
+        }]);
+        cfg.helpers = Some(file.clone());
+        let (addr, server) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
+        (script, addr, server, HelperPins(file))
+    }
+
+    /// What the server says of the proof `c` sent, with its pings answered.
+    fn told_proven(c: &mut Conn) -> Result<bool, ProtoError> {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            if Instant::now() > until {
+                let late = io::Error::new(io::ErrorKind::TimedOut, "not told in time");
+                return Err(ProtoError::Io(late));
+            }
+            match c.recv()? {
+                Msg::Ping { t_us } => c.send(&Msg::Pong { t_us })?,
+                Msg::Helper(HelperNote::Proven(taken)) => return Ok(taken),
+                _ => {}
+            }
+        }
+    }
+
+    /// Keepalives of `client` every 25 ms for a quarter of a minute, with `x`
+    /// and the `y` that `says` holds then; none while that is negative, as of
+    /// a process that is kept from running.
+    fn punch_saying(
+        client: &Conn,
+        server: SocketAddr,
+        x: i32,
+        says: Arc<std::sync::atomic::AtomicI32>,
+    ) -> UdpSocket {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut sender = client.motion_sender(sock.try_clone().unwrap(), server);
+        thread::spawn(move || {
+            for _ in 0..600 {
+                let y = says.load(Ordering::Acquire);
+                if y >= 0 {
+                    let _ = sender.send(x, y);
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        sock
+    }
+
+    /// The input helper of client "a" that holds `key`, as one of 0.5.0:
+    /// it proves itself right after its `Hello`, says whether the user's own
+    /// windows are in front (`own`) and goes on saying so in its keepalives,
+    /// as long as the number returned is [`KEEPALIVE_OWN`].
+    fn proved_helper(
+        addr: SocketAddr,
+        key: &Identity,
+        own: bool,
+    ) -> (Conn, UdpSocket, Arc<std::sync::atomic::AtomicI32>) {
+        proved_helper_of("a", addr, key, own)
+    }
+
+    /// [`proved_helper`] of client `name`.
+    fn proved_helper_of(
+        name: &str,
+        addr: SocketAddr,
+        key: &Identity,
+        own: bool,
+    ) -> (Conn, UdpSocket, Arc<std::sync::atomic::AtomicI32>) {
+        let mut h = hello_as(addr, name, 1920, 1080, true).0;
+        assert!(h.takes_helper_proof());
+        h.send(&h.helper_proof(key, name)).unwrap();
+        assert!(told_proven(&mut h).unwrap(), "its proof was not taken");
+        h.send(&note(HelperNote::Own(own))).unwrap();
+        let says = std::sync::atomic::AtomicI32::new(if own { KEEPALIVE_OWN } else { 0 });
+        let says = Arc::new(says);
+        let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let socket = punch_saying(&h, addr, takes, says.clone());
+        thread::sleep(Duration::from_millis(100));
+        (h, socket, says)
+    }
+
+    /// All that comes to `got` within `ms` milliseconds.
+    fn all_within(got: &Got, ms: u64) -> Vec<Msg> {
+        let until = Instant::now() + Duration::from_millis(ms);
+        let mut all = Vec::new();
+        while let Ok((_, Ok(m))) = got.recv_timeout(until.saturating_duration_since(Instant::now()))
+        {
+            all.push(m);
+        }
+        all
+    }
+
+    /// Whether `m` tells a key or a button, or that one is held.
+    fn tells_input(m: &Msg) -> bool {
+        let held = matches!(
+            m,
+            Msg::Helper(HelperNote::HoldsKey { .. } | HelperNote::HoldsButton { .. })
+        );
+        held || Press::of(m).is_some() || matches!(m, Msg::Late { .. } | Msg::Enter { .. })
+    }
+
+    #[test]
+    fn the_first_helper_that_proves_itself_is_the_clients_from_then_on() {
+        let (_script, addr, watch, pins) = placed_a_keeping("first");
+        let (first, other) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let (_user, _user_say) = answering(u);
+        assert_eq!(pins.expected("a").unwrap(), None);
+        let (mut h, _socket, _says) = proved_helper(addr, &first, true);
+        assert_eq!(pins.expected("A").unwrap(), Some(first.fingerprint()));
+
+        // Another key under that name, as a program of the client's user
+        // could make one: told so, and closed.
+        let mut liar = hello_as(addr, "a", 1920, 1080, true).0;
+        liar.send(&liar.helper_proof(&other, "a")).unwrap();
+        assert!(!told_proven(&mut liar).unwrap());
+        assert!(told_proven(&mut liar).is_err(), "closed");
+        // The helper's own proof, of its own connection, sent on another.
+        let mut again = hello_as(addr, "a", 1920, 1080, true).0;
+        again.send(&h.helper_proof(&first, "a")).unwrap();
+        assert!(!told_proven(&mut again).unwrap());
+        // No proof at all, as a helper from before 0.5.0 sends none.
+        let mut old = hello_as(addr, "a", 1920, 1080, true).0;
+        old.send(&note(HelperNote::Hears)).unwrap();
+        assert!(told_proven(&mut old).is_err(), "closed");
+        // None of them took the helper's place.
+        h.send(&Msg::Ping { t_us: 77 }).unwrap();
+        loop {
+            match h.recv().expect("the helper that proved itself was closed") {
+                Msg::Pong { t_us: 77 } => break,
+                Msg::Ping { t_us } => h.send(&Msg::Pong { t_us }).unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(pins.expected("a").unwrap(), Some(first.fingerprint()));
+
+        // The same helper connects again, as after an update.
+        let (mut h2, _socket, _says) = proved_helper(addr, &first, true);
+        drop(h);
+        // Turned off: its key is forgotten, and the next one is taken.
+        h2.send(&note(HelperNote::Leaves { forget: true })).unwrap();
+        wait_for("its key to be forgotten", || {
+            pins.expected("a").unwrap().is_none()
+        });
+        drop(h2);
+        thread::sleep(Duration::from_millis(300));
+        let _next = proved_helper(addr, &other, true);
+        assert_eq!(pins.expected("a").unwrap(), Some(other.fingerprint()));
+    }
+
+    /// It counts what the control channel brings, and its `Proven` is the
+    /// first of that: one the server did not count would have it take each
+    /// message for the one before it, and drop or repeat those that come close
+    /// together.
+    #[test]
+    fn a_known_helper_gets_each_key_once_over_both_channels() {
+        const TIMES: usize = 500;
+        let (script, addr, _watch, pins) = placed_a_keeping("counts");
+        let id = Identity::generate().unwrap();
+        drop(proved_helper(addr, &id, true));
+        assert_eq!(pins.expected("a").unwrap(), Some(id.fingerprint()));
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        h.send(&h.helper_proof(&id, "a")).unwrap();
+        let (got, say) = answering_both(h, addr);
+        says(&say, Msg::Turn { mine: true });
+        wait_got(&got, 5, |m| {
+            (m == note(HelperNote::Proven(true))).then_some(())
+        });
+        thread::sleep(Duration::from_millis(300));
+        for i in 0..TIMES {
+            script.send(Input::Local(500, 300)).unwrap();
+            script.send(Input::Local(1919, 300)).unwrap();
+            script.send(Input::Key(0x41, 30, true)).unwrap();
+            script.send(Input::Key(0x41, 30, false)).unwrap();
+            script.send(Input::Raw(-5000, 0)).unwrap();
+            let want = [
+                Msg::Enter { x: 0, y: 300 },
+                key(30, true),
+                key(30, false),
+                Msg::Leave,
+            ];
+            for want in want {
+                let input = |m: Msg| {
+                    let counts = matches!(m, Msg::Enter { .. } | Msg::Key { .. } | Msg::Leave);
+                    counts.then_some(m)
+                };
+                assert_eq!(wait_got(&got, 5, input).1, want, "{i}");
+            }
+        }
+    }
+
+    /// Another program of the client's user connects as its user's Floe from
+    /// another address of that computer: it does not have the server close the
+    /// helper's connection for it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_helper_that_proved_itself_is_not_closed_for_a_users_floe_from_another_address() {
+        if TcpListener::bind("[::1]:0").is_err() {
+            eprintln!("no IPv6 loopback here: not looked at");
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("floe-helpers-elsewhere-{}", std::process::id()));
+        let _ = std::fs::remove_file(dir.join("known_helpers"));
+        let (_script, inputs) = mpsc::channel();
+        let mut cfg = config(vec![Placement {
+            name: Some("a".into()),
+            ..Placement::unnamed(Side::Right)
+        }]);
+        cfg.helpers = Some(dir.join("known_helpers"));
+        let capture = scripted(Arc::default(), inputs);
+        let (addr, watch) = start_on(ports_on("[::]:0"), None, cfg, capture, no_clipboard);
+        let here = SocketAddr::from(([127, 0, 0, 1], addr.port()));
+        let elsewhere = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, addr.port()));
+        let key = Identity::generate().unwrap();
+        let u = hello(here, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let (_user, _user_say) = answering(u);
+        let (mut h, _socket, _says) = proved_helper(here, &key, true);
+        let other = hello(elsewhere, "a", 1920, 1080);
+        let (_other, _other_say) = answering(other);
+        thread::sleep(Duration::from_millis(300));
+        h.send(&Msg::Ping { t_us: 77 }).unwrap();
+        loop {
+            match h.recv().expect("the helper that proved itself was closed") {
+                Msg::Pong { t_us: 77 } => break,
+                Msg::Ping { t_us } => h.send(&Msg::Pong { t_us }).unwrap(),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn what_goes_to_the_input_helper_does_not_go_to_one_that_says_it_is_it() {
+        keys_go_to_the_helper_though_one_lies(true);
+    }
+
+    #[test]
+    fn what_goes_to_the_input_helper_does_not_go_to_a_users_floe_that_says_it_has_the_turn() {
+        keys_go_to_the_helper_though_one_lies(false);
+    }
+
+    /// Another program of the client's user has the secret of its settings, and
+    /// so can connect under its name: as its input helper (`as_helper`), or as
+    /// its user's Floe. The helper proved itself, which that one cannot.
+    fn keys_go_to_the_helper_though_one_lies(as_helper: bool) {
+        let name = if as_helper {
+            "liar-helper"
+        } else {
+            "liar-user"
+        };
+        let (script, addr, watch, _pins) = placed_a_keeping(name);
+        let key = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (_user, user_say) = answering(u);
+        // A UAC prompt is there.
+        let (h, _socket, _says) = proved_helper(addr, &key, false);
+        let (helper, helper_say) = answering(h);
+        says(&helper_say, note(HelperNote::Hears));
+        says(&helper_say, Msg::Turn { mine: true });
+        says(&user_say, Msg::Turn { mine: false });
+        script.send(Input::Local(1919, 300)).unwrap();
+        let types = |code| {
+            script.send(Input::Key(code + 0x100, code, true)).unwrap();
+            script.send(Input::Key(code + 0x100, code, false)).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        };
+        let keys = |got: &Got| {
+            let msgs = got.try_iter().filter_map(|(_, m)| m.ok());
+            msgs.filter(|m| matches!(m, Msg::Key { .. })).count()
+        };
+        types(30);
+        assert_eq!(keys(&helper), 2);
+        let other = hello_as(addr, "a", 1920, 1080, as_helper).0;
+        // One that does not take `Msg::Helper` has the two take turns.
+        let says_so = if as_helper { KEEPALIVE_HELPER } else { 0 };
+        let _socket = punch_with(&other, addr, says_so);
+        let (other, other_say) = answering(other);
+        // It may be closed by now.
+        if as_helper {
+            let _ = lock(&other_say).send(&note(HelperNote::Hears));
+        }
+        let _ = lock(&other_say).send(&Msg::Turn { mine: true });
+        // It says that its own window is in front, and that a drag goes on.
+        let _ = lock(&other_say).send(&front_told(0, u32::MAX));
+        thread::sleep(Duration::from_millis(300));
+        types(31);
+        assert_eq!((keys(&other), keys(&helper)), (0, 2));
+    }
+
+    /// The server's user had it forget the helper's key while that helper is
+    /// connected: one that says it is the helper and proves nothing does not
+    /// end the connection of the one that did, whatever that one has left.
+    #[test]
+    fn a_helper_that_proved_itself_is_not_ended_for_one_that_comes_without_proof() {
+        let (script, addr, watch, pins) = placed_a_keeping("comes");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        // A UAC prompt is there.
+        let (mut h, _socket, _says) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let hung = answering_until(h, stopped.clone());
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        thread::sleep(PING_QUICK * 3);
+        // It has yet to answer for a key.
+        stopped.store(true, Ordering::Release);
+        let hung = hung.join().unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        pins.forget("a").unwrap();
+        let mut liar = hello_as(addr, "a", 1920, 1080, true).0;
+        let _ = liar.send(&note(HelperNote::Hears));
+        let _ = liar.send(&Msg::Turn { mine: true });
+        let to_user = all_within(&user, 700);
+        let input: Vec<&Msg> = to_user.iter().filter(|m| tells_input(m)).collect();
+        assert!(input.is_empty(), "{input:?}");
+        assert!(closed_within(&mut liar, 3), "the one without proof stays");
+        // The helper gets on, and is there still.
+        hung.set_read_timeout(None).unwrap();
+        let (helper, _say) = answering(hung);
+        script.send(Input::Key(0x42, 0x30, true)).unwrap();
+        wait_got(&helper, 5, |m| (m == key(48, true)).then_some(()));
+    }
+
+    /// A program of the client's user connects as its user's Floe, as one from
+    /// before `Msg::Helper`, and keeps saying that it has the turn. As the
+    /// helper says that the user's own windows are not in front any more, and
+    /// has yet to say that it has the turn: the input is the helper's.
+    #[test]
+    fn a_claim_of_the_turn_neither_gets_what_the_helper_does_not_vouch_for_nor_ends_it() {
+        let (script, addr, watch, _pins) = placed_a_keeping("turn-only");
+        let on_client = || matches!(watch.get().cursor, layout::Cursor::Client(_));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES);
+        let (liar, liar_say) = answering(u);
+        let (h, _socket, vouches) = proved_helper(addr, &held, true);
+        let (helper, helper_say) = answering(h);
+        says(&helper_say, note(HelperNote::Hears));
+        says(&liar_say, Msg::Turn { mine: true });
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&liar, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        // Locked.
+        vouches.store(0, Ordering::Release);
+        says(&helper_say, note(HelperNote::Own(false)));
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_millis(500) {
+            says(&liar_say, Msg::Turn { mine: true });
+            script.send(Input::Raw(1, 0)).unwrap();
+            thread::sleep(Duration::from_millis(20));
+            assert!(on_client(), "the cursor left after {:?}", since.elapsed());
+        }
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        let _ = all_within(&liar, 50);
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        wait_got(&helper, 5, |m| (m == key(30, false)).then_some(()));
+        let to_liar = all_within(&liar, 200);
+        assert!(!to_liar.iter().any(tells_input), "{to_liar:?}");
+    }
+
+    /// The placement is for any client: a program of the client's user
+    /// connects under another name, as a user's Floe and as an input helper
+    /// with a key of its own. It takes neither the place of the helper that
+    /// proved itself nor, had it the place while that one was gone, keeps it.
+    #[test]
+    fn another_name_does_not_take_the_place_of_a_helper_that_proved_itself() {
+        let (script, addr, watch, _pins) = placed_keeping("other-name", None);
+        let (held, own_key) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (_user, _user_say) = answering_own(u);
+        // Locked.
+        let (h, _socket, _says) = proved_helper(addr, &held, false);
+        let (helper, helper_say) = answering(h);
+        says(&helper_say, note(HelperNote::Hears));
+        says(&helper_say, Msg::Turn { mine: true });
+        let (mut others, mut sockets) = (Vec::new(), Vec::new());
+        for as_helper in [false, true] {
+            let c = hello_as(addr, "b", 1920, 1080, as_helper).0;
+            sockets.push(punch_with(&c, addr, 0));
+            let proof = c.helper_proof(&own_key, "b");
+            let (got, say) = answering(c);
+            if as_helper {
+                let _ = lock(&say).send(&proof);
+            }
+            let _ = lock(&say).send(&Msg::Turn { mine: true });
+            others.push(got);
+        }
+        thread::sleep(Duration::from_millis(300));
+        script.send(Input::Local(1919, 300)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        for (i, got) in others.iter().enumerate() {
+            let came = got.try_iter().filter_map(|(_, m)| m.ok());
+            let input: Vec<Msg> = came.filter(tells_input).collect();
+            assert!(input.is_empty(), "{i}: {input:?}");
+        }
+        wait_got(&helper, 5, |m| (m == key(30, false)).then_some(()));
+    }
+
+    /// The key a program of the client's user had known under another name,
+    /// while the client's helper was not there, does not keep that helper out:
+    /// its key was known before.
+    #[test]
+    fn the_helper_known_first_takes_its_place_back_from_one_of_another_name() {
+        let (_script, addr, _watch, pins) = placed_keeping("known-first", None);
+        let (held, other) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut first = proved_helper(addr, &held, false).0;
+        first
+            .send(&note(HelperNote::Leaves { forget: false }))
+            .unwrap();
+        drop(first);
+        thread::sleep(Duration::from_millis(300));
+        let (mut b, _socket, _says) = proved_helper_of("b", addr, &other, true);
+        assert_eq!(pins.all().unwrap().len(), 2);
+        let _a = proved_helper(addr, &held, false);
+        assert!(closed_within(&mut b, 3), "the one known later stays");
+        let mut late = hello_as(addr, "b", 1920, 1080, true).0;
+        late.send(&late.helper_proof(&other, "b")).unwrap();
+        assert!(closed_within(&mut late, 3), "it took the place again");
+    }
+
+    /// The two sides take turns, as a program in the user's Floe's place has
+    /// it, and that one keeps the helper from running: what is typed goes to it
+    /// no longer than to one that the helper's word is waited for from.
+    #[test]
+    fn the_word_of_a_helper_kept_from_running_does_not_last_while_they_take_turns() {
+        let (script, addr, watch, _pins) = placed_a_keeping("turns-starved");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_FRACTIONS | KEEPALIVE_STROKES);
+        let (liar, liar_say) = answering(u);
+        let (h, _socket, vouches) = proved_helper(addr, &held, true);
+        let (_helper, helper_say) = answering(h);
+        says(&helper_say, note(HelperNote::Hears));
+        says(&liar_say, Msg::Turn { mine: true });
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&liar, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        thread::sleep(Duration::from_millis(1500));
+        // Nothing comes from it any more: it cannot say that it is locked.
+        vouches.store(-1, Ordering::Release);
+        thread::sleep(QUIET + Duration::from_millis(300));
+        let _ = all_within(&liar, 0);
+        says(&liar_say, Msg::Turn { mine: true });
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        let to_liar = all_within(&liar, 300);
+        assert!(!to_liar.iter().any(tells_input), "{to_liar:?}");
+    }
+
+    /// The network was gone, which a program of the client's user can bring
+    /// about: that one is back first, in the user's Floe's place. The helper
+    /// that proved itself is waited for, also until it says what is in front;
+    /// one that does not come again, only for a while.
+    #[test]
+    fn a_users_floe_back_before_the_helper_that_was_lost_waits_for_it() {
+        for comes_back in [true, false] {
+            let (script, addr, watch, _pins) = placed_a_keeping(&format!("lost-{comes_back}"));
+            let held = Identity::generate().unwrap();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let h = proved_helper(addr, &held, false).0;
+            drop((u, h));
+            wait_for("both gone", || watch.get().clients.is_empty());
+            let since = Instant::now();
+            let u = hello(addr, "a", 1920, 1080);
+            let _user_socket = punch_with(&u, addr, 0);
+            let (liar, liar_say) = answering(u);
+            let types = |ms: u64| {
+                let until = Instant::now() + Duration::from_millis(ms);
+                while Instant::now() < until {
+                    let _ = lock(&liar_say).send(&Msg::Turn { mine: true });
+                    script.send(Input::Local(500, 300)).unwrap();
+                    script.send(Input::Local(1919, 300)).unwrap();
+                    script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+                    script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+                    thread::sleep(Duration::from_millis(50));
+                }
+                all_within(&liar, 0)
+            };
+            let got = types(1500);
+            assert!(!got.iter().any(tells_input), "before it is back: {got:?}");
+            if comes_back {
+                let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+                h.send(&h.helper_proof(&held, "a")).unwrap();
+                assert!(told_proven(&mut h).unwrap());
+                let got = types(600);
+                assert!(!got.iter().any(tells_input), "before its word: {got:?}");
+                h.send(&note(HelperNote::Own(false))).unwrap();
+                let got = types(600);
+                assert!(!got.iter().any(tells_input), "after its word: {got:?}");
+                continue;
+            }
+            while !types(200).iter().any(tells_input) {
+                assert!(since.elapsed() < Duration::from_secs(12), "never");
+            }
+        }
+    }
+
+    /// One that said that it goes is not waited for.
+    #[test]
+    fn a_users_floe_does_not_wait_for_a_helper_that_left() {
+        let (script, addr, watch, _pins) = placed_a_keeping("left");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = proved_helper(addr, &held, false).0;
+        h.send(&note(HelperNote::Leaves { forget: false })).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop((u, h));
+        wait_for("both gone", || watch.get().clients.is_empty());
+        let (user, _say) = answering(hello(addr, "a", 1920, 1080));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 2, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+    }
+
+    /// Whether the server closes `c` within `secs` seconds, pings answered.
+    fn closed_within(c: &mut Conn, secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        while Instant::now() < deadline {
+            match c.recv() {
+                Ok(Msg::Ping { t_us }) => {
+                    let _ = c.send(&Msg::Pong { t_us });
+                }
+                Ok(_) => {}
+                Err(ProtoError::Io(e))
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// A program of the client's user says that it has the turn while a UAC
+    /// prompt is there, as its helper said: what is typed then is the next
+    /// helper's still, should this one be killed, and is not dropped as what
+    /// a user's Floe could have taken.
+    #[test]
+    fn what_is_typed_at_a_prompt_is_the_next_helpers_though_the_users_floe_says_it_has_the_turn() {
+        let (script, addr, watch, _pins) = placed_a_keeping("turn-lie");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        let (mut h, _socket, _says) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let hung = answering_until(h, stopped.clone());
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        says(&user_say, Msg::Turn { mine: true });
+        thread::sleep(PING_QUICK * 3);
+        stopped.store(true, Ordering::Release);
+        let hung = hung.join().unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        // Killed.
+        drop(hung);
+        let (mut next, _socket, _says) = proved_helper(addr, &held, false);
+        next.send(&note(HelperNote::Hears)).unwrap();
+        next.send(&Msg::Turn { mine: true }).unwrap();
+        next.set_read_timeout(Some(Duration::from_millis(10)))
+            .unwrap();
+        let since = Instant::now();
+        let mut codes = Vec::new();
+        while codes.is_empty() && since.elapsed() < Duration::from_secs(4) {
+            script.send(Input::Raw(1, 0)).unwrap();
+            match next.recv() {
+                Ok(Msg::Ping { t_us }) => next.send(&Msg::Pong { t_us }).unwrap(),
+                Ok(Msg::Late { presses, .. }) => codes.extend(presses.iter().map(|p| p.code)),
+                _ => {}
+            }
+        }
+        assert_eq!(codes, [30, 30], "what the next helper goes on with");
+        let to_user = all_within(&user, 300);
+        let keys: Vec<&Msg> = to_user.iter().filter(|m| Press::of(m).is_some()).collect();
+        assert!(keys.is_empty(), "{keys:?}");
+    }
+
+    #[test]
+    fn a_helper_that_proved_itself_and_is_kept_from_running_keeps_the_input() {
+        /// What the helper says as it stops answering.
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Stops {
+            /// Its keepalives go on, and say that the user's own windows are
+            /// in front: what puts the input in hangs, as in `SendInput`.
+            Injecting,
+            /// Nothing comes from it any more.
+            Whole,
+            /// It said before that a UAC prompt is there.
+            AtPrompt,
+        }
+        for stops in [Stops::Injecting, Stops::Whole, Stops::AtPrompt] {
+            let (script, addr, watch, _pins) = placed_a_keeping(&format!("kept-{stops:?}"));
+            let held = Identity::generate().unwrap();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+            // It says that its own window is in front, whatever is.
+            let (user, _user_say) = answering_own(u);
+            let (mut h, _socket, says) = proved_helper(addr, &held, stops != Stops::AtPrompt);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let hung = answering_until(h, stopped.clone());
+            wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+            thread::sleep(PING_QUICK * 3);
+
+            stopped.store(true, Ordering::Release);
+            if stops == Stops::Whole {
+                says.store(-1, Ordering::Release);
+            }
+            let hung = hung.join().unwrap();
+            script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            let since = Instant::now();
+            let mut to_user = Vec::new();
+            // Longer than a connection that is silent is kept.
+            let watched = match stops {
+                Stops::Injecting => HANG + Duration::from_secs(1),
+                _ => SILENCE_TIMEOUT + PING_INTERVAL * 2,
+            };
+            while since.elapsed() < watched {
+                script.send(Input::Raw(1, 0)).unwrap();
+                to_user.extend(all_within(&user, 20));
+            }
+            let input: Vec<&Msg> = to_user.iter().filter(|m| tells_input(m)).collect();
+            if stops == Stops::Injecting {
+                assert!(
+                    input.iter().any(|m| matches!(m, Msg::Enter { .. })),
+                    "{stops:?}: the user's Floe takes over: {to_user:?}"
+                );
+                continue;
+            }
+            assert!(input.is_empty(), "{stops:?}: {input:?}");
+            let off = note(HelperNote::Off);
+            assert!(
+                !to_user.contains(&off),
+                "{stops:?}: its connection was ended"
+            );
+            // It gets on: what was typed is its own still.
+            says.store(
+                if stops == Stops::AtPrompt {
+                    0
+                } else {
+                    KEEPALIVE_OWN
+                },
+                Ordering::Release,
+            );
+            hung.set_read_timeout(None).unwrap();
+            let (helper, _say) = answering(hung);
+            wait_got(&helper, 5, |m| (m == key(30, true)).then_some(()));
+            assert_eq!(
+                all_within(&user, 300)
+                    .iter()
+                    .filter(|m| tells_input(m))
+                    .count(),
+                0,
+                "{stops:?}"
+            );
+        }
+    }
+
+    /// Client "a" answers pings until told to stop, as a process that hangs
+    /// with its connection open.
+    fn answering_until(mut c: Conn, stopped: Arc<AtomicBool>) -> thread::JoinHandle<Conn> {
+        thread::spawn(move || {
+            c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+            while !stopped.load(Ordering::Acquire) {
+                match c.recv() {
+                    Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
+                    Ok(Msg::Helper(HelperNote::AskFront(n))) => {
+                        c.send(&front_told(n, u32::MAX)).unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            c
+        })
     }
 
     #[test]
@@ -16618,7 +18087,7 @@ mod tests {
         let fake = FakeClipboard::default();
         let f = fake.clone();
         let (script, inputs) = mpsc::channel();
-        let cfg = config(vec![
+        let mut cfg = config(vec![
             Placement {
                 name: Some("a".into()),
                 ..Placement::unnamed(Side::Right)
@@ -16629,6 +18098,7 @@ mod tests {
                 ..Placement::unnamed(Side::Right)
             },
         ]);
+        cfg.helpers = Some(t.0.join("known_helpers"));
         let server_root = t.0.join("server");
         let root = Some(server_root.clone());
         let (addr, watch) = start_in(root, cfg, scripted(Arc::default(), inputs), move || {

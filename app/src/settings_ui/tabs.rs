@@ -463,8 +463,61 @@ impl SettingsApp {
         });
         section(ui, t(T::SectionPairing), |ui| {
             typing |= self.draw_secret(ui);
+            if self.form.role == Role::Server {
+                self.draw_known_helpers(ui);
+            }
         });
         typing
+    }
+
+    /// The input helpers of Windows clients this computer's server knows
+    /// (`proto::HelperPins`), each with its key and a button that forgets
+    /// it: the next helper that proves itself under that name is taken then.
+    /// Nothing while it knows none.
+    fn draw_known_helpers(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let pins = proto::HelperPins(path.with_file_name(config::HELPERS_FILE));
+        // Read again every other second, not with every frame.
+        let id = egui::Id::unique("known input helpers");
+        let now = ui.input(|i| i.time);
+        let kept: Option<(f64, Vec<(String, String)>)> = ui.data(|d| d.get_temp(id));
+        let known = match kept {
+            Some((at, known)) if now - at < 2.0 => known,
+            _ => {
+                let known = pins.all().unwrap_or_default();
+                let known: Vec<_> = known
+                    .into_iter()
+                    .map(|(name, key)| (name, key.to_string()))
+                    .collect();
+                ui.data_mut(|d| d.insert_temp(id, (now, known.clone())));
+                known
+            }
+        };
+        if known.is_empty() {
+            return;
+        }
+        let lang = self.lang;
+        rule(ui);
+        words(ui, T::KnownHelpers.text(lang));
+        let mut forget = None;
+        for (name, key) in &known {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(name).strong());
+                ui.label(egui::RichText::new(key).monospace());
+                if glass::button(ui, T::ForgetHelper.text(lang), false).clicked() {
+                    forget = Some(name.clone());
+                }
+            });
+            ui.add_space(ROW_PAD);
+        }
+        if let Some(name) = forget {
+            if let Err(e) = pins.forget(&name) {
+                proto::logln!("cannot forget the input helper of {name:?}: {e}");
+            }
+            ui.data_mut(|d| d.remove::<(f64, Vec<(String, String)>)>(id));
+        }
     }
 
     fn draw_secret(&mut self, ui: &mut egui::Ui) -> bool {
@@ -1370,7 +1423,8 @@ impl SettingsApp {
         let (status, tone, action) = match gap {
             Some(g) => {
                 let (why, button) = gap_text(g, state.version.as_deref(), lang);
-                (Some(why), Tone::Warn, (!with_floe).then_some(button))
+                let mends = !with_floe && mended_here(g);
+                (Some(why), Tone::Warn, mends.then_some(button))
             }
             None if self.helper_left_old() => (
                 Some(t(T::HelperOldSettings).to_string()),

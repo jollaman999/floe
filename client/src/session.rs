@@ -120,6 +120,17 @@ pub(crate) trait Turn: Send + Sync {
         0
     }
 
+    /// The input helper: whether the input goes to what is the user's own
+    /// now (the user's desktop, with no window above the user's integrity
+    /// level in front or under the cursor), and whether that desktop had it
+    /// all the while since this was asked last. `watched`: the cursor is on
+    /// this client, and nothing is gone by that is long known. `None` for a
+    /// side that does not say. The server sends the user's Floe what is typed only while a
+    /// helper it knows says so (`proto::HelperNote::Own`).
+    fn own(&self, _watched: bool) -> Option<(bool, bool)> {
+        None
+    }
+
     /// Whether the turn may change: then the client asks for it, and looks
     /// for a quit request, every [`TAKING_TURNS_POLL`].
     fn changes(&self) -> bool {
@@ -172,6 +183,9 @@ pub(crate) struct Mode<'a> {
     pub drags: bool,
     /// This is the input helper (`Msg::Hello`).
     pub helper: bool,
+    /// The input helper's key, which it proves to the server that it is the
+    /// helper with (`proto::HelperNote::Proof`).
+    pub proof: Option<Arc<crate::HelperKey>>,
     /// Whether this session is used from another computer now (see
     /// `proto::remote`): then the client lets go of the server at once and
     /// stays off it until that ends, so the server's input does not reach
@@ -269,6 +283,7 @@ pub(crate) fn serve(
         grace: TURN_GRACE,
         drags: true,
         helper: false,
+        proof: None,
         remote,
     };
     serve_with(cfg, screen, inj, status, events_tx, events, &mode)
@@ -553,6 +568,7 @@ fn wait_conn(
     let mut drags_told = 0;
     let mut front_told = (0, None, 0);
     let mut beat = Beat::default();
+    conn.vouch(mode);
     tell_turn(conn, mode, &mut said);
     let mut settle = Settle::new(screen.clone());
     loop {
@@ -579,15 +595,23 @@ fn wait_conn(
             Ok(e) => Ok(e),
             Err(RecvTimeoutError::Timeout) if status.quit_requested() => {
                 log("quit, releasing what is held down");
+                conn.leaves();
                 conn.shutdown();
                 return Wait::Exit(Ok(()));
             }
             Err(RecvTimeoutError::Timeout) => {
-                if !look && turn_at.elapsed() < turn_poll {
+                // What is in front is said before anything else is looked
+                // at: the server goes by it the moment it changes. Looked at
+                // as often as the turn is, and before each beat that says so.
+                let due = look || turn_at.elapsed() >= turn_poll;
+                if due || conn.vouches_now() {
+                    conn.vouch(mode);
+                }
+                conn.beat(&mut beat);
+                if !due {
                     continue;
                 }
                 turn_at = Instant::now();
-                conn.beat(&mut beat);
                 tell_drags(conn, &mut drags_told);
                 tell_front(conn, mode, &mut front_told);
                 status.set_rate(conn.helped.rate());
@@ -649,10 +673,75 @@ fn wait_conn(
                 return Wait::Exit(Err(ClientError::Injector(r)));
             }
             Ok(Event::Stop) | Err(_) => {
+                conn.leaves();
                 conn.shutdown();
                 return Wait::Exit(Ok(()));
             }
         }
+    }
+}
+
+/// What the input helper that proved its key says of what is in front there
+/// ([`Turn::own`]), for the server to send the user's Floe nothing that is
+/// typed for a UAC prompt, the lock screen or an administrator's window.
+///
+/// The main loop looks, on a thread that puts nothing in; the keepalives say
+/// so with `proto::KEEPALIVE_OWN`: the beats, which the main loop sends, and
+/// those of the motion thread while the cursor is elsewhere.
+#[derive(Default)]
+struct Vouch {
+    /// What the server was told last (`proto::HelperNote::Own`).
+    told: Option<bool>,
+    /// It was not the user's own at some look since the last keepalive that
+    /// said it was (`proto::KEEPALIVE_OWN`).
+    broke: bool,
+    /// When it was looked last.
+    at: Option<Instant>,
+}
+
+/// How long after the last look a keepalive still says what that look found:
+/// the main loop looks every [`QUIT_POLL`] at the least. One that is kept
+/// from looking for longer vouches for nothing.
+const VOUCH_FRESH: Duration = Duration::from_millis(300);
+
+impl Vouch {
+    /// It is the user's own `now`, and was `all_along` since the last look,
+    /// `at`; what the server is to be told, if that is new to it.
+    fn looked(&mut self, now: bool, all_along: bool, at: Instant) -> Option<bool> {
+        self.broke |= !(now && all_along);
+        self.at = Some(at);
+        (self.told != Some(now)).then(|| {
+            self.told = Some(now);
+            now
+        })
+    }
+
+    /// Whether a keepalive that goes at `now` says that it was the user's own
+    /// all the while since the last one that said so.
+    fn holds(&mut self, now: Instant) -> bool {
+        let looked = self
+            .at
+            .is_some_and(|at| now.saturating_duration_since(at) <= VOUCH_FRESH);
+        let held = looked && self.told == Some(true) && !self.broke;
+        self.broke = !looked || self.told != Some(true);
+        held
+    }
+}
+
+/// Why a connection ends when the server knows another input helper of this
+/// client.
+const OTHER_KEY: &str = "the server knows another input helper's key for this computer: it takes \
+                         this helper once it was made to forget that one, in its settings";
+
+/// The server said whether it takes the input helper's key.
+fn proved(proof: Option<&crate::HelperKey>, known: bool) {
+    log(if known {
+        "the server knows this input helper by its key"
+    } else {
+        OTHER_KEY
+    });
+    if let Some(proof) = proof {
+        proof.told(known);
     }
 }
 
@@ -697,6 +786,10 @@ impl Heard {
 struct Helped {
     /// This is the input helper.
     helper: bool,
+    /// The input helper's key, when it proved it to this server: then it
+    /// says what is in front ([`Vouch`]).
+    proof: Option<Arc<crate::HelperKey>>,
+    vouch: Mutex<Vouch>,
     /// The helper takes all of this client's input.
     on: AtomicBool,
     /// The rate of the motion that goes to it, once told.
@@ -752,7 +845,8 @@ impl Pings {
 
     /// In how long after `now` the next beat goes, or `beat` looks again
     /// whether this side gets on; not at once, however late it is.
-    fn beat_in(&self, beat: &Beat, now: Instant) -> Duration {
+    /// `vouches`: they go while this side hangs too ([`Vouch`]).
+    fn beat_in(&self, beat: &Beat, now: Instant, vouches: bool) -> Duration {
         if !self.watched(now) {
             return Duration::MAX;
         }
@@ -762,8 +856,8 @@ impl Pings {
             })
         };
         let look = left(beat.last.map(|(at, _)| at), BEAT);
-        // None goes while it hangs.
-        let next = if beat.hung {
+        // None goes while it hangs, but one that vouches.
+        let next = if beat.hung && !vouches {
             look
         } else {
             look.min(left(self.beat, BEATS_EVERY))
@@ -784,6 +878,21 @@ impl Pings {
 }
 
 impl Helped {
+    fn vouch(&self) -> MutexGuard<'_, Vouch> {
+        self.vouch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The `y` bit of a keepalive that goes at `now`: the input helper that
+    /// proved its key vouches that the input went to what is the user's own
+    /// all the while ([`Vouch`]); 0 otherwise.
+    fn keepalive_own(&self, now: Instant) -> i32 {
+        if self.proof.is_some() && self.vouch().holds(now) {
+            proto::KEEPALIVE_OWN
+        } else {
+            0
+        }
+    }
+
     fn on(&self) -> bool {
         self.on.load(Ordering::Acquire)
     }
@@ -1156,22 +1265,40 @@ impl Connection {
             app: proto::APP_VERSION.into(),
             helper: mode.helper,
         })?;
-        let (session_id, server_app) = match conn.recv()? {
-            Msg::Welcome {
-                version,
-                session_id,
-                app,
-            } if version == PROTOCOL_VERSION => (session_id, app),
-            Msg::Welcome { version, .. } => {
-                return Err(ClientError::Protocol(format!(
-                    "server speaks version {version}, this client {PROTOCOL_VERSION}"
-                )));
-            }
-            other => {
-                return Err(ClientError::Protocol(format!(
-                    "expected Welcome, got {}",
-                    kind(&other)
-                )));
+        // Right behind the Hello: a server that knows this client's helper
+        // lets none in as it before that. One of 0.4 would not know the note.
+        let proof = mode
+            .proof
+            .as_ref()
+            .filter(|_| mode.helper && conn.takes_helper_proof());
+        if let Some(proof) = proof {
+            conn.send(&conn.helper_proof(proof.key(), &cfg.name))?;
+        }
+        let (session_id, server_app) = loop {
+            match conn.recv()? {
+                Msg::Welcome {
+                    version,
+                    session_id,
+                    app,
+                } if version == PROTOCOL_VERSION => break (session_id, app),
+                Msg::Welcome { version, .. } => {
+                    return Err(ClientError::Protocol(format!(
+                        "server speaks version {version}, this client {PROTOCOL_VERSION}"
+                    )));
+                }
+                // It may say so before it welcomes, and close.
+                Msg::Helper(HelperNote::Proven(known)) if proof.is_some() => {
+                    proved(proof.map(|p| &**p), known);
+                    if !known {
+                        return Err(ClientError::Protocol(OTHER_KEY.into()));
+                    }
+                }
+                other => {
+                    return Err(ClientError::Protocol(format!(
+                        "expected Welcome, got {}",
+                        kind(&other)
+                    )));
+                }
             }
         };
         conn.set_read_timeout(None)?;
@@ -1245,6 +1372,7 @@ impl Connection {
         let count: Arc<DragCount> = Arc::default();
         let helped = Arc::new(Helped {
             helper: mode.helper,
+            proof: proof.cloned(),
             ..Helped::default()
         });
         let _ = helped.events.set(events_tx.clone());
@@ -1289,13 +1417,13 @@ impl Connection {
             let (stop, cmds, direct) = (stop.clone(), inj.cmds.clone(), inj.direct.clone());
             let (order, pointer) = (order.clone(), pointer.clone());
             let (out, sender, acks) = (out_tx.clone(), keepalive.clone(), acks.clone());
-            let motions = motions.clone();
+            let (motions, helped) = (motions.clone(), helped.clone());
             thread::Builder::new()
                 .name("motion".into())
                 .spawn(move || {
                     motion_loop(
                         receiver, &motions, &sender, &acks, server, cmds, direct, &order, &pointer,
-                        &out, &stop,
+                        &out, &helped, &stop,
                     )
                 })?
         };
@@ -1424,9 +1552,15 @@ impl Connection {
     /// Tells the server that this side gets on, while it looks for one that
     /// hangs, and unless this one does: past the control channel, which a
     /// lost segment holds up.
+    ///
+    /// The input helper that proved its key says with it, and while it
+    /// hangs too, that the input went to what is the user's own all the
+    /// while ([`Vouch`]): this thread puts nothing in, and is held up by
+    /// nothing that does.
     fn beat(&self, beat: &mut Beat) {
         let now = Instant::now();
-        if !self.helped.on() || !self.helped.pings().watched(now) {
+        let vouches = self.helped.proof.is_some();
+        if !(self.helped.on() || vouches) || !self.helped.pings().watched(now) {
             return;
         }
         let at = [
@@ -1434,21 +1568,64 @@ impl Connection {
             self.direct.as_ref().and_then(|d| d.working()),
             self.helped.control_at(),
         ];
-        if !beat.hangs(at, now) && self.helped.pings().beat_due(now) {
+        let gets_on = self.helped.on() && !beat.hangs(at, now);
+        if (gets_on || vouches) && self.helped.pings().beat_due(now) {
+            let y = beat_y(gets_on, self.helped.keepalive_own(now));
+            if y == 0 {
+                return;
+            }
             let x = keepalive_x(self.direct.as_deref());
             let mut sender = lock_keepalive(&self.keepalive);
             // One lost is as good as one that failed.
-            let _ = sender.send(x, proto::KEEPALIVE_BEAT);
+            let _ = sender.send(x, y);
         }
     }
 
     /// In how long [`Connection::beat`] has something to do, while the server
     /// looks for a side that hangs.
     fn beat_in(&self, beat: &Beat) -> Duration {
-        if !self.helped.on() {
+        let vouches = self.helped.proof.is_some();
+        if !(self.helped.on() || vouches) {
             return Duration::MAX;
         }
-        self.helped.pings().beat_in(beat, Instant::now())
+        self.helped.pings().beat_in(beat, Instant::now(), vouches)
+    }
+
+    /// Whether the beats of an input helper that proved its key go now: the
+    /// server watches this side.
+    fn vouches_now(&self) -> bool {
+        self.helped.proof.is_some() && self.helped.pings().watched(Instant::now())
+    }
+
+    /// The input helper that proved its key: looks what is in front, and
+    /// tells the server when that changed ([`Vouch`]).
+    fn vouch(&self, mode: &Mode) {
+        if self.helped.proof.is_none() {
+            return;
+        }
+        let watched = self.helped.pings().watched(Instant::now());
+        let Some((now, all_along)) = mode.turn.own(watched) else {
+            return;
+        };
+        let told = self.helped.vouch().looked(now, all_along, Instant::now());
+        if let Some(own) = told {
+            self.send(Msg::Helper(HelperNote::Own(own)));
+        }
+    }
+
+    /// The input helper that proved its key ends because it was asked to:
+    /// says so, and whether the server is to forget the key, and waits a
+    /// moment for that to be written.
+    fn leaves(&self) {
+        let Some(proof) = &self.helped.proof else {
+            return;
+        };
+        let forget = proof.forgets();
+        self.send(Msg::Helper(HelperNote::Leaves { forget }));
+        let (told, written) = mpsc::sync_channel(1);
+        if self.out.send(Out::Written(told)).is_ok() {
+            let _ = written.recv_timeout(LEAVES_WAIT);
+        }
     }
 
     /// Sends `m` to the server after what is queued.
@@ -2165,7 +2342,9 @@ fn control_loop(
             Msg::Helper(HelperNote::Kept) => {
                 log("the input goes to this client's other connection, with what is held")
             }
-            Msg::Ping { .. } if helped.on() => {
+            // One that says what is in front does so while the two take
+            // turns too.
+            Msg::Ping { .. } if helped.on() || helped.proof.is_some() => {
                 let watched = helped.pings().came(Instant::now());
                 if watched {
                     helped.look();
@@ -2228,6 +2407,12 @@ fn control_loop(
             if let HelperNote::Rate { hz, live } = note {
                 helped.set_rate(Some(if live { Rate::Live(hz) } else { Rate::Last(hz) }));
             }
+            if let HelperNote::Proven(known) = note {
+                proved(helped.proof.as_deref(), known);
+                if !known {
+                    return OTHER_KEY.into();
+                }
+            }
             continue;
         }
         match command_of(&msg) {
@@ -2261,6 +2446,8 @@ enum Out {
     Clip,
     /// The server read this many more bytes of clipboard parts.
     Acked(u32),
+    /// All before this was written: said to the one who waits for it.
+    Written(mpsc::SyncSender<()>),
     /// The connection closes: the writer ends.
     Stop,
 }
@@ -2303,6 +2490,10 @@ fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, sto
             }
             Ok(Out::Acked(len)) => {
                 clip.acked(len);
+                None
+            }
+            Ok(Out::Written(told)) => {
+                let _ = told.send(());
                 None
             }
             Err(RecvTimeoutError::Timeout) => clip.next().or_else(|| tail.take(Instant::now())),
@@ -2509,6 +2700,18 @@ fn lock_keepalive(m: &Mutex<MotionSender>) -> MutexGuard<'_, MotionSender> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How long an input helper that ends waits for its last word to the server
+/// to be written ([`Connection::leaves`]).
+const LEAVES_WAIT: Duration = Duration::from_millis(200);
+
+/// The `y` of a beat: this side gets on (`gets_on`), and what the input
+/// helper vouches for (`own`, see [`Helped::keepalive_own`]); 0 when it says
+/// neither, and nothing goes.
+fn beat_y(gets_on: bool, own: i32) -> i32 {
+    let beat = if gets_on { proto::KEEPALIVE_BEAT } else { 0 };
+    beat | own
+}
+
 /// The `x` of the keepalives: they ask for positions with fractions where
 /// the injector puts them in, and for strokes whatever the injector, and say
 /// whether this side takes `Msg::Helper`.
@@ -2623,6 +2826,7 @@ fn motion_loop(
     order: &Mutex<Order>,
     pointer: &Pointer,
     out: &Sender<Out>,
+    helped: &Helped,
     stop: &AtomicBool,
 ) {
     proto::prio::raise_current_thread_aside("motion in");
@@ -2668,7 +2872,10 @@ fn motion_loop(
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
         if now >= next_keepalive {
-            if let Err(e) = lock_keepalive(keepalive).send(keepalive_x, 0) {
+            // With the cursor elsewhere no beat goes: these say what the
+            // input helper vouches for.
+            let y = helped.keepalive_own(now);
+            if let Err(e) = lock_keepalive(keepalive).send(keepalive_x, y) {
                 log(format!("motion keepalive: {e}"));
             }
             if let Err(e) = acks.send() {
@@ -4259,6 +4466,7 @@ mod tests {
             grace: TURN_GRACE,
             drags: false,
             helper: false,
+            proof: None,
             remote: &|| false,
         };
         let (up_tx, up_rx) = mpsc::channel();
@@ -5326,6 +5534,7 @@ mod tests {
                     &Mutex::default(),
                     &pointer,
                     &out,
+                    &super::Helped::default(),
                     &stop,
                 )
             });
@@ -5472,6 +5681,7 @@ mod tests {
                     grace: TURN_GRACE,
                     drags: !helper,
                     helper,
+                    proof: None,
                     remote: &|| false,
                 };
                 let status = Status::new();
@@ -5858,6 +6068,7 @@ mod tests {
                     grace,
                     drags: false,
                     helper: false,
+                    proof: None,
                     remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -5964,6 +6175,7 @@ mod tests {
                     grace,
                     drags: false,
                     helper: true,
+                    proof: None,
                     remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -6051,6 +6263,7 @@ mod tests {
                         grace: TURN_GRACE,
                         drags: false,
                         helper,
+                        proof: None,
                         remote: &|| false,
                     };
                     serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -6150,6 +6363,7 @@ mod tests {
                     grace: TURN_GRACE,
                     drags: true,
                     helper: false,
+                    proof: None,
                     remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx, &mode)
@@ -6275,6 +6489,7 @@ mod tests {
                         grace: TURN_GRACE,
                         drags: true,
                         helper: false,
+                        proof: None,
                         remote: &|| false,
                     };
                     serve_with(cfg, screen(), &inj, status, &ev_tx, &ev_rx, &mode)
@@ -6342,6 +6557,142 @@ mod tests {
     }
 
     #[test]
+    fn a_helper_with_a_key_proves_it_says_what_is_in_front_and_that_it_leaves() {
+        struct Own<'a>(&'a AtomicBool);
+        impl Turn for Own<'_> {
+            fn mine(&self) -> bool {
+                true
+            }
+
+            fn stays(&self) -> bool {
+                true
+            }
+
+            fn own(&self, _: bool) -> Option<(bool, bool)> {
+                Some((self.0.load(Ordering::Acquire), true))
+            }
+        }
+        // It is taken away for good (`forget`), or the server knows another.
+        for (forget, known) in [(false, true), (true, true), (false, false)] {
+            let case = (forget, known);
+            let (listener, _udp) = loopback_ports();
+            let (cmds, _rx) = crate::inject::cmd_channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let cfg = ClientConfig {
+                server: listener.local_addr().unwrap().into(),
+                secret: "pw".into(),
+                trust: pinned(),
+                name: "test-desk".into(),
+            };
+            let status = Arc::new(Status::new());
+            let key = proto::Identity::generate().unwrap();
+            let fingerprint = key.fingerprint();
+            let heard = Arc::new(Mutex::new(Vec::new()));
+            let hears = {
+                let heard = heard.clone();
+                move |known| heard.lock().unwrap().push(known)
+            };
+            let proof = Arc::new(crate::HelperKey::new(key).hearing(hears));
+            let own = AtomicBool::new(true);
+            thread::scope(|s| {
+                let client = {
+                    let ev_tx = ev_tx.clone();
+                    let (own, cfg, status, proof) = (&own, &cfg, &status, proof.clone());
+                    s.spawn(move || {
+                        let inj = InjectorHandle {
+                            cmds,
+                            direct: None,
+                            clip: None,
+                        };
+                        let mode = Mode {
+                            turn: &Own(own),
+                            grace: TURN_GRACE,
+                            drags: false,
+                            helper: true,
+                            proof: Some(proof),
+                            remote: &|| false,
+                        };
+                        serve_with(cfg, screen(), &inj, status, &ev_tx, &ev_rx, &mode)
+                    })
+                };
+                struct Stops<'a>(mpsc::Sender<Event>, &'a Status);
+                impl Drop for Stops<'_> {
+                    fn drop(&mut self) {
+                        self.1.request_quit();
+                        let _ = self.0.send(Event::Stop);
+                    }
+                }
+                let stops = Stops(ev_tx.clone(), &status);
+                let (stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut conn = Conn::server(stream, "pw", server_id()).unwrap();
+                assert!(matches!(
+                    conn.recv().unwrap(),
+                    Msg::Hello { helper: true, .. }
+                ));
+                // Right behind the Hello, and good for this connection and
+                // this client's name alone.
+                let Msg::Helper(HelperNote::Proof { key, sig }) = conn.recv().unwrap() else {
+                    panic!("{case:?}: the proof comes first");
+                };
+                let proves = proto::HelperProof { key, sig };
+                let binding = conn.binding();
+                assert_eq!(proves.proves(&binding, "test-desk"), Some(fingerprint));
+                assert_eq!(proves.proves(&binding, "another"), None);
+                assert_eq!(proves.proves(&[7; proto::BINDING_LEN], "test-desk"), None);
+                conn.send(&Msg::Welcome {
+                    version: PROTOCOL_VERSION,
+                    session_id: 1,
+                    app: proto::APP_VERSION.into(),
+                })
+                .unwrap();
+                let note = |n| Msg::Helper(n);
+                let said = |conn: &mut Conn| loop {
+                    match next(conn) {
+                        Msg::Turn { .. } | Msg::Pong { .. } => {}
+                        m => break m,
+                    }
+                };
+                conn.send(&note(HelperNote::Proven(known))).unwrap();
+                if !known {
+                    // It ends this connection, and says why where it is seen.
+                    wait_until(|| *heard.lock().unwrap() == [false]);
+                    drop(stops);
+                    assert!(client.join().unwrap().is_ok());
+                    return;
+                }
+                assert_eq!(said(&mut conn), note(HelperNote::Own(true)), "{case:?}");
+                for to in [false, true] {
+                    own.store(to, Ordering::Release);
+                    ev_tx.send(Event::Look).unwrap();
+                    assert_eq!(said(&mut conn), note(HelperNote::Own(to)), "{case:?}");
+                }
+                wait_until(|| *heard.lock().unwrap() == [true]);
+                if forget {
+                    proof.forget();
+                }
+                // Asked to end by its service.
+                status.request_quit();
+                let leaves = note(HelperNote::Leaves { forget });
+                assert_eq!(said(&mut conn), leaves, "{case:?}");
+                drop(stops);
+                assert!(client.join().unwrap().is_ok());
+            });
+        }
+    }
+
+    /// Waits up to 5 s for `done`.
+    fn wait_until(done: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < until, "not within 5 s");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     fn a_side_beside_the_helper_says_when_the_files_of_a_copy_are_in() {
         use crate::cliplink::tests::{Boxed, FakeClipboard};
         struct Sink;
@@ -6384,6 +6735,7 @@ mod tests {
             grace: TURN_GRACE,
             drags: false,
             helper: false,
+            proof: None,
             remote: &|| false,
         };
         let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();
@@ -6453,6 +6805,7 @@ mod tests {
                     grace: TURN_GRACE,
                     drags: false,
                     helper: true,
+                    proof: None,
                     remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -6651,6 +7004,7 @@ mod tests {
                     grace: TURN_GRACE,
                     drags: false,
                     helper: true,
+                    proof: None,
                     remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -6874,6 +7228,7 @@ mod tests {
                 grace: TURN_GRACE,
                 drags: false,
                 helper: false,
+                proof: None,
                 remote: &|| false,
             };
             polls(&mode, told)
@@ -6924,6 +7279,7 @@ mod tests {
                         grace: TURN_GRACE,
                         drags: false,
                         helper: false,
+                        proof: None,
                         remote: &|| false,
                     };
                     serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -6997,6 +7353,7 @@ mod tests {
                     grace: TURN_GRACE,
                     drags: false,
                     helper: false,
+                    proof: None,
                     remote: &|| false,
                 };
                 serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
@@ -7019,21 +7376,107 @@ mod tests {
         let ms = Duration::from_millis;
         let mut pings = Pings::default();
         let mut beat = Beat::default();
-        assert_eq!(pings.beat_in(&beat, t), Duration::MAX, "not watched");
+        assert_eq!(pings.beat_in(&beat, t, false), Duration::MAX, "not watched");
         assert!(!pings.came(at(0)));
         assert!(pings.came(at(200)), "watched from here on");
         assert!(!pings.came(at(400)), "still");
         // Nothing went yet: soon, but not without a pause.
-        assert_eq!(pings.beat_in(&beat, at(400)), ms(1));
+        assert_eq!(pings.beat_in(&beat, at(400), false), ms(1));
         assert!(!beat.hangs([Some(1), None, None], at(400)));
         assert!(pings.beat_due(at(400)));
-        assert_eq!(pings.beat_in(&beat, at(400)), BEATS_EVERY);
+        assert_eq!(pings.beat_in(&beat, at(400), false), BEATS_EVERY);
         assert!(pings.beat_due(at(500)));
-        assert_eq!(pings.beat_in(&beat, at(500)), ms(50), "the injector");
+        assert_eq!(pings.beat_in(&beat, at(500), false), ms(50), "the injector");
         // It hangs: no beat goes, so none is waited for.
         assert!(beat.hangs([Some(1), None, None], at(550)));
-        assert_eq!(pings.beat_in(&beat, at(650)), ms(50));
-        assert_eq!(pings.beat_in(&beat, at(400) + BEATS_FOR), Duration::MAX);
+        assert_eq!(pings.beat_in(&beat, at(650), false), ms(50));
+        // One that says what is in front goes on saying so.
+        assert_eq!(pings.beat_in(&beat, at(650), true), ms(1));
+        assert_eq!(
+            pings.beat_in(&beat, at(400) + BEATS_FOR, false),
+            Duration::MAX
+        );
+        assert_eq!(
+            pings.beat_in(&beat, at(400) + BEATS_FOR, true),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn a_helper_vouches_only_for_what_was_the_users_own_all_the_while() {
+        let t = Instant::now();
+        let mut v = Vouch::default();
+        assert!(!v.holds(t), "nothing looked at yet");
+        // The first look does not know what was before it.
+        assert_eq!(v.looked(true, false, t), Some(true));
+        assert!(!v.holds(t));
+        assert_eq!(v.looked(true, true, t), None, "told once");
+        assert!(v.holds(t));
+        // A UAC prompt came and went between two looks.
+        assert_eq!(v.looked(true, false, t), None);
+        assert!(!v.holds(t));
+        assert_eq!(v.looked(true, true, t), None);
+        assert!(v.holds(t));
+        // It is there: said at once, and nothing is vouched for.
+        assert_eq!(v.looked(false, true, t), Some(false));
+        assert!(!v.holds(t));
+        assert_eq!(v.looked(false, true, t), None);
+        assert!(!v.holds(t));
+        // Gone: not for the time before this look.
+        assert_eq!(v.looked(true, true, t), Some(true));
+        assert!(!v.holds(t));
+        assert_eq!(v.looked(true, true, t), None);
+        assert!(v.holds(t));
+        // Not the user's at one look of several between two keepalives.
+        v.looked(false, true, t);
+        v.looked(true, true, t);
+        assert!(!v.holds(t));
+        // The thread that looks is kept from it, as by a program that takes
+        // every processor: another thread's keepalive does not go by what it
+        // saw last, nor does the first one after it looks again.
+        assert_eq!(v.looked(true, true, t), None);
+        assert!(v.holds(t + VOUCH_FRESH));
+        assert!(!v.holds(t + VOUCH_FRESH + Duration::from_millis(1)));
+        let later = t + Duration::from_secs(3);
+        assert_eq!(v.looked(true, true, later), None);
+        assert!(!v.holds(later), "it did not look meanwhile");
+        assert_eq!(v.looked(true, true, later), None);
+        assert!(v.holds(later));
+    }
+
+    #[test]
+    fn the_keepalives_of_a_helper_vouch_only_with_a_key_the_server_took() {
+        let t = Instant::now();
+        let without = super::Helped::default();
+        without.vouch().looked(true, true, t);
+        without.vouch().looked(true, true, t);
+        assert_eq!(without.keepalive_own(t), 0, "as to a server of 0.4");
+        let key = proto::Identity::generate().unwrap();
+        let with = super::Helped {
+            helper: true,
+            proof: Some(Arc::new(crate::HelperKey::new(key))),
+            ..super::Helped::default()
+        };
+        assert_eq!(with.keepalive_own(t), 0, "not looked yet");
+        with.vouch().looked(true, true, t);
+        assert_eq!(
+            with.keepalive_own(t),
+            0,
+            "nor for the time before it looked"
+        );
+        assert_eq!(with.keepalive_own(t), proto::KEEPALIVE_OWN);
+        with.vouch().looked(false, true, t);
+        assert_eq!(with.keepalive_own(t), 0);
+    }
+
+    #[test]
+    fn a_beat_says_what_the_helper_vouches_for_while_it_hangs_too() {
+        let (beat, own) = (proto::KEEPALIVE_BEAT, proto::KEEPALIVE_OWN);
+        assert_eq!(beat & own, 0);
+        assert_eq!(beat_y(true, own), beat | own);
+        assert_eq!(beat_y(true, 0), beat, "as one of before 0.5");
+        assert_eq!(beat_y(false, own), own, "it hangs, and says so alone");
+        assert_eq!(beat_y(false, 0), 0, "nothing goes");
     }
 
     // macOS has no 127.0.0.2 without setting it up.
@@ -7134,6 +7577,7 @@ mod tests {
                     grace,
                     drags: false,
                     helper: false,
+                    proof: None,
                     remote: &is_remote,
                 };
                 serve_with(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx, &mode)
@@ -7488,6 +7932,7 @@ mod tests {
             grace: TURN_GRACE,
             drags: false,
             helper: false,
+            proof: None,
             remote: &|| false,
         };
         let (go, go_rx) = mpsc::channel();
@@ -7910,6 +8355,7 @@ mod tests {
                 grace: TURN_GRACE,
                 drags: true,
                 helper: false,
+                proof: None,
                 remote: &|| false,
             };
             let failed = Connection::open(
@@ -7958,6 +8404,7 @@ mod tests {
             grace: TURN_GRACE,
             drags: false,
             helper: false,
+            proof: None,
             remote: &|| false,
         };
         let server = thread::spawn(move || accept(&listener));
@@ -8292,6 +8739,7 @@ mod tests {
             grace: TURN_GRACE,
             drags: false,
             helper: false,
+            proof: None,
             remote: &|| false,
         };
         let sink = Beginner::start(Arc::new(Mutex::new(Box::new(Sink)))).unwrap();

@@ -18,7 +18,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
-    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
+    WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
@@ -352,6 +353,53 @@ pub(crate) fn on_console() -> bool {
     known && mine == unsafe { WTSGetActiveConsoleSessionId() }
 }
 
+/// What is known of the lock of this session.
+static LOCK: turn::Lock = turn::Lock::new();
+
+/// Whether this session is locked, with the input on `desktop`; `None` on
+/// another than the user's, and when Windows does not say.
+fn session_locked(desktop: Option<&str>) -> Option<bool> {
+    session_locked_within(desktop, None)
+}
+
+/// [`session_locked`], by what Windows said no longer ago than `within`.
+fn session_locked_within(desktop: Option<&str>, within: Option<Duration>) -> Option<bool> {
+    let told = turns().heard.told;
+    LOCK.locked(desktop, told, within, ask_locked)
+}
+
+/// How old what is known of the lock may be for the word of the input helper
+/// that the user's own has the input, while the cursor is here: asked that
+/// often, by the thread that puts nothing in.
+const LOCK_SURE: Duration = Duration::from_secs(1);
+
+/// [`session_locked`] as Windows has it now. Measured: a millisecond.
+fn ask_locked() -> Option<bool> {
+    let mut buf: *mut u16 = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates the buffer, read as the structure it holds
+    // when long enough and of the level that has the flags, and freed here.
+    unsafe {
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &mut buf,
+            &mut len,
+        ) == 0
+            || buf.is_null()
+        {
+            return None;
+        }
+        let info = (len as usize >= size_of::<WTSINFOEXW>())
+            .then(|| buf.cast::<WTSINFOEXW>().read_unaligned())
+            .filter(|i| i.Level == 1)
+            .map(|i| i.Data.WTSInfoExLevel1.SessionFlags);
+        WTSFreeMemory(buf.cast());
+        turn::locked(info.map(|f| f as u32))
+    }
+}
+
 /// Whether this session is used from another computer (see
 /// `proto::remote`): `SM_REMOTESESSION`, or a client protocol other than
 /// the console's.
@@ -552,10 +600,11 @@ impl Turn for UserTurn {
         if !service {
             return true;
         }
+        let desktop = input_desktop();
         turn::mine(
             Who::User { service },
-            input_desktop().as_deref(),
-            steady_raised(),
+            desktop.as_deref(),
+            steady_raised() || session_locked(desktop.as_deref()) == Some(true),
             on_console(),
         )
     }
@@ -585,7 +634,8 @@ impl Turn for UserTurn {
             return None;
         }
         let front = look_front(Came::Nothing);
-        front.own.then_some(front.only)
+        let own = front.own && session_locked(input_desktop().as_deref()) == Some(false);
+        own.then_some(front.only)
     }
 
     fn front_changes(&self) -> u32 {
@@ -626,10 +676,11 @@ impl Turn for AgentTurn {
         if !service {
             return false;
         }
+        let desktop = input_desktop();
         turn::mine(
             Who::Agent { service },
-            input_desktop().as_deref(),
-            steady_raised(),
+            desktop.as_deref(),
+            steady_raised() || session_locked(desktop.as_deref()) == Some(true),
             on_console(),
         )
     }
@@ -657,6 +708,23 @@ impl Turn for AgentTurn {
             },
             on_console(),
         )
+    }
+
+    fn own(&self, watched: bool) -> Option<(bool, bool)> {
+        // The switches the last look knew of: a UAC prompt that came and
+        // went since is one of them, though the user's desktop has the input
+        // again.
+        static KNOWN: AtomicU64 = AtomicU64::new(u64::MAX);
+        let switches = switches();
+        let all_along = KNOWN.swap(switches, Ordering::AcqRel) == switches;
+        // What the lock screen shows first is on the user's desktop, in a
+        // window no higher than the user's own: what is typed there is of the
+        // password.
+        let within = watched.then_some(LOCK_SURE);
+        let now = on_console()
+            && session_locked_within(input_desktop().as_deref(), within) == Some(false)
+            && !input_raised();
+        Some((now, all_along))
     }
 
     fn quiet(&self) -> bool {
@@ -716,6 +784,7 @@ static SWITCHED: Mutex<Option<Instant>> = Mutex::new(None);
 fn switched() {
     *SWITCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     SWITCHES.fetch_add(1, Ordering::AcqRel);
+    LOCK.switched();
 }
 
 /// The switches of the input desktop so far.
@@ -772,6 +841,7 @@ unsafe extern "system" fn on_user_switch(
     _: u32,
     _: u32,
 ) {
+    LOCK.switched();
     look_front(Came::Other);
     stir();
     if let Some(events) = &turns().events {
@@ -881,7 +951,7 @@ pub(crate) fn own_front() -> Option<OwnFront> {
         }
     }
     let front = rx.recv_timeout(FRONT_WAIT).ok().filter(|f| f.own)?;
-    let here = input_desktop().is_some_and(|d| d.eq_ignore_ascii_case(turn::USER_DESKTOP));
+    let here = session_locked(input_desktop().as_deref()) == Some(false);
     (here && !input_raised()).then(|| OwnFront {
         one: front.since.elapsed(),
         only: front.only.elapsed(),
@@ -1160,7 +1230,8 @@ impl Follow {
     /// Whether the desktop the thread is on is where the helper injects when
     /// the two sides take turns: another than the user's, or the user's with
     /// a window in front or under the cursor that drops the user's client's
-    /// input. Logs each such window coming and going.
+    /// input, or while the session is locked. Logs each such window coming
+    /// and going.
     fn injects(&mut self) -> bool {
         if self.name.is_empty() {
             return false;
@@ -1168,20 +1239,21 @@ impl Follow {
         if !self.name.eq_ignore_ascii_case(turn::USER_DESKTOP) {
             return true;
         }
-        let raised = steady_raised();
+        let raised = steady_raised() || session_locked(Some(&self.name)) == Some(true);
         if raised != self.raised {
             self.raised = raised;
             if raised {
                 proto::logln!(
                     "{} client: a window above the user's integrity level is in front or under \
-                     the cursor: injecting on the desktop {:?}",
+                     the cursor, or the computer is locked: injecting on the desktop {:?}",
                     crate::APP,
                     self.name
                 );
             } else {
                 proto::logln!(
                     "{} client: no window above the user's integrity level is in front or under \
-                     the cursor any more: leaving the desktop {:?} to the user's client",
+                     the cursor any more, nor is the computer locked: leaving the desktop {:?} to \
+                     the user's client",
                     crate::APP,
                     self.name
                 );

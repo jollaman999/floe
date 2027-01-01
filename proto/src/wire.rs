@@ -111,6 +111,10 @@ impl<'a> Dec<'a> {
         self.array()
     }
 
+    pub(crate) fn bytes64(&mut self) -> Result<[u8; 64], ProtoError> {
+        self.array()
+    }
+
     pub(crate) fn bytes(&mut self) -> Result<Vec<u8>, ProtoError> {
         let len = self.u32()? as usize;
         Ok(self.take(len)?.to_vec())

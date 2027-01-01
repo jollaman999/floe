@@ -78,6 +78,8 @@ fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (Str
         Gap::Declined => (T::HelperDeclinedOff, T::InstallAgain),
         Gap::BadFolder => (T::HelperBadFolder, T::InstallAgain),
         Gap::Stopped => (T::HelperStopped, T::InstallAgain),
+        // No button mends it here ([`mended_here`]).
+        Gap::OtherKey => (T::HelperOtherKey, T::InstallAgain),
         Gap::OtherVersion => (T::HelperOtherVersion, T::Update),
         Gap::StillOn => (T::HelperStillOn, T::Uninstall),
     };
@@ -86,6 +88,12 @@ fn gap_text(gap: crate::service::Gap, version: Option<&str>, lang: Lang) -> (Str
         (_, v) => why.text(lang).replace("{version}", v.unwrap_or_default()),
     };
     (why, button.text(lang))
+}
+
+/// Whether the button of `gap` ([`gap_text`]) mends it: not when the server
+/// is to forget the input helper it knows.
+fn mended_here(gap: crate::service::Gap) -> bool {
+    gap != crate::service::Gap::OtherKey
 }
 
 /// Whether the Install card's Update shows, as its main button is `floe`
@@ -428,6 +436,8 @@ enum T {
     Details,
     SecureDesktop,
     SecureDesktopNote,
+    KnownHelpers,
+    ForgetHelper,
     ServerHelper,
     ServerHelperNote,
     HelperOldSettings,
@@ -441,6 +451,7 @@ enum T {
     HelperDeclinedOff,
     HelperBadFolder,
     HelperStopped,
+    HelperOtherKey,
     HelperOtherVersion,
     HelperUnknownVersion,
     HelperStillOn,
@@ -825,6 +836,11 @@ impl T {
                 "Runs a Floe service as SYSTEM, after asking for administrator approval. Whoever holds the pairing secret can then also answer UAC prompts, type on the lock screen of this computer and type into windows run as administrator (Windows Security, installers), even one someone opened as administrator in a standard account.",
                 "관리자 승인을 받아 Floe 서비스를 SYSTEM 으로 실행합니다. 그러면 페어링 비밀을 가진 사람은 이 컴퓨터의 UAC 창에 답하고 잠금 화면에 입력할 수 있으며, 관리자 권한으로 실행된 창(Windows 보안, 설치 프로그램)에도 입력할 수 있습니다. 표준 계정에서 누군가 관리자 권한으로 열어 둔 창도 마찬가지입니다.",
             ),
+            KnownHelpers => (
+                "The input helpers of Windows clients this server knows, by their key. Only the helper that holds the key is taken for its client, so no other program there gets what is typed for its lock screen or an administrator's window. After Windows was set up anew on a client, forget its helper here.",
+                "이 서버가 아는 Windows 클라이언트의 입력 도우미와 그 키입니다. 그 키를 가진 도우미만 그 클라이언트의 도우미로 받아, 잠금 화면이나 관리자 창에 치는 입력을 그 컴퓨터의 다른 프로그램이 받지 못하게 합니다. 클라이언트에 Windows 를 다시 설치했으면 여기서 그 도우미를 잊게 하세요.",
+            ),
+            ForgetHelper => ("Forget", "잊기"),
             ServerHelper => (
                 "Also while a window run as administrator is in front",
                 "관리자 권한 창이 앞에 있을 때도 조작",
@@ -868,6 +884,12 @@ impl T {
                 "도우미 폴더를 믿을 수 없어 꺼져 있습니다. 다시 설치하세요.",
             ),
             HelperStopped => ("The helper is stopped.", "도우미가 멈춰 있습니다."),
+            HelperOtherKey => (
+                "The server knows another helper for this computer and does not use this one: \
+                 have it forget that one in the server's settings.",
+                "서버가 이 컴퓨터의 다른 도우미를 기억하고 있어 이 도우미를 쓰지 않습니다. \
+                 서버 설정에서 잊게 하세요.",
+            ),
             HelperOtherVersion => (
                 "The helper is another version: {version}",
                 "도우미가 다른 버전입니다: {version}",
@@ -2119,6 +2141,15 @@ impl T {
                 "Lance un service Floe en tant que SYSTEM, après accord d'un administrateur. Qui détient le secret d'appairage peut alors aussi répondre aux invites UAC de cet ordinateur, taper sur l'écran de verrouillage et taper dans les fenêtres lancées en administrateur (Sécurité Windows, programmes d'installation), même celle que quelqu'un a ouverte en administrateur dans un compte standard.",
                 "Ejecuta un servicio de Floe como SYSTEM, tras la aprobación de un administrador. Quien tenga el secreto de emparejamiento podrá también responder a los avisos de UAC de este equipo, escribir en la pantalla de bloqueo y escribir en las ventanas que se ejecutan como administrador (Seguridad de Windows, instaladores), incluso en una que alguien abrió como administrador en una cuenta estándar.",
             ],
+            KnownHelpers => [
+                "このサーバーが知っている Windows クライアントの入力ヘルパーと、その鍵です。その鍵を持つヘルパーだけをそのクライアントのヘルパーとして受け入れるので、ロック画面や管理者のウィンドウへの入力を、そのコンピューターのほかのプログラムが受け取ることはありません。クライアントに Windows を入れ直したら、ここでそのヘルパーを忘れさせてください。",
+                "这台服务器认识的 Windows 客户端输入助手及其密钥。只有持有该密钥的助手才会被当作那台客户端的助手，这样那台电脑上的其他程序就收不到输入到锁屏或管理员窗口的内容。客户端重装 Windows 之后，请在这里忘记它的助手。",
+                "這台伺服器認識的 Windows 用戶端輸入助手及其金鑰。只有持有該金鑰的助手才會被當作那台用戶端的助手，這樣那台電腦上的其他程式就收不到輸入到鎖定畫面或系統管理員視窗的內容。用戶端重新安裝 Windows 之後，請在這裡忘記它的助手。",
+                "Die Eingabehelfer der Windows-Clients, die dieser Server kennt, mit ihrem Schlüssel. Nur der Helfer mit diesem Schlüssel gilt als der seines Clients; so erhält kein anderes Programm dort, was für den Sperrbildschirm oder ein Administratorfenster getippt wird. Wurde Windows auf einem Client neu eingerichtet, den Helfer hier vergessen.",
+                "Les assistants de saisie des clients Windows que ce serveur connaît, avec leur clé. Seul l'assistant qui détient la clé est accepté pour son client ; aucun autre programme de cet ordinateur ne reçoit ainsi ce qui est tapé pour son écran de verrouillage ou une fenêtre d'administrateur. Après une réinstallation de Windows sur un client, oubliez ici son assistant.",
+                "Los asistentes de entrada de los clientes Windows que este servidor conoce, con su clave. Solo el asistente que tiene la clave se acepta para su cliente; así ningún otro programa de ese equipo recibe lo que se escribe para su pantalla de bloqueo o una ventana de administrador. Si se reinstaló Windows en un cliente, olvide aquí su asistente.",
+            ],
+            ForgetHelper => ["忘れる", "忘记", "忘記", "Vergessen", "Oublier", "Olvidar"],
             ServerHelper => [
                 "管理者として実行中のウィンドウが前面にあるときも操作",
                 "以管理员身份运行的窗口在前台时也可操作",
@@ -2222,6 +2253,14 @@ impl T {
                 "Der Helfer ist angehalten.",
                 "L'assistant est arrêté.",
                 "El asistente está detenido.",
+            ],
+            HelperOtherKey => [
+                "サーバーがこのコンピューターの別のヘルパーを記憶しているため、このヘルパーは使われません。サーバーの設定で忘れさせてください。",
+                "服务器记住的是这台电脑的另一个助手，因此不使用这个助手。请在服务器的设置中让它忘记。",
+                "伺服器記住的是這台電腦的另一個助手，因此不使用這個助手。請在伺服器的設定中讓它忘記。",
+                "Der Server kennt einen anderen Helfer dieses Computers und nutzt diesen nicht: Lassen Sie ihn in den Einstellungen des Servers vergessen.",
+                "Le serveur connaît un autre assistant pour cet ordinateur et n'utilise pas celui-ci : faites-le oublier dans les réglages du serveur.",
+                "El servidor conoce otro asistente de este equipo y no usa este: haga que lo olvide en los ajustes del servidor.",
             ],
             HelperOtherVersion => [
                 "ヘルパーのバージョンが違います: {version}",
@@ -10327,11 +10366,13 @@ mod tests {
     #[test]
     fn the_line_under_the_helper_checkbox_is_in_every_language() {
         use crate::service::Gap;
+        assert!(!mended_here(Gap::OtherKey) && mended_here(Gap::Stopped));
         let gaps = [
             Gap::NotInstalled,
             Gap::Declined,
             Gap::BadFolder,
             Gap::Stopped,
+            Gap::OtherKey,
             Gap::OtherVersion,
             Gap::StillOn,
         ];

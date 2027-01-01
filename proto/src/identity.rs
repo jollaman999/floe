@@ -41,7 +41,14 @@ const GROUP_LEN: usize = 5;
 /// joined by `-`, as many letters as 2^120 needs in base 31.
 pub const FINGERPRINT_TEXT_LEN: usize = GROUPS * GROUP_LEN + GROUPS - 1;
 
-/// A server's long-term key pair.
+/// The length of [`crate::Conn::binding`].
+pub const BINDING_LEN: usize = 32;
+/// Put before what an input helper signs, so the signature is good for
+/// nothing else.
+const HELPER_LABEL: &[u8] = b"floe v8 input helper\0";
+const HELPER_DOMAIN: &[u8] = b"floe known input helper\0";
+
+/// A long-term key pair: a server's, or an input helper's.
 pub struct Identity {
     pair: Ed25519KeyPair,
 }
@@ -106,6 +113,136 @@ impl Identity {
         out.copy_from_slice(self.pair.sign(msg).as_ref());
         out
     }
+
+    /// Proof that the input helper of client `name` holds this key, for the
+    /// connection `binding` is of.
+    pub fn prove_helper(&self, binding: &[u8; BINDING_LEN], name: &str) -> HelperProof {
+        HelperProof {
+            key: *self.key().bytes(),
+            sig: self.sign(&helper_signs(binding, name)),
+        }
+    }
+}
+
+fn helper_signs(binding: &[u8; BINDING_LEN], name: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(HELPER_LABEL.len() + BINDING_LEN + name.len());
+    msg.extend_from_slice(HELPER_LABEL);
+    msg.extend_from_slice(binding);
+    msg.extend_from_slice(name.as_bytes());
+    msg
+}
+
+/// What `HelperNote::Proof` carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HelperProof {
+    pub key: [u8; PUBLIC_LEN],
+    pub sig: [u8; SIGNATURE_LEN],
+}
+
+impl HelperProof {
+    /// The key it proves the input helper of client `name` to hold, on the
+    /// connection `binding` is of; `None` when it proves nothing.
+    pub fn proves(&self, binding: &[u8; BINDING_LEN], name: &str) -> Option<Fingerprint> {
+        let key = ServerKey::from_bytes(self.key);
+        key.verifies(&helper_signs(binding, name), &self.sig)
+            .then(|| key.fingerprint())
+    }
+}
+
+/// The keys of the input helpers a server knows, one for a client's name:
+/// the first that proved itself under it, and only that one from then on. A
+/// program of the client's user holds the pairing secret too, but not that
+/// key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperPins(pub PathBuf);
+
+const PINS_HEADER: &str = "# The input helpers of Windows clients this Floe server knows: a hash of the\n\
+     # client's name, the fingerprint of the helper's key, and the name. Remove a\n\
+     # line to take another helper for that client, as after Windows was set up\n\
+     # anew there.\n";
+
+impl HelperPins {
+    /// The key to expect of the input helper of client `name`; `None` when
+    /// none is known.
+    pub fn expected(&self, name: &str) -> io::Result<Option<Fingerprint>> {
+        let id = pin_id(name);
+        Ok(read_known(&self.0)?
+            .lines()
+            .filter_map(pin_line)
+            .find(|(k, ..)| *k == id)
+            .map(|(_, fp, _)| fp))
+    }
+
+    /// Whether the input helper of client `name` was known before that of
+    /// client `other`.
+    pub fn known_before(&self, name: &str, other: &str) -> io::Result<bool> {
+        let (id, other) = (pin_id(name), pin_id(other));
+        let text = read_known(&self.0)?;
+        // In the order they were noted.
+        let mut known = text.lines().filter_map(pin_line).map(|(k, ..)| k);
+        Ok(id != other && known.find(|k| *k == id || *k == other) == Some(&id))
+    }
+
+    /// Every client with a known input helper, by the name it had then.
+    pub fn all(&self) -> io::Result<Vec<(String, Fingerprint)>> {
+        let text = read_known(&self.0)?;
+        let known = text.lines().filter_map(pin_line);
+        Ok(known.map(|(_, fp, name)| (name.to_owned(), fp)).collect())
+    }
+
+    /// Notes `fp` as the key of the input helper of client `name`, in place
+    /// of one noted before.
+    pub fn remember(&self, name: &str, fp: Fingerprint) -> io::Result<()> {
+        let shown: String = name.chars().filter(|c| !c.is_control()).collect();
+        self.write(name, Some(format!("{} {fp} {shown}\n", pin_id(name))))
+    }
+
+    /// Forgets the input helper of client `name`: the next one that proves
+    /// itself under that name is taken.
+    pub fn forget(&self, name: &str) -> io::Result<()> {
+        self.write(name, None)
+    }
+
+    fn write(&self, name: &str, line: Option<String>) -> io::Result<()> {
+        let id = pin_id(name);
+        let mut text = String::from(PINS_HEADER);
+        for l in read_known(&self.0)?.lines() {
+            if pin_line(l).is_some_and(|(k, ..)| k != id) {
+                text.push_str(l);
+                text.push('\n');
+            }
+        }
+        text.extend(line);
+        if let Some(dir) = self.0.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = tmp_beside(&self.0);
+        write_private(&tmp, text.as_bytes())?;
+        fs::rename(&tmp, &self.0).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+    }
+}
+
+/// The hash, the fingerprint and the name of a line of [`HelperPins`].
+fn pin_line(line: &str) -> Option<(&str, Fingerprint, &str)> {
+    if line.starts_with('#') {
+        return None;
+    }
+    let (id, rest) = line.split_once(' ')?;
+    let (fp, name) = rest.split_once(' ').unwrap_or((rest, ""));
+    Some((id, fp.trim().parse().ok()?, name))
+}
+
+/// How client `name` is named in [`HelperPins`]: names differ in case and
+/// hold what a line cannot.
+fn pin_id(name: &str) -> String {
+    let mut data = HELPER_DOMAIN.to_vec();
+    data.extend_from_slice(name.to_ascii_lowercase().as_bytes());
+    digest(&SHA256, &data).as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 fn read_key(path: &Path, bytes: &[u8]) -> io::Result<Identity> {
@@ -362,6 +499,61 @@ mod tests {
         ] {
             assert!(bad.parse::<Fingerprint>().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_helpers_proof_is_good_for_its_connection_and_name_alone() {
+        let (helper, other) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (here, there) = ([7u8; BINDING_LEN], [8u8; BINDING_LEN]);
+        let proof = helper.prove_helper(&here, "Desk");
+        assert_eq!(proof.proves(&here, "Desk"), Some(helper.fingerprint()));
+        assert_eq!(proof.proves(&there, "Desk"), None, "another connection");
+        assert_eq!(proof.proves(&here, "desk"), None, "another name");
+        // Another key's signature under this one's name.
+        let forged = HelperProof {
+            key: proof.key,
+            sig: other.prove_helper(&here, "Desk").sig,
+        };
+        assert_eq!(forged.proves(&here, "Desk"), None);
+        // Not what a server signs in a handshake.
+        assert!(!helper.key().verifies(&here, &proof.sig));
+    }
+
+    #[test]
+    fn a_servers_known_helpers_are_kept_by_the_clients_name() {
+        let dir = temp_dir("pins");
+        let pins = HelperPins(dir.join("known_helpers"));
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        assert_eq!(pins.expected("Desk").unwrap(), None);
+        assert_eq!(pins.all().unwrap(), []);
+        pins.remember("Desk", a.fingerprint()).unwrap();
+        pins.remember("my laptop\n# x", b.fingerprint()).unwrap();
+        assert_eq!(pins.expected("desk").unwrap(), Some(a.fingerprint()));
+        assert_eq!(pins.expected("DESK").unwrap(), Some(a.fingerprint()));
+        assert_eq!(pins.expected("desk2").unwrap(), None);
+        assert_eq!(
+            pins.expected("my laptop\n# x").unwrap(),
+            Some(b.fingerprint())
+        );
+        assert_eq!(
+            pins.all().unwrap(),
+            [
+                ("Desk".to_owned(), a.fingerprint()),
+                ("my laptop# x".to_owned(), b.fingerprint())
+            ]
+        );
+        let before = |a, b| pins.known_before(a, b).unwrap();
+        assert!(before("DESK", "my laptop\n# x") && before("desk", "other"));
+        assert!(!before("my laptop\n# x", "Desk") && !before("desk", "Desk"));
+        assert!(!before("other", "desk") && !before("my laptop# x", "Desk"));
+        // One in place of another, and none.
+        pins.remember("desk", b.fingerprint()).unwrap();
+        assert_eq!(pins.expected("Desk").unwrap(), Some(b.fingerprint()));
+        assert_eq!(pins.all().unwrap().len(), 2);
+        pins.forget("DESK").unwrap();
+        assert_eq!(pins.expected("Desk").unwrap(), None);
+        assert_eq!(pins.all().unwrap().len(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

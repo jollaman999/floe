@@ -309,6 +309,16 @@ is lowest at both the median and the 99th percentile.
      between client and server, UAC asks once to give it the new ones.
      Declined, the **Program** tab says that the helper still has the old
      settings, with a button to try again.
+   - The helper has a key that only Windows and administrators can read, and
+     proves to the server with it that it is the helper. The server remembers
+     the helper of each Windows client by that key from the first time it
+     connects. While that helper is connected, what you type on the lock screen,
+     at a UAC prompt or in a window run as administrator goes to it alone, not
+     to another program that connects under the client's name. This needs 0.5.0
+     on both computers. Turning the helper off has the server forget the key.
+     After Windows was installed again the helper has a new key, which the
+     server does not take: the **Program** tab says so, and **Forget** beside
+     that client in the server's settings window lets the new one in.
    - Declined, the **Program** tab of the settings window says why under
      **Also on the lock screen and UAC prompts**, with a button to install it
      later.
@@ -518,7 +528,7 @@ key given twice or a bad value.
 | `listen` | on a server, the address and port it takes connections on: `0.0.0.0:24900` by default |
 | `server` | on a client, its server: `HOST` or `HOST:PORT` |
 | `name` | on a client, the name the server places this screen by: the host name by default |
-| `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor, 0 for the first (the settings window shows it as Monitor 1) |
+| `side`, `align`, `offset`, `server_monitor` | on a server, where a client of any name sits: `left`, `right`, `top` or `bottom`; `proportional` (default), `top`, `center` or `bottom`; pixels along that side; the number of the server's monitor, 0 for the first (the settings window shows it as Monitor 1). Do not let two Windows PCs share it: the first whose input helper connects keeps it, and the other is turned away. Give each its name below |
 | `client.NAME.side`, `.of`, `.align`, `.offset`, `.server_monitor` | on a server, where the client called NAME sits: as above, and `of` is `server` (default) or another client's NAME |
 | `split`, `client.NAME.split` | on a server, puts the server between the client's monitors: they are cut in two at the Nth place (1 to 15) from the left, or from the top for `top` and `bottom`, where no monitor is crossed, and one part sits on each side of the server. With monitors that cannot be cut there (one monitor left) the whole screen sits on `side`. Not with `of` set to another client |
 | `language` | `en`, `ko`, `ja`, `zh-CN`, `zh-TW`, `de`, `fr`, `es`, or `system` (default) |

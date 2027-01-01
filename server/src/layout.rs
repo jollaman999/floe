@@ -618,6 +618,9 @@ pub struct Pair {
     /// Whether each can take input now.
     pub helper_can: bool,
     pub user_can: bool,
+    /// Whether a drag of files can go to the user's Floe now: that one alone
+    /// drops them, whosever window is in front.
+    pub user_drags: bool,
     /// The helper takes the client's input.
     pub on: bool,
 }
@@ -671,6 +674,7 @@ impl Live {
         for p in lock(&self.pairs).iter_mut() {
             p.helper_can &= p.helper != id;
             p.user_can &= p.user != id;
+            p.user_drags &= p.user != id;
             any |= p.helper == id || p.user == id;
         }
         if any {
@@ -685,7 +689,7 @@ impl Live {
         lock(&self.pairs)
             .iter()
             .rev()
-            .find(|p| p.helper == id && p.on && p.user_can)
+            .find(|p| p.helper == id && p.on && p.user_drags)
             .map_or(id, |p| p.user)
     }
 

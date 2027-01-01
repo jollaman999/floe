@@ -71,6 +71,15 @@ pub const KEEPALIVE_LATE: i32 = 8;
 /// then, though its answers are held up behind segments the network lost.
 pub const KEEPALIVE_BEAT: i32 = 1;
 
+/// Another bit of the `y` of a keepalive, of an input helper that proved
+/// itself (`HelperNote::Proof`): ever since its last keepalive the input
+/// desktop was the user's, with no window above the user's level in front or
+/// under the cursor. Sent on whether the helper gets on or not, also alone:
+/// while these come, what is typed may go to the client's user's Floe. Only
+/// for a server that takes the proof (`Conn::takes_helper_proof`): one from
+/// before 0.5.0 takes a `y` of [`KEEPALIVE_BEAT`] alone for a beat.
+pub const KEEPALIVE_OWN: i32 = 2;
+
 /// The x and y of a motion that moves nothing: the server sends it to an
 /// input helper that takes `Msg::Helper`, to learn whether the motion gets
 /// there at all (see [`crate::HelperNote::Hears`]).

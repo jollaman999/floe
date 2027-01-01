@@ -24,6 +24,10 @@
 //! a moment at every change. Otherwise a side connects only on its turn,
 //! and lets go shortly after it ends.
 //!
+//! The lock screen starts on the user's desktop, with a picture that goes at
+//! the first key: the helper injects there too as long as the session is
+//! locked.
+//!
 //! On the user's desktop, a window of a process with a higher integrity
 //! level than the user's (an elevated program, the "Windows Security"
 //! credential prompt) drops the user's client's input (UIPI): keys while it
@@ -55,6 +59,8 @@
 //! of the desktop, which a change of the session comes with, so the two look
 //! that often only for a while after one ([`Heard`]).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Which side asks.
@@ -160,10 +166,76 @@ pub(crate) fn own_service(running: bool, pid: u32, started_by: &mut Option<u32>)
     running && *started_by.get_or_insert(pid) == pid
 }
 
+/// Whether the session is locked, by the `SessionFlags` Windows has of it
+/// (`WTS_SESSIONSTATE_LOCK` 0, `WTS_SESSIONSTATE_UNLOCK` 1); `None` when that
+/// is not known.
+pub(crate) fn locked(flags: Option<u32>) -> Option<bool> {
+    match flags {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether the session is locked, asked anew only once the input desktop
+/// switched: that is another than the user's as the session is locked, and
+/// again as it is unlocked. Measured: Windows says so 50 ms after the switch
+/// away, 190 ms before the lock screen shows on the user's desktop, and that it
+/// is not any more 35 ms before the switch back.
+pub(crate) struct Lock {
+    switches: AtomicU64,
+    /// What Windows said after how many of them, and when.
+    known: Mutex<Option<(u64, bool, Instant)>>,
+}
+
+impl Lock {
+    pub(crate) const fn new() -> Lock {
+        Lock {
+            switches: AtomicU64::new(0),
+            known: Mutex::new(None),
+        }
+    }
+
+    /// The input desktop switched, or is another than the user's.
+    pub(crate) fn switched(&self) {
+        self.switches.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Whether the session is locked, with the input on `desktop`; `None` on
+    /// another than the user's. `told`: [`Lock::switched`] is called for each
+    /// switch; with `within`, what Windows said is asked anew once it is older
+    /// than that, as a switch may have been missed. `ask` asks Windows. No other
+    /// caller waits for that.
+    pub(crate) fn locked(
+        &self,
+        desktop: Option<&str>,
+        told: bool,
+        within: Option<Duration>,
+        ask: impl FnOnce() -> Option<bool>,
+    ) -> Option<bool> {
+        if !desktop.is_some_and(|d| d.eq_ignore_ascii_case(USER_DESKTOP)) {
+            self.switched();
+            return None;
+        }
+        let known = || self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = self.switches.load(Ordering::Acquire);
+        let fresh = |at: Instant| within.is_none_or(|within| at.elapsed() < within);
+        if let Some((_, locked, _)) = known().filter(|k| told && k.0 == n && fresh(k.2)) {
+            return Some(locked);
+        }
+        // As old as the question: the answer may be of then.
+        let at = Instant::now();
+        let locked = ask()?;
+        *known() = Some((n, locked, at));
+        Some(locked)
+    }
+}
+
 /// Whether `who` is to be connected now: `desktop` is the name of the
 /// desktop that gets the input (`None`: this process cannot open it),
 /// `raised` says whether a window there drops the user's client's input
-/// (see [`dropped`]), and `console` whether this process is in the session
+/// (see [`dropped`]) or the session is locked, which shows a window of the
+/// user's own on the user's desktop first, and `console` whether this process is in the session
 /// at the console. Without the service the user's client always is, as
 /// before the helper, and the helper never is.
 pub(crate) fn mine(who: Who, desktop: Option<&str>, raised: bool, console: bool) -> bool {
@@ -617,5 +689,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_session_is_locked_only_when_windows_says_so() {
+        let of = [Some(0), Some(1), Some(u32::MAX), None].map(locked);
+        assert_eq!(of, [Some(true), Some(false), None, None]);
+    }
+
+    #[test]
+    fn the_lock_is_asked_for_once_after_each_switch() {
+        let lock = Lock::new();
+        let user = Some(USER_DESKTOP);
+        let never = || panic!("asked again");
+        assert_eq!(lock.locked(user, true, None, || Some(false)), Some(false));
+        assert_eq!(lock.locked(user, true, None, never), Some(false));
+        // On the way to the lock screen: not asked, and anew after that.
+        assert_eq!(lock.locked(Some("Winlogon"), true, None, never), None);
+        assert_eq!(lock.locked(None, true, None, never), None);
+        assert_eq!(lock.locked(user, true, None, || Some(true)), Some(true));
+        assert_eq!(lock.locked(user, true, None, never), Some(true));
+        lock.switched();
+        // A switch as it is asked: what was said may be of before.
+        let asked = lock.locked(user, true, None, || {
+            lock.switched();
+            Some(true)
+        });
+        assert_eq!(asked, Some(true));
+        assert_eq!(lock.locked(user, true, None, || Some(false)), Some(false));
+        // Not known: asked again. So it is where nothing tells of a switch.
+        lock.switched();
+        assert_eq!(lock.locked(user, true, None, || None), None);
+        assert_eq!(lock.locked(user, true, None, || Some(false)), Some(false));
+        assert_eq!(lock.locked(user, false, None, || Some(true)), Some(true));
+    }
+
+    /// For what goes to the user's Floe: a switch that nothing told of does not
+    /// have the session taken for unlocked for good.
+    #[test]
+    fn what_is_known_of_the_lock_is_asked_again_when_it_is_old() {
+        let (lock, user) = (Lock::new(), Some(USER_DESKTOP));
+        let (long, now) = (Some(Duration::from_secs(60)), Some(Duration::ZERO));
+        let never = || panic!("asked again");
+        assert_eq!(lock.locked(user, true, long, || Some(false)), Some(false));
+        assert_eq!(lock.locked(user, true, long, never), Some(false));
+        // Locked since, and not told.
+        assert_eq!(lock.locked(user, true, now, || Some(true)), Some(true));
+        assert_eq!(lock.locked(user, true, None, never), Some(true));
+        // Windows does not say: not known, and not what it was.
+        assert_eq!(lock.locked(user, true, now, || None), None);
     }
 }

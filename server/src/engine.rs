@@ -5210,6 +5210,7 @@ pub(crate) mod tests {
             user,
             helper_can: true,
             user_can: true,
+            user_drags: true,
             on: true,
         }
     }

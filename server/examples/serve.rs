@@ -59,6 +59,7 @@ fn main() -> ExitCode {
         secret,
         identity,
         clients: vec![Placement::unnamed(client_side)],
+        helpers: None,
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

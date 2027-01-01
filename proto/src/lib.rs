@@ -91,12 +91,16 @@ pub use combo::{BadCombo, Combo, Cross, Crossing, Mods, key_name};
 pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use crypto::{Cipher, random_word};
 pub use error::ProtoError;
-pub use identity::{FINGERPRINT_TEXT_LEN, Fingerprint, Identity, ServerKey, Trust};
+pub use identity::{
+    BINDING_LEN, FINGERPRINT_TEXT_LEN, Fingerprint, HelperPins, HelperProof, Identity, ServerKey,
+    Trust,
+};
 pub use input::{InputAcks, InputPeer, InputReader, InputSender, is_numbered};
 pub use motion::{
     Form, Frac, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_LATE,
-    KEEPALIVE_STROKES, MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX, MOTION_PROBE,
-    Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender, SUBPIXELS, Waiting,
+    KEEPALIVE_OWN, KEEPALIVE_STROKES, MOTION_FINE_PACKET_LEN, MOTION_PACKET_LEN, MOTION_PACKET_MAX,
+    MOTION_PROBE, Motion, MotionDrop, MotionFilter, MotionKey, MotionReceiver, MotionSender,
+    SUBPIXELS, Waiting,
 };
 pub use msg::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, FILES_SAY_IN,

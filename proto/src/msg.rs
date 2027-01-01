@@ -163,6 +163,30 @@ pub enum HelperNote {
     /// it may be of what was typed on a UAC prompt. This one lets go of it,
     /// whatever it puts in no more.
     LetGo { code: u32 },
+    /// The input helper -> a server that takes it (`Conn::takes_helper_proof`),
+    /// right after its `Hello`: it holds the key `key`, as `sig` over this
+    /// connection's binding and the client's name shows
+    /// ([`crate::HelperProof`]). The programs of the client's user hold the
+    /// pairing secret too, but not that key. The server takes the first key
+    /// that proved itself under a client's name, and from then on no input
+    /// helper under that name without it.
+    Proof { key: [u8; 32], sig: [u8; 64] },
+    /// Server -> the input helper, in answer to [`HelperNote::Proof`]: its key
+    /// is the one known for the client, or is now (true). False: another one
+    /// is known for it, and the connection is closed; the server forgets that
+    /// one only when told to there.
+    Proven(bool),
+    /// The input helper that proved itself -> server: whether the input
+    /// desktop is the user's with no window above the user's level in front
+    /// or under the cursor (as it proved itself, and each time that changes).
+    /// Only while it says so, and its keepalives do
+    /// ([`crate::KEEPALIVE_OWN`]), does anything typed go to the client's
+    /// user's Floe.
+    Own(bool),
+    /// The input helper that proved itself -> server, before it ends as its
+    /// service told it to: it goes on its own. `forget`: for good, its key
+    /// with it (the helper is turned off).
+    Leaves { forget: bool },
 }
 
 /// Most keys and buttons in `Msg::Late`.
@@ -925,6 +949,23 @@ impl Msg {
                         e.u8(14);
                         e.u32(*code);
                     }
+                    HelperNote::Proof { key, sig } => {
+                        e.u8(15);
+                        e.0.extend_from_slice(key);
+                        e.0.extend_from_slice(sig);
+                    }
+                    HelperNote::Proven(known) => {
+                        e.u8(16);
+                        e.bool(*known);
+                    }
+                    HelperNote::Own(own) => {
+                        e.u8(17);
+                        e.bool(*own);
+                    }
+                    HelperNote::Leaves { forget } => {
+                        e.u8(18);
+                        e.bool(*forget);
+                    }
                 }
                 e
             }
@@ -1228,6 +1269,13 @@ impl Msg {
                     only_ms: d.u32()?,
                 },
                 14 => HelperNote::LetGo { code: d.u32()? },
+                15 => HelperNote::Proof {
+                    key: d.bytes32()?,
+                    sig: d.bytes64()?,
+                },
+                16 => HelperNote::Proven(d.bool()?),
+                17 => HelperNote::Own(d.bool()?),
+                18 => HelperNote::Leaves { forget: d.bool()? },
                 n => return Err(ProtoError::BadHelperNote(n)),
             }),
             TAG_LATE => {
@@ -1509,6 +1557,13 @@ mod tests {
                 only_ms: u32::MAX - 1,
             }),
             Msg::Helper(HelperNote::LetGo { code: 30 }),
+            Msg::Helper(HelperNote::Proof {
+                key: [7; 32],
+                sig: [9; 64],
+            }),
+            Msg::Helper(HelperNote::Proven(false)),
+            Msg::Helper(HelperNote::Own(true)),
+            Msg::Helper(HelperNote::Leaves { forget: true }),
             Msg::Late {
                 word: 5,
                 first: u64::MAX,
@@ -1774,8 +1829,8 @@ mod tests {
             [29, 4, 0, 0, 0, 7]
         );
         assert!(matches!(
-            Msg::decode(&[29, 15]),
-            Err(ProtoError::BadHelperNote(15))
+            Msg::decode(&[29, 19]),
+            Err(ProtoError::BadHelperNote(19))
         ));
         let hello = |helper| Msg::Hello {
             version: crate::PROTOCOL_VERSION,

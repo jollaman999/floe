@@ -89,6 +89,9 @@ pub const KEY_FILE: &str = "server.key";
 /// Where a client notes the servers it took on first use, beside the
 /// settings file.
 pub const KNOWN_FILE: &str = "known_servers";
+/// Where a server notes the input helpers of its Windows clients
+/// (`proto::HelperPins`), beside the settings file.
+pub const HELPERS_FILE: &str = "known_helpers";
 /// Where the settings window keeps the profiles of screen layouts, beside
 /// the settings file: the name of the one in use and the layouts of the
 /// others.
@@ -1506,6 +1509,7 @@ pub fn server_settings(
         secret,
         identity,
         clients,
+        helpers: path.map(|p| p.with_file_name(HELPERS_FILE)),
     })
 }
 
