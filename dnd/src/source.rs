@@ -97,6 +97,10 @@ pub trait CursorState: Send + Sync {
         let _ = n;
     }
 
+    /// The drag that crossed last ([`DragSource::crossed`]) was called off
+    /// here, by an Escape from before it crossed. Nothing, by default.
+    fn called_off(&self) {}
+
     /// Whether a drag may be on its way to the border the source watches: a
     /// button is held with the cursor near it. Always, by default.
     fn near(&self) -> bool {
@@ -171,6 +175,12 @@ impl OnFiles {
     /// was handled (and its files reported).
     pub fn caught_up(&self, n: u64) {
         self.state.caught_up(n);
+    }
+
+    /// The drag that crossed last was called off here (see
+    /// [`CursorState::called_off`]).
+    pub fn called_off(&self) {
+        self.state.called_off();
     }
 
     /// Whether a drag may be on its way to the border the source watches

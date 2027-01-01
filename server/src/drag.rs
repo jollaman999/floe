@@ -112,6 +112,8 @@ pub(crate) struct DragState {
     away: AtomicBool,
     /// How many times the cursor went over to a client.
     crossings: AtomicU64,
+    /// The source found the drag that crossed last called off here.
+    called_off: AtomicBool,
     /// A drag that came over from a client is being dropped on the server.
     sinking: AtomicBool,
     inner: Mutex<Inner>,
@@ -250,10 +252,17 @@ impl DragState {
         inner.crossed = Some(id);
         inner.local = Some(id);
         self.over.store(false, Ordering::Release);
+        self.called_off.store(false, Ordering::Release);
         Some(Msg::DragFiles {
             transfer_id: id,
             names,
         })
+    }
+
+    /// Whether the source found the drag that crossed last called off here,
+    /// since the last call.
+    pub fn take_called_off(&self) -> bool {
+        self.called_off.swap(false, Ordering::AcqRel)
     }
 
     /// The transfer of the drag that crossed last, while it goes on.
@@ -320,6 +329,11 @@ impl CursorState for DragState {
 
     fn crossings(&self) -> u64 {
         self.crossings.load(Ordering::Acquire)
+    }
+
+    fn called_off(&self) {
+        self.called_off.store(true, Ordering::Release);
+        self.tell();
     }
 
     fn on_stir(&self, stir: Stir) -> bool {

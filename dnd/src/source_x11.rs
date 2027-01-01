@@ -48,6 +48,25 @@
 //!   GNOME tells where it is (`XdndPosition`) only as the mouse moves, and
 //!   the drag may have started at rest there, or the cursor have gone over
 //!   to a client at once, which has the moves from then on.
+//! - A capture that starts takes the drag off the window it is over, and the
+//!   leave comes before the capture is told of (GNOME 51; not GNOME 50). A
+//!   drag called off leaves just the same, but its `XdndSelection` is gone by
+//!   then. So a server asks for the `TARGETS` of a drag that left a strip,
+//!   which GNOME answers by itself: refused, the drag is over at once. Given,
+//!   it counts as over the strip for `LEAVE_GRACE`, unless the plain pointer
+//!   or a new drag shows that it ended; once the cursor crossed, also for as
+//!   long as its file list may still come. The cover comes up again in the same
+//!   way when the cursor crosses right after the drag on it left.
+//! - GNOME looks at what is under a drag once a frame, but starts a capture
+//!   at once: a quick drag crosses without an `XdndEnter` (GNOME 51 sends
+//!   none after that). So with no drag seen on the strips since one started,
+//!   a server asks for the `TARGETS` as the cursor crosses, and for the files
+//!   if they offer some. Only of a selection GNOME itself holds, which it lets
+//!   go of as a drag ends: an X program may keep its own.
+//! - Likewise an Escape pressed shortly before may be come to only after the
+//!   crossing. GNOME keeps the X selection as it lets go of the drag, so no
+//!   event tells: a server asks for the `TARGETS` of a drag that crossed every
+//!   `ASK_EVERY` for `ASK_FOR`, and has the client call it off once refused.
 //!
 //! As with the Wayland source on GNOME, the server's capture cannot see the
 //! held button: when the cursor crosses with a file drag seen on the strips
@@ -133,6 +152,15 @@ const IDLE: Duration = Duration::from_secs(30);
 /// On Xwayland, how recently a file drag must have been on a strip for a
 /// plain crossing to count as that drag's (see the module comment).
 const RECENT: Duration = Duration::from_secs(3);
+/// On Xwayland, how long a drag that left a server's strip, and still goes
+/// on, counts as over it, and one that left the cover as not ended: the
+/// crossing that took it away is told of 1 to 10 ms after the leave (see the
+/// module comment).
+const LEAVE_GRACE: Duration = Duration::from_millis(100);
+/// On Xwayland, how often a server asks whether a drag that crossed still
+/// goes on, and for how long (see the module comment).
+const ASK_EVERY: Duration = Duration::from_millis(30);
+const ASK_FOR: Duration = Duration::from_secs(1);
 /// On Xwayland, how long the cover stays up at most while the cursor is
 /// back and no drag is over it.
 const SWEEP_MAX: Duration = Duration::from_secs(30);
@@ -395,6 +423,10 @@ struct Atoms {
     prop: u32,
     /// What Floe's own drag on Wayland offers too (see `crate::sink_wayland`).
     own: u32,
+    targets: u32,
+    /// Where the `TARGETS` of a drag that left are put.
+    alive: u32,
+    wm_check: u32,
 }
 
 impl Atoms {
@@ -414,6 +446,9 @@ impl Atoms {
             "INCR",
             "FLOE_DRAG_FILES",
             crate::sink_wayland::OWN,
+            "TARGETS",
+            "FLOE_DRAG_TARGETS",
+            "_NET_SUPPORTING_WM_CHECK",
         ];
         let cookies: Vec<_> = names
             .iter()
@@ -439,6 +474,9 @@ impl Atoms {
             incr: a[11],
             prop: a[12],
             own: a[13],
+            targets: a[14],
+            alive: a[15],
+            wm_check: a[16],
         })
     }
 }
@@ -459,6 +497,27 @@ struct Over {
     /// On a client: it crossed to the client with its files (see
     /// [`takes`]).
     carried: bool,
+}
+
+impl Over {
+    /// A drag that went by the strips, `strip` among them: nothing is known
+    /// of it yet.
+    fn unseen(strip: u32) -> Over {
+        Over {
+            source: x11rb::NONE,
+            strip,
+            uri_list: false,
+            asked: false,
+            pieces: None,
+            reported: false,
+            carried: false,
+        }
+    }
+
+    /// Still as [`Over::unseen`] made it.
+    fn is_unseen(&self) -> bool {
+        self.source == x11rb::NONE && !self.asked
+    }
 }
 
 /// A file list coming in pieces (`INCR`): each is put in the property once
@@ -834,6 +893,47 @@ impl Xdnd {
         let _ = self.conn.flush();
     }
 
+    /// Whether `window` is one of the window manager's: on GNOME, which holds
+    /// the selection for the drags of Wayland programs.
+    fn of_the_desktop(&self, window: u32) -> bool {
+        let check = (self.conn)
+            .get_property(
+                false,
+                self.root,
+                self.atoms.wm_check,
+                xproto::AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32()?.next());
+        let client = |w: u32| w & !self.conn.setup().resource_id_mask;
+        check.is_some_and(|c| client(c) == client(window))
+    }
+
+    /// Takes the types in the answer to [`Xdnd::ask_alive`] put on `window`.
+    fn targets(&self, window: u32) -> Vec<u32> {
+        let (a, any) = (&self.atoms, xproto::AtomEnum::ANY);
+        self.conn
+            .get_property(true, window, a.alive, any, 0, 1024)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect()))
+            .unwrap_or_default()
+    }
+
+    /// Asks whether the drag that left `window` still goes on: its `TARGETS`
+    /// are refused once it was called off.
+    fn ask_alive(&self, window: u32) {
+        let a = &self.atoms;
+        let time = x11rb::CURRENT_TIME;
+        let _ = self
+            .conn
+            .convert_selection(window, a.selection, a.targets, a.alive, time);
+        let _ = self.conn.flush();
+    }
+
     /// The type list of a drag that announced more than three.
     fn type_list(&self, source: u32) -> Vec<u32> {
         self.conn
@@ -964,20 +1064,62 @@ impl Xdnd {
         let n = on_files.crossings();
         if n != wl.crossings {
             wl.crossings = n;
+            if just_left(wl.uncovered.take(), Instant::now()) {
+                *declining = true;
+                self.sweep(wl, true);
+            }
             let recent = over.as_ref().is_some_and(|o| o.uri_list)
                 || wl.seen.is_some_and(|t| t.elapsed() < RECENT);
-            if recent && !*declining {
+            // One may have gone by the strips (see the module comment).
+            let unseen = match self.strips.first() {
+                Some((strip, _)) if over.is_none() && wl.left.is_none() && wl.desktops => {
+                    wl.started.filter(|t| t.elapsed() < IDLE).map(|_| *strip)
+                }
+                _ => None,
+            };
+            if (recent || unseen.is_some()) && !*declining {
                 wl.crossed = Some(Instant::now());
+                if let Some(strip) = unseen {
+                    wl.left = Some((Instant::now(), Over::unseen(strip)));
+                    self.ask_alive(strip);
+                }
             }
+        }
+        let now = Instant::now();
+        if let Some((crossed, asked)) = &mut wl.carried
+            && now.duration_since(*asked) >= ASK_EVERY
+        {
+            *asked = now;
+            if now.duration_since(*crossed) >= ASK_FOR {
+                wl.carried = None;
+            } else if let Some((strip, _)) = self.strips.first() {
+                self.ask_alive(*strip);
+            }
+        }
+        if !just_left(wl.uncovered, now) {
+            wl.uncovered = None;
+        }
+        let left = wl.left.as_ref().map(|(t, _)| *t);
+        if wl.crossed.is_none() && left.is_some() && !just_left(left, now) {
+            wl.gone(on_files);
         }
         // Files reported right after the crossing still go over within
         // `late_drag`: then the hub says `Crossed` first.
         if wl.crossed.is_some_and(|t| t.elapsed() >= late_drag) {
+            // Asked about a drag no strip saw, with no answer: there may be none.
+            if wl.left.as_ref().is_some_and(|(_, o)| o.is_unseen())
+                && wl.seen.is_none_or(|t| t.elapsed() >= RECENT)
+            {
+                wl.left = None;
+                wl.crossed = None;
+                return;
+            }
             (self.log)(format_args!(
                 "file drag: the cursor crossed without the drag; it ends here declined"
             ));
             *declining = true;
             wl.crossed = None;
+            wl.gone(on_files);
             if let Some(o) = over {
                 if o.reported {
                     on_files(Vec::new());
@@ -1026,6 +1168,8 @@ impl Xdnd {
         {
             on_files(Vec::new());
         }
+        wl.gone(on_files);
+        wl.uncovered = None;
         *declining = false;
         self.sweep(wl, false);
         wl.started = None;
@@ -1071,6 +1215,9 @@ impl Xdnd {
                 Some(_) => {
                     wl.sweeping.is_some()
                         || wl.crossed.is_some()
+                        || wl.left.is_some()
+                        || wl.uncovered.is_some()
+                        || wl.carried.is_some()
                         || wl.seen.is_some_and(|t| t.elapsed() < RECENT)
                 }
             };
@@ -1124,6 +1271,12 @@ impl Xdnd {
                     Ok(Cmd::Crossed(told)) => {
                         declining = true;
                         wl.crossed = None;
+                        // The hub has its files.
+                        wl.left = None;
+                        if wl.desktops && !self.hold {
+                            let now = Instant::now();
+                            wl.carried = Some((now, now));
+                        }
                         if let Some(o) = &mut over {
                             o.reported = false;
                             o.carried = self.hold && o.uri_list;
@@ -1145,6 +1298,7 @@ impl Xdnd {
                         declining = over.is_some();
                     }
                     Ok(Cmd::EndDrag) if self.wayland.is_some() => {
+                        wl.carried = None;
                         declining = true;
                         self.sweep(&mut wl, true);
                     }
@@ -1265,8 +1419,12 @@ impl Xdnd {
                         continue;
                     }
                     if self.wayland.is_some() {
+                        wl.gone(on_files);
+                        wl.uncovered = None;
+                        wl.carried = None;
                         if !self.hold {
                             wl.started = Some(Instant::now());
+                            wl.desktops = self.of_the_desktop(e.owner);
                         }
                     } else if held > 0 {
                         self.map(true);
@@ -1319,6 +1477,7 @@ impl Xdnd {
                             let _ = o;
                             on_files(Vec::new());
                         }
+                        wl.gone(on_files);
                         // Floe's own drag on Wayland is declined.
                         over = Some(Over {
                             source: d[0],
@@ -1354,17 +1513,26 @@ impl Xdnd {
                         self.status(o, accept);
                     } else if e.type_ == self.atoms.leave {
                         if let Some(o) = over.take() {
-                            if o.reported {
-                                on_files(Vec::new());
-                            }
                             if o.uri_list && !declining {
                                 wl.seen = Some(Instant::now());
+                            }
+                            let waits = o.reported || o.asked && !declining;
+                            if waits && self.wayland.is_some() && !self.hold {
+                                wl.left = Some((Instant::now(), o));
+                                self.ask_alive(strip);
+                            } else if o.reported {
+                                on_files(Vec::new());
                             }
                         }
                         // The cover lies over everything: a drag leaves it
                         // when it ends there declined.
                         if self.cover() == Some(strip) {
+                            let up = wl.sweeping.is_some();
                             self.cover_ended("ended", &mut wl, &mut declining, on_files);
+                            if up && wl.sweeping.is_none() {
+                                wl.uncovered = Some(Instant::now());
+                                self.ask_alive(strip);
+                            }
                         }
                     } else if e.type_ == self.atoms.drop {
                         if let Some(o) = over.take() {
@@ -1410,8 +1578,39 @@ impl Xdnd {
                         }
                     }
                 }
+                XEvent::SelectionNotify(e) if e.target == self.atoms.targets => {
+                    if e.property == x11rb::NONE {
+                        // Called off, not taken away by a crossing.
+                        wl.gone(on_files);
+                        wl.uncovered = None;
+                        if wl.desktops {
+                            wl.crossed = None;
+                        }
+                        if let Some((crossed, _)) = wl.carried.take() {
+                            (self.log)(format_args!(
+                                "file drag: called off here as it crossed, seen {} ms after",
+                                crossed.elapsed().as_millis()
+                            ));
+                            on_files.called_off();
+                        }
+                        continue;
+                    }
+                    let types = self.targets(e.requestor);
+                    let Some((_, o)) = wl.left.as_mut().filter(|(_, o)| !o.asked) else {
+                        continue;
+                    };
+                    o.uri_list =
+                        types.contains(&self.atoms.uri_list) && !types.contains(&self.atoms.own);
+                    if o.uri_list {
+                        self.ask(o, x11rb::CURRENT_TIME);
+                    } else {
+                        // No files: it stays here, as any other drag.
+                        wl.left = None;
+                        wl.crossed = None;
+                    }
+                }
                 XEvent::SelectionNotify(e) if e.property == self.atoms.prop => {
-                    let Some(o) = over.as_mut().filter(|o| o.strip == e.requestor) else {
+                    let Some(o) = wl.asker(&mut over, e.requestor) else {
                         continue;
                     };
                     match self.read_list(e.requestor) {
@@ -1423,9 +1622,7 @@ impl Xdnd {
                 XEvent::PropertyNotify(e)
                     if e.atom == self.atoms.prop && e.state == xproto::Property::NEW_VALUE =>
                 {
-                    let Some(o) = over
-                        .as_mut()
-                        .filter(|o| o.pieces.is_some() && o.strip == e.window)
+                    let Some(o) = wl.asker(&mut over, e.window).filter(|o| o.pieces.is_some())
                     else {
                         continue;
                     };
@@ -1497,6 +1694,9 @@ struct Wl {
     quiet: bool,
     /// A server: when the drag going on started.
     started: Option<Instant>,
+    /// A server: GNOME holds the selection of that drag, and lets go of it as
+    /// the drag ends.
+    desktops: bool,
     /// A server: when a file drag (not declined) was last over a strip.
     seen: Option<Instant>,
     /// [`OnFiles::crossings`] as last looked at.
@@ -1505,6 +1705,37 @@ struct Wl {
     crossed: Option<Instant>,
     /// A server: since when the cover is up (or the cursor came back).
     sweeping: Option<Instant>,
+    /// A server: the drag that left the strips with its files reported or
+    /// still asked for, and when (see [`LEAVE_GRACE`]).
+    left: Option<(Instant, Over)>,
+    /// A server: when the cover went down as the drag on it left it.
+    uncovered: Option<Instant>,
+    /// A server: when the drag that went over with its files crossed, and
+    /// when it was last asked whether it goes on (see [`ASK_EVERY`]).
+    carried: Option<(Instant, Instant)>,
+}
+
+impl Wl {
+    /// The drag that left the strips is over: its files are not reported
+    /// any more.
+    fn gone(&mut self, on_files: &OnFiles) {
+        if self.left.take().is_some_and(|(_, o)| o.reported) {
+            on_files(Vec::new());
+        }
+    }
+
+    /// The drag that `window` asked the file list of: the one over the
+    /// strips, or the one that left them.
+    fn asker<'a>(&'a mut self, over: &'a mut Option<Over>, window: u32) -> Option<&'a mut Over> {
+        let left = self.left.as_mut().map(|(_, o)| o);
+        over.as_mut().or(left).filter(|o| o.strip == window)
+    }
+}
+
+/// Whether a drag that left a server's window on Xwayland at `left` may have
+/// left it for the crossing seen at `now`.
+fn just_left(left: Option<Instant>, now: Instant) -> bool {
+    left.is_some_and(|t| now.duration_since(t) < LEAVE_GRACE)
 }
 
 /// The monitors of the display in `DISPLAY`, in the order
@@ -1806,6 +2037,15 @@ mod tests {
         assert!(!cover_stays(false, false, false, t, t + SWEEP_MAX));
     }
 
+    #[test]
+    fn a_crossing_soon_after_a_drag_left_may_be_why_it_left() {
+        let t = Instant::now();
+        assert!(just_left(Some(t), t));
+        assert!(just_left(Some(t), t + LEAVE_GRACE / 2));
+        assert!(!just_left(Some(t), t + LEAVE_GRACE));
+        assert!(!just_left(None, t));
+    }
+
     /// Needs an X server of its own (`DISPLAY`), whose monitors it changes.
     #[test]
     #[ignore]
@@ -1991,6 +2231,35 @@ mod tests {
                 }
             }
             None
+        }
+
+        /// Leaves the strip or the cover, and answers whether the drag still
+        /// goes on, as GNOME does.
+        fn leave(&self, window: u32, alive: bool) {
+            self.tell(window, self.atoms.leave, [self.win, 0, 0, 0, 0]);
+            self.goes_on(alive);
+        }
+
+        /// Answers whether the drag goes on.
+        fn goes_on(&self, alive: bool) {
+            let a = &self.atoms;
+            let mut req = self
+                .next(|e| match e {
+                    XEvent::SelectionRequest(r) if r.target == a.targets => Some(r),
+                    _ => None,
+                })
+                .expect("not asked whether the drag goes on");
+            if alive {
+                let types = [a.uri_list, a.targets];
+                let atom = xproto::AtomEnum::ATOM;
+                let mode = xproto::PropMode::REPLACE;
+                self.c
+                    .change_property32(mode, req.requestor, req.property, atom, &types)
+                    .unwrap();
+            } else {
+                req.property = x11rb::NONE;
+            }
+            self.notify(&req);
         }
 
         fn put(&self, req: &xproto::SelectionRequestEvent, bytes: &[u8]) {
@@ -2363,5 +2632,296 @@ mod tests {
             assert!(asked(&d).is_none(), "asked for twice");
             source.stop();
         }
+    }
+
+    /// The cursor of a server whose source is on Xwayland.
+    #[derive(Default)]
+    struct Cursor {
+        away: AtomicBool,
+        crossings: std::sync::atomic::AtomicU64,
+        called_off: std::sync::atomic::AtomicU64,
+    }
+
+    impl Cursor {
+        fn set_away(&self, away: bool) {
+            if !self.away.swap(away, Ordering::SeqCst) && away {
+                self.crossings.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl crate::source::CursorState for Cursor {
+        fn away(&self) -> bool {
+            self.away.load(Ordering::SeqCst)
+        }
+        fn crossings(&self) -> u64 {
+            self.crossings.load(Ordering::SeqCst)
+        }
+        fn called_off(&self) {
+            self.called_off.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// How long after the cursor crossed files still go over with it.
+    const LATE: Duration = Duration::from_millis(300);
+
+    /// A server's source on Xwayland, its cursor and what it reports.
+    fn serving() -> (X11Source, Arc<Cursor>, Receiver<Vec<PathBuf>>) {
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let log: Log = |a| eprintln!("{a}");
+        let mut source = X11Source::on_xwayland(log, false, LATE, &[edge]).unwrap();
+        let cursor = Arc::new(Cursor::default());
+        let (tx, reports) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let report = Box::new(move |paths| {
+            let _ = tx.lock().unwrap().send(paths);
+        });
+        source
+            .start(vec![edge], OnFiles::new(report, cursor.clone()))
+            .unwrap();
+        (source, cursor, reports)
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn a_drag_that_a_crossing_takes_off_the_strip_still_has_its_files() {
+        let (mut source, cursor, reports) = serving();
+        let d = Dragger::open();
+        let wait = Duration::from_secs(3);
+        let over = |d: &Dragger| {
+            let (strip, req) = d.drag();
+            d.put(&req, b"file:///tmp/a\r\n");
+            d.notify(&req);
+            assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+            strip
+        };
+        // GNOME 51: the leave, and only then the crossing.
+        let strip = over(&d);
+        d.leave(strip, true);
+        let early = reports.recv_timeout(LEAVE_GRACE / 3);
+        assert!(early.is_err(), "the files were gone before the crossing");
+        cursor.set_away(true);
+        source.crossed();
+        // They are the hub's from then on.
+        assert!(reports.recv_timeout(LEAVE_GRACE * 2).is_err());
+        cursor.set_away(false);
+        source.stop();
+        d.button(false);
+
+        // Thrown over: the list comes only after the crossing.
+        let (mut source, cursor, reports) = serving();
+        let (strip, req) = d.drag();
+        d.leave(strip, true);
+        cursor.set_away(true);
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        source.crossed();
+        d.button(false);
+        source.stop();
+
+        // Called off on the strip: gone at once, for a crossing right after.
+        let (mut source, _cursor, reports) = serving();
+        let (strip, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        let left = Instant::now();
+        d.leave(strip, false);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec![]));
+        assert!(left.elapsed() < LEAVE_GRACE / 2, "{:?}", left.elapsed());
+        d.button(false);
+        source.stop();
+
+        // With no crossing the drag is somewhere else, after a while.
+        let (mut source, _cursor, reports) = serving();
+        let (strip, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        let left = Instant::now();
+        d.leave(strip, true);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec![]));
+        assert!(left.elapsed() >= LEAVE_GRACE);
+
+        // The plain pointer on the strip: the drag ended, at once.
+        d.tell(
+            strip,
+            d.atoms.enter,
+            [d.win, XDND_VERSION << 24, d.atoms.uri_list, 0, 0],
+        );
+        let req = d.next(|e| match e {
+            XEvent::SelectionRequest(r) => Some(r),
+            _ => None,
+        });
+        let req = req.expect("the list was not asked for");
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        let left = Instant::now();
+        d.leave(strip, true);
+        for x in [d.at.0 - 300, d.at.0] {
+            d.c.xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, d.root, x, d.at.1, 0)
+                .unwrap();
+        }
+        d.c.flush().unwrap();
+        assert_eq!(reports.recv_timeout(wait), Ok(vec![]));
+        assert!(left.elapsed() < LEAVE_GRACE / 2);
+        d.button(false);
+        source.stop();
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn a_quick_drag_that_no_strip_saw_goes_over_with_its_files() {
+        let wait = Duration::from_secs(3);
+        let d = Dragger::open();
+        let a = &d.atoms;
+        // Whose selection it is, and whether the drag still goes on, if that
+        // is answered.
+        for (gnomes, alive) in [
+            (true, Some(true)),
+            (true, Some(false)),
+            (true, None),
+            (false, None),
+        ] {
+            let check = [if gnomes { d.win } else { d.root }];
+            let window = xproto::AtomEnum::WINDOW;
+            let mode = xproto::PropMode::REPLACE;
+            d.c.change_property32(mode, d.root, a.wm_check, window, &check)
+                .unwrap();
+            let (mut source, cursor, reports) = serving();
+            d.c.set_selection_owner(d.win, a.selection, x11rb::CURRENT_TIME)
+                .unwrap();
+            d.strip(wait).expect("no strip came");
+            cursor.set_away(true);
+            let what = format!("GNOME's {gnomes}, goes on {alive:?}");
+            if !gnomes {
+                // An X program keeps its selection when its drag is over.
+                let asked = d.next(|e| match e {
+                    XEvent::SelectionRequest(r) => Some(r.target),
+                    _ => None,
+                });
+                assert_eq!(asked, None, "{what}");
+                source.stop();
+                continue;
+            }
+            if let Some(alive) = alive {
+                d.goes_on(alive);
+            }
+            if alive == Some(true) {
+                let req = d.next(|e| match e {
+                    XEvent::SelectionRequest(r) if r.target == a.uri_list => Some(r),
+                    _ => None,
+                });
+                let req = req.expect("the list was not asked for");
+                d.put(&req, b"file:///tmp/a\r\n");
+                d.notify(&req);
+                assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+                source.crossed();
+            } else {
+                assert!(reports.recv_timeout(LATE * 2).is_err(), "{what}");
+                let asked = d.next(|e| match e {
+                    XEvent::SelectionRequest(r) => Some(r.target),
+                    _ => None,
+                });
+                assert_eq!(asked, alive.is_none().then_some(a.targets), "{what}");
+                let middle = Dragger {
+                    at: (d.at.0 / 2, d.at.1),
+                    ..Dragger::open()
+                };
+                assert!(middle.strip(Duration::ZERO).is_none(), "a cover: {what}");
+            }
+            source.stop();
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn a_drag_called_off_only_after_it_crossed_is_told() {
+        let d = Dragger::open();
+        let a = &d.atoms;
+        let (mode, window) = (xproto::PropMode::REPLACE, xproto::AtomEnum::WINDOW);
+        d.c.change_property32(mode, d.root, a.wm_check, window, &[d.win])
+            .unwrap();
+        let (mut source, cursor, reports) = serving();
+        let (_, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        let wait = Duration::from_secs(3);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        cursor.set_away(true);
+        source.crossed();
+        let called_off = || {
+            thread::sleep(Duration::from_millis(50));
+            cursor.called_off.load(Ordering::SeqCst)
+        };
+        // It goes on, and goes on; then GNOME comes to the Escape.
+        d.goes_on(true);
+        d.goes_on(true);
+        assert_eq!(called_off(), 0);
+        d.goes_on(false);
+        assert_eq!(called_off(), 1);
+        d.button(false);
+        source.stop();
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn the_cover_a_crossing_takes_a_stale_drag_off_comes_up_again() {
+        let (mut source, cursor, reports) = serving();
+        let d = Dragger::open();
+        let (_, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        let wait = Duration::from_secs(3);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        // What is in the middle of the screen: only the cover ever is.
+        let middle = Dragger {
+            at: (d.at.0 / 2, d.at.1),
+            ..Dragger::open()
+        };
+        cursor.set_away(true);
+        source.crossed();
+        source.end_drag();
+        let cover = middle.strip(wait).expect("no cover came");
+        cursor.set_away(false);
+        // Back with the button still held, the drag comes onto the cover.
+        let a = &d.atoms;
+        d.tell(
+            cover,
+            a.enter,
+            [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+        );
+        thread::sleep(Duration::from_millis(50));
+        d.leave(cover, true);
+        thread::sleep(Duration::from_millis(30));
+        let up = middle.strip(Duration::ZERO).is_some();
+        assert!(!up, "up with the drag on it over: a click would go to it");
+        // It had left for a crossing: it is still there to be ended.
+        cursor.set_away(true);
+        assert!(middle.strip(wait).is_some(), "the stale drag has no cover");
+        // A crossing after the drag on it was called off brings nothing up.
+        cursor.set_away(false);
+        d.tell(
+            cover,
+            a.enter,
+            [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+        );
+        thread::sleep(Duration::from_millis(50));
+        d.leave(cover, false);
+        thread::sleep(Duration::from_millis(20));
+        cursor.set_away(true);
+        thread::sleep(Duration::from_millis(100));
+        assert!(middle.strip(Duration::ZERO).is_none(), "a cover came up");
+        d.button(false);
+        source.stop();
     }
 }

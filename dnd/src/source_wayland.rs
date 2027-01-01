@@ -20,7 +20,9 @@
 //! Escape it does not come (KWin 6.6, mutter 50). So on a server the source
 //! is asked for its list again as long as the grace lasts (`ASK_EVERY`): one
 //! whose drag was called off is gone, and the compositor closes the pipe with
-//! nothing in it.
+//! nothing in it. An Escape pressed shortly before the cursor crosses may be
+//! come to only after: a drag that went over is asked the same way for
+//! `ASK_FOR`, and the client calls it off too once it is gone.
 //!
 //! KWin looks at what is under a drag only as the pointer moves: one that
 //! starts when the cursor already rests on a strip, or that reached the edge
@@ -158,6 +160,8 @@ const PANEL_GRACE: Duration = Duration::from_millis(1500);
 /// How often the source of a drag that left a strip is asked whether that
 /// drag still goes on.
 const ASK_EVERY: Duration = Duration::from_millis(50);
+/// On a server, for how long a drag that crossed with its files is asked too.
+const ASK_FOR: Duration = Duration::from_secs(1);
 /// How far along the strip the hole the plain pointer opens in the
 /// toplevel's strips reaches on each side of where it came onto them.
 const HOLE: i32 = 32;
@@ -524,6 +528,9 @@ struct St {
     /// A drag left a strip at this time, still counted as over it for the
     /// grace given.
     left: Option<(Instant, Duration)>,
+    /// On a server: when the drag over the strips crossed with its files,
+    /// while it is asked whether it goes on ([`ASK_FOR`]).
+    went: Option<Instant>,
     /// The last question whether that drag still goes on ([`St::ask`]), and
     /// the answers from the reader threads: the number of the question and
     /// whether the source gave anything.
@@ -608,6 +615,7 @@ impl St {
             offers: Vec::new(),
             over: None,
             left: None,
+            went: None,
             question: None,
             answers_tx,
             answers,
@@ -1004,6 +1012,7 @@ impl St {
             o.offer.destroy();
         }
         self.left = None;
+        self.went = None;
         self.question = None;
         self.pos = None;
         self.prev = None;
@@ -1023,6 +1032,11 @@ impl St {
             let (mime, actions, preferred) = answer(o.files, true, o.carried);
             o.offer.set_actions(actions, preferred);
             o.offer.accept(o.serial, mime.map(String::from));
+            if carried && !self.hold {
+                let now = Instant::now();
+                self.went = Some(now);
+                self.left = self.left.map(|_| (now, ASK_FOR));
+            }
         }
     }
 
@@ -1128,7 +1142,15 @@ impl St {
             match &mut self.question {
                 Some(q) if q.id == id && alive => q.open = false,
                 Some(q) if q.id == id => {
-                    (self.log)(format_args!("file drag: called off at the edge"));
+                    if let Some(t) = self.went {
+                        (self.log)(format_args!(
+                            "file drag: called off here as it crossed, seen {} ms after",
+                            t.elapsed().as_millis()
+                        ));
+                        self.on_files.called_off();
+                    } else {
+                        (self.log)(format_args!("file drag: called off at the edge"));
+                    }
                     self.seen = None;
                     self.forget();
                 }
@@ -1139,10 +1161,12 @@ impl St {
             Some(q) => !q.open && q.at.elapsed() >= ASK_EVERY,
             None => true,
         };
-        if self.hold || self.left.is_none() || self.declining || !due {
+        let went = self.went.is_some_and(|t| t.elapsed() < ASK_FOR);
+        let left = self.left.is_some() && !self.declining;
+        if self.hold || !(went || left) || !due {
             return;
         }
-        let Some(o) = self.over.as_ref().filter(|o| o.reported) else {
+        let Some(o) = self.over.as_ref().filter(|o| went || o.reported) else {
             return;
         };
         let Ok((r, w)) = std::io::pipe() else {
@@ -1719,6 +1743,12 @@ fn run(
                 // still over them is that one, ended there declined.
                 Ok(Cmd::EndDrag) if st.hold => st.declining = st.over.is_some(),
                 Ok(Cmd::EndDrag) => {
+                    if st.went.take().is_some() {
+                        st.question = None;
+                        if st.left.is_some() {
+                            st.forget();
+                        }
+                    }
                     st.declining = true;
                     st.sweep(true, &qh);
                 }
@@ -2193,7 +2223,9 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 st.moved(x, y);
             }
             wl_data_device::Event::Leave => {
-                if st.declining {
+                if let Some(went) = st.went.filter(|t| t.elapsed() < ASK_FOR) {
+                    st.left = Some((went, ASK_FOR));
+                } else if st.declining {
                     st.forget();
                     // The stale drag ended here (or left the screen). The
                     // toplevel does not cover the dock and the top bar: a
@@ -2512,6 +2544,7 @@ mod tests {
         /// look again there.
         at: Mutex<Option<(i32, i32)>>,
         looks: AtomicU32,
+        called_off: AtomicU32,
     }
 
     impl crate::source::CursorState for Told {
@@ -2532,6 +2565,9 @@ mod tests {
         }
         fn look_again(&self) {
             self.looks.fetch_add(1, Ordering::Relaxed);
+        }
+        fn called_off(&self) {
+            self.called_off.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -2846,6 +2882,63 @@ mod tests {
         }
         assert_eq!(*told.files.lock().unwrap(), [list, Vec::new()]);
         assert!(st.seen.is_none());
+    }
+
+    #[test]
+    fn a_drag_called_off_only_after_it_crossed_is_told() {
+        let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+            return;
+        };
+        let qh = queue.handle();
+        let mut send = |bytes: Vec<u8>, st: &mut St| {
+            to.write_all(&bytes).unwrap();
+            exchange(&conn, &queue, None, Some(Duration::from_secs(5))).unwrap();
+            queue.dispatch_pending(st).unwrap();
+        };
+        let word = |v: u32| v.to_ne_bytes();
+        let registry = conn.display().get_registry(&qh, ()).id().protocol_id();
+        let mut globals = Vec::new();
+        for (name, interface) in ["wl_compositor", "wl_seat", "wl_data_device_manager"]
+            .into_iter()
+            .enumerate()
+        {
+            let args: [&[u8]; 3] = [&word(name as u32), &string(interface), &word(3)];
+            globals.extend(event(registry, 0, &args));
+        }
+        send(globals, &mut st);
+        let seat = st.seat.clone().unwrap();
+        let device = st.ddm.as_ref().unwrap().get_data_device(&seat, &qh, ());
+        let device = device.id().protocol_id();
+        let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let surface = surface.id().protocol_id();
+        let offer = 0xff00_0000u32;
+        let enter: [&[u8]; 5] = [&word(1), &word(surface), &word(0), &word(0), &word(offer)];
+        let mut e = event(device, 0, &[&word(offer)]);
+        e.extend(event(offer, 0, &[&string(URI_LIST)]));
+        e.extend(event(device, 1, &enter));
+        send(e, &mut st);
+        let id = st.over.as_ref().unwrap().list.unwrap();
+        st.lists_tx.send((id, vec![PathBuf::from("/a")])).unwrap();
+        st.take_lists();
+        st.decline(true);
+        let called_off = || told.called_off.load(Ordering::SeqCst);
+        // It goes on, and is asked again later, on the strip or not.
+        st.ask(&conn);
+        let q = st.question.as_ref().expect("asked once it crossed").id;
+        send(event(device, 2, &[]), &mut st);
+        st.answers_tx.send((q, true)).unwrap();
+        thread::sleep(ASK_EVERY);
+        st.ask(&conn);
+        assert_eq!(called_off(), 0);
+        let q = st.question.as_ref().unwrap();
+        assert!(q.open, "asked again");
+        // Then its source is gone.
+        st.answers_tx.send((q.id, false)).unwrap();
+        st.ask(&conn);
+        assert_eq!(called_off(), 1);
+        assert!(st.over.is_none());
+        // Its files went over: nothing more is told of them.
+        assert_eq!(told.files.lock().unwrap().len(), 1);
     }
 
     #[test]

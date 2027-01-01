@@ -547,6 +547,9 @@ impl Engine {
             return false;
         }
         self.check_live(out);
+        if self.drag.as_ref().is_some_and(|d| d.take_called_off()) {
+            self.end_called_off(out);
+        }
         self.carry_late_drag(out);
         self.go_on_from_client(out);
         self.rests_at_edge()
@@ -1458,6 +1461,16 @@ impl Engine {
             .or_else(|| self.drag.as_ref().and_then(|d| d.local()));
         if let Some(id) = id {
             out.push(Out::Send(Msg::DragCancel { transfer_id: id }));
+        }
+    }
+
+    /// The server's own drag carried to the client was called off on the
+    /// server, by an Escape its desktop came to only after the crossing: the
+    /// client calls it off too, and the button held drops nothing there.
+    fn end_called_off(&mut self, out: &mut Vec<Out>) {
+        if self.is_remote() && self.own.is_some() && self.drag_buttons != 0 {
+            self.cancel_carried(out);
+            self.let_go_of_drag(out);
         }
     }
 
@@ -5025,6 +5038,38 @@ pub(crate) mod tests {
                 down: false
             })]
         );
+    }
+
+    #[test]
+    fn a_drag_found_called_off_after_it_crossed_drops_nothing() {
+        use dnd::source::CursorState;
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(d.take_told());
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        d.called_off();
+        e.files_told(&mut out);
+        let up = Out::Send(Msg::Button {
+            button: BUTTON_LEFT,
+            down: false,
+        });
+        assert_eq!(
+            out,
+            [Out::Send(Msg::DragCancel { transfer_id: 100 }), up.clone()]
+        );
+        // The button itself goes up later, for nothing; the next is a click.
+        out.clear();
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        // Told once the drag is over: nothing more.
+        d.called_off();
+        out.clear();
+        e.files_told(&mut out);
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]
