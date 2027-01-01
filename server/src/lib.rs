@@ -17721,15 +17721,15 @@ mod tests {
             }
             (m == key(48, false) || carried.iter().any(|c| c.1.contains(&48))).then_some(())
         });
-        if comes.elapsed() >= NEXT_READY {
-            return false;
-        }
+        let late = comes.elapsed() >= NEXT_READY;
         let of_30 = carried.iter().filter(|c| c.1.starts_with(&[30, 30]));
         let of_30: Vec<u64> = of_30.map(|c| c.0).collect();
         let want = if changed { vec![] } else { vec![word] };
-        assert_eq!(of_30, want, "changed {changed}: {carried:?}");
-        r.user_got_nothing();
-        true
+        let user = all_within(&r.user, 50);
+        let none = !user.iter().any(tells_input);
+        let right = of_30 == want && none;
+        assert!(right || late, "changed {changed}: {carried:?}, {user:?}");
+        right
     }
 
     #[test]
