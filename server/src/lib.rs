@@ -8139,6 +8139,14 @@ mod tests {
             }
             false
         }
+        /// Puts what is there to read into `came`. A connection that is
+        /// closed reads as nothing without end, so that fails.
+        fn take(stream: &mut TcpStream, buf: &mut [u8], came: &mut Vec<u8>) {
+            while let Ok(n) = stream.read(buf) {
+                assert!(n > 0, "the server closed the connection");
+                came.extend_from_slice(&buf[..n]);
+            }
+        }
         let (script, addr, _server) = placed_a();
         let mut stream = TcpStream::connect(addr).unwrap();
         let (client, _) = hello_on(stream.try_clone().unwrap(), "a", 1920, 1080, false);
@@ -8171,9 +8179,7 @@ mod tests {
             reader.acks().send().unwrap();
             thread::sleep(Duration::from_millis(50));
             let mut came = Vec::new();
-            while let Ok(n) = stream.read(&mut buf) {
-                came.extend_from_slice(&buf[..n]);
-            }
+            take(&mut stream, &mut buf, &mut came);
             let datagram = datagrams.recv(&mut buf).is_ok();
             if has(&mut came, long) && datagram {
                 break;
@@ -8186,7 +8192,7 @@ mod tests {
             // What came for the one before: its pings and re-sends.
             reader.acks().send().unwrap();
             thread::sleep(Duration::from_millis(5));
-            while stream.read(&mut buf).is_ok() {}
+            take(&mut stream, &mut buf, &mut Vec::new());
             while datagrams.recv(&mut buf).is_ok() {}
             script.send(Input::Button(BUTTON_LEFT, i % 2 == 1)).unwrap();
             // Looks without a pause: a thread woken for it would come late
@@ -8195,9 +8201,7 @@ mod tests {
             let mut came = Vec::new();
             while !has(&mut came, long) {
                 assert!(Instant::now() < by, "button {i} did not come");
-                if let Ok(n) = stream.read(&mut buf) {
-                    came.extend_from_slice(&buf[..n]);
-                }
+                take(&mut stream, &mut buf, &mut came);
             }
             assert!(datagrams.recv(&mut buf).is_ok(), "button {i}");
         }
