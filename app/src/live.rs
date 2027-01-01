@@ -181,10 +181,20 @@ pub fn lock(name: &str, wait: Duration) -> io::Result<Option<Held>> {
 /// which the next to come makes anew, so what was locked is looked at again.
 pub fn lock_in(dir: &Path, name: &str, wait: Duration) -> io::Result<Option<Held>> {
     let path = dir.join(name);
+    lock_with(wait, || make_dir(dir), || open_private(&path, false))
+}
+
+/// [`lock_in`], the folder of the lock made with `make` and its file opened
+/// with `open`. One found gone is opened again for as long as the first
+/// time, however long it was waited for before.
+fn lock_with(
+    wait: Duration,
+    make: impl Fn() -> io::Result<()>,
+    open: impl Fn() -> io::Result<File>,
+) -> io::Result<Option<Held>> {
     let until = Instant::now() + wait;
-    let going = Instant::now() + GOING_WAIT;
     loop {
-        let f = open_lock(going, || make_dir(dir), || open_private(&path, false))?;
+        let f = open_lock(Instant::now() + GOING_WAIT, &make, &open)?;
         loop {
             match f.try_lock() {
                 Ok(()) if gone(&f)? => break,
@@ -1419,6 +1429,36 @@ mod tests {
         // The one that waited holds the lock everybody else finds.
         assert!(lock_in(&dir, "x.lock", Duration::ZERO).unwrap().is_none());
         drop(second);
+        fs::remove_file(dir.join("x.lock")).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lock_found_gone_after_a_long_wait_is_opened_again_while_its_folder_goes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = lock_dir("late");
+        let first = lock_in(&dir, "x.lock", Duration::ZERO).unwrap().unwrap();
+        let (opened, is_opened) = std::sync::mpsc::channel();
+        let (d, path) = (dir.clone(), dir.join("x.lock"));
+        let second = thread::spawn(move || {
+            let opens = AtomicUsize::new(0);
+            // Its folder is just going the second time, once.
+            let open = || match opens.fetch_add(1, Ordering::SeqCst) {
+                0 => {
+                    opened.send(()).unwrap();
+                    open_private(&path, false)
+                }
+                1 => Err(io::ErrorKind::NotFound.into()),
+                _ => open_private(&path, false),
+            };
+            lock_with(Duration::from_secs(60), || make_dir(&d), open).unwrap()
+        });
+        // Waited for longer than a lock just going is opened again for.
+        is_opened.recv().unwrap();
+        thread::sleep(GOING_WAIT);
+        fs::remove_file(dir.join("x.lock")).unwrap();
+        drop(first);
+        assert!(second.join().unwrap().is_some());
         fs::remove_file(dir.join("x.lock")).unwrap();
         fs::remove_dir(&dir).unwrap();
     }
