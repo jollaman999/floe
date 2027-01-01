@@ -104,6 +104,11 @@ const URI_LIST: &str = "text/uri-list";
 /// Offered along with the list by every drag of this sink: a drag that
 /// offers it is Floe's own.
 pub const OWN: &str = "application/x-floe-own-drag";
+/// Offered on GNOME, which takes a drag that offers it itself where there is
+/// no window under the cursor: so a drop there is known to be over nothing
+/// with no wait for a window to answer. GTK names it so, for its tabs.
+const BARE: &str = "application/x-rootwindow-drop";
+const NO_DROP: &str = "drag: let go where nothing takes files; no drop";
 /// Longest wait for the compositor to show the surface (its first frame
 /// callback).
 const SHOW_WAIT: Duration = Duration::from_secs(5);
@@ -664,6 +669,11 @@ impl St {
         };
         let source = ddm.create_data_source(qh, ());
         source.offer(URI_LIST.into());
+        // Neither first nor last: GTK 3 says that it takes the last type of a
+        // drag, whichever it asks for.
+        if self.layer_shell.is_none() {
+            source.offer(BARE.into());
+        }
         source.offer(OWN.into());
         source.set_actions(DndAction::Copy | DndAction::Move);
         device.start_drag(Some(&source), &surface, None, serial);
@@ -895,10 +905,13 @@ struct Said {
     acts: Option<bool>,
     /// When the last `target` of none came.
     left: Option<Instant>,
+    /// No window is under the cursor (see [`BARE`]).
+    bare: bool,
 }
 
 impl Said {
     fn target(&mut self, mime: Option<&str>, now: Instant) {
+        self.bare = mime == Some(BARE);
         self.accepts = Some(mime.is_some());
         if mime.is_none() {
             self.left = Some(now);
@@ -915,6 +928,9 @@ impl Said {
     /// client accepts: for [`ANSWER_WAIT`] after one, a drop not taken yet
     /// is not known, as in the X11 sink until the new target's status.
     fn taking(&self, now: Instant) -> Option<bool> {
+        if self.bare {
+            return Some(false);
+        }
         let takes = match self.accepts? {
             true => self.acts != Some(false),
             false => false,
@@ -940,9 +956,9 @@ enum Settles {
 }
 
 /// See [`Settles`]: the drag goes on since `begun` ago, its list was handed
-/// out `listed` ago.
-fn settles(taking: Option<bool>, begun: Duration, listed: Option<Duration>) -> Settles {
-    if taking == Some(true) {
+/// out `listed` ago. Nothing is to take it over a `bare` desktop.
+fn settles(taking: Option<bool>, bare: bool, begun: Duration, listed: Option<Duration>) -> Settles {
+    if taking == Some(true) || bare {
         return Settles::Done;
     }
     match listed {
@@ -1028,7 +1044,9 @@ fn run(
             click();
         }
         if st.phase == Phase::Dragging && st.down.is_some() {
-            if st.taking.get() == Some(true) || st.begun.is_some_and(|t| t.elapsed() >= TAKES_WAIT)
+            if st.taking.get() == Some(true)
+                || st.said.bare
+                || st.begun.is_some_and(|t| t.elapsed() >= TAKES_WAIT)
             {
                 (st.log)(format_args!(
                     "drag: the button went up before it began; it drops here"
@@ -1045,7 +1063,7 @@ fn run(
             && let (Some(begun), Some(stir)) = (st.begun, &st.stir)
         {
             let listed = st.listed.map(|t| t.elapsed());
-            let settles = settles(st.taking.get(), begun.elapsed(), listed);
+            let settles = settles(st.taking.get(), st.said.bare, begun.elapsed(), listed);
             // The button put in here has its own wait above.
             if settles != Settles::Done
                 && st.down.is_none()
@@ -1077,11 +1095,15 @@ fn run(
             }
         }
         if st.phase == Phase::Mapping
-            && st.again.is_some()
+            && (st.again.is_some() || st.shown.is_some())
+            && st.stirred.is_none_or(|t| t.elapsed() >= POLL)
             && let Some(stir) = &st.stir
         {
-            // sway tells the new surface of the cursor once it moves.
+            // sway tells the new surface of the cursor once it moves, and it
+            // may be at rest: a drag thrown at a client, or one whose files
+            // the server came to know of only then.
             stir();
+            st.stirred = Some(Instant::now());
         }
         if st.phase == Phase::Mapping && st.again.is_some_and(|t| t.elapsed() >= READY_WAIT) {
             (st.log)(format_args!(
@@ -1430,8 +1452,16 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
             }
             wl_data_source::Event::DndFinished => {
                 st.finished = true;
-                st.took = Some(true);
-                (st.log)(format_args!("drag: dropped; the target took it"));
+                // GNOME ends a drop over nothing so too (see `BARE`).
+                let took = st.dropped || !st.said.bare;
+                if took {
+                    (st.log)(format_args!("drag: dropped; the target took it"));
+                } else {
+                    (st.log)(format_args!("{NO_DROP}"));
+                    st.over = Some(false);
+                    st.asks.cancel();
+                }
+                st.took = Some(took);
                 source.destroy();
                 st.source = None;
                 st.phase = Phase::Done;
@@ -1443,7 +1473,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
                         if st.dropped {
                             "drag: the drop target declined it"
                         } else {
-                            "drag: let go where nothing takes files; no drop"
+                            NO_DROP
                         }
                     ));
                 }
@@ -1477,16 +1507,21 @@ mod tests {
         let ms = Duration::from_millis;
         let none = Some(false);
         // It did not ask for the list: a button-up waits a little for it.
-        assert_eq!(settles(None, ms(0), None), Settles::Stir);
-        assert_eq!(settles(none, ASKS_WAIT - ms(1), None), Settles::Stir);
-        assert_eq!(settles(none, ASKS_WAIT, None), Settles::StirOnly);
-        assert_eq!(settles(none, TAKES_WAIT, None), Settles::Done);
+        assert_eq!(settles(None, false, ms(0), None), Settles::Stir);
+        assert_eq!(settles(none, false, ASKS_WAIT - ms(1), None), Settles::Stir);
+        assert_eq!(settles(none, false, ASKS_WAIT, None), Settles::StirOnly);
+        assert_eq!(settles(none, false, TAKES_WAIT, None), Settles::Done);
+        // With no window there, nothing is waited for.
+        assert_eq!(settles(none, true, ms(0), None), Settles::Done);
         // It has the list, and may take the drag at the next motion, one it
         // came over long after it began too.
         for begun in [ms(100), ms(9000)] {
-            assert_eq!(settles(none, begun, Some(ms(0))), Settles::Stir);
-            assert_eq!(settles(none, begun, Some(TAKES_WAIT)), Settles::Done);
-            assert_eq!(settles(Some(true), begun, Some(ms(0))), Settles::Done);
+            assert_eq!(settles(none, false, begun, Some(ms(0))), Settles::Stir);
+            assert_eq!(settles(none, false, begun, Some(TAKES_WAIT)), Settles::Done);
+            assert_eq!(
+                settles(Some(true), false, begun, Some(ms(0))),
+                Settles::Done
+            );
         }
     }
 
@@ -1541,6 +1576,57 @@ mod tests {
         took.sort();
         eprintln!("called off to over: {took:?}");
         assert!(took[10] < Duration::from_millis(5), "{took:?}");
+    }
+
+    #[test]
+    fn the_cursor_is_moved_while_a_shown_surface_waits_for_it() {
+        // sway tells a new surface of the cursor only once the cursor moves:
+        // at rest after a throw, no drag began.
+        let stirred_in = |shown: Option<Instant>| {
+            // A compositor that says nothing.
+            let (ours, _theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = match Connection::from_socket(ours) {
+                Err(e @ wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("no libwayland-client here ({e}): test skipped");
+                    return None;
+                }
+                c => c.unwrap(),
+            };
+            let queue = conn.new_event_queue();
+            let stirs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut st = St::new(String::new(), |_| {}, None);
+            assert!(st.phase == Phase::Mapping);
+            st.shown = shown;
+            let n = stirs.clone();
+            st.stir = Some(Arc::new(move || {
+                n.fetch_add(1, Ordering::SeqCst);
+            }));
+            let (ready, _begun) = mpsc::sync_channel(1);
+            let (tx, rx, wake) = Cmds::new().unwrap();
+            let drag = thread::spawn(move || {
+                run(
+                    conn,
+                    queue,
+                    st,
+                    &ready,
+                    (&rx, &wake),
+                    &mut Told(None),
+                    &Kept::default(),
+                );
+            });
+            thread::sleep(Duration::from_millis(300));
+            tx.send(Cmd::Cancel);
+            drag.join().unwrap();
+            Some(stirs.load(Ordering::SeqCst))
+        };
+        // Not before it is there: a move then is lost.
+        let Some(before) = stirred_in(None) else {
+            return;
+        };
+        assert_eq!(before, 0);
+        // Again and again until the compositor says so, but not every round.
+        let n = stirred_in(Some(Instant::now())).unwrap();
+        assert!((2..=16).contains(&n), "stirred {n} times in 300 ms");
     }
 
     #[test]
