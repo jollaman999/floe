@@ -63,8 +63,8 @@ use proto::status::Status;
 use crate::ClientError;
 use crate::cliplink::ClipLink;
 use crate::inject::{
-    Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, Picked, Pos, Rect, Screen, Shared,
-    State, Steps, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
+    Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, OwnFront, Picked, Pos, Rect, Screen,
+    Shared, State, Steps, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
 use crate::late::Gate;
 use crate::others::Others;
@@ -791,6 +791,7 @@ impl Injector {
             let shown = n != 0 && {
                 self.on_input_desktop();
                 crate::windesk::thread_desktop().is_some_and(|d| d == "Default")
+                    && !crate::windesk::front_raised()
             };
             let gate = self.gate.get_or_insert_default();
             let goes = if n == 0 {
@@ -1112,14 +1113,14 @@ impl MoveNow for Injector {
         crate::board::settle();
     }
 
-    fn own_front() -> Option<Duration> {
+    fn own_front() -> Option<OwnFront> {
         crate::windesk::own_front()
     }
 
     fn helper_put_in(word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
         // What is in front now may not be what they were made for.
         let made = Duration::from_millis(presses.first()?.ago_ms.into());
-        if crate::windesk::own_front().is_none_or(|own| own < made) {
+        if crate::windesk::own_front().is_none_or(|own| own.one < made) {
             return None;
         }
         crate::board::put_in(word, first, presses, |p| {

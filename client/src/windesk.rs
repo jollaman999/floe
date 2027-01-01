@@ -39,6 +39,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP, WindowFromPoint,
 };
 
+use crate::inject::OwnFront;
 use crate::session::{Event, Turn};
 use crate::turn::{self, Heard, Opens, Who};
 
@@ -544,9 +545,13 @@ impl Turn for UserTurn {
         )
     }
 
-    fn own_front(&self) -> bool {
+    fn own_front(&self) -> Option<Instant> {
         // Not where nothing tells of a change.
-        FRONTS.load(Ordering::Acquire) != 0 && look_front(false).own
+        if FRONTS.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let front = look_front(Came::Nothing);
+        front.own.then_some(front.only)
     }
 
     fn changes(&self) -> bool {
@@ -729,7 +734,7 @@ unsafe extern "system" fn on_user_switch(
     _: u32,
     _: u32,
 ) {
-    look_front(true);
+    look_front(Came::Other);
     stir();
 }
 
@@ -740,45 +745,66 @@ struct Front {
     /// It is the user's own: not an administrator's, nor none.
     own: bool,
     since: Instant,
+    /// Since when only the user's own were in front on the user's desktop
+    /// and no other desktop came between.
+    only: Instant,
 }
 
 static FRONT: Mutex<Option<Front>> = Mutex::new(None);
 /// The thread that is told of the windows that come to the front.
 static FRONTS: AtomicU32 = AtomicU32::new(0);
 
-/// Looks what is in front. `came`: one did since, be it the same again.
-fn look_front(came: bool) -> Front {
+/// What is known to have come to the front since it was looked last.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Came {
+    Nothing,
+    /// A window of the user's own, be it the same again.
+    Own,
+    /// Another desktop, or a window that is not, or not known to be.
+    Other,
+}
+
+/// Looks what is in front.
+fn look_front(came: Came) -> Front {
     // SAFETY: a plain call.
     let window = unsafe { GetForegroundWindow() };
     let own = window_level(window).is_some_and(|l| !turn::raised(l));
     let mut front = FRONT.lock().unwrap_or_else(|e| e.into_inner());
     let window = window as usize;
-    let same = |f: &Front| !came && f.window == window && f.own == own;
+    let same = |f: &Front| came == Came::Nothing && f.window == window && f.own == own;
     if let Some(f) = front.filter(same) {
         return f;
     }
+    let now = Instant::now();
+    let only = front
+        .filter(|f| f.own && own && came != Came::Other)
+        .map_or(now, |f| f.only);
     *front.insert(Front {
         window,
         own,
-        since: Instant::now(),
+        since: now,
+        only,
     })
 }
 
 unsafe extern "system" fn on_front(
     _: *mut core::ffi::c_void,
     _: u32,
-    _: HWND,
+    window: HWND,
     _: i32,
     _: i32,
     _: u32,
     _: u32,
 ) {
-    let was = FRONT
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_some_and(|f| f.own);
+    let told = |f: Front| f.own.then_some(f.only);
+    let was = *FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    // The one it came with may be behind another again.
+    let came = match window_level(window).is_some_and(|l| !turn::raised(l)) {
+        true => Came::Own,
+        false => Came::Other,
+    };
     // The turn does not change with it: only the one who told of it looks.
-    if look_front(true).own != was
+    if told(look_front(came)) != was.and_then(told)
         && let Some(events) = &turns().events
     {
         let _ = events.send(Event::Look);
@@ -790,10 +816,10 @@ const ASK_FRONT: u32 = WM_APP + 1;
 /// How long that may take.
 const FRONT_WAIT: Duration = Duration::from_millis(20);
 
-/// For how long the window in front on the user's desktop has been, with no
-/// other between; `None` for one that is not the user's own, or under the
-/// cursor, and when that is not known.
-pub(crate) fn own_front() -> Option<Duration> {
+/// For how long the window in front on the user's desktop has been; `None`
+/// for one that is not the user's own, or under the cursor, and when that is
+/// not known.
+pub(crate) fn own_front() -> Option<OwnFront> {
     let thread = FRONTS.load(Ordering::Acquire);
     let (tx, rx) = mpsc::channel::<Front>();
     let tx = Box::into_raw(Box::new(tx));
@@ -806,7 +832,10 @@ pub(crate) fn own_front() -> Option<Duration> {
     }
     let front = rx.recv_timeout(FRONT_WAIT).ok().filter(|f| f.own)?;
     let here = input_desktop().is_some_and(|d| d.eq_ignore_ascii_case(turn::USER_DESKTOP));
-    (here && !input_raised()).then(|| front.since.elapsed())
+    (here && !input_raised()).then(|| OwnFront {
+        one: front.since.elapsed(),
+        only: front.only.elapsed(),
+    })
 }
 
 /// Answers [`own_front`] on its thread, after all that came before.
@@ -822,7 +851,7 @@ fn answer_front(msg: &MSG) {
                 DispatchMessageW(&next);
             }
         }
-        let front = look_front(false);
+        let front = look_front(Came::Nothing);
         for tx in asked {
             let _ = Box::from_raw(tx as *mut Sender<Front>).send(front);
         }
@@ -878,7 +907,7 @@ fn watch_with(told: WinEventProc, fronts: Option<WinEventProc>) {
                     .is_null()
                 });
                 if hears {
-                    look_front(true);
+                    look_front(Came::Other);
                     // Has the thread get a queue, for what is posted to it.
                     PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
                     FRONTS.store(GetCurrentThreadId(), Ordering::Release);

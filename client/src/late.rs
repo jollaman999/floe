@@ -176,16 +176,26 @@ pub(crate) struct Gate {
     /// The word, and how many of those the server sent on this connection
     /// went in.
     now: Option<(u64, u64)>,
+    /// Some went in on another desktop or in an administrator's window since
+    /// the word: how many is not told any more, as the next count would tell.
+    hidden: bool,
+    /// Asked as the count was told: no more go in.
+    asked: bool,
 }
 
 impl Gate {
     pub(crate) fn new(board: Option<&'static Board>) -> Gate {
-        Gate { board, now: None }
+        Gate {
+            board,
+            ..Gate::default()
+        }
     }
 
     /// The server gave `word` after it sent `sent` of them.
     pub(crate) fn stamp(&mut self, word: u64, sent: u64) {
         self.now = Some((word, sent));
+        self.hidden = false;
+        self.asked = false;
         self.went(0, true);
     }
 
@@ -200,21 +210,30 @@ impl Gate {
         self.board.is_some() && self.now.is_some()
     }
 
-    /// The user's Floe asked: what is here still is not to go in.
+    /// The user's Floe asked: what is here still is not to go in. Not when
+    /// it was not told how many did: then it leaves all of them to this side.
     pub(crate) fn closed(&self) -> bool {
+        self.is_asked() && (self.asked || !self.hidden)
+    }
+
+    fn is_asked(&self) -> bool {
         self.board
             .zip(self.now)
             .is_some_and(|(b, (word, _))| b.closed.load(Ordering::SeqCst) == word)
     }
 
     /// `n` are to go in now; false when they are not to. The count is told
-    /// only of those on the user's desktop (`shown`): when keys are typed on
-    /// a UAC prompt or the lock screen is nobody's to see.
+    /// only of those for the user's own windows (`shown`): when keys are typed
+    /// on a UAC prompt or the lock screen, and how many, is nobody's to see.
     pub(crate) fn goes(&mut self, n: u64, shown: bool) -> bool {
+        let was_told = !self.hidden;
+        self.hidden |= !shown;
         if let Some((b, (word, went))) = self.board.zip(self.now) {
-            let count = told(word, went, shown.then_some(n));
+            let count = told(word, went, (!self.hidden).then_some(n));
             b.count.store(count, Ordering::SeqCst);
         }
+        // After that, as it reads the count after it asks.
+        self.asked |= was_told && self.is_asked();
         let goes = !self.closed();
         if !goes {
             self.went(0, shown);
@@ -228,8 +247,9 @@ impl Gate {
             return;
         };
         *went += n;
+        self.hidden |= !shown;
         if let Some(b) = self.board {
-            let count = told(*word, *went, shown.then_some(0));
+            let count = told(*word, *went, (!self.hidden).then_some(0));
             b.count.store(count, Ordering::SeqCst);
         }
     }
@@ -482,11 +502,30 @@ mod tests {
             g.went(n, false);
             seen.push(b.count.load(Ordering::SeqCst));
         }
-        seen.dedup();
-        assert_eq!(seen.len(), 1, "{seen:x?}");
+        // Nor how many they were, once the user's own window is in front.
         assert!(g.goes(1, true));
         g.went(1, true);
-        assert_eq!(went(b, word(7)), Some(12), "counted all the while");
+        seen.push(b.count.load(Ordering::SeqCst));
+        seen.dedup();
+        assert_eq!(seen.len(), 1, "{seen:x?}");
+        g.stamp(word(8), 0);
+        assert!(g.goes(1, true));
+        g.went(1, true);
+        assert_eq!(went(b, word(8)), Some(1), "told again with the next word");
+    }
+
+    #[test]
+    fn a_helper_that_does_not_tell_how_many_puts_them_in_itself() {
+        let (mut g, b) = gate();
+        g.stamp(word(7), 5);
+        assert!(g.goes(1, false));
+        g.went(1, false);
+        assert_eq!(ask(b, word(7), || false), None);
+        assert!(!g.closed() && g.goes(1, true));
+        // Asked while it told: what the other side has by now is that one's.
+        g.stamp(word(8), 0);
+        assert_eq!(went(b, word(8)), Some(0));
+        assert!(!g.goes(1, false) && !g.goes(1, false) && g.closed());
     }
 
     #[test]

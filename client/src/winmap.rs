@@ -1928,6 +1928,32 @@ mod tests {
     }
 
     #[test]
+    fn a_key_the_other_side_is_not_told_of_goes_up_before_the_input_goes_there() {
+        for paused in [false, true] {
+            let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
+            let mut ops = Vec::new();
+            r.handle(Cmd::Enter { x: 0, y: 0 }, &mut ops);
+            for code in [30, 42] {
+                r.handle(Cmd::Key { code, down: true }, &mut ops);
+            }
+            ops.clear();
+            // Not one that is up, nor one it does not hold.
+            for code in [30, 30, 31] {
+                match paused {
+                    true => r.handle_paused(Cmd::LetGo { code }, &mut ops),
+                    false => r.handle(Cmd::LetGo { code }, &mut ops),
+                }
+            }
+            r.handle(Cmd::Kept, &mut ops);
+            let up = Op::Key {
+                code: 30,
+                down: false,
+            };
+            assert_eq!(ops, [up], "{paused}");
+        }
+    }
+
+    #[test]
     fn off_its_turn_nothing_is_pressed_and_what_was_held_is_let_go() {
         let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
         let key = |code, down| Cmd::Key { code, down };

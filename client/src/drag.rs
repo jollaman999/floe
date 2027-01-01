@@ -97,6 +97,7 @@ impl Command for Cmd {
             | Cmd::Beside { .. }
             | Cmd::HoldsKey { .. }
             | Cmd::HoldsButton { .. }
+            | Cmd::LetGo { .. }
             | Cmd::Word { .. }
             | Cmd::Ago(_) => Input::Other,
         }

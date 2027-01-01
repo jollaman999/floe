@@ -606,6 +606,11 @@ pub enum Cmd {
         button: u8,
         down: bool,
     },
+    /// The key goes up before [`Cmd::Kept`], also where no more goes in
+    /// (`proto::HelperNote::LetGo`).
+    LetGo {
+        code: u32,
+    },
     /// The input helper counts the keys and buttons that go in from now on
     /// (`proto::HelperNote::Word`).
     Word {
@@ -1042,7 +1047,7 @@ pub trait DirectMotion: Send + Sync {
     fn helper_settles(&self) {}
 
     /// See [`MoveNow::own_front`].
-    fn own_front(&self) -> Option<Duration> {
+    fn own_front(&self) -> Option<OwnFront> {
         None
     }
 
@@ -1050,6 +1055,16 @@ pub trait DirectMotion: Send + Sync {
     fn helper_put_in(&self, _word: u64, _first: u64, _presses: &[LatePress]) -> Option<u64> {
         None
     }
+}
+
+/// For how long a window of the user's own has been in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnFront {
+    /// This one, with no other between.
+    pub one: Duration,
+    /// This one or others of the user's own, with none of an administrator's
+    /// and no other desktop between.
+    pub only: Duration,
 }
 
 /// What an injector does with a motion injected on the motion thread.
@@ -1067,9 +1082,9 @@ pub trait MoveNow: Send {
     /// the cursor moves here (see `crate::late`).
     fn helper_settles() {}
 
-    /// For how long the window in front has been, with no other between:
-    /// `None` for one that is not the user's own, and when that is not known.
-    fn own_front() -> Option<Duration> {
+    /// For how long the window in front has been; `None` for one that is not
+    /// the user's own, and when that is not known.
+    fn own_front() -> Option<OwnFront> {
         None
     }
 
@@ -1108,7 +1123,7 @@ impl<T: MoveNow> MoveNow for Option<T> {
         T::helper_settles();
     }
 
-    fn own_front() -> Option<Duration> {
+    fn own_front() -> Option<OwnFront> {
         T::own_front()
     }
 
@@ -1288,7 +1303,7 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
         T::helper_settles();
     }
 
-    fn own_front(&self) -> Option<Duration> {
+    fn own_front(&self) -> Option<OwnFront> {
         T::own_front()
     }
 
@@ -1890,6 +1905,7 @@ impl Tally {
             | Cmd::Kept
             | Cmd::HoldsKey { .. }
             | Cmd::HoldsButton { .. }
+            | Cmd::LetGo { .. }
             | Cmd::Word { .. }
             | Cmd::Ago(_) => return,
         }
@@ -2212,6 +2228,11 @@ impl State {
                 out.extend(at.map(Pos::move_to));
             }
             Cmd::Stir => out.extend(self.at.map(Pos::move_to)),
+            Cmd::LetGo { code } => {
+                if self.keys.remove(&code) {
+                    out.push(Op::Key { code, down: false });
+                }
+            }
             Cmd::Key { code, down } => {
                 if Self::press(&mut self.keys, &mut self.ignored, code, down) {
                     out.push(Op::Key { code, down });

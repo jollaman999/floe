@@ -107,10 +107,11 @@ pub(crate) trait Turn: Send + Sync {
         self.mine()
     }
 
-    /// Whether the window in front is the user's own: not an administrator's,
-    /// nor none, nor one not known. [`Event::Look`] comes as it changes.
-    fn own_front(&self) -> bool {
-        false
+    /// Since when only the user's own windows are in front: `None` with an
+    /// administrator's, none, or one not known. [`Event::Look`] comes as it
+    /// changes.
+    fn own_front(&self) -> Option<Instant> {
+        None
     }
 
     /// Whether the turn may change: then the client asks for it, and looks
@@ -538,7 +539,7 @@ fn wait_conn(
     let mut said = !mode.helper;
     // The last drag from the server told to be over.
     let mut drags_told = 0;
-    let mut front_told = (0, false);
+    let mut front_told = (0, None);
     let mut beat = Beat::default();
     tell_turn(conn, mode, &mut said);
     let mut settle = Settle::new(screen.clone());
@@ -823,17 +824,26 @@ fn tell_drags(conn: &Connection, told: &mut u32) {
 
 /// Tells the server that asked for it whether the window in front is the
 /// user's own, if it was not `told` that since it asked last
-/// (`proto::HelperNote::AskFront`).
-fn tell_front(conn: &Connection, mode: &Mode, told: &mut (u32, bool)) {
+/// (`proto::HelperNote::AskFront`); also of one that was not and is gone
+/// again.
+fn tell_front(conn: &Connection, mode: &Mode, told: &mut (u32, Option<Instant>)) {
     let asked = conn.helped.fronts.load(Ordering::Acquire);
     if asked == 0 {
         return;
     }
     let now = (asked, mode.turn.own_front());
     if now != *told {
+        let between = told.0 == asked && told.1.is_some() && now.1.is_some();
         *told = now;
-        let own_ms = now.1.into();
-        conn.send(Msg::Helper(HelperNote::Front { n: 0, own_ms }));
+        let own = [between.then_some(0), Some(now.1.is_some().into())];
+        for own_ms in own.into_iter().flatten() {
+            let only_ms = own_ms;
+            conn.send(Msg::Helper(HelperNote::Front {
+                n: 0,
+                own_ms,
+                only_ms,
+            }));
+        }
     }
 }
 
@@ -1554,6 +1564,7 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
         Msg::Helper(HelperNote::Kept) => Cmd::Kept,
         Msg::Helper(HelperNote::HoldsKey { code, down }) => Cmd::HoldsKey { code, down },
         Msg::Helper(HelperNote::HoldsButton { button, down }) => Cmd::HoldsButton { button, down },
+        Msg::Helper(HelperNote::LetGo { code }) => Cmd::LetGo { code },
         Msg::Helper(HelperNote::Word { word, sent }) => Cmd::Word { word, sent },
         _ => return None,
     })
@@ -2125,10 +2136,12 @@ fn control_loop(
                 helped.look();
             } else if let HelperNote::AskFront(n) = note {
                 let own = direct.and_then(|d| d.own_front());
-                let own_ms = own.map_or(0, |own| {
-                    u32::try_from(own.as_millis()).unwrap_or(u32::MAX).max(1)
+                let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX).max(1);
+                let front = Msg::Helper(HelperNote::Front {
+                    n,
+                    own_ms: own.map_or(0, |own| ms(own.one)),
+                    only_ms: own.map_or(0, |own| ms(own.only)),
                 });
-                let front = Msg::Helper(HelperNote::Front { n, own_ms });
                 if out.send(Out::Send(front)).is_err() {
                     return "writer stopped".into();
                 }
@@ -6034,7 +6047,7 @@ mod tests {
 
     #[test]
     fn a_server_that_asks_is_told_what_is_in_front_and_each_time_that_changes() {
-        struct Fronted<'a>(&'a AtomicBool);
+        struct Fronted<'a>(&'a Mutex<Option<Instant>>);
         impl Turn for Fronted<'_> {
             fn mine(&self) -> bool {
                 true
@@ -6044,8 +6057,8 @@ mod tests {
                 true
             }
 
-            fn own_front(&self) -> bool {
-                self.0.load(Ordering::Acquire)
+            fn own_front(&self) -> Option<Instant> {
+                *self.0.lock().unwrap()
             }
         }
         let (listener, _udp) = loopback_ports();
@@ -6059,7 +6072,7 @@ mod tests {
             name: "test-desk".into(),
         };
         let status = Arc::new(Status::new());
-        let own = AtomicBool::new(true);
+        let own = Mutex::new(Some(Instant::now()));
         thread::scope(|s| {
             let client = {
                 let ev_tx = ev_tx.clone();
@@ -6090,7 +6103,7 @@ mod tests {
             let stops = Stops(ev_tx.clone());
             let mut conn = accept(&listener);
             let changes = |to: bool| {
-                own.store(to, Ordering::Release);
+                *own.lock().unwrap() = to.then(Instant::now);
                 ev_tx.send(Event::Look).unwrap();
             };
             // One that does not ask (0.4) would end the connection.
@@ -6101,12 +6114,22 @@ mod tests {
             assert!(conn.recv().is_err(), "told before it asked");
             conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let ask = |n| Msg::Helper(HelperNote::AskFront(n));
-            let told = |n, own_ms| Msg::Helper(HelperNote::Front { n, own_ms });
+            let told = |n, own_ms| {
+                Msg::Helper(HelperNote::Front {
+                    n,
+                    own_ms,
+                    only_ms: own_ms,
+                })
+            };
             conn.send(&ask(0)).unwrap();
             assert_eq!(next(&mut conn), told(0, 1));
             changes(false);
             assert_eq!(next(&mut conn), told(0, 0));
             changes(true);
+            assert_eq!(next(&mut conn), told(0, 1));
+            // Another came between, and is gone again.
+            changes(true);
+            assert_eq!(next(&mut conn), told(0, 0));
             assert_eq!(next(&mut conn), told(0, 1));
             // Asked again, as the helper takes the input again.
             conn.send(&ask(0)).unwrap();

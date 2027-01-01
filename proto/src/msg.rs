@@ -152,8 +152,14 @@ pub enum HelperNote {
     /// The user's Floe -> server: the answer to [`HelperNote::AskFront`]
     /// number `n`. For how long the window in front has been, with no other
     /// between, at least 1; 0 for one of an administrator's, none, and one
-    /// not known. To number 0 only whether it is 0 counts.
-    Front { n: u32, own_ms: u32 },
+    /// not known. To number 0 only whether it is 0 counts. `only_ms`: for how
+    /// long none but the user's own windows were in front, whichever.
+    Front { n: u32, own_ms: u32, only_ms: u32 },
+    /// Server -> the input helper that said [`crate::KEEPALIVE_LATE`], before
+    /// [`HelperNote::Kept`]: the other connection is not told of this key, as
+    /// it may be of what was typed on a UAC prompt. This one lets go of it,
+    /// whatever it puts in no more.
+    LetGo { code: u32 },
 }
 
 /// Most keys and buttons in `Msg::Late`.
@@ -886,10 +892,15 @@ impl Msg {
                         e.u8(12);
                         e.u32(*n);
                     }
-                    HelperNote::Front { n, own_ms } => {
+                    HelperNote::Front { n, own_ms, only_ms } => {
                         e.u8(13);
                         e.u32(*n);
                         e.u32(*own_ms);
+                        e.u32(*only_ms);
+                    }
+                    HelperNote::LetGo { code } => {
+                        e.u8(14);
+                        e.u32(*code);
                     }
                 }
                 e
@@ -1181,7 +1192,9 @@ impl Msg {
                 13 => HelperNote::Front {
                     n: d.u32()?,
                     own_ms: d.u32()?,
+                    only_ms: d.u32()?,
                 },
+                14 => HelperNote::LetGo { code: d.u32()? },
                 n => return Err(ProtoError::BadHelperNote(n)),
             }),
             TAG_LATE => {
@@ -1444,7 +1457,9 @@ mod tests {
             Msg::Helper(HelperNote::Front {
                 n: 7,
                 own_ms: u32::MAX,
+                only_ms: u32::MAX - 1,
             }),
+            Msg::Helper(HelperNote::LetGo { code: 30 }),
             Msg::Late {
                 word: 5,
                 first: u64::MAX,
@@ -1686,8 +1701,8 @@ mod tests {
             [29, 4, 0, 0, 0, 7]
         );
         assert!(matches!(
-            Msg::decode(&[29, 14]),
-            Err(ProtoError::BadHelperNote(14))
+            Msg::decode(&[29, 15]),
+            Err(ProtoError::BadHelperNote(15))
         ));
         let hello = |helper| Msg::Hello {
             version: crate::PROTOCOL_VERSION,
