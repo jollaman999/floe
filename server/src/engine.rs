@@ -178,6 +178,10 @@ pub struct Engine {
     own: Option<(u64, Vec<String>)>,
     /// What the clients report of their file drags.
     remote: Arc<RemoteDrag>,
+    /// Escape went to the client with a button held there: the drag of that
+    /// press is called off. Its report may still come, which counts for
+    /// nothing until the next press.
+    remote_off: bool,
     /// Bit `n` set: button `n` holds a file drag that came over from a
     /// client to the server; its release is the drop there.
     sink_buttons: u32,
@@ -480,6 +484,7 @@ impl Engine {
             relayed: None,
             own: None,
             remote: RemoteDrag::new(),
+            remote_off: false,
             sink_buttons: 0,
             sink_copy: None,
             sink_dropped: 0,
@@ -602,7 +607,7 @@ impl Engine {
     }
 
     /// Escape went down, or repeats: it calls off a drag on the server, also
-    /// one whose press was not seen.
+    /// one whose press was not seen, or one on the client it goes to.
     fn escape(&mut self) {
         if self.local_buttons != 0
             || self.button_state.and_then(|down| down()) == Some(true)
@@ -610,6 +615,7 @@ impl Engine {
         {
             self.call_off();
         }
+        self.remote_off |= self.is_remote() && self.held_buttons != 0 && self.drag_buttons == 0;
     }
 
     /// Sees whether a button went down, or the last one up, that was not
@@ -1573,7 +1579,8 @@ impl Engine {
             },
         };
         let dragged = if self.held_buttons != 0 && self.drag_buttons == 0 {
-            match self.remote.cross(r.id, side) {
+            let over = self.remote.cross(r.id, side);
+            match over.filter(|_| !self.remote_off) {
                 Some(names) => Some((clip::files::copy_id(), names)),
                 None => {
                     if at != r.v || past(at) != r.frac {
@@ -1934,6 +1941,7 @@ impl Engine {
         if down {
             if self.held_buttons == 0 {
                 self.remote.pressed();
+                self.remote_off = false;
             }
             self.held_buttons |= b;
             // What is dragged from now on was not stopped yet.
@@ -3190,6 +3198,56 @@ pub(crate) mod tests {
         );
         assert!(!e.is_remote());
         assert!(!r.file_drag(), "the drag went over");
+    }
+
+    /// Escape goes to the client while the cursor is on it. What that one
+    /// reported of the drag by then, or has on its way, is over: the drag
+    /// came over all the same, and was dropped.
+    #[test]
+    fn a_drag_called_off_on_a_client_does_not_cross_with_its_late_report() {
+        for reported_first in [true, false] {
+            let r = RemoteDrag::new();
+            let mut e = row().0.with_remote_drag(r.clone());
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+            let report = || assert!(r.set_over(10, 0, vec!["a.txt".into()]));
+            if reported_first {
+                report();
+            }
+            assert!(e.on_evdev_key(KEY_ESC, true, &mut out));
+            assert!(e.on_evdev_key(KEY_ESC, false, &mut out));
+            if !reported_first {
+                report();
+            }
+            out.clear();
+            e.on_raw_motion(-5, 0, &mut out);
+            assert!(out.is_empty(), "first {reported_first}: {out:?}");
+            assert!(e.is_remote(), "its button holds the cursor there");
+
+            // Once that is up the cursor crosses, and the next drag too.
+            assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+            assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+            report();
+            out.clear();
+            e.on_raw_motion(-5, 0, &mut out);
+            drag_send(&out);
+            assert!(!e.is_remote());
+        }
+    }
+
+    #[test]
+    fn escape_before_the_press_calls_off_no_drag_on_a_client() {
+        let r = RemoteDrag::new();
+        let mut e = single(RIGHT, CLIENT).with_remote_drag(r.clone());
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert!(e.on_evdev_key(KEY_ESC, true, &mut out));
+        assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+        assert!(r.set_over(1, 0, vec!["a.txt".into()]));
+        out.clear();
+        e.on_raw_motion(-5, 0, &mut out);
+        drag_send(&out);
     }
 
     #[test]
