@@ -38,8 +38,8 @@ use crate::edge::Rect;
 use crate::engine::{Engine, Out};
 use crate::layout::{self, Entry, Root};
 use crate::mac_logic::{
-    Accum, Aside, Holds, Input, Jump, KEY_CAPS_LOCK, LetBy, Put, Seen, SinkCall, Stamp, Ups,
-    WheelUnits, button_number, button_of, desktop, engine_key, let_go, modifier_down,
+    Accum, Aside, Holds, Input, Jump, KEY_CAPS_LOCK, LetBy, Off, Put, Quiet, Seen, SinkCall, Stamp,
+    Ups, WheelUnits, button_number, button_of, desktop, engine_key, let_go, modifier_down,
     modifiers_down, monitor_at, moves_sink, source_size,
 };
 use crate::pointer;
@@ -50,9 +50,17 @@ type CFStringRef = *const c_void;
 type CFMachPortRef = *mut c_void;
 type CFRunLoopRef = *mut c_void;
 type CFRunLoopSourceRef = *mut c_void;
+type ReconfigurationCallback = unsafe extern "C" fn(CGDirectDisplayID, u32, *mut c_void);
 type CGEventRef = *mut c_void;
 type CGEventTapProxy = *mut c_void;
 type CGDirectDisplayID = u32;
+
+/// `CFRunLoopSourceContext`, all but what a source has to have left null.
+#[repr(C)]
+struct RunLoopSourceContext {
+    unused: [usize; 9],
+    perform: unsafe extern "C" fn(*mut c_void),
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -121,6 +129,14 @@ unsafe extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: i32) -> i32;
     fn CGGetActiveDisplayList(max: u32, displays: *mut CGDirectDisplayID, count: *mut u32) -> i32;
     fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGDisplayRegisterReconfigurationCallback(
+        callback: ReconfigurationCallback,
+        user_info: *mut c_void,
+    ) -> i32;
+    fn CGDisplayRemoveReconfigurationCallback(
+        callback: ReconfigurationCallback,
+        user_info: *mut c_void,
+    ) -> i32;
     fn CGMainDisplayID() -> CGDirectDisplayID;
     fn CGDisplayHideCursor(display: CGDirectDisplayID) -> i32;
     fn CGDisplayShowCursor(display: CGDirectDisplayID) -> i32;
@@ -144,6 +160,14 @@ unsafe extern "C" {
     fn CFRunLoopRemoveSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
     fn CFRunLoopRunInMode(mode: CFStringRef, seconds: f64, return_after_source: u8) -> i32;
     fn CFRunLoopStop(rl: CFRunLoopRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+    fn CFRunLoopSourceCreate(
+        allocator: CFTypeRef,
+        order: isize,
+        context: *mut RunLoopSourceContext,
+    ) -> CFRunLoopSourceRef;
+    fn CFRunLoopSourceSignal(source: CFRunLoopSourceRef);
+    fn CFRunLoopSourceInvalidate(source: CFRunLoopSourceRef);
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFDictionaryCreate(
         allocator: CFTypeRef,
@@ -231,18 +255,24 @@ const EVENTS: [u32; 14] = [
     OTHER_MOUSE_DRAGGED,
 ];
 
-/// How long the run loop waits before the capture thread looks for a stop.
-const LOOP_SLICE: f64 = 0.1;
 /// Seconds of a run that only something coming is to end.
 const FOR_GOOD: f64 = 1.0e10;
+/// Set in the flags of a display while it is about to be changed: it is the
+/// old one yet.
+const BEGIN_CONFIGURATION: u32 = 1;
 /// What `CFRunLoopRunInMode` returns with nothing to run for, once stopped,
 /// and after it handled a source.
 const RUN_FINISHED: i32 = 1;
 const RUN_STOPPED: i32 = 2;
 const RUN_HANDLED_SOURCE: i32 = 4;
-/// How many events at most the capture takes before it looks at a file drag
-/// just reported.
+/// How many events that wait already the capture takes at most before it goes
+/// on to what it was woken for.
 const EVENTS_FIRST: usize = 32;
+/// How often, and for how long once the tap is on again, the capture looks what
+/// went up meanwhile ([`Ctx::up_unseen`]).
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+const LOOK_FOR: Duration = Duration::from_secs(1);
+/// How often the capture wakes with no input.
 const HOUSEKEEPING_EVERY: Duration = Duration::from_secs(1);
 /// How long at most a click or a turn of the wheel waits for the cursor to be
 /// back from a client.
@@ -304,12 +334,14 @@ pub(crate) fn access_granted(prompt: bool) -> bool {
 
 struct MacCapture {
     stop: Arc<AtomicBool>,
+    run_loop: Arc<RunLoop>,
     thread: JoinHandle<()>,
 }
 
 impl Capture for MacCapture {
     fn stop(self: Box<Self>) {
         self.stop.store(true, Ordering::Release);
+        self.run_loop.stop();
         let _ = self.thread.join();
     }
 }
@@ -324,7 +356,11 @@ pub(crate) fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, Server
             .spawn(move || capture_thread(p, stop, ready_tx))?
     };
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(Box::new(MacCapture { stop, thread })),
+        Ok(Ok(run_loop)) => Ok(Box::new(MacCapture {
+            stop,
+            run_loop,
+            thread,
+        })),
         Ok(Err(e)) => {
             let _ = thread.join();
             Err(ServerError::Capture(e))
@@ -340,12 +376,175 @@ thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
     /// The tap of this capture thread, to turn it on again when macOS turns
     /// it off.
-    static TAP: Cell<CFMachPortRef> = const { Cell::new(null_mut()) };
+    static TAP: RefCell<Option<Tap>> = const { RefCell::new(None) };
     /// Whether this (the cursor's) thread hid the cursor and has to show it
     /// again.
     static HIDDEN: Cell<bool> = const { Cell::new(false) };
     /// What this capture thread has done with the cursor.
     static CURSOR: RefCell<Option<Aside<CursorJob>>> = const { RefCell::new(None) };
+}
+
+/// The displays are others, or may be: the capture is to look at them.
+static DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
+/// The capture to wake for that.
+static CAPTURE: Mutex<Option<Arc<RunLoop>>> = Mutex::new(None);
+
+/// macOS calls this on the thread that handles the program's events, for each
+/// display before and after a change.
+unsafe extern "C" fn displays_change(_display: CGDirectDisplayID, flags: u32, _user: *mut c_void) {
+    if flags & BEGIN_CONFIGURATION == 0 {
+        DISPLAYS_CHANGED.store(true, Ordering::Release);
+        if let Some(capture) = crate::lock(&CAPTURE).as_ref() {
+            capture.stop();
+        }
+    }
+}
+
+/// What the tap's own calls are to do: they wait for the window server, as the
+/// thread that runs the tap may not.
+enum TapJob {
+    TurnOn,
+    /// Looks whether the tap is on, and where the `monitors` are.
+    Look {
+        monitors: bool,
+    },
+}
+
+/// What [`TapJob::Look`] found.
+struct Looked {
+    off: bool,
+    monitors: Option<Vec<Rect>>,
+}
+
+/// The tap of this thread as it is looked at and turned on again.
+struct Tap {
+    off: Arc<Off>,
+    jobs: Aside<TapJob>,
+    looked: Arc<Mutex<Option<Looked>>>,
+    /// A look is not over yet.
+    looking: bool,
+    /// Since it began the tap is not known to be on or off.
+    unknown: bool,
+    run_loop: Arc<RunLoop>,
+    /// It went off, and [`tap_was_off`] has not seen to that.
+    was_off: bool,
+    /// When that last did.
+    seen_to: Option<Instant>,
+}
+
+impl Tap {
+    fn new(tap: CFMachPortRef, run_loop: Arc<RunLoop>) -> std::io::Result<Tap> {
+        let off = Arc::new(Off::default());
+        let this = off.clone();
+        let port = Port(tap);
+        let wake = run_loop.clone();
+        let looked = Arc::new(Mutex::new(None));
+        let found = looked.clone();
+        let run = move |job| {
+            let tap = port.get();
+            match job {
+                // SAFETY: the tap is there until `finish` returned.
+                TapJob::TurnOn => this.turn_on(|| unsafe { CGEventTapEnable(tap, true) }),
+                TapJob::Look { monitors: m } => {
+                    let now = Looked {
+                        // SAFETY: as above.
+                        off: unsafe { !CGEventTapIsEnabled(tap) },
+                        monitors: m.then(monitors),
+                    };
+                    *crate::lock(&found) = Some(now);
+                }
+            }
+            wake.stop();
+        };
+        Ok(Tap {
+            off,
+            jobs: Aside::new("tap", run, stamp)?,
+            looked,
+            looking: false,
+            unknown: false,
+            run_loop,
+            was_off: false,
+            seen_to: None,
+        })
+    }
+
+    /// The tap is off: has it turned on again, and does not wait for that.
+    fn found_off(&mut self) {
+        self.was_off = true;
+        self.unknown = false;
+        if self.off.found() {
+            self.jobs.give(TapJob::TurnOn, Put::Not);
+        }
+    }
+
+    /// Has the tap looked at, and the `monitors`. False when a look is not
+    /// over yet.
+    fn look(&mut self, monitors: bool) -> bool {
+        if self.looking {
+            return false;
+        }
+        self.looking = true;
+        self.unknown = true;
+        self.jobs.give(TapJob::Look { monitors }, Put::Not);
+        true
+    }
+
+    /// What the look found, once it is over.
+    fn looked(&mut self) -> Option<Looked> {
+        let found = crate::lock(&self.looked).take()?;
+        self.looking = false;
+        Some(found)
+    }
+}
+
+/// An event tap, to hand to another thread.
+struct Port(CFMachPortRef);
+// SAFETY: a tap may be turned on from any thread.
+unsafe impl Send for Port {}
+
+impl Port {
+    /// A method, so a closure takes the whole `Port`.
+    fn get(&self) -> CFMachPortRef {
+        self.0
+    }
+}
+
+/// Sees to what went by the tap once it is on again: `on` when an event came
+/// through it, else when the call that turned it on returned.
+fn tap_on_again(on: bool) {
+    let seen_to = TAP.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(t) = t.as_mut() else {
+            return false;
+        };
+        if on {
+            t.unknown = false;
+        }
+        let Some(t) = Some(t).filter(|t| t.was_off && (on || t.off.over())) else {
+            return false;
+        };
+        t.was_off = false;
+        t.seen_to = Some(Instant::now());
+        // The run going on is to be followed by the short ones of `run_for`.
+        t.run_loop.stop();
+        true
+    });
+    if seen_to {
+        tap_was_off();
+    }
+}
+
+/// For how long the capture's run loop is to run: until the next housekeeping,
+/// or for less while it is to look what went up as the tap was off.
+fn run_for() -> Duration {
+    let seen_to = TAP.with(|t| t.borrow().as_ref().and_then(|t| t.seen_to));
+    if seen_to.is_some_and(|t| t.elapsed() < LOOK_FOR)
+        && with_ctx(|c| c.holds.in_doubt(false)) == Some(true)
+    {
+        LOOK_EVERY
+    } else {
+        HOUSEKEEPING_EVERY
+    }
 }
 
 /// What the cursor's thread is given to do.
@@ -528,6 +727,13 @@ struct Ctx {
     events: mpsc::Sender<Event>,
     out: Vec<Out>,
     monitors: Vec<Rect>,
+    /// The monitors are to be looked at once it is quiet: a client had the
+    /// cursor since, and macOS may not have told of a change.
+    monitors_due: bool,
+    /// The monitors as last looked at, until that is taken up.
+    found_monitors: Option<Vec<Rect>>,
+    /// When to ask whether the tap is still on.
+    quiet: Quiet,
     /// The fractions of the mouse deltas not sent yet, while remote.
     moves: Accum,
     /// Tells the mouse's moves from the cursor being put elsewhere.
@@ -762,6 +968,7 @@ impl Ctx {
                         warp.0,
                         warp.1
                     );
+                    self.monitors_due = true;
                     action = Some(CursorAction::Release(warp));
                 }
                 Out::SinkStart { .. } | Out::SinkUp(_) => {}
@@ -775,7 +982,9 @@ impl Ctx {
         if self.engine.is_remote() {
             return;
         }
-        let now = monitors();
+        let Some(now) = self.found_monitors.take() else {
+            return;
+        };
         if !now.is_empty() && now != self.monitors {
             log_screens(&now);
             self.engine.set_monitors(&now);
@@ -949,31 +1158,58 @@ fn hits(roots: &[Root], monitors: &[Rect], p: CGPoint) -> Vec<Entry> {
 }
 
 /// The run loop of a thread, for another thread to end its run.
-struct RunLoop(CFRunLoopRef);
+struct RunLoop {
+    run_loop: CFRunLoopRef,
+    /// Ends the run from within. `CFRunLoopStop` from another thread is lost
+    /// between two runs, this is there for the next one.
+    end: CFRunLoopSourceRef,
+}
 
-// SAFETY: retained, and `CFRunLoopStop` may be called on any thread.
+// SAFETY: both are retained, and may be told on any thread.
 unsafe impl Send for RunLoop {}
 // SAFETY: as above.
 unsafe impl Sync for RunLoop {}
 
+unsafe extern "C" fn end_run(_info: *mut c_void) {
+    // SAFETY: called by the run loop of this thread.
+    unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+}
+
 impl RunLoop {
     /// That of the calling thread.
     fn current() -> RunLoop {
-        // SAFETY: plain calls; let go of when this is dropped.
-        unsafe { RunLoop(CFRetain(CFRunLoopGetCurrent()).cast_mut()) }
+        let mut context = RunLoopSourceContext {
+            unused: [0; 9],
+            perform: end_run,
+        };
+        // SAFETY: the context is copied; both are let go of when this is
+        // dropped.
+        unsafe {
+            let run_loop = CFRetain(CFRunLoopGetCurrent()).cast_mut();
+            let end = CFRunLoopSourceCreate(null(), 0, &raw mut context);
+            CFRunLoopAddSource(run_loop, end, kCFRunLoopCommonModes);
+            RunLoop { run_loop, end }
+        }
     }
 
-    /// Ends the run the thread is in, if it is in one.
+    /// Ends the run the thread is in, or the next one if it is in none.
     fn stop(&self) {
-        // SAFETY: a run loop retained by this.
-        unsafe { CFRunLoopStop(self.0) };
+        // SAFETY: both retained by this.
+        unsafe {
+            CFRunLoopSourceSignal(self.end);
+            CFRunLoopWakeUp(self.run_loop);
+        }
     }
 }
 
 impl Drop for RunLoop {
     fn drop(&mut self) {
         // SAFETY: retained in `current` and not used after.
-        unsafe { CFRelease(self.0) };
+        unsafe {
+            CFRunLoopSourceInvalidate(self.end);
+            CFRelease(self.end);
+            CFRelease(self.run_loop);
+        }
     }
 }
 
@@ -1131,7 +1367,7 @@ static UPS: Mutex<Ups> = Mutex::new(Ups::new());
 /// the permission the other one has, where a tap that only listens may need
 /// Input Monitoring too, and would hear nothing without it. The thread wakes
 /// for such an event alone, and for the run loop `told` gets being stopped.
-fn listen_ups(stop: &AtomicBool, told: mpsc::Sender<RunLoop>) {
+fn listen_ups(stop: &AtomicBool, told: mpsc::Sender<Arc<RunLoop>>) {
     let mask = [LEFT_MOUSE_UP, RIGHT_MOUSE_UP, OTHER_MOUSE_UP, FLAGS_CHANGED];
     let mask = mask.iter().fold(0u64, |m, t| m | (1u64 << t));
     // SAFETY: the callback matches the signature the tap calls; no user data.
@@ -1153,14 +1389,20 @@ fn listen_ups(stop: &AtomicBool, told: mpsc::Sender<RunLoop>) {
         if !source.is_null() {
             let run_loop = CFRunLoopGetCurrent();
             CFRunLoopAddSource(run_loop, source, kCFRunLoopCommonModes);
-            TAP.with(|t| t.set(tap));
+            let this = Arc::new(RunLoop::current());
+            match Tap::new(tap, this.clone()) {
+                Ok(on_again) => TAP.with(|t| *t.borrow_mut() = Some(on_again)),
+                Err(e) => log!("the second event tap is not turned on again: {e}"),
+            }
             CGEventTapEnable(tap, true);
-            let _ = told.send(RunLoop::current());
+            let _ = told.send(this);
             while !stop.load(Ordering::Acquire)
                 && CFRunLoopRunInMode(kCFRunLoopDefaultMode, FOR_GOOD, 0) != RUN_FINISHED
             {
             }
-            TAP.with(|t| t.set(null_mut()));
+            if let Some(tap) = TAP.with(|t| t.borrow_mut().take()) {
+                tap.jobs.finish();
+            }
             CFRunLoopRemoveSource(run_loop, source, kCFRunLoopCommonModes);
             CFRelease(source);
         }
@@ -1176,11 +1418,7 @@ unsafe extern "C" fn ups_callback(
     _user: *mut c_void,
 ) -> CGEventRef {
     if ty == TAP_DISABLED_BY_TIMEOUT || ty == TAP_DISABLED_BY_USER_INPUT {
-        let tap = TAP.with(|t| t.get());
-        if !tap.is_null() {
-            // SAFETY: the tap of this thread, still installed.
-            unsafe { CGEventTapEnable(tap, true) };
-        }
+        TAP.with(|t| t.borrow_mut().as_mut().map(Tap::found_off));
         return event;
     }
     // SAFETY: the event the tap was called with.
@@ -1208,17 +1446,20 @@ unsafe extern "C" fn tap_callback(
     _user: *mut c_void,
 ) -> CGEventRef {
     if ty == TAP_DISABLED_BY_TIMEOUT || ty == TAP_DISABLED_BY_USER_INPUT {
-        let tap = TAP.with(|t| t.get());
-        // SAFETY: the tap of this thread, still installed. It may have been
-        // found off, and on since, before this came.
-        if !tap.is_null() && unsafe { !CGEventTapIsEnabled(tap) } {
-            unsafe { CGEventTapEnable(tap, true) };
-            tap_was_off();
+        let found = TAP.with(|t| t.borrow_mut().as_mut().map(Tap::found_off));
+        if found.is_some() {
+            log!("macOS turned the event tap off, turning it on again");
         }
-        log!("macOS turned the event tap off, turned it on again");
         return event;
     }
-    // SAFETY: the event the tap was called with.
+    tap_on_again(true);
+    let button = button_goes(ty).map(|down| {
+        // SAFETY: the event the tap was called with.
+        let number = unsafe { CGEventGetIntegerValueField(event, MOUSE_BUTTON_NUMBER) };
+        (number, down)
+    });
+    with_ctx(|c| c.quiet.event(button));
+    // SAFETY: as above.
     if unsafe { before_back(ty, event) } {
         return null_mut();
     }
@@ -1278,7 +1519,7 @@ unsafe extern "C" fn tap_callback(
 fn capture_thread(
     p: CaptureParams,
     stop: Arc<AtomicBool>,
-    ready: mpsc::SyncSender<Result<(), String>>,
+    ready: mpsc::SyncSender<Result<Arc<RunLoop>, String>>,
 ) {
     proto::prio::raise_current_thread("capture");
     let monitors = monitors();
@@ -1291,8 +1532,9 @@ fn capture_thread(
     let sink = p.sink.clone();
     let mut engine = p.engine;
     engine.set_monitors(&monitors);
-    let this = RunLoop::current();
-    engine.wake_with(move || this.stop());
+    let this = Arc::new(RunLoop::current());
+    let wake = this.clone();
+    engine.wake_with(move || wake.stop());
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             pressed: Pressed::default(),
@@ -1304,6 +1546,10 @@ fn capture_thread(
             events: p.events,
             out: Vec::new(),
             monitors,
+            // For a change before macOS was asked to tell of them.
+            monitors_due: true,
+            found_monitors: None,
+            quiet: Quiet::default(),
             moves: Accum::default(),
             jump: Jump::default(),
             wheel: WheelUnits::default(),
@@ -1359,9 +1605,13 @@ fn capture_thread(
             CursorJob::Calls(calls) => hand_on(&to, calls),
         }
     };
-    let cursor = Aside::new("cursor", run, stamp);
-    match cursor {
-        Ok(cursor) => CURSOR.with(|c| *c.borrow_mut() = Some(cursor)),
+    let threads = Aside::new("cursor", run, stamp)
+        .and_then(|cursor| Ok((cursor, Tap::new(tap, this.clone())?)));
+    match threads {
+        Ok((cursor, on_again)) => {
+            CURSOR.with(|c| *c.borrow_mut() = Some(cursor));
+            TAP.with(|t| *t.borrow_mut() = Some(on_again));
+        }
         Err(e) => {
             // SAFETY: created above and not used elsewhere.
             unsafe {
@@ -1370,14 +1620,21 @@ fn capture_thread(
                 CFRelease(tap);
             }
             CTX.with(|c| c.borrow_mut().take());
-            let _ = ready.send(Err(format!("cannot start the cursor's thread: {e}")));
+            let _ = ready.send(Err(format!("cannot start the capture's threads: {e}")));
             return;
         }
     }
-    TAP.with(|t| t.set(tap));
     // SAFETY: as above.
     unsafe { CGEventTapEnable(tap, true) };
-    let _ = ready.send(Ok(()));
+    DISPLAYS_CHANGED.store(false, Ordering::Release);
+    *crate::lock(&CAPTURE) = Some(this.clone());
+    // SAFETY: the callback matches the signature it is called with, and takes
+    // no user data.
+    let err = unsafe { CGDisplayRegisterReconfigurationCallback(displays_change, null_mut()) };
+    if err != 0 {
+        log!("macOS does not tell of changed displays (error {err})");
+    }
+    let _ = ready.send(Ok(this));
     log!("input capture started");
     let (until, (told, ups_loop)) = (stop.clone(), mpsc::channel());
     let ups = thread::Builder::new()
@@ -1393,56 +1650,86 @@ fn capture_thread(
         let run = |seconds, one| unsafe {
             CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, u8::from(one))
         };
-        if run(LOOP_SLICE, false) == RUN_STOPPED {
-            // Woken for a file drag the source reported. What came before it
-            // goes first: the button may be up already, or the edge left.
+        // Has the events that wait already handled.
+        let take_waiting = || {
             for _ in 0..EVENTS_FIRST {
-                if run(0.0, true) != RUN_HANDLED_SOURCE {
+                if !matches!(run(0.0, true), RUN_HANDLED_SOURCE | RUN_STOPPED) {
                     break;
                 }
             }
+        };
+        if run(run_for().as_secs_f64(), false) == RUN_STOPPED {
+            // Woken, as for a file drag the source reported. What came before
+            // it goes first: the button may be up already, or the edge left.
+            take_waiting();
         }
-        // Also when not woken: a stop between two runs ends neither.
+        if Instant::now() >= next {
+            next = Instant::now() + HOUSEKEEPING_EVERY;
+            let asks = with_ctx(|c| {
+                c.log_stats();
+                c.quiet.asks().then_some(c.monitors_due)
+            });
+            if let Some(Some(due)) = asks {
+                let looks = TAP.with(|t| {
+                    let mut t = t.borrow_mut();
+                    t.as_mut().is_some_and(|t| !t.was_off && t.look(due))
+                });
+                if looks && due {
+                    with_ctx(|c| c.monitors_due = false);
+                }
+            }
+        }
+        let looked = TAP.with(|t| t.borrow_mut().as_mut().and_then(Tap::looked));
+        if let Some(looked) = looked {
+            if looked.monitors.is_some() {
+                with_ctx(|c| c.found_monitors = looked.monitors);
+            }
+            // An event since, or word of macOS, says more.
+            let off = looked.off && TAP.with(|t| t.borrow().as_ref().is_some_and(|t| t.unknown));
+            if off {
+                // The event the tap was too late for still waits here, and
+                // is older than what went up since. Handled after that, a
+                // key it repeats would be down for good.
+                take_waiting();
+            }
+            // macOS may have told the callback by now.
+            let found = TAP.with(|t| {
+                let mut t = t.borrow_mut();
+                t.as_mut().filter(|t| off && !t.was_off).map(Tap::found_off)
+            });
+            if found.is_some() && !said_off {
+                log!("the event tap was found off, turning it on again");
+            }
+            said_off = off;
+        }
+        // After every run above: one of them may have been what it ended.
+        tap_on_again(false);
+        if DISPLAYS_CHANGED.load(Ordering::Acquire) {
+            // Before the look, for a change during it to have another.
+            TAP.with(|t| {
+                if let Some(t) = t.borrow_mut().as_mut().filter(|t| !t.looking) {
+                    DISPLAYS_CHANGED.store(false, Ordering::Release);
+                    t.look(true);
+                }
+            });
+        }
         if let Some((action, calls)) = with_ctx(|c| {
+            c.refresh_monitors();
             c.up_unseen();
             let action = c.files_told();
             (action, std::mem::take(&mut c.sink_out))
         }) {
             have_done(action, calls, &sink);
         }
-        if Instant::now() >= next {
-            next = Instant::now() + HOUSEKEEPING_EVERY;
-            with_ctx(|c| {
-                c.refresh_monitors();
-                c.log_stats();
-            });
-            // SAFETY: the tap of this thread.
-            unsafe {
-                let off = !CGEventTapIsEnabled(tap);
-                if off {
-                    // The event the tap was too late for still waits here, and
-                    // is older than what went up since. Handled after that, a
-                    // key it repeats would be down for good.
-                    for _ in 0..EVENTS_FIRST {
-                        if !matches!(run(0.0, true), RUN_HANDLED_SOURCE | RUN_STOPPED) {
-                            break;
-                        }
-                    }
-                }
-                // The callback may have turned it on by now.
-                if off && !CGEventTapIsEnabled(tap) {
-                    CGEventTapEnable(tap, true);
-                    tap_was_off();
-                    if !said_off {
-                        log!("the event tap was found off, turned it on again");
-                    }
-                }
-                said_off = off;
-            }
-        }
     }
 
-    TAP.with(|t| t.set(null_mut()));
+    // SAFETY: as it was registered.
+    unsafe { CGDisplayRemoveReconfigurationCallback(displays_change, null_mut()) };
+    crate::lock(&CAPTURE).take();
+    // The callback finds it gone.
+    if let Some(tap) = TAP.with(|t| t.borrow_mut().take()) {
+        tap.jobs.finish();
+    }
     // SAFETY: tears down what was set up above, on the same thread.
     unsafe {
         CGEventTapEnable(tap, false);
@@ -1524,42 +1811,37 @@ mod tests {
 
     #[test]
     fn another_thread_ends_the_run_of_the_capture_s_run_loop() {
-        #[link(name = "CoreFoundation", kind = "framework")]
-        unsafe extern "C" {
-            fn CFRunLoopSourceCreate(
-                allocator: CFTypeRef,
-                order: isize,
-                context: *const [usize; 10],
-            ) -> CFRunLoopSourceRef;
-        }
+        // SAFETY: runs the run loop of the calling thread.
+        let run = |seconds| unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, seconds, 0) };
         let (tx, rx) = mpsc::channel();
+        let (go, told) = mpsc::channel();
         let thread = thread::spawn(move || {
-            // SAFETY: a source that does nothing, without which there is
-            // nothing to run; all of it on this thread.
-            unsafe {
-                let source = CFRunLoopSourceCreate(null(), 0, &[0; 10]);
-                let this = CFRunLoopGetCurrent();
-                CFRunLoopAddSource(this, source, kCFRunLoopCommonModes);
-                // No one is there to end it.
-                let quiet = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, 0);
-                tx.send(RunLoop::current()).unwrap();
-                let since = Instant::now();
-                let ended = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 20.0, 0);
-                CFRunLoopRemoveSource(this, source, kCFRunLoopCommonModes);
-                CFRelease(source);
-                (quiet, ended, since.elapsed())
-            }
+            let this = Arc::new(RunLoop::current());
+            // No one is there to end it.
+            let quiet = run(0.02);
+            tx.send(this.clone()).unwrap();
+            // Told while it does not run.
+            told.recv().unwrap();
+            let since = Instant::now();
+            let (ended, took) = (run(20.0), since.elapsed());
+            let again = run(0.02);
+            tx.send(this).unwrap();
+            (quiet, ended, took, again, run(20.0), since.elapsed())
         });
         let other = rx.recv().unwrap();
-        // Until the run it is to end has begun.
-        while !thread.is_finished() {
-            other.stop();
-            thread::sleep(Duration::from_millis(5));
-        }
-        let (quiet, ended, took) = thread.join().unwrap();
+        other.stop();
+        go.send(()).unwrap();
+        // And while it runs.
+        rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        other.stop();
+        let (quiet, ended, took, again, ended_again, both) = thread.join().unwrap();
         assert_ne!(quiet, RUN_STOPPED);
         assert_eq!(ended, RUN_STOPPED);
         assert!(took < Duration::from_secs(10), "{took:?}");
+        assert_ne!(again, RUN_STOPPED, "one stop ends one run");
+        assert_eq!(ended_again, RUN_STOPPED);
+        assert!(both < Duration::from_secs(15), "{both:?}");
         // The thread is gone, its run loop is still there to be told.
         other.stop();
     }

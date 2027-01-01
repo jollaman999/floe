@@ -677,6 +677,89 @@ impl<J: Send + 'static> Aside<J> {
     }
 }
 
+/// An event tap that macOS turned off, and that a thread of its own
+/// ([`Aside`]) turns on again: that call waits for the window server too, for
+/// as long as 4.9 s (measured as [`Quiet`]), while events may come already.
+#[derive(Debug, Default)]
+pub(crate) struct Off(Mutex<Turning>);
+
+#[derive(Debug, Default)]
+struct Turning {
+    /// It is to be turned on, and that has not begun.
+    due: bool,
+    /// It was, and [`Off::over`] has not told yet.
+    on: bool,
+}
+
+impl Off {
+    /// The tap is off: whether a job is to be given that calls
+    /// [`turn_on`](Self::turn_on). Not when one is to begin still.
+    pub(crate) fn found(&self) -> bool {
+        let mut t = crate::lock(&self.0);
+        t.on = false;
+        !std::mem::replace(&mut t.due, true)
+    }
+
+    /// Turns the tap on with `enable`.
+    pub(crate) fn turn_on(&self, enable: impl FnOnce()) {
+        crate::lock(&self.0).due = false;
+        enable();
+        let mut t = crate::lock(&self.0);
+        // Else it went off again meanwhile.
+        t.on = !t.due;
+    }
+
+    /// Whether the tap is on again. True once.
+    pub(crate) fn over(&self) -> bool {
+        std::mem::take(&mut crate::lock(&self.0).on)
+    }
+}
+
+/// When to ask the window server whether the event tap is still on. The answer
+/// takes as long as 3.9 s while a file drag starts on a busy Mac (measured in a
+/// virtual machine), and a tap that went off is turned on again only after it.
+/// macOS tells the tap itself when it turns it off, so this is for when it did
+/// not: not asked while events come, since the tap is on then, and seldom with
+/// a button held.
+#[derive(Debug, Default)]
+pub(crate) struct Quiet {
+    came: bool,
+    /// Bit `n` set: button `n` is held.
+    held: u64,
+    /// How often in a row no event had come.
+    times: u32,
+}
+
+/// How often [`Quiet::asks`] finds no event before it asks with a button held.
+/// A drag that starts may bring none for some seconds.
+const HELD_QUIET: u32 = 10;
+
+impl Quiet {
+    /// An event came: of the button of this number going down (true) or up,
+    /// or another one.
+    pub(crate) fn event(&mut self, button: Option<(i64, bool)>) {
+        self.came = true;
+        if let Some((number, down)) = button {
+            let bit = 1 << number.clamp(0, 63);
+            if down {
+                self.held |= bit;
+            } else {
+                self.held &= !bit;
+            }
+        }
+    }
+
+    /// Whether to ask now. To be called once every second.
+    pub(crate) fn asks(&mut self) -> bool {
+        if std::mem::take(&mut self.came) {
+            self.times = 0;
+            return false;
+        }
+        self.times = self.times.wrapping_add(1);
+        self.held == 0 || self.times.is_multiple_of(HELD_QUIET)
+    }
+}
+
 /// The bounding box of `monitors`.
 pub fn desktop(monitors: &[Rect]) -> Option<Rect> {
     let first = *monitors.first()?;
@@ -714,6 +797,45 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Mutex;
     use std::time::Instant;
+
+    #[test]
+    fn a_tap_that_goes_off_again_while_it_is_turned_on_is_turned_on_once_more() {
+        let off = Off::default();
+        assert!(!off.over());
+        assert!(off.found());
+        assert!(!off.found(), "the one job is to begin still");
+        assert!(!off.over());
+        off.turn_on(|| assert!(off.found(), "it began already"));
+        assert!(!off.over(), "off again");
+        off.turn_on(|| {});
+        assert!(off.over());
+        assert!(!off.over());
+        assert!(off.found());
+    }
+
+    #[test]
+    fn nothing_is_asked_while_events_come_and_seldom_with_a_button_held() {
+        let mut q = Quiet::default();
+        assert!(q.asks());
+        q.event(None);
+        assert!(!q.asks());
+        assert!(q.asks());
+        assert!(q.asks());
+        q.event(Some((0, true)));
+        q.event(Some((1, true)));
+        q.event(Some((1, false)));
+        // The drag starts, and no event comes for a while.
+        assert!(!q.asks());
+        for _ in 1..HELD_QUIET {
+            assert!(!q.asks());
+        }
+        // Its button may have gone up with the tap off.
+        assert!(q.asks());
+        assert!(!q.asks());
+        q.event(Some((0, false)));
+        assert!(!q.asks());
+        assert!(q.asks());
+    }
 
     #[test]
     fn macos_hears_a_button_it_saw_go_down_go_up_on_a_client() {
