@@ -6995,9 +6995,15 @@ pub(crate) mod tests {
         let started = Instant::now();
         a.send(vec![src.join("big.bin")]).unwrap();
         let got = files_of(&b_rx.recv_timeout(Duration::from_secs(900)).unwrap()).unwrap();
+        // Told of once it is on the clipboard: maybe not yet.
+        let end = Instant::now() + Duration::from_secs(20);
         let mut last = None;
-        while let Ok(n) = says.try_recv() {
-            last = Some(n);
+        while !matches!(last, Some(Notice::Received { .. })) {
+            let left = end.saturating_duration_since(Instant::now());
+            match says.recv_timeout(left) {
+                Ok(n) => last = Some(n),
+                Err(_) => break,
+            }
         }
         let meta = fs::metadata(&got[0]).unwrap();
         assert_eq!(meta.len(), size);
