@@ -33,7 +33,8 @@
 //! right after the crossing, while the cursor is still on the strip: the
 //! strip declines the drop and the drag ends there by itself. Not before
 //! macOS told the strip of the drag ([`DragSource::crossing`]): it may have the
-//! cursor still on its way there, over another window. Nothing is
+//! cursor still on its way there, over another window. What the client's own
+//! mouse does meanwhile waits as well ([`crate::own_mac`]). Nothing is
 //! posted when it is over: a button still held then is the one of a drag the
 //! server carries in.
 //!
@@ -90,6 +91,16 @@ impl CocoaRect {
     /// Whether the point is in it or at its border.
     fn touches(&self, (x, y): (f64, f64)) -> bool {
         x >= self.x && x <= self.x + self.w && y >= self.y && y <= self.y + self.h
+    }
+
+    /// The point in it, half a point from its border, that is nearest to the
+    /// point.
+    fn nearest(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let within = |v: f64, from: f64, size: f64| {
+            let in_by = (size / 2.0).min(0.5);
+            v.max(from + in_by).min(from + size - in_by)
+        };
+        (within(x, self.x, self.w), within(y, self.y, self.h))
     }
 }
 
@@ -1116,6 +1127,7 @@ mod imp {
         RELEASE_MARK, Settled, Sight, Step, Watch, Windows, around, button_bit, button_event,
         dragged, handover, strips_on, take_turns,
     };
+    use crate::own_mac::OwnMouse;
     use crate::source::{DragSource, Edge, OnFiles, Rest};
     use crate::{Log, Rect};
 
@@ -2345,16 +2357,24 @@ mod imp {
         }
     }
 
-    /// Posts a move to where the cursor is, should it still be `at` and a
-    /// button still be down. One without a button, though one is down: the
-    /// drag goes by it all the same, no window takes it for a button that is
-    /// down should that have gone up meanwhile, and on a client it is not
-    /// counted for one of the server's moves.
+    /// Posts a move to where the cursor is; see [`post_move`].
     ///
     /// # Safety
     /// Main thread only.
     unsafe fn post_still(at: (f64, f64)) {
-        let (x, y) = pointer();
+        // SAFETY: as the caller says.
+        unsafe { post_move(at, pointer()) };
+    }
+
+    /// Posts a move to `to`, in global display coordinates, should the cursor
+    /// still be `at` and a button still be down. One without a button, though
+    /// one is down: the drag goes by it all the same, no window takes it for a
+    /// button that is down should that have gone up meanwhile, and on a client
+    /// it is not counted for one of the server's moves.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn post_move(at: (f64, f64), (x, y): (f64, f64)) {
         // SAFETY: plain queries; the event is made and let go of here.
         unsafe {
             if cursor() != at || msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") == 0 {
@@ -2458,6 +2478,8 @@ mod imp {
         hold: bool,
         /// The presses on this screen are told of ([`hear_presses`]).
         hears: AtomicBool,
+        /// On a client: the mouse of this Mac during a drag the server makes.
+        own: Mutex<Option<OwnMouse>>,
     }
 
     /// Who is told of the presses of a mouse button here; see
@@ -2548,8 +2570,11 @@ mod imp {
         });
         for strips in told {
             // Pressed here: the button-up of a drag that crossed is not to come
-            // any later after that than it has to.
-            strips.shared.watch().untold = None;
+            // any later after that than it has to. One that is kept waits for
+            // that itself, and what is heard of now was made before.
+            if !strips.own().as_ref().is_some_and(OwnMouse::keeps) {
+                strips.shared.watch().untold = None;
+            }
             if !strips.windows.stopped() && !strips.shared.on_files.away() {
                 strips.stir_from(at);
             }
@@ -2599,6 +2624,10 @@ mod imp {
     impl Strips {
         fn look(&self) -> MutexGuard<'_, Look> {
             self.look.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn own(&self) -> MutexGuard<'_, Option<OwnMouse>> {
+            self.own.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         /// A drag may begin: the mouse is looked at from now on until none
@@ -2682,11 +2711,56 @@ mod imp {
             if pressed && !(down || held) || down && escape_down() {
                 self.no_drag();
             }
+            self.listen(taking && down && !escape_down());
             self.find_drag(taking && down);
             self.look_again(taking && down);
             if let Some(next) = next {
                 let strips = self.clone();
                 on_main_after(next, move || strips.look_now());
+            }
+        }
+
+        /// On a client: has the events of this Mac's own mouse at hand for a drag
+        /// of files that the server makes, which may cross ([`OwnMouse`]), until
+        /// it is over. `dragging`: a button is down that may drag. Once it crossed,
+        /// has it stay on the strip until it ends. On the main thread.
+        fn listen(&self, dragging: bool) {
+            if !self.hold {
+                return;
+            }
+            let mut own = self.own();
+            if let Some(kept) = own.as_ref().filter(|o| o.keeps()) {
+                let moves = kept.keeps_moves();
+                drop(own);
+                if moves {
+                    self.put_back();
+                }
+            } else if !dragging || self.shared.on_files.away() {
+                *own = None;
+            } else if own.as_ref().is_none_or(OwnMouse::gone) && self.files_dragged().is_some() {
+                // At once: with moves under way a busy Mac is long in making it.
+                *own = Some(OwnMouse::listen(OWN_WENT_ON, log_line));
+            }
+        }
+
+        /// The drag that crossed was taken off the strips by this Mac's own
+        /// mouse before the tap for its moves was there, with the button-up still
+        /// to come: back onto the one nearest to it. On the main thread.
+        fn put_back(&self) {
+            // SAFETY: on the main thread.
+            let (at, (x, y)) = (unsafe { cursor() }, pointer());
+            let apart = |p: (f64, f64)| (p.0 - at.0).abs() + (p.1 - at.1).abs();
+            let to = self.windows.with(|w| {
+                let on = w.iter().map(|(r, _)| match r.touches(at) {
+                    true => at,
+                    false => r.nearest(at),
+                });
+                on.min_by(|a, b| apart(*a).total_cmp(&apart(*b)))
+            });
+            let waits = self.shared.watch().declines(self.hold);
+            if let Some(to) = to.filter(|to| waits && *to != at) {
+                // SAFETY: on the main thread.
+                unsafe { post_move(at, (x + to.0 - at.0, y - to.1 + at.1)) };
             }
         }
 
@@ -2889,6 +2963,7 @@ mod imp {
                 dragged: AtomicIsize::new(0),
                 hold: self.hold,
                 hears: AtomicBool::new(false),
+                own: Mutex::default(),
             });
             let _ = strips.shared.strips.set(Arc::downgrade(&strips));
             self.strips = Some(strips.clone());
@@ -2943,7 +3018,14 @@ mod imp {
                 self.crossed();
                 return None;
             }
-            self.strips.as_ref()?.shared.watch().crossing()
+            let strips = self.strips.as_ref()?;
+            let shared = strips.shared.clone();
+            let mut own = strips.own();
+            own.take_if(|o| o.gone());
+            own.get_or_insert_with(|| OwnMouse::listen(OWN_WENT_ON, log_line))
+                .keep(move || !shared.watch().over);
+            drop(own);
+            strips.shared.watch().crossing()
         }
 
         fn end_drag(&mut self) {
@@ -3043,6 +3125,7 @@ mod imp {
                     dragged: AtomicIsize::new(0),
                     hold,
                     hears: AtomicBool::new(true),
+                    own: Mutex::default(),
                 };
                 let strip = CocoaRect {
                     x: 0.0,
@@ -3086,6 +3169,7 @@ mod imp {
                 dragged: AtomicIsize::new(0),
                 hold: true,
                 hears: AtomicBool::new(true),
+                own: Mutex::default(),
             });
             PRESSES.with(|p| p.borrow_mut().strips.push(Arc::downgrade(&strips)));
             press_at((1.0, 2.0));
@@ -3413,6 +3497,19 @@ mod tests {
         // The last pixel, as macOS tells of it, and the first row.
         assert!(right.touches((1919.0, 1080.0)) && !right.holds((1919.0, 500.0)));
         assert!(right.touches((1919.99, 0.5)) && !right.touches((1918.9, 500.0)));
+    }
+
+    #[test]
+    fn a_drag_taken_off_a_strip_goes_back_to_where_it_is_nearest() {
+        let left = CocoaRect {
+            x: 0.0,
+            y: 100.0,
+            w: 1.0,
+            h: 900.0,
+        };
+        assert_eq!(left.nearest((150.0, 400.0)), (0.5, 400.0));
+        assert_eq!(left.nearest((150.0, 1050.0)), (0.5, 999.5));
+        assert_eq!(left.nearest((-20.0, 40.0)), (0.5, 100.5));
     }
 
     #[test]

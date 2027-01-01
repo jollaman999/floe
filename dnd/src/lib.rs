@@ -13,6 +13,8 @@ use std::str::FromStr;
 
 mod cpu;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod own_mac;
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod promise_mac;
 pub mod sink;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
