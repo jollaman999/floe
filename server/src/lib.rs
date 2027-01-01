@@ -6928,8 +6928,17 @@ where
                 p.presses.push((press, false, p.sent + 1));
             }
         }
+        drop(desk);
         for note in notes {
             self.send_to(to, note);
+        }
+        // The user's Floe lets go of one that is down there and not held: the
+        // helper that got on presses nothing before that is over.
+        if to != back
+            && let Some(u) = self.members.iter_mut().find(|m| m.id == to && !m.helper)
+            && u.late.load(Ordering::Acquire)
+        {
+            u.catches_up = Some(Instant::now());
         }
     }
 
@@ -12999,6 +13008,70 @@ mod tests {
             let took = at.duration_since(since);
             assert!(took < HANG * 3, "{gets_on}: {took:?}");
         }
+    }
+
+    #[test]
+    fn a_helper_that_gets_on_waits_until_the_users_floe_looked_at_what_it_had_left() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+        // Takes a while to look whether the key is down.
+        let looks = Arc::new(AtomicBool::new(false));
+        let (user, user_say) = {
+            let looks = looks.clone();
+            let (mut reader, writer) = u.split();
+            let recv = move || {
+                while looks.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                let m = reader.recv();
+                if matches!(&m, Ok(m) if *m == holds(30, false)) {
+                    looks.store(true, Ordering::Release);
+                }
+                m
+            };
+            answering_with(recv, writer)
+        };
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (helper, _helper_say) = answering_held(h, &gate, true);
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        let tells = |n| front_told(n, 5000);
+        assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
+        says(&user_say, tells(0));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::Here));
+        thread::sleep(PING_QUICK * 3);
+        let hangs = lock(&gate);
+        input_of(&helper, 0);
+        for down in [true, false] {
+            script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+        }
+        wait_moving(&script, &user, |m| {
+            if let Msg::Helper(HelperNote::AskFront(n)) = m {
+                lock(&user_say).send(&tells(*n)).unwrap();
+            }
+            matches!(m, Msg::Late { .. })
+        });
+        // That is in there for long as the helper gets on.
+        thread::sleep(PING_QUICK * 5);
+        assert!(!looks.load(Ordering::Acquire));
+        let back = Instant::now();
+        drop(hangs);
+        let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
+        wait_got(&helper, 5, |m| (m == note(HelperNote::Kept)).then_some(m));
+        wait_for("it to look", || looks.load(Ordering::Acquire));
+        while back.elapsed() < HANG / 2 {
+            script.send(Input::Raw(1, 0)).unwrap();
+            none_within(&helper, 10, enters);
+        }
+        looks.store(false, Ordering::Release);
+        wait_moving(&script, &helper, enters);
     }
 
     #[test]
