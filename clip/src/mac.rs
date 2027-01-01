@@ -88,6 +88,13 @@ const SETTLE_MOST: Duration = Duration::from_millis(300);
 /// was named without any is waited for; not after one it took longer than
 /// that to ask for it.
 const WAITS: u32 = 8;
+/// For how many looks ([`POLL`]), the one that sent it the first, a text may
+/// be that of a password whose mark is yet to come. The mark is seen at any
+/// look after it came; but a password copied over before the next one never
+/// showed it, and marked as what covers it is, the peer empties it. Of
+/// something else copied within these two seconds before a password, the
+/// peer loses that too.
+const MARK_LOOKS: u32 = 8;
 /// How long after putting file URLs the pasteboard is looked at once more,
 /// for an entry it drops a little later.
 const FILES_RECHECK: Duration = Duration::from_millis(50);
@@ -664,13 +671,11 @@ struct Last {
     /// Its types named without content ([`WAITS`]).
     missing: Vec<&'static str>,
     waited: u32,
-    /// It went to the peer.
+    /// The peer holds it: it went, or had gone right before.
     sent: bool,
-    /// It went at the last look: a mark of it may be yet to come.
-    fresh: bool,
-    /// So may have come the mark of a change before this one, which the peer
-    /// holds and which was gone by the look after it went.
-    before: bool,
+    /// For how many looks more what the peer holds of this side, this change
+    /// or one before, may have had a mark no look saw ([`MARK_LOOKS`]).
+    fresh: u32,
 }
 
 /// The macOS pasteboard. Dropping it ends the watching thread.
@@ -733,6 +738,10 @@ fn look<'a>(
 ) -> Option<MutexGuard<'a, Last>> {
     let begun = Instant::now();
     let late = || over && begun.elapsed() >= SETTLE_MOST;
+    if !over {
+        let mut last = shared.last();
+        last.fresh = last.fresh.saturating_sub(1);
+    }
     let mut looks = SETTLE_LOOKS;
     let mut calm = None;
     loop {
@@ -780,16 +789,17 @@ fn try_look(
         }
         return Ok(true);
     }
-    if last.sent && now.count == last.sight.count && mark::mac(&now.names).is_some() {
-        // Its text went before the mark came: the peer empties it, whatever
-        // is there once the types stay the same.
+    let went = last.fresh > 0 || (last.sent && now.count == last.sight.count);
+    if went && mark::mac(&now.names).is_some() {
+        // Its text went before the mark came, or that of one copied right
+        // before it, as marked as this: the peer empties it, whatever is
+        // there once the types stay the same.
         shared.gate.emptied(shared.gate.begin_read());
-        (last.sent, last.before) = (false, false);
+        (last.sent, last.fresh) = (false, 0);
     }
     if now.reads_as(&last.sight) {
-        last.fresh &= over;
         if last.emptied {
-            (last.emptied, last.before) = (false, false);
+            (last.emptied, last.fresh) = (false, 0);
             shared.gate.emptied(shared.gate.begin_read());
             return Ok(true);
         }
@@ -807,14 +817,18 @@ fn try_look(
     } else if waits && calm != Some(&now) {
         return Ok(false);
     }
-    let before = |count| last.before || (last.sent && last.fresh && count != last.sight.count);
     let mut generation = shared.gate.begin_read();
     let (read, at, mut missing) = match read() {
         Ok(got) => got,
+        Err(e) if now.count == last.sight.count => {
+            // More of what went, if any did: a mark is looked for still.
+            shared.gate.read_done(generation);
+            last.sight = now;
+            return Err(e);
+        }
         Err(e) => {
             shared.gate.deliver(generation, Vec::new());
             *last = Last {
-                before: before(now.count),
                 sight: now,
                 ..Last::default()
             };
@@ -835,7 +849,7 @@ fn try_look(
     if waited >= WAITS {
         missing.clear();
     }
-    let mut before = before(at.count);
+    let mut fresh = last.fresh;
     let mut emptied = false;
     let delivery = match read {
         Read::Formats(formats, left) => shared.gate.deliver_part(generation, formats, left),
@@ -845,28 +859,27 @@ fn try_look(
             Delivery::Empty
         }
         Read::Empty => {
-            before = false;
+            fresh = 0;
             shared.gate.emptied(generation)
         }
         Read::Secret(m, text) => {
-            if sent || before {
-                // Its text went before the mark came, or that of one copied
-                // right before it, as marked as this: the peer empties it.
+            if sent || fresh > 0 {
+                // The mark came as it was read.
                 shared.gate.emptied(generation);
                 generation = shared.gate.begin_read();
-                before = false;
+                fresh = 0;
             }
             shared.gate.secret(generation, m, text)
         }
     };
+    let sent = matches!(delivery, Delivery::Sent | Delivery::Echo);
     *last = Last {
         sight: at,
         emptied,
         missing,
         waited,
-        sent: delivery == Delivery::Sent || (sent && delivery == Delivery::Echo),
-        fresh: delivery == Delivery::Sent,
-        before: before && delivery != Delivery::Sent,
+        sent,
+        fresh: if sent { MARK_LOOKS } else { fresh },
     };
     Ok(true)
 }
@@ -1251,6 +1264,36 @@ mod tests {
         drop(look(&shared, false, &next));
         assert_eq!(told_now(), emptied, "gone as it was waited for");
         begin(&[]);
+        add(TYPE_TEXT, b"hunter4b");
+        assert_eq!(told(), [vec![text("hunter4b")]]);
+        assert_eq!(told(), nothing, "looked at again");
+        add(mark::MAC_CONCEALED, b"");
+        secret("hunter4c");
+        assert_eq!(told(), emptied, "marked and gone between two looks");
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter4e");
+        assert_eq!(told(), [vec![text("hunter4e")]]);
+        secret("hunter 0");
+        let seen = std::cell::Cell::new(0);
+        let changing = || {
+            seen.set(seen.get() + 1);
+            secret(&format!("hunter {}", seen.get()));
+            seen.get() < 3
+        };
+        assert!(look(&shared, false, &changing).is_none());
+        assert_eq!(told_now(), emptied, "not once the types stay the same");
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter4d");
+        assert_eq!(told(), [vec![text("hunter4d")]]);
+        assert_eq!(told(), nothing, "looked at again");
+        begin(&[]);
+        add(TYPE_TEXT, b"hunter4d");
+        // Told of again if this Mac took long to come here.
+        let again = told();
+        assert!(again == nothing || again == [vec![text("hunter4d")]]);
+        add(mark::MAC_CONCEALED, b"");
+        assert_eq!(told(), emptied, "copied twice, marked the second time");
+        begin(&[]);
         add(TYPE_TEXT, b"hunter5");
         assert_eq!(told(), [vec![text("hunter5")]]);
         secret("hunter6");
@@ -1267,7 +1310,9 @@ mod tests {
         begin(&[]);
         add(TYPE_TEXT, b"kept");
         assert_eq!(told(), [vec![text("kept")]]);
-        assert_eq!(told(), nothing);
+        for _ in 0..MARK_LOOKS {
+            assert_eq!(told(), nothing);
+        }
         secret("hunter9");
         assert_eq!(told(), nothing, "the peer keeps it");
 
