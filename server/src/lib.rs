@@ -4824,6 +4824,7 @@ pub(crate) fn session(
                         continue;
                     }
                     Ok(Msg::Helper(HelperNote::Own(own))) => {
+                        lock(&answers).unheard += 1;
                         let _ = hub.send(Event::OwnFrom(id, own));
                         continue;
                     }
@@ -5044,6 +5045,8 @@ struct Pulse {
     own_at: Option<Instant>,
     /// The hub took that for too old: it is to hear of the next.
     own_lapsed: bool,
+    /// How many [`HelperNote::Own`] came that the hub did not get to yet.
+    unheard: u32,
     /// The client said `Bye`, or its connection ended; the hub hears of it
     /// ([`Event::Gone`]) a moment later. One that only stopped answering is
     /// still connected.
@@ -5055,6 +5058,15 @@ struct Pulse {
 type Answers = (Option<Instant>, Option<Instant>, bool);
 
 impl Pulse {
+    /// Until when what is typed is the user's Floe's, which is to have the
+    /// input of an input helper that hangs since its last keepalive that
+    /// vouches: as long as that one holds ([`QUIET`]), and not after it said
+    /// something else of what is in front.
+    fn covers_until(&self) -> Option<Instant> {
+        self.own_at
+            .map(|at| if self.unheard == 0 { at + QUIET } else { at })
+    }
+
     fn ping(&mut self, t_us: u64, now: Instant, presses: u64) {
         self.waiting.push_back((t_us, now, presses));
         self.last = Some(t_us);
@@ -5877,6 +5889,8 @@ struct Member {
     /// An input helper that proved itself and hangs: the user's Floe has the
     /// input from it, given as all it was sent was vouched for.
     handed: bool,
+    /// A keepalive that vouches just came from it ([`Hub::vouches_again`]).
+    vouched_now: bool,
     /// It is [`BEHIND`] the other, and does not hang yet.
     behind: bool,
     /// How often it is pinged.
@@ -5993,6 +6007,14 @@ const MAX_EARLY_FILES: usize = 16;
 /// front at a client, with the file it keeps the input helpers' keys in.
 #[cfg(test)]
 static HEARD: Mutex<Vec<(std::path::PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// Hubs to stop once as a keepalive vouches again ([`Event::VouchesAgain`]),
+/// by the file each keeps the input helpers' keys in: it tells the first that it
+/// is there, and goes on once the other is told or gone.
+#[cfg(test)]
+type Stops = Vec<(std::path::PathBuf, mpsc::Sender<()>, mpsc::Receiver<()>)>;
+#[cfg(test)]
+static STOPS: Mutex<Stops> = Mutex::new(Vec::new());
 
 /// Keeps track of the connected clients: which placement each takes, which one
 /// gets the captured input, the input capture and the clipboard.
@@ -6365,7 +6387,11 @@ where
                 }
                 Event::ProofFrom(id, key) => self.proof_from(id, key),
                 Event::OwnFrom(id, own) => self.own_from(id, own),
-                Event::VouchesAgain(id) => self.seat_of(id),
+                Event::VouchesAgain(id) => {
+                    #[cfg(test)]
+                    self.stops();
+                    self.vouches_again(id)
+                }
                 Event::LeavesFrom(id, forget) => self.leaves_from(id, forget),
                 Event::DragDoneFrom(id, n) => {
                     if let Some(m) = self.members.iter_mut().find(|m| m.id == id)
@@ -7582,6 +7608,7 @@ where
             hangs: false,
             lapsed: false,
             handed: false,
+            vouched_now: false,
             behind: false,
             pinged: PING_INTERVAL,
             drags: 0,
@@ -7753,7 +7780,7 @@ where
         {
             v.holds(f);
         }
-        let left = desk.withholds(&name, front.as_ref(), of, |id| self.vouched(id));
+        let left = desk.withholds(&name, front.as_ref(), of, |id| self.vouched_till_now(id));
         drop(desk);
         self.leaves_down(&name, left);
     }
@@ -7823,7 +7850,8 @@ where
             desk.of(id, &m.name).user = true;
             let members = &self.members;
             let of = |id| members.iter().find(|m| m.id == id);
-            let left = desk.withholds(&m.name, front.as_ref(), of, |id| self.vouched(id));
+            let said = |id| self.vouched_till_now(id);
+            let left = desk.withholds(&m.name, front.as_ref(), of, said);
             leaves_down(&mut self.left_down, &m.name, left, None);
         }
         if let Some(p) = desk.pressed.iter_mut().find(|p| p.session == id)
@@ -7855,15 +7883,7 @@ where
                 let next = carries && carried.is_none() && left(p);
                 // Nor what came after a helper that proved itself last said
                 // that the user's own windows are in front.
-                let mut said = self.vouched(p.session);
-                if let (Some(said), Some(o)) = (&mut said, other)
-                    && o.handed
-                    && self.vouches(o)
-                {
-                    // All was vouched for as the input was given on
-                    // ([`Hub::vouch_behind`]): a key may have come since.
-                    said.through = Some(Instant::now());
-                }
+                let said = self.vouched_till_now(p.session);
                 let user = !helper
                     && m.dragging.is_none()
                     && other.is_none_or(|o| o.hangs)
@@ -8909,7 +8929,7 @@ where
     /// Whether the input helper `h`, which hangs, has the input in `slot`
     /// still and was sent something since its last keepalive that vouches:
     /// the user's Floe gets none of what is left then, and all of it once the
-    /// next one comes, at which the hub looks again ([`Event::VouchesAgain`]).
+    /// next one comes, at which the hub looks again ([`Hub::vouches_again`]).
     /// Not for longer than what is left may go there.
     fn vouch_behind(&self, h: &Member, slot: usize) -> bool {
         let seated = self.shared.live.read().get(slot).copied().flatten();
@@ -8923,9 +8943,41 @@ where
                 .and_then(|p| p.waiting.back().map(|w| w.at))
         };
         let mut pulse = lock(&h.pulse);
-        let behind = last.is_some_and(|last| pulse.own_at.is_none_or(|at| at < last));
+        let through = match h.vouched_now {
+            true => pulse.covers_until(),
+            false => pulse.own_at,
+        };
+        let behind = last.is_some_and(|last| through.is_none_or(|at| at < last));
         pulse.own_lapsed |= behind;
         behind
+    }
+
+    /// A keepalive of the input helper `id` vouches again: all it was sent
+    /// before that came goes on. So does what came since, as it would have
+    /// gone to the user's Floe with the input there by then
+    /// ([`Pulse::covers_until`]): while the user types on there always is
+    /// some, after the next keepalive too.
+    fn vouches_again(&mut self, id: u64) {
+        let now = |hub: &mut Self, now| {
+            if let Some(h) = hub.members.iter_mut().find(|m| m.id == id) {
+                h.vouched_now = now;
+            }
+        };
+        now(self, true);
+        self.seat_of(id);
+        now(self, false);
+    }
+
+    /// [`Hub::vouched`], for what goes on to the user's Floe: all was vouched
+    /// for as the input was given on from one that hangs
+    /// ([`Hub::vouch_behind`]), and a key may have come since.
+    fn vouched_till_now(&self, helper: u64) -> Option<Vouched> {
+        let mut said = self.vouched(helper)?;
+        let there = self.members.iter().find(|m| m.id == helper);
+        if let Some(h) = there.filter(|h| h.handed && self.vouches(h)) {
+            said.through = lock(&h.pulse).covers_until();
+        }
+        Some(said)
     }
 
     /// Has no key go to a user's Floe that its client's input helper, which
@@ -9025,9 +9077,13 @@ where
     /// The input helper `id` says whether what is typed may go to its
     /// client's user's Floe; only one that proved itself is heard.
     fn own_from(&mut self, id: u64, own: bool) {
-        let Some(m) = self.members.iter_mut().find(|m| m.id == id && m.proven) else {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
             return;
         };
+        lock(&m.pulse).unheard -= 1;
+        if !m.proven {
+            return;
+        }
         if m.vouch_own == own && m.vouch_due.is_none() {
             return;
         }
@@ -9054,6 +9110,21 @@ where
     fn heard(&self, own: bool) {
         if let (false, Some(pins)) = (own, &self.pins) {
             lock(&HEARD).push((pins.0.clone(), Instant::now()));
+        }
+    }
+
+    /// See [`STOPS`].
+    #[cfg(test)]
+    fn stops(&self) {
+        let mine = |s: &mut Stops| {
+            let pins = self.pins.as_ref()?;
+            let i = s.iter().position(|(file, ..)| *file == pins.0)?;
+            Some(s.swap_remove(i))
+        };
+        let stop = mine(&mut lock(&STOPS));
+        if let Some((_, there, goes_on)) = stop {
+            let _ = there.send(());
+            let _ = goes_on.recv();
         }
     }
 
@@ -16081,16 +16152,8 @@ mod tests {
             thread::sleep(HANG + PING_QUICK * 3);
             let _ = (all_within(&user, 0), all_within(&helper, 0));
 
-            let over = AtomicBool::new(false);
-            let (sent, after) = thread::scope(|s| {
-                s.spawn(|| {
-                    while !over.load(Ordering::Acquire) {
-                        says.store(KEEPALIVE_OWN, Ordering::Release);
-                        thread::sleep(Duration::from_millis(25));
-                        says.store(-1, Ordering::Release);
-                        thread::sleep(Duration::from_millis(75));
-                    }
-                });
+            says.store(KEEPALIVE_OWN | AS_A_CLIENT, Ordering::Release);
+            let (sent, after) = {
                 let mut user_hangs = Some(lock(&gates[0]));
                 let mut helper_hangs = Some(lock(&gates[1]));
                 let (mut sent, mut after) = (Vec::new(), 0);
@@ -16108,9 +16171,8 @@ mod tests {
                     sent.push((code, down));
                     thread::sleep(Duration::from_millis(if down { down_for } else { gap }));
                 }
-                over.store(true, Ordering::Release);
                 (sent, after)
-            });
+            };
             assert!(after > 0, "it hung to the end");
             let mut first = None;
             let mut keys = |got: &Got| -> Vec<(u32, bool)> {
@@ -16162,6 +16224,97 @@ mod tests {
             let old = if held_up == 0 { 0..3 } else { 1..40 };
             assert!(old.contains(&from), "{name}: {from}");
         }
+    }
+
+    /// What puts the input in hangs in the helper while keys come all the time,
+    /// and the hub gets to a keepalive that vouches only after more of them
+    /// came: all go on to the user's Floe all the same, in order. None does
+    /// when the helper said before those that another window is in front.
+    #[test]
+    fn keys_that_come_before_the_hub_gets_to_a_keepalive_do_not_hold_up_the_rest() {
+        for raised in [false, true] {
+            // The last key may have been before the last keepalive as it is
+            // found to hang: all goes on at once then.
+            let stopped = (0..8).any(|n| stopped_at_a_keepalive(raised, n));
+            assert!(stopped, "raised {raised}: it never waited for a keepalive");
+        }
+    }
+
+    /// Whether the hub had to wait for a keepalive.
+    fn stopped_at_a_keepalive(raised: bool, n: u32) -> bool {
+        let (script, addr, watch, pins) = placed_a_keeping(&format!("stopped-{raised}-{n}"));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        let (h, _socket, vouches) = proved_helper(addr, &held, true);
+        let (mut reader, writer) = h.split();
+        let writer = Mutex::new(writer);
+        let tell = |m: Msg| lock(&writer).send(&m).unwrap();
+        tell(note(HelperNote::Hears));
+        tell(Msg::Turn { mine: true });
+        vouches.store(KEEPALIVE_OWN | AS_A_CLIENT, Ordering::Release);
+        let hangs = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                while let Ok(m) = reader.recv() {
+                    if let Msg::Ping { t_us } = m
+                        && !hangs.load(Ordering::Acquire)
+                    {
+                        let _ = lock(&writer).send(&Msg::Pong { t_us });
+                    }
+                }
+            });
+            wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+            thread::sleep(PING_QUICK * 3);
+            let _ = all_within(&user, 0);
+
+            let (there, is_there) = mpsc::channel();
+            let (go_on, goes_on) = mpsc::channel();
+            lock(&STOPS).push((pins.0.clone(), there, goes_on));
+            hangs.store(true, Ordering::Release);
+            let since = Instant::now();
+            let mut sent = Vec::new();
+            let mut press = |code| {
+                for down in [true, false] {
+                    script.send(Input::Key(code + 0x100, code, down)).unwrap();
+                    sent.push((code, down));
+                    thread::sleep(Duration::from_millis(3));
+                }
+            };
+            let mut stopped = false;
+            while !stopped && since.elapsed() < HANG * 2 {
+                press(30);
+                stopped = is_there.try_recv().is_ok();
+            }
+            if stopped {
+                // None that comes later helps.
+                vouches.store(-1, Ordering::Release);
+                if raised {
+                    tell(note(HelperNote::Own(false)));
+                    thread::sleep(Duration::from_millis(50));
+                }
+                press(31);
+                thread::sleep(Duration::from_millis(10));
+            }
+            drop(go_on);
+            let got = all_within(&user, 300);
+            let keys: Vec<_> = got.iter().flat_map(keys_in).collect();
+            let _ = lock(&writer).shutdown();
+            lock(&STOPS).retain(|(file, ..)| *file != pins.0);
+            if stopped {
+                let want = if raised { Vec::new() } else { sent };
+                assert!(
+                    keys.ends_with(&want) && keys.len() == want.len(),
+                    "raised {raised}: {got:?}, of {want:?}"
+                );
+            }
+            stopped
+        })
     }
 
     /// What puts the input in hangs in the helper, as in `SendInput`, while
