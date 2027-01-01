@@ -518,8 +518,9 @@ mod imp {
     const NO_NAP: u64 = 0x00EF_FFFF | 0xFF_0000_0000;
     /// kVK_Escape.
     const KEY_ESCAPE: u16 = 53;
-    /// kCGHIDEventTap, where the injector posts too.
-    const HID_EVENT_TAP: u32 = 0;
+    /// kCGSessionEventTap: past the tap of a server, which takes every key
+    /// while the cursor is on a client, where the files may have gone on to.
+    const SESSION_EVENT_TAP: u32 = 1;
     /// The class of the view the drag starts from.
     const VIEW_CLASS: &CStr = c"FloeDragSourceView";
     /// The class of the object promised files are asked from.
@@ -1839,7 +1840,7 @@ mod imp {
             for down in [true, false] {
                 let e = CGEventCreateKeyboardEvent(null_mut(), KEY_ESCAPE, down);
                 if !e.is_null() {
-                    CGEventPost(HID_EVENT_TAP, e);
+                    CGEventPost(SESSION_EVENT_TAP, e);
                     CFRelease(e as *const c_void);
                 }
             }
