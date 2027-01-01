@@ -45,7 +45,7 @@ use std::collections::BTreeMap;
 #[cfg(any(target_os = "macos", test))]
 use std::sync::{Condvar, Mutex, MutexGuard};
 #[cfg(any(target_os = "macos", test))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clip::files::Entry;
 
@@ -205,38 +205,56 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MacDragSink, carrying, see_move, stop_copies_with};
+pub use imp::{MacDragSink, carrying, restart_with, see_move, stop_copies_with};
 
-/// The moves a drag was told of, for who waits for one. macOS waits for the
-/// button-up without end when that comes before the drag's loop saw the mouse
-/// where it is: it takes the button-up for a move alone.
+/// What the loop of a drag told of the mouse, for who waits for that. macOS
+/// waits for the button-up without end when that comes before the loop saw the
+/// mouse where it is: it takes the button-up for a move alone.
 #[cfg(any(target_os = "macos", test))]
 struct Moves {
-    /// How many, and where the last one was.
-    seen: Mutex<(u64, (f64, f64))>,
+    seen: Mutex<Seen>,
     told: Condvar,
 }
 
 #[cfg(any(target_os = "macos", test))]
-impl Moves {
-    /// How long a move to another place may have been the one waited for,
-    /// with the mouse moved on since: the drag is told of the last one alone.
-    const NEXT: Duration = Duration::from_millis(100);
+struct Seen {
+    /// The loop runs: a move from before goes to the window of the press.
+    began: bool,
+    /// How many moves it saw, and where the last one was.
+    moves: u64,
+    at: (f64, f64),
+}
 
+#[cfg(any(target_os = "macos", test))]
+impl Moves {
     const fn new() -> Moves {
         Moves {
-            seen: Mutex::new((0, (0.0, 0.0))),
+            seen: Mutex::new(Seen {
+                began: false,
+                moves: 0,
+                at: (0.0, 0.0),
+            }),
             told: Condvar::new(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, (u64, (f64, f64))> {
+    fn lock(&self) -> MutexGuard<'_, Seen> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A drag is to come, whose loop does not run yet.
+    fn next(&self) {
+        self.lock().began = false;
+    }
+
+    fn began(&self) {
+        self.lock().began = true;
+        self.told.notify_all();
     }
 
     fn saw(&self, at: (f64, f64)) {
         let mut seen = self.lock();
-        *seen = (seen.0 + 1, at);
+        (seen.moves, seen.at) = (seen.moves + 1, at);
         self.told.notify_all();
     }
 
@@ -246,32 +264,39 @@ impl Moves {
         self.told.notify_all();
     }
 
-    /// Has `put` move the mouse to `at`, and waits for the drag to see that
-    /// for up to `wait` while it is `going`. False when it saw no move at all.
+    /// Waits for the drag's loop to run, for up to `begins` while it is
+    /// `going`, then has `put` move the mouse to `at` until the loop saw it
+    /// there, for up to `wait`: the user may have moved on, and the loop is
+    /// told of the last move alone. False when it did not.
     fn after(
         &self,
         at: (f64, f64),
-        put: impl FnOnce(),
+        put: impl Fn(),
+        begins: Duration,
         wait: Duration,
         going: impl Fn() -> bool,
     ) -> bool {
-        if !going() {
-            return true;
-        }
         let there = |p: (f64, f64)| (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0;
-        let before = self.lock().0;
-        put();
-        let none = |seen: &mut (u64, _)| seen.0 == before && going();
-        let (seen, _) = self
-            .told
-            .wait_timeout_while(self.lock(), wait, none)
-            .unwrap_or_else(|e| e.into_inner());
-        if seen.0 == before {
-            return !going();
+        let wait_while = |seen, wait, f: &dyn Fn(&Seen) -> bool| {
+            self.told
+                .wait_timeout_while(seen, wait, |s| f(s) && going())
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        };
+        let mut seen = wait_while(self.lock(), begins, &|s| !s.began);
+        let from = Instant::now();
+        while going() {
+            let (before, left) = (seen.moves, wait.saturating_sub(from.elapsed()));
+            if left.is_zero() {
+                return false;
+            }
+            drop(seen);
+            put();
+            seen = wait_while(self.lock(), left, &|s| s.moves == before);
+            if seen.moves != before && there(seen.at) {
+                return true;
+            }
         }
-        // It may be one from before `put`.
-        let elsewhere = |seen: &mut (u64, _)| !there(seen.1) && going();
-        let _seen = self.told.wait_timeout_while(seen, Moves::NEXT, elsewhere);
         true
     }
 }
@@ -428,6 +453,16 @@ mod imp {
     unsafe extern "C" {
         fn CGEventCreateKeyboardEvent(source: *mut c_void, key: u16, down: bool) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *mut c_void) -> NSPoint;
+        fn CGEventCreateMouseEvent(
+            source: *mut c_void,
+            ty: u32,
+            at: NSPoint,
+            button: u32,
+        ) -> *mut c_void;
+        fn CGEventSourceButtonState(state: i32, button: u32) -> u8;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> u8;
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> NSRect;
         fn CGGetDisplaysWithPoint(
@@ -573,6 +608,24 @@ mod imp {
     /// How long after a drop or cancel the window goes even when the session
     /// did not say it ended.
     const CLEANUP_AFTER: Duration = Duration::from_secs(5);
+    /// How long after one try to end a session that goes on the next one is,
+    /// and how many there are ([`end_last`]).
+    const END_AGAIN: Duration = Duration::from_millis(150);
+    const END_TRIES: u32 = 9;
+    /// How long after a button-up, and how often, the mouse is moved for the
+    /// loop to see it ([`move_until_over`]).
+    const MOVE_AGAIN: Duration = Duration::from_millis(50);
+    const MOVES_MOST: u32 = 80;
+    /// How long until it is asked again whether Floe can start again.
+    const RESTART_AGAIN: Duration = Duration::from_secs(1);
+    /// kVK_CapsLock, which is down while it is on.
+    const CAPS_LOCK: u16 = 57;
+    const MOUSE_MOVED: u32 = 5;
+    // CGEventType, kCGMouseButtonLeft, kCGEventSourceStateHIDSystemState.
+    const LEFT_MOUSE_UP: u32 = 2;
+    const LEFT_MOUSE_DRAGGED: u32 = 6;
+    const LEFT_BUTTON: u32 = 0;
+    const HID_STATE: i32 = 1;
 
     /// BOOL in a method type encoding.
     #[cfg(target_arch = "aarch64")]
@@ -644,11 +697,17 @@ mod imp {
 
     /// Has the drag going on here see the mouse at `at`, in the coordinates of
     /// events, which `put` moves it to, before its button goes up: for up to
-    /// `wait` ([`Moves::after`]). True at once when no files are dragged.
-    pub fn see_move(at: (f64, f64), put: impl FnOnce(), wait: Duration) -> bool {
+    /// `wait` once its loop runs ([`Moves::after`]). True at once when no files
+    /// are dragged.
+    pub fn see_move(at: (f64, f64), put: impl Fn(), wait: Duration) -> bool {
         // SAFETY: a plain query.
         let at = flip_point(at, unsafe { main_height() });
-        MOVES.after(at, put, wait, carrying)
+        MOVES.after(at, put, PRESS_WAIT_MAX, wait, carrying)
+    }
+
+    /// The drag's loop runs.
+    unsafe extern "C" fn session_began(_this: Id, _sel: Sel, _session: Id, _at: NSPoint) {
+        MOVES.began();
     }
 
     /// The drag's loop saw the mouse move.
@@ -664,6 +723,7 @@ mod imp {
 
     impl Going {
         fn new(core: mpsc::Sender<()>) -> Going {
+            MOVES.next();
             CARRYING.store(true, Ordering::Release);
             Going { _core: core }
         }
@@ -719,6 +779,9 @@ mod imp {
     thread_local! {
         static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
         static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        /// macOS started a session and has yet to tell that it ended, its
+        /// window taken away or not. It starts no other one until then.
+        static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
     type Job = Box<dyn FnOnce() + Send>;
@@ -816,6 +879,9 @@ mod imp {
         _at: NSPoint,
         operation: usize,
     ) {
+        if RUNNING.replace(false) && current().is_none() {
+            log("file drag: the one that did not end is over");
+        }
         let current = CURRENT.with(|c| {
             let mut c = c.borrow_mut();
             if c.as_ref().is_some_and(|c| c.view == this) {
@@ -1285,6 +1351,7 @@ mod imp {
                 }
                 let ops: unsafe extern "C" fn(Id, Sel, Id, isize) -> usize = source_operations;
                 let ended: unsafe extern "C" fn(Id, Sel, Id, NSPoint, usize) = session_ended;
+                let began: unsafe extern "C" fn(Id, Sel, Id, NSPoint) = session_began;
                 let moved: unsafe extern "C" fn(Id, Sel, Id, NSPoint) = session_moved;
                 let down: unsafe extern "C" fn(Id, Sel, Id) = mouse_down;
                 let first: unsafe extern "C" fn(Id, Sel, Id) -> u8 = accepts_first_mouse;
@@ -1308,6 +1375,12 @@ mod imp {
                     sel(c"draggingSession:endedAtPoint:operation:"),
                     ended as *const c_void,
                     c"v@:@{CGPoint=dd}Q".as_ptr(),
+                );
+                class_addMethod(
+                    cls,
+                    sel(c"draggingSession:willBeginAtPoint:"),
+                    began as *const c_void,
+                    c"v@:@{CGPoint=dd}".as_ptr(),
                 );
                 class_addMethod(
                     cls,
@@ -1742,6 +1815,7 @@ mod imp {
                     "macOS did not start the drag".into()
                 });
             }
+            RUNNING.set(true);
             msg!((); session, c"setAnimatesToStartingPositionsOnCancelOrFail:", 0u8 => u8);
             // The drop goes to the window under the cursor, not this one.
             msg!((); window, c"setIgnoresMouseEvents:", 1u8 => u8);
@@ -1803,11 +1877,106 @@ mod imp {
                     .is_some_and(|c| c.generation == generation)
             });
             if stale {
-                log("file drag: the session did not end, its window is taken away");
-                // SAFETY: on the main thread.
-                unsafe { end_current() };
+                log("file drag: the session did not end");
+                end_last(0, || {
+                    // SAFETY: on the main thread.
+                    unsafe { end_current() };
+                    ask_restart();
+                });
             }
         });
+    }
+
+    /// Moves the mouse to where it is until drag `generation`, whose button
+    /// went up, is over: a loop that took the button-up for a move, as one does
+    /// that saw none before, looks at the button again only with the next
+    /// move, and the user's hand may rest. `left`: how often at most.
+    fn move_until_over(generation: u64, left: u32) {
+        if left == 0 || current() != Some(generation) {
+            return;
+        }
+        if RUNNING.get() {
+            post_moves(&[MOUSE_MOVED]);
+        }
+        on_main_after(MOVE_AGAIN, move || move_until_over(generation, left - 1));
+    }
+
+    /// Ends the session macOS has yet to tell the end of, if there is one, and
+    /// calls `then`; it drops nothing any more. By a move, by a button-up
+    /// where the cursor is unless the user holds that button, and by an
+    /// Escape, in turn until it ended; `tries` were made. Its window has to be
+    /// there still: without it nothing ends the session.
+    fn end_last(tries: u32, then: impl FnOnce() + Send + 'static) {
+        if !RUNNING.get() {
+            return then();
+        }
+        if tries == END_TRIES {
+            log("file drag: the last one still goes on");
+            return then();
+        }
+        CURRENT.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut() {
+                c.cancelled = true;
+            }
+        });
+        // SAFETY: a plain query.
+        let held = unsafe { CGEventSourceButtonState(HID_STATE, LEFT_BUTTON) != 0 };
+        match tries % 3 {
+            0 => post_moves(&[MOUSE_MOVED]),
+            1 if !held => post_moves(&[LEFT_MOUSE_DRAGGED, LEFT_MOUSE_UP]),
+            1 => {}
+            // SAFETY: plain calls.
+            _ => unsafe { post_escape() },
+        }
+        on_main_after(END_AGAIN, move || end_last(tries + 1, then));
+    }
+
+    /// Posts mouse events of these types where the cursor is.
+    fn post_moves(types: &[u32]) {
+        // SAFETY: plain calls; the events are let go of here and in `post`.
+        unsafe {
+            let probe = CGEventCreate(null_mut());
+            if probe.is_null() {
+                return;
+            }
+            let at = CGEventGetLocation(probe);
+            CFRelease(probe as *const c_void);
+            for &ty in types {
+                post(CGEventCreateMouseEvent(null_mut(), ty, at, LEFT_BUTTON));
+            }
+        }
+    }
+
+    type Restart = Arc<dyn Fn() -> bool + Send + Sync>;
+
+    /// Starts Floe again (see [`restart_with`]).
+    static RESTART: Mutex<Option<Restart>> = Mutex::new(None);
+
+    /// Has `restart` start Floe again when a drag does not end whatever is
+    /// done: macOS starts no other one in this process then. It is called
+    /// while no button or key is down, until it says that it did or will not.
+    pub fn restart_with(restart: impl Fn() -> bool + Send + Sync + 'static) {
+        *lock(&RESTART) = Some(Arc::new(restart));
+    }
+
+    /// Asks for that while a session goes on that nothing ended.
+    fn ask_restart() {
+        if !RUNNING.get() {
+            return;
+        }
+        let restart = lock(&RESTART).clone();
+        if restart.is_some_and(|restart| !nothing_held() || !restart()) {
+            on_main_after(RESTART_AGAIN, ask_restart);
+        }
+    }
+
+    /// Whether no button or key is down, as their devices tell.
+    fn nothing_held() -> bool {
+        // SAFETY: plain queries.
+        unsafe {
+            (0..5).all(|b| CGEventSourceButtonState(HID_STATE, b) == 0)
+                && (0..128).all(|k| k == CAPS_LOCK || CGEventSourceKeyState(HID_STATE, k) == 0)
+        }
     }
 
     /// Ends the drag without a drop: no operation is allowed any more, the
@@ -1837,15 +2006,34 @@ mod imp {
             let frame: NSRect = around(cursor(), COVER_WINDOW).into();
             msg!((); window, c"setFrame:display:", frame => NSRect, 0u8 => u8);
             msg!((); window, c"setIgnoresMouseEvents:", 0u8 => u8);
-            for down in [true, false] {
-                let e = CGEventCreateKeyboardEvent(null_mut(), KEY_ESCAPE, down);
-                if !e.is_null() {
-                    CGEventPost(SESSION_EVENT_TAP, e);
-                    CFRelease(e as *const c_void);
-                }
-            }
+            post_escape();
         }
         Some(generation)
+    }
+
+    /// Presses Escape and lets go of it.
+    ///
+    /// # Safety
+    /// Calls into Quartz.
+    unsafe fn post_escape() {
+        for down in [true, false] {
+            // SAFETY: made here, let go of in `post`.
+            unsafe { post(CGEventCreateKeyboardEvent(null_mut(), KEY_ESCAPE, down)) };
+        }
+    }
+
+    /// Posts `event`, unless it is null, and lets go of it.
+    ///
+    /// # Safety
+    /// `event` is the caller's.
+    unsafe fn post(event: *mut c_void) {
+        if !event.is_null() {
+            // SAFETY: as the caller says.
+            unsafe {
+                CGEventPost(SESSION_EVENT_TAP, event);
+                CFRelease(event as *const c_void);
+            }
+        }
     }
 
     /// The macOS drag sink: one `NSDraggingSession` at a time, made and
@@ -1889,13 +2077,18 @@ mod imp {
                         let _ = tx.send(Err("called off".into()));
                         return;
                     }
-                    // SAFETY: on the main thread.
-                    match unsafe { start(items, going, off) } {
-                        Ok(generation) => tell_when_shown(generation, Instant::now(), tx),
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
+                    // The core has the last drag as over: one that goes on is
+                    // stuck.
+                    end_last(0, move || {
+                        ask_restart();
+                        // SAFETY: on the main thread.
+                        match unsafe { start(items, going, off) } {
+                            Ok(generation) => tell_when_shown(generation, Instant::now(), tx),
+                            Err(e) => {
+                                let _ = tx.send(Err(e));
+                            }
                         }
-                    }
+                    });
                 });
             }
             let r = rx.recv_timeout(BEGIN_WAIT).or_else(|e| {
@@ -2009,6 +2202,7 @@ mod imp {
             on_main(|| {
                 if let Some(generation) = current() {
                     wait_for_press(generation, PRESS_WAIT);
+                    move_until_over(generation, MOVES_MOST);
                     cleanup_later(generation);
                 }
             });
@@ -2040,6 +2234,7 @@ mod imp {
                 for name in [
                     c"draggingSession:sourceOperationMaskForDraggingContext:",
                     c"draggingSession:endedAtPoint:operation:",
+                    c"draggingSession:willBeginAtPoint:",
                     c"draggingSession:movedToPoint:",
                     c"beginDraggingSessionWithItems:event:source:",
                     c"mouseDown:",
@@ -2173,9 +2368,8 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::thread;
-    use std::time::Instant;
 
     use super::*;
 
@@ -2208,27 +2402,20 @@ mod tests {
         let at = (300.0, 200.0);
         let moves = Moves::new();
         let none = || unreachable!("no drag goes on");
-        assert!(moves.after(at, none, LONG, || false));
-        // None comes: the button goes up all the same.
+        assert!(moves.after(at, none, LONG, LONG, || false));
+        // It sees none: the button goes up all the same.
+        moves.began();
         moves.saw(at);
-        assert!(!moves.after(at, || (), SHORT, || true), "that was before");
-        // One from before the one waited for comes first.
-        let from = Instant::now();
-        let seen = thread::scope(|s| {
-            let put = || {
-                s.spawn(|| {
-                    thread::sleep(SHORT);
-                    moves.saw((240.0, 200.0));
-                    thread::sleep(SHORT);
-                    moves.saw((300.4, 200.0));
-                });
-            };
-            let seen = moves.after(at, put, LONG, || true);
-            (seen, moves.lock().0, from.elapsed())
-        });
-        assert!(seen.0 && seen.1 == 3 && seen.2 >= 2 * SHORT, "{seen:?}");
-        // The user moved on: that one is enough.
-        assert!(moves.after(at, || moves.saw((10.0, 10.0)), LONG, || true));
+        let never = moves.after(at, || (), LONG, SHORT, || true);
+        assert!(!never, "that was before");
+        // The user's own moves come in between: moved there again.
+        let puts = AtomicU32::new(0);
+        let put = || match puts.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => moves.saw((240.0, 200.0)),
+            _ => moves.saw((300.4, 200.0)),
+        };
+        assert!(moves.after(at, put, LONG, LONG, || true));
+        assert_eq!(puts.load(Ordering::Relaxed), 3);
         // The drag ends meanwhile.
         let going = AtomicBool::new(true);
         thread::scope(|s| {
@@ -2239,9 +2426,31 @@ mod tests {
                     moves.over();
                 });
             };
-            assert!(moves.after(at, put, LONG, || going.load(Ordering::Acquire)));
+            assert!(moves.after(at, put, LONG, LONG, || going.load(Ordering::Acquire)));
         });
-        assert!(from.elapsed() < LONG);
+    }
+
+    /// Before its loop runs a move goes to the window the press went to.
+    #[test]
+    fn the_mouse_is_moved_for_a_drag_only_once_its_loop_runs() {
+        const LONG: Duration = Duration::from_secs(20);
+        let at = (300.0, 200.0);
+        let moves = Moves::new();
+        moves.began();
+        moves.next();
+        let began = AtomicBool::new(false);
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(30));
+                began.store(true, Ordering::Release);
+                moves.began();
+            });
+            let put = || {
+                assert!(began.load(Ordering::Acquire), "too early");
+                moves.saw(at);
+            };
+            assert!(moves.after(at, put, LONG, LONG, || true));
+        });
     }
 
     #[test]

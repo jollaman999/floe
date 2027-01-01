@@ -105,6 +105,36 @@ fn request_end(status: &Status) {
     status.request_quit();
 }
 
+/// A file drag that macOS does not end keeps this process from starting
+/// another: starts it again, as after an update. Not yet (false) while copies
+/// go, and not at all within [`UNSTUCK_AGAIN`] of the last time.
+#[cfg(target_os = "macos")]
+fn unstick(status: &Status, restart: &AtomicBool) -> bool {
+    if clip::files::copies_going() > 0 {
+        return false;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.unwrap_or_default().as_secs();
+    let last = std::env::var(UNSTUCK_AT).ok().and_then(|t| t.parse().ok());
+    if last.is_some_and(|t: u64| now.saturating_sub(t) < UNSTUCK_AGAIN.as_secs()) {
+        proto::logln!("floe: a file drag does not end again so soon; not starting again for it");
+        return true;
+    }
+    proto::logln!("floe: a file drag does not end and keeps others from starting: starting again");
+    UNSTUCK.store(now, Ordering::Release);
+    restart.store(true, Ordering::Release);
+    request_end(status);
+    true
+}
+
+/// When this process started again for that, for the one it starts
+/// ([`UNSTUCK_AT`]); 0 when it did not.
+static UNSTUCK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The environment variable that says so, in seconds since 1970.
+const UNSTUCK_AT: &str = "FLOE_UNSTUCK_AT";
+#[cfg(target_os = "macos")]
+const UNSTUCK_AGAIN: Duration = Duration::from_secs(600);
+
 /// How often the main loop looks at the status for something to tell; the
 /// server or client ending wakes it at once.
 const LOOK: Duration = Duration::from_secs(1);
@@ -737,6 +767,11 @@ fn with_tray(
         if let Err(e) = caught {
             proto::logln!("floe: a stop signal ends this at once: {e}");
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let (status, restart) = (status.clone(), restart.clone());
+        server::restart_with(move || unstick(&status, &restart));
     }
     let result = loop {
         // macOS: the main thread runs the AppKit event loop the file drags need.
@@ -1389,6 +1424,10 @@ fn start_again(command: &str, reopen: settings_ui::OpenWindows) -> ExitCode {
     });
     let (options, secret) = config::secret_to_stdin(options_again(command));
     cmd.arg(command).args(options).env(RESTARTED, "1");
+    match UNSTUCK.load(Ordering::Acquire) {
+        0 => cmd.env_remove(UNSTUCK_AT),
+        at => cmd.env(UNSTUCK_AT, at.to_string()),
+    };
     if secret.is_some() {
         cmd.stdin(std::process::Stdio::piped());
     }

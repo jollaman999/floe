@@ -86,7 +86,7 @@ mod wlr;
 mod x11;
 
 #[cfg(target_os = "macos")]
-pub use dnd::source_mac::pump_main;
+pub use dnd::{sink_mac::restart_with, source_mac::pump_main};
 
 pub use crossing::{CrossingSupport, crossing_support, set_crossing};
 pub use dnd::Side;
