@@ -1094,9 +1094,8 @@ struct Active {
 struct Sizing {
     paths: Vec<PathBuf>,
     dir: PathBuf,
-    /// Its press, held back until it begins, and where it was made.
+    /// Its press, held back until it begins.
     press: Option<u8>,
-    press_at: Option<Spot>,
     /// Buttons after that press, held back in order (the button-up of a
     /// drop let go of before the drag began, say): they go in as they came
     /// once it began.
@@ -1940,7 +1939,6 @@ impl Drag {
                         paths,
                         dir: dir.to_path_buf(),
                         press,
-                        press_at: self.host.place(),
                         after: Vec::new(),
                         until: now + ENTRIES_WAIT,
                     });
@@ -2110,7 +2108,7 @@ impl Drag {
                 let at = self.place();
                 let s = self.sizing.as_mut().expect("checked above");
                 match (s.press, down) {
-                    (None, true) => (s.press, s.press_at) = (Some(button), at),
+                    (None, true) => s.press = Some(button),
                     (Some(_), _) => s.after.push(Late { button, down, at }),
                     (None, false) => {
                         // Its press never came: nothing to drop.
@@ -2510,6 +2508,7 @@ impl Drag {
         };
         self.waiting = None;
         self.unpressed = None;
+        let sizing = self.sizing.take();
         let beginning = self.beginning.take();
         if let Some(b) = &beginning {
             // Begun, though not told yet: ended below. Else the beginner
@@ -2536,24 +2535,6 @@ impl Drag {
         }
         if let Some(f) = &a.feed {
             f.fail(&format!("the drag was called off: {reason}"));
-        }
-        if let Some(s) = self.sizing.take() {
-            // Held while the drag waited for its entries: they go in as
-            // they came.
-            let press = s.press.map(|button| Late {
-                button,
-                down: true,
-                at: s.press_at,
-            });
-            let held: Vec<Late> = press.into_iter().chain(s.after).collect();
-            if self.ending.is_some() {
-                self.put_late(held, Instant::now());
-            } else if !held.is_empty() {
-                for l in held {
-                    self.host.late_button(l.button, l.down, l.at);
-                }
-                self.host.late_over();
-            }
         }
         if a.begun {
             self.cancel();
@@ -2582,13 +2563,18 @@ impl Drag {
         if why == Why::Here {
             self.reply(Msg::DragCancel { transfer_id: a.id });
         }
-        if let Some(b) = beginning {
-            if let Some(button) = b.press {
-                self.refused = Some(Refused::Up(button));
-            }
-            self.put_late(b.after, Instant::now());
-            self.leave_after(b.left);
+        // What was held back until it began: its press does not go in, nor
+        // does the button-up of that.
+        let (press, after, left) = match (beginning, sizing) {
+            (Some(b), _) => (b.press, b.after, b.left),
+            (None, Some(s)) => (s.press, s.after, false),
+            (None, None) => return,
+        };
+        if let Some(button) = press {
+            self.refused = Some(Refused::Up(button));
         }
+        self.put_late(after, Instant::now());
+        self.leave_after(left);
     }
 }
 
@@ -4199,17 +4185,63 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_drag_called_off_while_it_waits_for_its_entries_lets_its_press_go() {
-        let sink = streaming();
-        let mut r = rig_with(sink);
+    fn a_drag_called_off_while_it_waits_for_its_entries_leaves_no_button_down() {
+        // How it ends, whether the button is up by then, and whether the
+        // server is told.
+        let ends: [(&str, bool, bool); 9] = [
+            ("escape", false, true),
+            ("escape", true, true),
+            ("leave", false, true),
+            ("leave", true, true),
+            ("disconnected", false, false),
+            ("server", false, false),
+            ("server", true, false),
+            ("copy", false, true),
+            ("copy", true, true),
+        ];
+        for (how, up, told) in ends {
+            let mut r = rig_with(streaming());
+            let now = Instant::now();
+            r.drag.files_at(42, &names(), Some(&dir()), now);
+            assert_eq!(r.drag.cmd(DOWN, now), None);
+            if up {
+                assert_eq!(r.drag.cmd(UP, now), None, "{how}");
+            }
+            match how {
+                "escape" => assert_eq!(r.drag.cmd(ESC, now), Some(ESC)),
+                "leave" => assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave)),
+                "disconnected" => {
+                    let gone = Cmd::Disconnected;
+                    assert_eq!(r.drag.cmd(gone, now), Some(gone));
+                }
+                "server" => r.drag.server_cancel(42),
+                _ => r.drag.copied(42, false, now),
+            }
+            if !up && !matches!(how, "leave" | "disconnected") {
+                assert_eq!(r.drag.cmd(UP, now), None, "{how}: its press did not go in");
+            }
+            assert!(r.injected().is_empty(), "{how}, {up}");
+            assert!(r.calls().is_empty(), "never begun: nothing to cancel");
+            let cancel = [Msg::DragCancel { transfer_id: 42 }];
+            assert_eq!(r.replies(), cancel[..told.into()], "{how}");
+            assert_eq!(r.drag.deadline(), None, "{how}");
+            // The next click goes in whole.
+            for click in [DOWN, UP] {
+                assert_eq!(r.drag.cmd(click, now), Some(click), "{how}, {up}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_behind_a_drag_called_off_while_it_waits_for_its_entries_goes_in() {
+        let mut r = rig_with(streaming());
         let now = Instant::now();
         r.drag.files_at(42, &names(), Some(&dir()), now);
-        assert_eq!(r.drag.cmd(DOWN, now), None);
-        assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
-        assert_eq!(r.injected(), [DOWN]);
-        assert!(r.calls().is_empty(), "never begun: nothing to cancel");
-        assert_eq!(r.replies(), [Msg::DragCancel { transfer_id: 42 }]);
-        assert_eq!(r.drag.deadline(), None);
+        for cmd in [DOWN, UP, DOWN, UP] {
+            assert_eq!(r.drag.cmd(cmd, now), None);
+        }
+        assert_eq!(r.drag.cmd(ESC, now), Some(ESC));
+        assert_eq!(r.injected(), [DOWN, UP], "the click after that of the drag");
     }
 
     #[test]
@@ -4360,13 +4392,15 @@ pub(crate) mod tests {
             assert_eq!(r.drag.cmd(DOWN, now), None);
             assert_eq!(r.drag.cmd(right_down, now), None);
             assert!(r.injected().is_empty(), "none slips ahead");
+            let all = [DOWN, UP, DOWN, right_down];
             if call_off {
                 assert_eq!(r.drag.cmd(Cmd::Leave, now), Some(Cmd::Leave));
+                assert_eq!(r.injected(), all[2..], "not those of the drag");
             } else {
                 r.drag.receiving(42, &entries(7), now);
                 assert_eq!(ids(&r), ["streamed", "dropped"]);
+                assert_eq!(r.injected(), all);
             }
-            assert_eq!(r.injected(), [DOWN, UP, DOWN, right_down]);
         }
 
         // An up without a press before it is no drag.
@@ -6077,9 +6111,8 @@ pub(crate) mod tests {
         assert!(a.injected().is_empty(), "the last one could drop still");
         refuse.send(()).unwrap();
         a.ended_drop();
-        let clicks = [(DOWN, 1), (UP, 2), (DOWN, 3), (UP, 4)];
-        let mut want: Vec<_> = clicks.map(|(c, x)| Some((c, spot(x)))).to_vec();
-        want.push(None);
+        // Not the press and the button-up of the drag called off.
+        let want = [Some((DOWN, spot(3))), Some((UP, spot(4))), None];
         assert_eq!(a.placed(), want);
         assert!(a.ctl.idle());
     }
@@ -6234,7 +6267,7 @@ pub(crate) mod tests {
                 a.held(c, x);
             }
             *lock(&a.cursor) = spot(800);
-            let mut want = vec![Some((UP, spot(20)))];
+            let mut want = Vec::new();
             if begins {
                 assert!((a.ctl.watcher())(&Finished::Receiving {
                     id: 42,
@@ -6246,10 +6279,10 @@ pub(crate) mod tests {
                 a.go.send(Ok(())).unwrap();
                 a.settled();
                 // Handed on to wait for the begin.
-                want.insert(0, None);
+                want.extend([None, Some((UP, spot(20)))]);
             } else {
+                // Not the press and the button-up of the drag.
                 assert_eq!(a.ctl.cmd(ESC), Some(ESC));
-                want.insert(0, Some((DOWN, spot(10))));
             }
             want.extend([Some((DOWN, spot(500))), Some((UP, spot(510))), None]);
             assert_eq!(a.placed(), want, "begins {begins}");
