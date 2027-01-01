@@ -85,8 +85,8 @@ const SETTLE_LOOKS: u32 = 30;
 /// takes: less than it waits for a change here to be read, half a second.
 const SETTLE_MOST: Duration = Duration::from_millis(300);
 /// For how many looks ([`POLL`]) after a change the content of a type that
-/// was named without any is waited for; not after one it took longer than
-/// that to ask for it.
+/// was named without any is waited for, the time it takes to ask for it
+/// counted in ([`looks`]).
 const WAITS: u32 = 8;
 /// For how many looks ([`POLL`]), the one that sent it the first, a text may
 /// be that of a password whose mark is yet to come. The mark is seen at any
@@ -311,6 +311,14 @@ fn content_came(types: &[&'static str]) -> bool {
     let _pool = Pool::new();
     // SAFETY: the pool is alive.
     unsafe { pasteboard().is_ok_and(|pb| without_content(pb, types).len() < types.len()) }
+}
+
+/// For how many looks the pasteboard was `asked`, [`WAITS`] at most: a slow
+/// Mac takes longer than one at times, a program that does not answer much
+/// longer.
+fn looks(asked: Duration) -> u32 {
+    let n = asked.as_millis() / POLL.as_millis();
+    u32::try_from(n).unwrap_or(WAITS).min(WAITS)
 }
 
 /// Whether the image is read from the TIFF: there is one, no PNG was read,
@@ -808,8 +816,8 @@ fn try_look(
         }
         let asked = Instant::now();
         if !content_came(&last.missing) {
-            last.waited += 1;
-            if last.waited >= WAITS || asked.elapsed() >= POLL {
+            last.waited += 1 + looks(asked.elapsed());
+            if last.waited >= WAITS {
                 last.missing.clear();
             }
             return Ok(true);
@@ -818,6 +826,7 @@ fn try_look(
         return Ok(false);
     }
     let mut generation = shared.gate.begin_read();
+    let asked = Instant::now();
     let (read, at, mut missing) = match read() {
         Ok(got) => got,
         Err(e) if now.count == last.sight.count => {
@@ -846,6 +855,7 @@ fn try_look(
     } else {
         (0, false)
     };
+    let waited = waited + looks(asked.elapsed());
     if waited >= WAITS {
         missing.clear();
     }
@@ -1022,6 +1032,17 @@ mod tests {
             assert!(at < most + takes + 10, "{at} ms, {takes} a look");
         }
         assert_eq!(found(&at_once, 0, 40, most), (whole, 290));
+    }
+
+    #[test]
+    fn a_slow_answer_counts_as_the_looks_it_takes() {
+        assert_eq!(looks(Duration::ZERO), 0);
+        assert_eq!(looks(POLL - Duration::from_millis(1)), 0);
+        // A slow Mac: not given up at the first.
+        assert_eq!(looks(POLL * 2), 2);
+        // A program that does not answer: not asked again.
+        assert_eq!(looks(POLL * WAITS), WAITS);
+        assert_eq!(looks(Duration::MAX), WAITS);
     }
 
     #[test]
