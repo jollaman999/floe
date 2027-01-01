@@ -72,6 +72,7 @@ mod identity;
 mod input;
 pub mod log;
 pub mod mac_keys;
+pub mod mem;
 mod motion;
 mod msg;
 pub mod prio;

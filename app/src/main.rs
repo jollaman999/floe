@@ -115,6 +115,7 @@ const LOOK_RAISED: Duration = Duration::from_millis(250);
 
 fn main() -> ExitCode {
     log_panics_whole();
+    proto::mem::give_large_back();
     // Remembered before an update can replace the program's file.
     let _ = proto::exe::current_exe();
     // For this process only: the windows it opens do not get it.
