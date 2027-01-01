@@ -2188,7 +2188,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         let mut r = rig();
         r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
-        r.msg(exits(0b0010));
+        r.settled(exits(0b0010));
         let stirs = Arc::new(AtomicUsize::new(0));
         let n = stirs.clone();
         let on = lock(&r.made).on_files[0].clone().unwrap();
