@@ -1,5 +1,5 @@
-//! The keys and buttons an input helper had yet to answer for as its
-//! client's user's Floe took the input over: which of them went in.
+//! The keys, buttons and wheel turns an input helper had yet to answer for as
+//! its client's user's Floe took the input over: which of them went in.
 //!
 //! The helper counts those that go in as the server does those it sends, on
 //! a [`Board`] that both see. Who asks closes it: the helper looks before it
@@ -10,7 +10,9 @@
 //! Windows 20 ms, so that is not rare: one alone goes in here, if what the
 //! helper is at can be kept from going in later (`crate::stray`). So is a
 //! move it is at, which would come between the cursor's place and a button
-//! put in here, or leave the cursor where it was long ago.
+//! put in here, or leave the cursor where it was long ago. A wheel turn
+//! leaves nothing down to tell by: one that a helper was at as it was killed
+//! counts as in, rather than turn twice.
 //!
 //! Closing takes the word that the server gave the helper over its own
 //! connection, new each time the input comes to it. Nobody else can stop the
@@ -20,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use proto::{HelperNote, LatePress, Msg};
+use proto::{HelperNote, LatePress, LateWheel, Msg};
 
 /// What the helper and the user's Floe both see.
 #[derive(Debug, Default)]
@@ -171,11 +173,14 @@ pub(crate) fn went_in(
     if (1..doubt.len()).any(|i| doubt[..i].iter().any(|p| same(p, &doubt[i]))) {
         return None;
     }
-    let went = doubt.iter().take_while(|p| pressed(p) == p.down).count();
+    let went = doubt
+        .iter()
+        .take_while(|p| p.wheel.is_some() || pressed(p) == p.down)
+        .count();
     Some(put.went + went as u64)
 }
 
-/// Whether the helper may be at a button of `presses` that still goes in
+/// Whether the helper may be at a button or the wheel of `presses` that still goes in
 /// there, as [`went_in`] has it.
 pub(crate) fn leaves_button(
     put: Put,
@@ -190,10 +195,10 @@ pub(crate) fn leaves_button(
             .iter()
             .skip(at)
             .take(put.doubt as usize)
-            .any(|p| p.button.is_some())
+            .any(|p| p.button.is_some() || p.wheel.is_some())
 }
 
-/// The helper's side: the keys and buttons it puts in, from one
+/// The helper's side: the keys, buttons and wheel turns it puts in, from one
 /// [`Gate::stamp`] on.
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
@@ -303,12 +308,13 @@ impl Step {
     pub(crate) fn msg(self) -> Msg {
         match self {
             Step::Holds(note) => Msg::Helper(note),
-            Step::Goes(p) => match p.button {
-                Some((button, _)) => Msg::Button {
+            Step::Goes(p) => match (p.button, p.wheel) {
+                (Some((button, _)), _) => Msg::Button {
                     button,
                     down: p.down,
                 },
-                None => Msg::Key {
+                (None, Some(LateWheel { dx, dy, .. })) => Msg::Wheel { dx, dy },
+                (None, None) => Msg::Key {
                     code: p.code,
                     down: p.down,
                 },
@@ -324,8 +330,10 @@ fn holds(p: &LatePress, down: bool) -> Step {
     })
 }
 
+/// Whether both are of one key or button.
 fn same(a: &LatePress, b: &LatePress) -> bool {
-    (a.code, a.button.map(|b| b.0)) == (b.code, b.button.map(|b| b.0))
+    let what = |p: &LatePress| (p.code, p.button.map(|b| b.0));
+    a.wheel.is_none() && b.wheel.is_none() && what(a) == what(b)
 }
 
 /// What to do about `presses`, oldest first and the first one number `first`,
@@ -337,13 +345,14 @@ pub(crate) fn steps(first: u64, presses: &[LatePress], went: Option<u64>) -> Vec
     let (there, here) = presses.split_at(there);
     let mut steps = Vec::new();
     for (i, p) in there.iter().enumerate() {
-        if !there[i + 1..].iter().any(|q| same(p, q)) {
+        if p.wheel.is_none() && !there[i + 1..].iter().any(|q| same(p, q)) {
             steps.push(holds(p, p.down));
         }
     }
     // One let go of here was down before.
     for (i, p) in here.iter().enumerate() {
-        if !p.down && !there.iter().chain(&here[..i]).any(|q| same(p, q)) {
+        let up = !p.down && p.wheel.is_none();
+        if up && !there.iter().chain(&here[..i]).any(|q| same(p, q)) {
             steps.push(holds(p, true));
         }
     }
@@ -359,8 +368,20 @@ mod tests {
         LatePress {
             code,
             button: None,
+            wheel: None,
             down,
             ago_ms: 0,
+        }
+    }
+
+    fn wheel(dy: i32) -> LatePress {
+        LatePress {
+            wheel: Some(LateWheel {
+                dx: 0,
+                dy,
+                at: Some((10, 20)),
+            }),
+            ..key(0, false)
         }
     }
 
@@ -368,6 +389,7 @@ mod tests {
         LatePress {
             code: 0,
             button: Some((1, (10, 20))),
+            wheel: None,
             down,
             ago_ms: 0,
         }
@@ -570,6 +592,38 @@ mod tests {
         // Not all of those are there.
         assert_eq!(ask(put(9, 1, true), &[]), None);
         assert_eq!(ask(put(3, 1, true), &[]), None);
+    }
+
+    #[test]
+    fn a_wheel_turn_in_doubt_goes_in_once_in_its_place_among_the_keys() {
+        // Ctrl and the wheel, two turns alike.
+        let all = [
+            key(29, true),
+            wheel(120),
+            wheel(120),
+            key(29, false),
+            wheel(-120),
+        ];
+        let ask = |went, doubt, gone, down: &[u32]| {
+            let put = Put { went, doubt, gone };
+            went_in(put, 1, &all, |p| down.contains(&p.code), |_| false)
+        };
+        // Killed as it was at them: not twice.
+        assert_eq!(ask(1, 1, true, &[29]), Some(2));
+        assert_eq!(ask(1, 3, true, &[29]), Some(3), "Ctrl is down still");
+        assert_eq!(ask(1, 3, true, &[]), Some(4));
+        assert_eq!(ask(0, 2, true, &[]), Some(0), "nor was Ctrl");
+        assert_eq!(ask(3, 2, true, &[29]), Some(3));
+        // One that is still there puts them in.
+        assert_eq!(ask(1, 2, false, &[29]), Some(3));
+        assert_eq!(ask(0, 2, false, &[]), None, "the wheel without Ctrl");
+        let goes = |p: &[LatePress]| p.iter().map(|&p| Step::Goes(p)).collect::<Vec<_>>();
+        assert_eq!(steps(1, &all, Some(0)), goes(&all));
+        let mut want = vec![holds(&all[0], true)];
+        want.extend(goes(&all[2..]));
+        assert_eq!(steps(1, &all, Some(2)), want);
+        assert_eq!(steps(1, &all, Some(5)), [holds(&all[3], false)]);
+        assert_eq!(Step::Goes(all[4]).msg(), Msg::Wheel { dx: 0, dy: -120 });
     }
 
     #[test]

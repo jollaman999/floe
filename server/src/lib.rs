@@ -36,8 +36,8 @@ use proto::status::{Failure, Rate, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnWriter, Form, Frac, HelperNote, Identity, InputPeer,
     InputSender, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS, KEEPALIVE_HELPER, KEEPALIVE_LATE,
-    KEEPALIVE_STROKES, LastHeard, LatePress, MAX_LATE, MOTION_PACKET_LEN, MotionFilter,
-    MotionSender, Msg, PROTOCOL_VERSION, ProtoError, Spot,
+    KEEPALIVE_STROKES, LastHeard, LatePress, LateWheel, MAX_LATE, MAX_LATE_WHEEL,
+    MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg, PROTOCOL_VERSION, ProtoError, Spot,
 };
 
 use crate::layout::Plan;
@@ -1538,11 +1538,9 @@ impl Sessions {
     /// button or a wheel turn, once the hub passed on all that the capture
     /// sent before, and unless that would wait for another thread. Else gives
     /// it back.
-    fn send_now(&self, id: u64, msg: Msg) -> Result<(), Msg> {
-        let press = Press::of(&msg);
-        if press.is_none() && !matches!(msg, Msg::Wheel { .. })
-            || self.behind.load(Ordering::Acquire) != 0
-        {
+    /// The cursor is at `at`, if that is known.
+    fn send_now(&self, id: u64, msg: Msg, at: Option<(i32, i32)>) -> Result<(), Msg> {
+        if !is_counted(&msg) || self.behind.load(Ordering::Acquire) != 0 {
             return Err(msg);
         }
         let Some(mut desk) = try_lock(&self.desk) else {
@@ -1557,9 +1555,7 @@ impl Sessions {
         let sent = match try_lock(&open.out.inputs) {
             Some(_) if desk.drops(&open.name, &msg) => Ok(()),
             Some(mut inputs) => {
-                if press.is_some() {
-                    desk.of(id, &open.name).takes(&msg);
-                }
+                desk.of(id, &open.name).takes(&msg, at);
                 open.out.queue(&mut inputs, msg);
                 Ok(())
             }
@@ -2035,7 +2031,10 @@ impl MotionOut {
     pub fn put(&mut self, msg: Msg, events: &mpsc::Sender<Event>) {
         let msg = self.place(msg);
         let sent = match self.current {
-            Some(id) => self.targets.send_now(id, msg),
+            Some(id) => {
+                let at = self.spot.map(|s| (s.x, s.y));
+                self.targets.send_now(id, msg, at)
+            }
             None => Err(msg),
         };
         if let Err(msg) = sent {
@@ -4557,7 +4556,7 @@ fn pump(
                     lock(inputs).aside(&msg);
                 }
                 tail.wrote(&msg, Instant::now());
-                presses += u64::from(Press::of(&msg).is_some());
+                presses += u64::from(is_counted(&msg));
             }
             Ok(Event::PingEvery(d)) => {
                 every = d;
@@ -4713,6 +4712,12 @@ impl Press {
     }
 }
 
+/// Whether `msg` is one of those a session is sent in order that are counted,
+/// there too: a key, a button or a wheel turn.
+fn is_counted(msg: &Msg) -> bool {
+    Press::of(msg).is_some() || matches!(msg, Msg::Wheel { .. })
+}
+
 /// What a session that takes `Msg::Helper` was sent down, for the client's
 /// other connection to take over. Kept after the session ended until that
 /// one had it: one that was killed let go of nothing.
@@ -4721,8 +4726,8 @@ struct Pressed {
     session: u64,
     /// The client.
     name: String,
-    /// How many keys and buttons it was sent, up and down, and how many of
-    /// them are known to have gone in.
+    /// How many keys and buttons it was sent, up and down, and wheel turns
+    /// (see [`is_counted`]), and how many of them are known to have gone in.
     sent: u64,
     known: u64,
     /// Each down, or let go of there with the `n`th of them but not known
@@ -4762,41 +4767,57 @@ struct Waits {
 const LATE_MOST: Duration = Duration::from_secs(1);
 
 impl Pressed {
-    /// It was sent `msg`, a key or a button.
-    fn takes(&mut self, msg: &Msg) {
-        let Some((press, down)) = Press::of(msg) else {
+    /// It was sent `msg`, one that [`is_counted`], with the cursor at `at` if
+    /// that is known.
+    fn takes(&mut self, msg: &Msg, at: Option<(i32, i32)>) {
+        if !is_counted(msg) {
             return;
-        };
+        }
         self.sent += 1;
-        let (code, button) = match (press, msg) {
-            (Press::Key(code), _) => (code, None),
-            (Press::Button(b), Msg::ButtonAt { at, .. }) => (0, Some((b, (at.x, at.y)))),
-            // Where it was made is not known.
-            (Press::Button(_), _) => {
-                self.waiting.clear();
-                (0, None)
-            }
+        let mut late = LatePress {
+            code: 0,
+            button: None,
+            wheel: None,
+            down: false,
+            ago_ms: 0,
         };
+        let press = Press::of(msg);
+        // Whether it is known what it was made for.
+        let mut placed = true;
+        match (press, msg) {
+            (Some((Press::Key(code), down)), _) => (late.code, late.down) = (code, down),
+            (Some((Press::Button(b), down)), Msg::ButtonAt { at, .. }) => {
+                late.button = Some((b, (at.x, at.y)));
+                late.down = down;
+            }
+            (_, &Msg::Wheel { dx, dy }) => late.wheel = Some(LateWheel { dx, dy, at }),
+            _ => placed = false,
+        }
         // One of them too old, none goes to the other connection.
         let old = |w: &Waits| w.at.elapsed() > LATE_MOST;
-        if !self.keeps || self.waiting.front().is_some_and(old) {
+        if !self.keeps || !placed || self.waiting.front().is_some_and(old) {
             self.waiting.clear();
         }
-        if self.keeps && (button.is_some() || matches!(press, Press::Key(_))) {
-            if self.waiting.len() == MAX_LATE {
-                self.waiting.pop_front();
+        if self.keeps && placed {
+            // Each of the two has its own room: no wheel that runs on leaves
+            // none for a key.
+            let wheel = late.wheel.is_some();
+            let most = if wheel { MAX_LATE_WHEEL } else { MAX_LATE };
+            let alike = |w: &&Waits| w.press.wheel.is_some() == wheel;
+            if self.waiting.iter().filter(alike).count() == most {
+                while let Some(w) = self.waiting.pop_front()
+                    && !alike(&&w)
+                {}
             }
             self.waiting.push_back(Waits {
                 n: self.sent,
-                press: LatePress {
-                    code,
-                    button,
-                    down,
-                    ago_ms: 0,
-                },
+                press: late,
                 at: Instant::now(),
             });
         }
+        let Some((press, down)) = press else {
+            return;
+        };
         let was = self.presses.iter().position(|p| p.0 == press);
         if down && !was.is_some_and(|i| self.presses[i].1) {
             self.began.insert(press, Instant::now());
@@ -4815,7 +4836,7 @@ impl Pressed {
         }
     }
 
-    /// The first `n` keys and buttons went in.
+    /// The first `n` of those counted went in.
     fn went_in(&mut self, n: u64) {
         self.known = n;
         self.presses.retain(|&(_, down, at)| down || at > n);
@@ -4860,9 +4881,9 @@ impl Pressed {
         (all && first.at.elapsed() <= LATE_MOST).then_some(first.at)
     }
 
-    /// The keys and buttons not known to have gone in, for the client's
-    /// other connection to put in what did not: all of them or none, as a
-    /// key may be another without the one held down before it.
+    /// The keys, buttons and wheel turns not known to have gone in, for the
+    /// client's other connection to put in what did not: all of them or none,
+    /// as a key may be another without the one held down before it.
     fn late(&mut self) -> Option<Msg> {
         let word = self.word?;
         self.late_since()?;
@@ -6687,21 +6708,22 @@ where
 
     /// `msg` goes to session `id`: keeps what is down there.
     fn note_pressed(&mut self, id: u64, msg: &Msg) {
-        let press = Press::of(msg);
+        let counted = is_counted(msg);
         let left = matches!(msg, Msg::Leave | Msg::Turn { mine: false });
-        if press.is_none() && !left {
+        if !counted && !left {
             return;
         }
         let mut desk = lock(&self.motions.desk);
         let known = desk.pressed.iter().any(|p| p.session == id);
         let placed = |m: &Member| m.id == id && m.slot.is_some();
-        if !known && (press.is_none() || !self.members.iter().any(placed)) {
+        if !known && (!counted || !self.members.iter().any(placed)) {
             return;
         }
         let p = desk.of(id, self.name_of(id));
-        match press {
-            Some(_) => p.takes(msg),
-            None => p.left(),
+        if counted {
+            p.takes(msg, None);
+        } else {
+            p.left();
         }
     }
 
@@ -6795,10 +6817,11 @@ where
                     let first = p.waiting.front().map(|w| w.n);
                     late = p.late();
                     if let Some(Msg::Late { presses, .. }) = &late {
+                        let wheel = presses.iter().filter(|p| p.wheel.is_some()).count();
                         log!(
-                            "client {:?}: {} key(s) and button(s) go there",
+                            "client {:?}: {} key(s) and button(s) go there, {wheel} wheel turn(s)",
                             m.name,
-                            presses.len()
+                            presses.len() - wheel
                         );
                     }
                     if let Some(first) = first {
@@ -6837,7 +6860,7 @@ where
         let mut down: Vec<_> = passed.iter().filter(|p| p.1).map(|p| p.0).collect();
         if let Some(late) = late {
             if let Msg::Late { presses, .. } = &late {
-                for p in presses {
+                for p in presses.iter().filter(|p| p.wheel.is_none()) {
                     let press = p.button.map_or(Press::Key(p.code), |b| Press::Button(b.0));
                     down.retain(|&d| d != press);
                     if p.down {
@@ -8427,6 +8450,7 @@ mod tests {
         /// The drag source reports these files dragged over an edge.
         Drag(Vec<std::path::PathBuf>),
         Button(u8, bool),
+        Wheel(i32, i32),
         /// The input went to the server's secure desktop.
         Away,
         /// Files dragged over from a client to the server go here.
@@ -8453,6 +8477,9 @@ mod tests {
             }
             Input::Button(button, down) => {
                 e.on_button(button, down, out);
+            }
+            Input::Wheel(dx, dy) => {
+                e.on_wheel(dx, dy, out);
             }
             Input::Drag(_) | Input::Sink(_) | Input::Hub(_) => {}
         }
@@ -12227,7 +12254,7 @@ mod tests {
             left(false),
             left(true),
         ] {
-            p.takes(&m);
+            p.takes(&m, None);
         }
         assert_eq!(p.presses, [(a, false, 3), (b, true, 5)]);
         assert!(p.button());
@@ -12252,7 +12279,7 @@ mod tests {
             if aged && let Some(w) = p.waiting.front_mut() {
                 w.at -= LATE_MOST + Duration::from_millis(1);
             }
-            p.takes(&key(code, true));
+            p.takes(&key(code, true), None);
             p.waiting.iter().map(|w| w.press.code).collect()
         };
         assert_eq!(codes(true, 30, false), [30]);
@@ -12273,13 +12300,76 @@ mod tests {
             word: Some(7),
             ..Pressed::default()
         };
-        p.takes(&key(30, true));
+        p.takes(&key(30, true), None);
         assert!(p.late_since().is_some());
         p.worded = Some(now);
         p.heard(now - Duration::from_millis(1));
         assert!(p.late_since().is_none(), "it counts for the one before");
         p.heard(now);
         assert!(p.late_since().is_some());
+    }
+
+    #[test]
+    fn the_wheel_is_kept_in_order_with_the_keys_and_leaves_them_their_room() {
+        let mut p = Pressed {
+            session: 1,
+            name: "a".into(),
+            keeps: true,
+            word: Some(7),
+            ..Pressed::default()
+        };
+        let wheel = |dy| Msg::Wheel { dx: 0, dy };
+        // Ctrl and the wheel.
+        p.takes(&key(29, true), None);
+        for (dy, at) in [(120, Some((3, 4))), (15, Some((5, 6))), (-120, None)] {
+            p.takes(&wheel(dy), at);
+        }
+        p.takes(&key(29, false), None);
+        assert_eq!((p.sent, p.presses.len()), (5, 1), "nothing is down of it");
+        // Ctrl and one turn went in.
+        p.went_in(2);
+        let Some(Msg::Late { first, presses, .. }) = p.late() else {
+            panic!("not told");
+        };
+        assert_eq!(first, 3);
+        let turn = |dy, at| Some(LateWheel { dx: 0, dy, at });
+        let got: Vec<_> = presses.iter().map(|p| (p.code, p.wheel)).collect();
+        let want = [
+            (0, turn(15, Some((5, 6)))),
+            (0, turn(-120, None)),
+            (29, None),
+        ];
+        assert_eq!(got, want);
+        // As many of each as there is room for; one more, and not all are
+        // there.
+        p.went_in(5);
+        for i in 0..MAX_LATE as u32 {
+            p.takes(&key(30 + i / 2, i.is_multiple_of(2)), None);
+        }
+        for _ in 0..MAX_LATE_WHEEL {
+            p.takes(&wheel(1), None);
+        }
+        assert!(p.late_since().is_some());
+        let late = p.late().unwrap();
+        late.encode().unwrap();
+        let Msg::Late { presses, .. } = late else {
+            unreachable!()
+        };
+        assert_eq!(presses.len(), MAX_LATE + MAX_LATE_WHEEL);
+        let sum: i32 = presses.iter().filter_map(|p| p.wheel).map(|w| w.dy).sum();
+        assert_eq!(sum, MAX_LATE_WHEEL as i32);
+        p.went_in(p.sent);
+        for _ in 0..=MAX_LATE_WHEEL {
+            p.takes(&wheel(1), None);
+        }
+        assert_eq!(p.waiting.len(), MAX_LATE_WHEEL);
+        assert_eq!(p.late(), None);
+        p.went_in(p.known + 1);
+        assert!(p.late().is_some(), "all that are left are there");
+        // Nor is it kept for an administrator's window.
+        p.keeps = false;
+        p.takes(&wheel(1), None);
+        assert!(p.waiting.is_empty());
     }
 
     #[test]
@@ -12788,9 +12878,11 @@ mod tests {
             thread::sleep(Duration::from_millis(100));
             script.send(Input::Local(1919, 300)).unwrap();
             assert_eq!(next_got(&user), note(HelperNote::Here));
-            for down in [true, false] {
-                script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+            script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+            for dy in [120, -15] {
+                script.send(Input::Wheel(0, dy)).unwrap();
             }
+            script.send(Input::Key(0x41, 0x1E, false)).unwrap();
             thread::sleep(Duration::from_millis(20));
             // It put in none of these.
             drop(h);
@@ -12825,8 +12917,15 @@ mod tests {
             };
             assert!(!raised && own_ms == Some(u32::MAX), "{case:?}: told");
             assert_eq!(first, 1);
-            let all: Vec<_> = presses.iter().map(|p| (p.code, p.down)).collect();
-            assert_eq!(all, [(30, true), (30, false)]);
+            let turn = |p: &LatePress| p.wheel.map(|w| (w.dx, w.dy));
+            let all: Vec<_> = presses.iter().map(|p| (p.code, p.down, turn(p))).collect();
+            let want = [
+                (30, true, None),
+                (0, false, Some((0, 120))),
+                (0, false, Some((0, -15))),
+                (30, false, None),
+            ];
+            assert_eq!(all, want);
         }
     }
 

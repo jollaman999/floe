@@ -140,7 +140,8 @@ pub enum HelperNote {
     FilesIn(u64),
     /// Server -> the input helper that said [`crate::KEEPALIVE_LATE`], after
     /// the `Enter` that brings the input to it: from now on it counts the
-    /// keys and buttons it puts in, `sent` of them having gone to it before.
+    /// keys, buttons and wheel turns it puts in, `sent` of them having gone to
+    /// it before.
     /// `word`, new each time, is what the client's user's Floe asks for that
     /// count with (`Msg::Late`).
     Word { word: u64, sent: u64 },
@@ -165,16 +166,31 @@ pub enum HelperNote {
 /// Most keys and buttons in `Msg::Late`.
 pub const MAX_LATE: usize = 64;
 
-/// A key or a button of `Msg::Late`.
+/// Most wheel turns in `Msg::Late`, next to those: one that runs on tells of a
+/// thousand a second.
+pub const MAX_LATE_WHEEL: usize = 2048;
+
+/// A key, a button or a wheel turn of `Msg::Late`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LatePress {
-    /// The key, 0 for a button.
+    /// The key, 0 for a button and the wheel.
     pub code: u32,
     /// The button, and where the cursor was then.
     pub button: Option<(u8, (i32, i32))>,
+    pub wheel: Option<LateWheel>,
+    /// False for the wheel.
     pub down: bool,
     /// How long ago the server sent it, in milliseconds.
     pub ago_ms: u32,
+}
+
+/// A `Msg::Wheel` of `Msg::Late`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LateWheel {
+    pub dx: i32,
+    pub dy: i32,
+    /// Where the cursor was then, when that is known.
+    pub at: Option<(i32, i32)>,
 }
 
 /// Control channel message.
@@ -415,12 +431,13 @@ pub enum Msg {
     /// Server -> the user's Floe that said [`crate::KEEPALIVE_LATE`], after
     /// the `Enter` that brings the input to it from an input helper that
     /// hangs, when the window in front there was in front before the first
-    /// of them and is the user's own ([`HelperNote::Front`]): the keys and
-    /// buttons that one had yet to answer for, oldest first, at most
-    /// [`MAX_LATE`]. The first is number `first` of those sent
-    /// to it. Those it did not put in go in here: it says how many it did to
-    /// who knows its `word` ([`HelperNote::Word`]). None of them when it had
-    /// answered for all: no move it is still at is to go in either.
+    /// of them and is the user's own ([`HelperNote::Front`]): the keys,
+    /// buttons and wheel turns that one had yet to answer for, oldest first,
+    /// at most [`MAX_LATE`] and [`MAX_LATE_WHEEL`]. The first is number
+    /// `first` of those sent to it. Those it did not put in go in here: it
+    /// says how many it did to who knows its `word` ([`HelperNote::Word`]).
+    /// None of them when it had answered for all: no move it is still at is
+    /// to go in either.
     Late {
         word: u64,
         first: u64,
@@ -507,9 +524,12 @@ fn check_exits(len: usize) -> Result<(), ProtoError> {
     Ok(())
 }
 
-fn check_late(len: usize) -> Result<(), ProtoError> {
-    if len > MAX_LATE {
-        return Err(ProtoError::TooLarge { len, max: MAX_LATE });
+fn check_late(presses: &[LatePress]) -> Result<(), ProtoError> {
+    let wheel = presses.iter().filter(|p| p.wheel.is_some()).count();
+    for (len, max) in [(wheel, MAX_LATE_WHEEL), (presses.len() - wheel, MAX_LATE)] {
+        if len > max {
+            return Err(ProtoError::TooLarge { len, max });
+        }
     }
     Ok(())
 }
@@ -911,7 +931,7 @@ impl Msg {
                 first,
                 presses,
             } => {
-                check_late(presses.len())?;
+                check_late(presses)?;
                 let mut e = Enc::new(TAG_LATE);
                 e.u64(*word);
                 e.u64(*first);
@@ -923,6 +943,16 @@ impl Msg {
                         e.u8(button);
                         e.i32(x);
                         e.i32(y);
+                    }
+                    e.bool(p.wheel.is_some());
+                    if let Some(LateWheel { dx, dy, at }) = p.wheel {
+                        e.i32(dx);
+                        e.i32(dy);
+                        e.bool(at.is_some());
+                        if let Some((x, y)) = at {
+                            e.i32(x);
+                            e.i32(y);
+                        }
                     }
                     e.bool(p.down);
                     e.u32(p.ago_ms);
@@ -1201,7 +1231,10 @@ impl Msg {
             TAG_LATE => {
                 let (word, first) = (d.u64()?, d.u64()?);
                 let n = d.count()?;
-                check_late(n)?;
+                let max = MAX_LATE + MAX_LATE_WHEEL;
+                if n > max {
+                    return Err(ProtoError::TooLarge { len: n, max });
+                }
                 let mut presses = Vec::with_capacity(n);
                 for _ in 0..n {
                     let code = d.u32()?;
@@ -1209,13 +1242,26 @@ impl Msg {
                         true => Some((d.u8()?, (d.i32()?, d.i32()?))),
                         false => None,
                     };
+                    let wheel = match d.bool()? {
+                        true => Some(LateWheel {
+                            dx: d.i32()?,
+                            dy: d.i32()?,
+                            at: match d.bool()? {
+                                true => Some((d.i32()?, d.i32()?)),
+                                false => None,
+                            },
+                        }),
+                        false => None,
+                    };
                     presses.push(LatePress {
                         code,
                         button,
+                        wheel,
                         down: d.bool()?,
                         ago_ms: d.u32()?,
                     });
                 }
+                check_late(&presses)?;
                 Msg::Late {
                     word,
                     first,
@@ -1468,14 +1514,38 @@ mod tests {
                     LatePress {
                         code: 30,
                         button: None,
+                        wheel: None,
                         down: true,
                         ago_ms: 512,
                     },
                     LatePress {
                         code: 0,
                         button: Some((BUTTON_LEFT, (-4, 1079))),
+                        wheel: None,
                         down: false,
                         ago_ms: 0,
+                    },
+                    LatePress {
+                        code: 0,
+                        button: None,
+                        wheel: Some(LateWheel {
+                            dx: -15,
+                            dy: 120,
+                            at: Some((-4, 1079)),
+                        }),
+                        down: false,
+                        ago_ms: 3,
+                    },
+                    LatePress {
+                        code: 0,
+                        button: None,
+                        wheel: Some(LateWheel {
+                            dx: 0,
+                            dy: i32::MIN,
+                            at: None,
+                        }),
+                        down: false,
+                        ago_ms: 2,
                     },
                 ],
             },

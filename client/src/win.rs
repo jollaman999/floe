@@ -766,8 +766,8 @@ impl Injector {
     }
 
     /// Puts `batch` in, taken off the queue at `since`. The input helper
-    /// counts the keys and buttons of it, or leaves them out, with the wheel
-    /// and the moves, once the user's Floe has the input instead (see
+    /// counts the keys, buttons and wheel turns of it, or leaves them out, with
+    /// the moves, once the user's Floe has the input instead (see
     /// [`crate::late`]).
     fn apply(&mut self, batch: &mut Vec<Cmd>, since: Instant) {
         if self.gate.is_none() {
@@ -788,7 +788,8 @@ impl Injector {
             };
             let end = batch.iter().position(ends);
             let rest = end.map(|at| batch.split_off(at + 1));
-            let press = |c: &&Cmd| matches!(c, Cmd::Key { .. } | Cmd::Button { .. });
+            let press =
+                |c: &&Cmd| matches!(c, Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. });
             let n = batch.iter().filter(press).count() as u64;
             let shown = n != 0 && {
                 self.on_input_desktop();

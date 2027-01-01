@@ -100,8 +100,8 @@ pub use motion::{
 };
 pub use msg::{
     BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, DragExit, FILES_SAY_IN,
-    FILES_TAKE_METAS, FileMeta, HelperNote, LatePress, MAX_DRAG_EXITS, MAX_LATE, MAX_MONITORS,
-    Monitor, Msg, WHEEL_DELTA,
+    FILES_TAKE_METAS, FileMeta, HelperNote, LatePress, LateWheel, MAX_DRAG_EXITS, MAX_LATE,
+    MAX_LATE_WHEEL, MAX_MONITORS, Monitor, Msg, WHEEL_DELTA,
 };
 pub use tail::{TAIL_AFTER, TAIL_EVERY, TAIL_PING, Tail};
 pub use trail::{BUTTON_COUNTS, Spot};

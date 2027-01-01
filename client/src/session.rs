@@ -1621,8 +1621,8 @@ impl Injecting<'_> {
         }
     }
 
-    /// Puts in what [`late::steps`] has of keys and buttons the input helper
-    /// had yet to answer for, all at once: no motion comes between a button
+    /// Puts in what [`late::steps`] has of what the input helper had yet to
+    /// answer for, all at once: no motion comes between a button or the wheel
     /// and where it was made. The cursor is where it was after that. False
     /// when the injector is gone.
     fn late(&mut self, steps: &[Step]) -> bool {
@@ -1634,7 +1634,8 @@ impl Injecting<'_> {
             for step in steps {
                 if let Step::Goes(p) = step {
                     now.push(Cmd::Ago(p.ago_ms.max(1)));
-                    if let Some((_, (x, y))) = p.button {
+                    let at = p.button.map(|b| b.1);
+                    if let Some((x, y)) = at.or(p.wheel.and_then(|w| w.at)) {
                         now.push(Cmd::Motion(Pos::new(x, y)));
                         moved = true;
                     }
@@ -2065,7 +2066,8 @@ fn control_loop(
             }
             let goes = steps.iter().filter(|s| matches!(s, Step::Goes(_)));
             log(format!(
-                "the input helper had yet to answer for {} key(s) and button(s): {}",
+                "the input helper had yet to answer for {} key(s), button(s) and wheel turn(s): \
+                 {}",
                 presses.len(),
                 match went {
                     Some(_) => format!("{} of them go in here", goes.count()),
@@ -4392,14 +4394,21 @@ mod tests {
         let press = |code, button, down, ago_ms| proto::LatePress {
             code,
             button,
+            wheel: None,
             down,
             ago_ms,
+        };
+        let wheel = |at, ago_ms| proto::LatePress {
+            wheel: Some(proto::LateWheel { dx: 0, dy: 120, at }),
+            ..press(0, None, false, ago_ms)
         };
         let at = Some((1, (30, 40)));
         let all = [
             press(29, None, true, 510),
             press(0, at, true, 400),
             press(0, at, false, 0),
+            wheel(None, 30),
+            wheel(Some((50, 60)), 20),
         ];
         assert!(inject.late(&late::steps(9, &all, Some(9))));
         let left = |down| Cmd::Button { button: 1, down };
@@ -4417,6 +4426,11 @@ mod tests {
                 Cmd::Ago(1),
                 to(30, 40),
                 left(false),
+                Cmd::Ago(30),
+                Cmd::Wheel { dx: 0, dy: 120 },
+                Cmd::Ago(20),
+                to(50, 60),
+                Cmd::Wheel { dx: 0, dy: 120 },
                 Cmd::Ago(0),
                 to(700, 8),
             ]
@@ -4424,7 +4438,12 @@ mod tests {
         // Not known which went in: none goes in twice.
         assert!(inject.late(&late::steps(9, &all, None)));
         let got = std::mem::take(&mut shared.lock().0);
-        let goes = |c: &Cmd| matches!(c, Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Motion(_));
+        let goes = |c: &Cmd| {
+            matches!(
+                c,
+                Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. } | Cmd::Motion(_)
+            )
+        };
         assert!(!got.iter().any(goes), "{got:?}");
     }
 
@@ -5390,6 +5409,7 @@ mod tests {
         let press = |code, down| proto::LatePress {
             code,
             button: None,
+            wheel: None,
             down,
             ago_ms: 300,
         };
