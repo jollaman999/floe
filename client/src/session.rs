@@ -1427,11 +1427,12 @@ impl Connection {
                     )
                 })?
         };
+        let broke = Arc::new(OnceLock::new());
         let writer = {
-            let (stop, slot) = (stop.clone(), clip_slot.clone());
+            let (stop, slot, broke) = (stop.clone(), clip_slot.clone(), broke.clone());
             thread::Builder::new()
                 .name("writer".into())
-                .spawn(move || writer_loop(writer, &out_rx, &slot, &stop))?
+                .spawn(move || writer_loop(writer, &out_rx, &slot, &stop, &broke))?
         };
         let mut files_again = None;
         if let Some(link) = &inj.clip {
@@ -1500,6 +1501,11 @@ impl Connection {
                         direct.as_deref(),
                         &helped,
                     );
+                    // Closed by the writer then, not by the server.
+                    let reason = match broke.get() {
+                        Some(why) if reason == CLOSED => why.clone(),
+                        _ => reason,
+                    };
                     if helped.on() {
                         helped.set(false);
                         let _ = cmds.send(Cmd::Helped(false));
@@ -2488,10 +2494,18 @@ type ClipSlot = Mutex<Option<(u32, Formats)>>;
 
 /// Writes what `out` brings, and the clipboard in parts between it, until the
 /// connection ends ([`Out::Stop`]). A failed write shuts the connection
-/// down, which ends the control loop too. A message with nothing after it
+/// down, which ends the control loop too: that reads the end of a connection
+/// closed in order, so why it broke off is left in `broke` before. Of a reset
+/// only one of the two hears. A message with nothing after it
 /// gets a ping behind it (see [`proto::Tail`]). Waits for `out` without a
 /// timeout, unless that is due or clipboard parts are ready to go.
-fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, stop: &AtomicBool) {
+fn writer_loop(
+    mut writer: ConnWriter,
+    out: &Receiver<Out>,
+    slot: &ClipSlot,
+    stop: &AtomicBool,
+    broke: &OnceLock<String>,
+) {
     let mut clip = ClipSender::new();
     let mut tail = proto::Tail::default();
     #[cfg(windows)]
@@ -2532,7 +2546,9 @@ fn writer_loop(mut writer: ConnWriter, out: &Receiver<Out>, slot: &ClipSlot, sto
         };
         if let Some(m) = msg {
             if let Err(e) = writer.send(&m) {
-                log(format!("sending {}: {e}", kind(&m)));
+                let why = format!("sending {}: {e}", kind(&m));
+                log(why.clone());
+                let _ = broke.set(why);
                 let _ = writer.shutdown();
                 return;
             }
@@ -5176,7 +5192,8 @@ mod tests {
         let (_reader, writer) = ours.join().unwrap().split();
         let (out, rx) = mpsc::channel();
         let writing = thread::spawn(move || {
-            writer_loop(writer, &rx, &ClipSlot::default(), &AtomicBool::new(false));
+            let (slot, stop) = (ClipSlot::default(), AtomicBool::new(false));
+            writer_loop(writer, &rx, &slot, &stop, &OnceLock::new());
         });
         server
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -6285,16 +6302,19 @@ mod tests {
     fn a_helper_that_lost_its_server_keeps_what_is_held_and_connects_again_at_once() {
         use std::io::Read;
         // (the helper, the server says that it ends, it was heard until then,
-        // the connection broke off and was not closed in order)
-        for (helper, bye, heard, broke) in [
-            (true, false, false, false),
-            (true, true, false, false),
-            (false, false, false, false),
+        // the connection broke off and was not closed in order, which what is
+        // sent there hears first)
+        for (helper, bye, heard, broke, by_sending) in [
+            (true, false, false, false, false),
+            (true, true, false, false, false),
+            (false, false, false, false, false),
             // It ended there, and the user's Floe has nothing of its.
-            (true, false, true, false),
+            (true, false, true, false, false),
             // The user's Floe may have its own connection still.
-            (true, false, true, true),
-            (false, false, true, true),
+            (true, false, true, true, false),
+            (false, false, true, true, false),
+            #[cfg(unix)]
+            (true, false, true, true, true),
         ] {
             let (listener, _udp) = loopback_ports();
             let addr = listener.local_addr().unwrap();
@@ -6344,6 +6364,11 @@ mod tests {
                 socket.shutdown(Shutdown::Write).unwrap();
                 while matches!((&socket).read(&mut [0; 4096]), Ok(1..)) {}
                 conn = None;
+            } else if by_sending {
+                #[cfg(unix)]
+                sends_no_more(socket.peer_addr().unwrap());
+                let ping = Msg::Ping { t_us: 99 };
+                conn.as_mut().unwrap().send(&ping).unwrap();
             } else if bye {
                 // Closed only once that was read, as the server does: Windows
                 // drops what is not read yet.
@@ -6362,7 +6387,7 @@ mod tests {
             drop(conn);
             let lost = helper && !bye && (!heard || broke);
             let want = if lost { Cmd::Lost } else { Cmd::Disconnected };
-            assert_eq!(ended, want, "{helper} {bye} {heard} {broke}");
+            assert_eq!(ended, want, "{helper} {bye} {heard} {broke} {by_sending}");
             let again = reached_within(&listener, RECONNECT_DELAY * 3);
             let took = since.elapsed();
             assert_eq!(took < RECONNECT_DELAY, lost, "{took:?}");
@@ -6374,6 +6399,78 @@ mod tests {
             assert!(cmd_rx.try_iter().any(|c| c == Cmd::Disconnected));
             drop(again);
         }
+    }
+
+    /// Its connection broke off as it sent something, and the server is not
+    /// there any more: what was held is let go of as soon as that shows.
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_that_cannot_send_lets_go_once_its_server_is_gone() {
+        let (listener, _udp) = loopback_ports();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap().into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let events = ev_tx.clone();
+        let client = thread::spawn(move || {
+            let inj = InjectorHandle {
+                cmds: cmd_tx.into(),
+                direct: None,
+                clip: None,
+            };
+            let mode = Mode {
+                turn: &Staying(AtomicBool::new(true)),
+                grace: TURN_GRACE,
+                drags: false,
+                helper: true,
+                proof: None,
+                remote: &|| false,
+            };
+            serve_with(&cfg, screen(), &inj, &Status::new(), &events, &ev_rx, &mode)
+        });
+        let mut conn = accept(&listener);
+        // One lost sooner waits before it connects again.
+        for t_us in 0..22 {
+            thread::sleep(Duration::from_millis(100));
+            conn.send(&Msg::Ping { t_us }).unwrap();
+        }
+        drop(listener);
+        sends_no_more(conn.try_clone_socket().unwrap().peer_addr().unwrap());
+        conn.send(&Msg::Ping { t_us: 99 }).unwrap();
+        let ended = |within| loop {
+            match cmd_rx.recv_timeout(within).unwrap() {
+                c @ (Cmd::Lost | Cmd::Disconnected) => break c,
+                _ => {}
+            }
+        };
+        // Told as the connection ends, and again after its threads did.
+        assert_eq!(ended(Duration::from_secs(5)), Cmd::Lost);
+        let since = Instant::now();
+        while ended(crate::inject::LOST_FOR) != Cmd::Disconnected {}
+        assert!(since.elapsed() < crate::inject::LOST_FOR);
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    /// Nothing can be sent any more by the socket of this process at `addr`.
+    #[cfg(unix)]
+    fn sends_no_more(addr: SocketAddr) {
+        use std::os::fd::BorrowedFd;
+        let fds = std::fs::read_dir("/dev/fd").unwrap();
+        let fds = fds.filter_map(|f| f.ok()?.file_name().to_str()?.parse().ok());
+        let its = fds.filter_map(|fd| {
+            // SAFETY: only to have one of its own; one closed meanwhile gives
+            // an error.
+            let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+            let s = TcpStream::from(fd.try_clone_to_owned().ok()?);
+            (s.local_addr().ok()? == addr && s.peer_addr().is_ok()).then_some(s)
+        });
+        let s = its.last().expect("no such socket");
+        s.shutdown(Shutdown::Write).unwrap();
     }
 
     /// A turn of this side only while the helper takes the input.
