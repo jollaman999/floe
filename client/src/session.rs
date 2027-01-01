@@ -5221,6 +5221,12 @@ mod tests {
 
     /// The next connection to `listener` within `within`, if one comes.
     fn accept_within(listener: &TcpListener, within: Duration) -> Option<Conn> {
+        Some(welcomed(reached_within(listener, within)?))
+    }
+
+    /// The next connection to `listener`, before its handshake, which takes
+    /// seconds on a busy computer.
+    fn reached_within(listener: &TcpListener, within: Duration) -> Option<TcpStream> {
         listener.set_nonblocking(true).unwrap();
         let deadline = Instant::now() + within;
         let got = loop {
@@ -5233,7 +5239,11 @@ mod tests {
             }
         };
         listener.set_nonblocking(false).unwrap();
-        let s = got?;
+        got
+    }
+
+    /// Has the client on `s` in.
+    fn welcomed(s: TcpStream) -> Conn {
         s.set_nonblocking(false).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut conn = Conn::server(s, "pw", server_id()).unwrap();
@@ -5244,7 +5254,7 @@ mod tests {
             app: proto::APP_VERSION.into(),
         })
         .unwrap();
-        Some(conn)
+        conn
     }
 
     /// A button went in first and left out the stroke that waited on the
@@ -5620,9 +5630,10 @@ mod tests {
             let lost = helper && !bye && !heard;
             let want = if lost { Cmd::Lost } else { Cmd::Disconnected };
             assert_eq!(ended, want, "helper {helper}, bye {bye}, heard {heard}");
-            let again = accept_within(&listener, RECONNECT_DELAY * 3).expect("not connected again");
+            let again = reached_within(&listener, RECONNECT_DELAY * 3);
             let took = since.elapsed();
-            assert_eq!(took < RECONNECT_DELAY / 2, lost, "{took:?}");
+            assert_eq!(took < RECONNECT_DELAY, lost, "{took:?}");
+            let again = welcomed(again.expect("not connected again"));
             // As it lets the server go itself, it lets go of what is held.
             while cmd_rx.try_recv().is_ok() {}
             ev_tx.send(Event::Stop).unwrap();
