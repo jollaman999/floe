@@ -1260,6 +1260,16 @@ fn take_lock(wait: Duration) -> Option<Lock> {
 /// How often the settings file is looked at for a change.
 const SETTINGS_CHECK_EVERY: Duration = Duration::from_secs(1);
 
+/// The mark an update leaves beside the settings file at `settings` for the
+/// running server or client, as one starts. One there already is from an
+/// update while none ran: this is the new program, and the first change of
+/// the settings would only start it again.
+fn restart_mark(settings: &std::path::Path) -> std::path::PathBuf {
+    let mark = settings.with_file_name(update::RESTART_MARK);
+    let _ = std::fs::remove_file(&mark);
+    mark
+}
+
 /// When the settings file changes, takes in place what it takes as it goes
 /// ([`Change::Apply`]); else asks the running server or client to stop
 /// with `reload` set, so it runs again with them in this process; with
@@ -1278,7 +1288,7 @@ fn watch_settings(
     let Some(path) = config::path() else {
         return;
     };
-    let mark = path.with_file_name(update::RESTART_MARK);
+    let mark = restart_mark(&path);
     let quit_mark = path.with_file_name(install::QUIT_MARK);
     let file = path.clone();
     let read = move || config::load_keeping_secret(&file).ok().map(|(c, _)| c);
@@ -1530,6 +1540,24 @@ mod tests {
             change_of(None, with("language", "ko").as_ref(), "client"),
             Change::Rerun
         );
+    }
+
+    #[test]
+    fn a_restart_mark_left_while_nothing_ran_does_not_start_it_again() {
+        let dir = std::env::temp_dir().join(format!("floe-mark-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("floe.conf");
+        std::fs::write(&settings, "role = server\n").unwrap();
+        let left = dir.join(update::RESTART_MARK);
+        std::fs::write(&left, "").unwrap();
+        let mark = restart_mark(&settings);
+        let (same, still) = (mark == left, left.exists());
+        // One an update leaves from now on is seen.
+        std::fs::write(&left, "").unwrap();
+        let seen = mark.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(same && seen);
+        assert!(!still, "the mark from before it started is gone");
     }
 
     #[test]
