@@ -302,7 +302,8 @@ is lowest at both the median and the 99th percentile.
    - While it runs, it puts in all of the server's mouse and keyboard input,
      so nothing pauses when a window run as administrator opens or closes.
      Files you drag, and the clipboard, stay with Floe in your account. If the
-     helper stops or hangs, Floe takes the input over.
+     helper stops or hangs, Floe takes the input over, with the keys and clicks
+     the helper left out just before.
    - It keeps its own copy of the server's address, the pairing string and this
      client's name. When you change one in the settings window, or switch
      between client and server, UAC asks once to give it the new ones.
@@ -630,8 +631,17 @@ in the process list, where other users of the computer may see it.
   typed into such windows. On a client the helper looks at what is pressed on
   that computer only when the helper before it was killed while it held a key
   or button down, and only for whether it is one of those, until they are let
-  go of; it keeps and sends none of it. A released Floe installs or updates the
-  helper only from a file that carries Floe's release signature.
+  go of; it keeps and sends none of it. To lose none when that helper stops or
+  hangs, the server keeps the keys and clicks the helper has yet to confirm, in
+  memory only, and hands over none older than a second. Told that a window run as
+  administrator, a UAC prompt or the lock screen is in front, it throws away what
+  it keeps, and keeps none while one is. Before it hands any over it asks Floe in
+  your account, and does not if one came to the front since. The helper tells
+  that Floe only how many went in, not which. If it hangs in the middle of a
+  mouse button, that Floe watches the mouse input of the computer until the
+  helper gets on or is gone, to stop that button from coming late; it keeps and
+  sends none of it. A released Floe installs or updates the helper only from a
+  file that carries Floe's release signature.
 - **Locked server.** On Windows the cursor comes back as the server locks; on
   Linux (GNOME and KDE Plasma, which tell logind) and macOS at the next move
   or key there.

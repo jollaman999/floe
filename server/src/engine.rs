@@ -244,12 +244,16 @@ pub struct Engine {
     lone_modifier: bool,
 }
 
-/// The waker of an engine in its [`DragState`], for as long as the engine is.
-struct Waking(Arc<DragState>, Waker);
+/// The waker of an engine in its [`Live`] and its [`DragState`], for as long
+/// as the engine is.
+struct Waking(Arc<Live>, Option<Arc<DragState>>, Waker);
 
 impl Drop for Waking {
     fn drop(&mut self) {
-        self.0.wake_no_more(&self.1);
+        self.0.wake_no_more(&self.2);
+        if let Some(d) = &self.1 {
+            d.wake_no_more(&self.2);
+        }
     }
 }
 
@@ -511,11 +515,12 @@ impl Engine {
     /// Has `wake` called, on another thread, for the capture's thread to call
     /// [`Engine::files_told`]. It must not wait.
     pub(crate) fn wake_with(&mut self, wake: impl Fn() + Send + Sync + 'static) {
-        self.waking = self.drag.as_ref().map(|d| {
-            let wake: Waker = Arc::new(wake);
+        let wake: Waker = Arc::new(wake);
+        self.live.wake_with(wake.clone());
+        if let Some(d) = &self.drag {
             d.wake_with(wake.clone());
-            Waking(d.clone(), wake)
-        });
+        }
+        self.waking = Some(Waking(self.live.clone(), self.drag.clone(), wake));
     }
 
     /// The drag source may have reported a file drag since the last event:
@@ -526,7 +531,13 @@ impl Engine {
     /// it is now, as after a move ([`Engine::on_local_move`]). One stopped at
     /// a side of a client goes over here, if that client reported the drag.
     /// Costs next to nothing when nothing was reported.
+    ///
+    /// It is also where the input goes along to the other connection of the
+    /// client the cursor is on, with no event ([`Live::wake_with`]).
     pub fn files_told(&mut self, out: &mut Vec<Out>) -> bool {
+        if self.live.take_passed() && self.is_remote() {
+            self.check_live(out);
+        }
         if !self.drag.as_ref().is_some_and(|d| d.take_told()) {
             return false;
         }
@@ -4794,6 +4805,38 @@ pub(crate) mod tests {
             }
             assert_eq!(out, [], "button: {button}");
         }
+    }
+
+    #[test]
+    fn the_input_goes_along_to_the_other_connection_with_the_mouse_at_rest() {
+        let mut e = single(RIGHT, CLIENT);
+        let woke = Arc::new(AtomicU64::new(0));
+        let w = woke.clone();
+        e.wake_with(move || {
+            w.fetch_add(1, Ordering::Relaxed);
+        });
+        e.live.set_pair(both(1, 2));
+        let mut out = Vec::new();
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        out.clear();
+        assert!(!e.files_told(&mut out));
+        assert_eq!((woke.load(Ordering::Relaxed), &out[..]), (0, &[][..]));
+        // The helper hangs after the last click: no event comes.
+        e.live.hand_over(0, 1, session(2));
+        assert_eq!(woke.load(Ordering::Relaxed), 0);
+        assert!(!e.files_told(&mut out));
+        assert_eq!(out, [], "nothing is left to put in there");
+        e.live.goes_now();
+        assert_eq!(woke.load(Ordering::Relaxed), 1);
+        assert!(!e.files_told(&mut out));
+        assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)]);
+        out.clear();
+        assert!(!e.files_told(&mut out));
+        assert_eq!(out, [], "once");
+        let live = e.live.clone();
+        drop(e);
+        live.goes_now();
+        assert_eq!(woke.load(Ordering::Relaxed), 1, "its capture ended");
     }
 
     /// The helper's session and the user's Floe's, both able to inject.

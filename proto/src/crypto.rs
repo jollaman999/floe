@@ -184,6 +184,15 @@ pub(crate) fn aead_key(cipher: Cipher, bytes: &[u8; 32]) -> LessSafeKey {
     LessSafeKey::new(UnboundKey::new(algorithm, bytes).expect("both ciphers take 32-byte keys"))
 }
 
+/// A number nobody can guess.
+pub fn random_word() -> Result<u64, ProtoError> {
+    let mut out = [0u8; size_of::<u64>()];
+    SystemRandom::new()
+        .fill(&mut out)
+        .map_err(|_| ProtoError::Random)?;
+    Ok(u64::from_be_bytes(out))
+}
+
 pub(crate) fn random() -> Result<[u8; RANDOM_LEN], ProtoError> {
     let mut out = [0u8; RANDOM_LEN];
     SystemRandom::new()

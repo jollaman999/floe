@@ -1,0 +1,551 @@
+//! The keys and buttons an input helper had yet to answer for as its
+//! client's user's Floe took the input over: which of them went in.
+//!
+//! The helper counts those that go in as the server does those it sends, on
+//! a [`Board`] that both see. Who asks closes it: the helper looks before it
+//! puts any in, and what comes to it after that goes in no more. So each goes
+//! in on one side, whatever holds the helper up, or if it is gone. Asked
+//! while it puts some in, nobody knows of these: what the system has down
+//! tells once it is gone, and until then they are left to it. A button takes
+//! Windows 20 ms, so that is not rare: one alone goes in here, if what the
+//! helper is at can be kept from going in later (`crate::stray`).
+//!
+//! Closing takes the word that the server gave the helper over its own
+//! connection, new each time the input comes to it. Nobody else can stop the
+//! helper with it.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use proto::{HelperNote, LatePress, Msg};
+
+/// What the helper and the user's Floe both see.
+#[derive(Debug, Default)]
+#[repr(C)]
+pub(crate) struct Board {
+    /// The word of who asked: a helper that has it puts in no more.
+    closed: AtomicU64,
+    /// See [`told`].
+    count: AtomicU64,
+}
+
+/// [`Board::count`] while some go in, or when it is not told: how many go in,
+/// from [`AT_ONCE`] on, none of them when that is not told, and how many went
+/// in before.
+const GOING: u64 = 1 << 31;
+const AT_ONCE: u32 = 24;
+const MOST_AT_ONCE: u64 = (GOING >> AT_ONCE) - 1;
+const COUNT: u64 = (1 << AT_ONCE) - 1;
+
+/// How many of those sent with `word` went in: the low half of the word, so
+/// that nobody learns it there, and the count, with `going` more on their
+/// way; not told when that is too many.
+fn told(word: u64, count: u64, going: Option<u64>) -> u64 {
+    let going = match going {
+        Some(0) if count <= COUNT => 0,
+        Some(n) if count <= COUNT && n <= MOST_AT_ONCE => GOING | n << AT_ONCE,
+        _ => return word << 32 | GOING,
+    };
+    word << 32 | going | count
+}
+
+/// How long it is looked again whether those that go in went in.
+const LOOKS_FOR: Duration = Duration::from_millis(50);
+
+/// How long the cursor waits for them (see [`settle`]): a helper that hangs
+/// in a press gets on by then or much later.
+const MOVES_AFTER: Duration = Duration::from_millis(200);
+
+impl Board {
+    /// All the helper tells.
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    /// Whether some go in, and how many.
+    fn going(&self) -> (bool, u64) {
+        let count = self.count.load(Ordering::SeqCst);
+        (count & GOING != 0, count >> AT_ONCE & MOST_AT_ONCE)
+    }
+
+    /// Whether the last word of the helper is that `other` has.
+    pub(crate) fn same_word(&self, other: &Board) -> bool {
+        let word = |b: &Board| b.count.load(Ordering::SeqCst) >> 32;
+        word(self) == word(other)
+    }
+}
+
+/// Waits, as the input comes here from the helper, until what it puts in went
+/// in: a press that hangs goes in where the cursor is by then, which stays
+/// where that was made meanwhile.
+pub(crate) fn settle(board: &Board, gone: impl Fn() -> bool) {
+    let since = Instant::now();
+    while let (true, 1..) = board.going()
+        && since.elapsed() < MOVES_AFTER
+        && !gone()
+    {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// What a helper put in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Put {
+    /// How many went in.
+    pub(crate) went: u64,
+    /// How many more may have.
+    pub(crate) doubt: u64,
+    /// It is gone: they went in by now or never do.
+    pub(crate) gone: bool,
+}
+
+/// Has the helper that was given `word` put in no more: how many it did,
+/// `None` when that is not known. `gone`: whether there is no such helper any
+/// more.
+pub(crate) fn ask(board: &Board, word: u64, gone: impl Fn() -> bool) -> Option<Put> {
+    // Before the count is read, as the helper writes that before it looks at
+    // this: one of the two sees the other.
+    board.closed.store(word, Ordering::SeqCst);
+    let since = Instant::now();
+    loop {
+        let last = since.elapsed() >= LOOKS_FOR;
+        // Before the count: what it did last is in that.
+        let gone = gone();
+        let count = board.count.load(Ordering::SeqCst);
+        if count >> 32 != word & u64::from(u32::MAX) {
+            return None;
+        }
+        let (going, doubt) = (count & GOING != 0, count >> AT_ONCE & MOST_AT_ONCE);
+        if going && doubt == 0 {
+            return None;
+        }
+        if !going || gone || last {
+            return Some(Put {
+                went: count & COUNT,
+                doubt: if going { doubt } else { 0 },
+                gone,
+            });
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Up to which of `presses`, the first one number `first`, none is to go in
+/// here, as they went in there or still do. `pressed`: whether the system has
+/// one down. `catches`: has a button the helper is still at not go in any
+/// more; whether it can.
+pub(crate) fn went_in(
+    put: Put,
+    first: u64,
+    presses: &[LatePress],
+    pressed: impl Fn(&LatePress) -> bool,
+    catches: impl Fn(&LatePress) -> bool,
+) -> Option<u64> {
+    if put.doubt == 0 {
+        return Some(put.went);
+    }
+    let at = usize::try_from((put.went + 1).checked_sub(first)?).ok()?;
+    let doubt = presses.get(at..at + put.doubt as usize)?;
+    if !put.gone {
+        if let [p] = doubt
+            && p.button.is_some()
+            && pressed(p) != p.down
+            && catches(p)
+            && pressed(p) != p.down
+        {
+            return Some(put.went);
+        }
+        // A key may be another without the one held down before it: that one
+        // is known to be down, or none goes in.
+        let unsure = |p: &LatePress| p.down && p.button.is_none() && !pressed(p);
+        return (!doubt.iter().any(unsure)).then_some(put.went + put.doubt);
+    }
+    if (1..doubt.len()).any(|i| doubt[..i].iter().any(|p| same(p, &doubt[i]))) {
+        return None;
+    }
+    let went = doubt.iter().take_while(|p| pressed(p) == p.down).count();
+    Some(put.went + went as u64)
+}
+
+/// The helper's side: the keys and buttons it puts in, from one
+/// [`Gate::stamp`] on.
+#[derive(Debug, Default)]
+pub(crate) struct Gate {
+    board: Option<&'static Board>,
+    /// The word, and how many of those the server sent on this connection
+    /// went in.
+    now: Option<(u64, u64)>,
+}
+
+impl Gate {
+    pub(crate) fn new(board: Option<&'static Board>) -> Gate {
+        Gate { board, now: None }
+    }
+
+    /// The server gave `word` after it sent `sent` of them.
+    pub(crate) fn stamp(&mut self, word: u64, sent: u64) {
+        self.now = Some((word, sent));
+        self.went(0, true);
+    }
+
+    /// The input came or went, or the connection ended: the word is for what
+    /// was before.
+    pub(crate) fn leaves(&mut self) {
+        self.now = None;
+    }
+
+    /// What goes in is counted for the user's Floe.
+    pub(crate) fn counts(&self) -> bool {
+        self.board.is_some() && self.now.is_some()
+    }
+
+    /// The user's Floe asked: what is here still is not to go in.
+    pub(crate) fn closed(&self) -> bool {
+        self.board
+            .zip(self.now)
+            .is_some_and(|(b, (word, _))| b.closed.load(Ordering::SeqCst) == word)
+    }
+
+    /// `n` are to go in now; false when they are not to. The count is told
+    /// only of those on the user's desktop (`shown`): when keys are typed on
+    /// a UAC prompt or the lock screen is nobody's to see.
+    pub(crate) fn goes(&mut self, n: u64, shown: bool) -> bool {
+        if let Some((b, (word, went))) = self.board.zip(self.now) {
+            let count = told(word, went, shown.then_some(n));
+            b.count.store(count, Ordering::SeqCst);
+        }
+        let goes = !self.closed();
+        if !goes {
+            self.went(0, shown);
+        }
+        goes
+    }
+
+    /// `n` of them went in.
+    pub(crate) fn went(&mut self, n: u64, shown: bool) {
+        let Some((word, went)) = &mut self.now else {
+            return;
+        };
+        *went += n;
+        if let Some(b) = self.board {
+            let count = told(*word, *went, shown.then_some(0));
+            b.count.store(count, Ordering::SeqCst);
+        }
+    }
+}
+
+/// What the user's Floe does about one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// It went in there, or is not to go in any more: only what is down is
+    /// put right ([`HelperNote::HoldsKey`], [`HelperNote::HoldsButton`]).
+    Holds(HelperNote),
+    /// It goes in here, as one made so many ms ago.
+    Goes(LatePress),
+}
+
+impl Step {
+    /// As the server would send it now.
+    pub(crate) fn msg(self) -> Msg {
+        match self {
+            Step::Holds(note) => Msg::Helper(note),
+            Step::Goes(p) => match p.button {
+                Some((button, _)) => Msg::Button {
+                    button,
+                    down: p.down,
+                },
+                None => Msg::Key {
+                    code: p.code,
+                    down: p.down,
+                },
+            },
+        }
+    }
+}
+
+fn holds(p: &LatePress, down: bool) -> Step {
+    Step::Holds(match p.button {
+        Some((button, _)) => HelperNote::HoldsButton { button, down },
+        None => HelperNote::HoldsKey { code: p.code, down },
+    })
+}
+
+fn same(a: &LatePress, b: &LatePress) -> bool {
+    (a.code, a.button.map(|b| b.0)) == (b.code, b.button.map(|b| b.0))
+}
+
+/// What to do about `presses`, oldest first and the first one number `first`,
+/// of which those up to number `went` went in at the helper, or are left to
+/// it ([`went_in`]); `None` when that is not known.
+pub(crate) fn steps(first: u64, presses: &[LatePress], went: Option<u64>) -> Vec<Step> {
+    let there = went.map_or(u64::MAX, |n| (n + 1).saturating_sub(first));
+    let there = usize::try_from(there).map_or(presses.len(), |n| n.min(presses.len()));
+    let (there, here) = presses.split_at(there);
+    let mut steps = Vec::new();
+    for (i, p) in there.iter().enumerate() {
+        if !there[i + 1..].iter().any(|q| same(p, q)) {
+            steps.push(holds(p, p.down));
+        }
+    }
+    // One let go of here was down before.
+    for (i, p) in here.iter().enumerate() {
+        if !p.down && !there.iter().chain(&here[..i]).any(|q| same(p, q)) {
+            steps.push(holds(p, true));
+        }
+    }
+    steps.extend(here.iter().map(|&p| Step::Goes(p)));
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: u32, down: bool) -> LatePress {
+        LatePress {
+            code,
+            button: None,
+            down,
+            ago_ms: 0,
+        }
+    }
+
+    fn button(down: bool) -> LatePress {
+        LatePress {
+            code: 0,
+            button: Some((1, (10, 20))),
+            down,
+            ago_ms: 0,
+        }
+    }
+
+    /// A word whose halves differ.
+    fn word(n: u64) -> u64 {
+        (n + 100) << 32 | n
+    }
+
+    fn gate() -> (Gate, &'static Board) {
+        let board: &'static Board = Box::leak(Box::default());
+        (Gate::new(Some(board)), board)
+    }
+
+    /// Asks one that is still there.
+    fn went(board: &Board, word: u64) -> Option<u64> {
+        let put = ask(board, word, || false)?;
+        assert_eq!((put.doubt, put.gone), (0, false));
+        Some(put.went)
+    }
+
+    #[test]
+    fn what_a_helper_put_in_is_told_and_the_last_it_does() {
+        let (mut g, b) = gate();
+        assert!(g.goes(1, true), "a server that gives no word");
+        g.went(1, true);
+        assert_eq!(went(b, word(7)), None);
+        g.stamp(word(8), 100);
+        for asked in [word(9), 8, 0] {
+            went(b, asked);
+            assert!(g.goes(1, true), "{asked} does not stop it");
+            g.went(1, true);
+        }
+        assert_eq!(went(b, word(8)), Some(103));
+        assert!(g.closed());
+        assert!(!g.goes(1, true), "asked, it puts in no more");
+        assert_eq!(went(b, word(8)), Some(103));
+        g.leaves();
+        assert_eq!(went(b, word(8)), Some(103), "asked once its input went");
+        assert!(!g.closed());
+        g.stamp(word(10), 200);
+        assert!(g.goes(1, true));
+        g.went(2, true);
+        assert_eq!(went(b, word(10)), Some(202));
+        // One that had yet to hear its word goes by it all the same.
+        went(b, word(11));
+        g.stamp(word(11), 300);
+        assert!(!g.goes(1, true));
+    }
+
+    #[test]
+    fn a_helper_asked_as_it_puts_some_in_tells_how_many() {
+        let (mut g, b) = gate();
+        g.stamp(word(7), 40);
+        assert!(g.goes(2, true));
+        let put = |doubt, gone| {
+            Some(Put {
+                went: 40,
+                doubt,
+                gone,
+            })
+        };
+        assert_eq!(ask(b, word(7), || false), put(2, false));
+        assert_eq!(ask(b, word(7), || true), put(2, true));
+        g.went(2, true);
+        assert_eq!(went(b, word(7)), Some(42), "it got on");
+        assert!(!g.goes(1, true), "no more go in all the same");
+    }
+
+    #[test]
+    fn the_cursor_waits_for_what_a_helper_puts_in_and_no_other() {
+        let (mut g, b) = gate();
+        let waited = |gone| {
+            let since = Instant::now();
+            settle(b, || gone);
+            since.elapsed() >= MOVES_AFTER
+        };
+        assert!(!g.counts());
+        g.stamp(word(7), 40);
+        assert!(g.counts() && !Gate::new(None).counts());
+        assert!(!waited(false), "none goes in");
+        assert!(g.goes(1, true));
+        assert!(waited(false), "not for ever");
+        assert!(!waited(true), "it never does");
+        thread::scope(|s| {
+            let settles = s.spawn(|| settle(b, || false));
+            thread::sleep(Duration::from_millis(20));
+            assert!(!settles.is_finished());
+            g.went(1, true);
+        });
+        assert!(g.goes(1, false));
+        assert!(!waited(false), "not told");
+    }
+
+    #[test]
+    fn too_many_are_not_told() {
+        for (n, sent) in [(MOST_AT_ONCE + 1, 0), (1, COUNT + 1)] {
+            let (mut g, b) = gate();
+            g.stamp(word(7), sent);
+            assert!(g.goes(n, true));
+            assert_eq!(ask(b, word(7), || true), None);
+        }
+    }
+
+    #[test]
+    fn those_in_doubt_go_in_here_when_the_system_has_them_not_from_a_helper_gone() {
+        let all = [
+            key(29, true),
+            button(true),
+            button(false),
+            key(46, true),
+            key(46, false),
+        ];
+        let put = |went, doubt, gone| Put { went, doubt, gone };
+        // All that is said to be down is that.
+        let ask = |put, down: &[u32]| went_in(put, 5, &all, |p| down.contains(&p.code), |_| false);
+        assert_eq!(ask(put(6, 0, false), &[]), Some(6), "none in doubt");
+        // Number 6, a press of the button (code 0 here).
+        assert_eq!(ask(put(5, 1, true), &[29]), Some(5), "it never does");
+        assert_eq!(ask(put(5, 1, true), &[29, 0]), Some(6), "it did");
+        // Number 7, its release.
+        assert_eq!(ask(put(6, 1, true), &[29, 0]), Some(6));
+        assert_eq!(ask(put(6, 1, true), &[29]), Some(7));
+        // Several at once: in order.
+        assert_eq!(ask(put(4, 2, true), &[]), Some(4));
+        assert_eq!(ask(put(4, 2, true), &[29]), Some(5));
+        assert_eq!(ask(put(4, 2, true), &[29, 0]), Some(6));
+        assert_eq!(ask(put(5, 2, true), &[29]), None, "pressed or never");
+        // One that is still there may put them in later.
+        assert_eq!(ask(put(5, 1, false), &[29]), Some(6));
+        assert_eq!(ask(put(6, 1, false), &[29, 0]), Some(7));
+        assert_eq!(ask(put(4, 1, false), &[]), None, "Ctrl of what follows");
+        assert_eq!(ask(put(4, 1, false), &[29]), Some(5), "it is down");
+        assert_eq!(ask(put(7, 1, false), &[29]), None);
+        assert_eq!(ask(put(7, 1, false), &[29, 46]), Some(8));
+        // Unless it can be kept from it: then one goes in here.
+        let caught = |put, down: &[u32]| {
+            went_in(
+                put,
+                5,
+                &all,
+                |p| down.contains(&p.code),
+                |p| p.button.is_some(),
+            )
+        };
+        assert_eq!(caught(put(5, 1, false), &[29]), Some(5));
+        assert_eq!(caught(put(5, 1, false), &[29, 0]), Some(6), "it is down");
+        assert_eq!(caught(put(6, 1, false), &[29, 0]), Some(6));
+        assert_eq!(caught(put(6, 1, false), &[29]), Some(7), "it is up");
+        assert_eq!(caught(put(5, 2, false), &[29]), Some(7), "not one alone");
+        // Not all of those are there.
+        assert_eq!(ask(put(9, 1, true), &[]), None);
+        assert_eq!(ask(put(3, 1, true), &[]), None);
+    }
+
+    #[test]
+    fn keys_on_another_desktop_leave_no_trace() {
+        let (mut g, b) = gate();
+        g.stamp(word(7), 5);
+        let mut seen = Vec::new();
+        for n in 1..4 {
+            assert!(g.goes(1, false));
+            seen.push(b.count.load(Ordering::SeqCst));
+            g.went(n, false);
+            seen.push(b.count.load(Ordering::SeqCst));
+        }
+        seen.dedup();
+        assert_eq!(seen.len(), 1, "{seen:x?}");
+        assert!(g.goes(1, true));
+        g.went(1, true);
+        assert_eq!(went(b, word(7)), Some(12), "counted all the while");
+    }
+
+    #[test]
+    fn each_goes_in_on_one_side_whenever_it_is_asked() {
+        for round in 0..200 {
+            let (mut g, b) = gate();
+            g.stamp(word(round), 0);
+            let helper = thread::spawn(move || {
+                let mut put = 0;
+                while put < 100_000 && g.goes(1, true) {
+                    put += 1;
+                    g.went(1, true);
+                }
+                put
+            });
+            thread::sleep(Duration::from_micros(round));
+            let said = went(b, word(round));
+            let put = helper.join().unwrap();
+            assert_eq!(said, Some(put));
+        }
+    }
+
+    #[test]
+    fn what_did_not_go_in_there_goes_in_here_in_order() {
+        let all = [
+            key(29, true),
+            button(true),
+            button(false),
+            key(46, true),
+            key(29, false),
+        ];
+        let goes = |p: &[LatePress]| p.iter().map(|&p| Step::Goes(p)).collect::<Vec<_>>();
+        assert_eq!(steps(5, &all, Some(4)), goes(&all), "none went in there");
+        let mut want = vec![holds(&all[0], true), holds(&all[1], true)];
+        want.extend(goes(&all[2..]));
+        assert_eq!(steps(5, &all, Some(6)), want);
+        assert_eq!(
+            steps(5, &all, Some(9)),
+            [
+                holds(&all[2], false),
+                holds(&all[3], true),
+                holds(&all[4], false)
+            ],
+            "all did"
+        );
+        assert_eq!(steps(5, &all, None), steps(5, &all, Some(9)), "not known");
+    }
+
+    #[test]
+    fn what_was_down_before_is_let_go_of_here() {
+        let up = [button(false), key(30, false)];
+        assert_eq!(
+            steps(3, &up, Some(2)),
+            [
+                holds(&up[0], true),
+                holds(&up[1], true),
+                Step::Goes(up[0]),
+                Step::Goes(up[1])
+            ]
+        );
+    }
+}

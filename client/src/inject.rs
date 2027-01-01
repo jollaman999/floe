@@ -7,12 +7,12 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SendError, Sender, TryIter};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 use proto::{
-    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Frac, Motion, SUBPIXELS,
-    Spot,
+    BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, Frac, LatePress, Motion,
+    SUBPIXELS, Spot,
 };
 
 /// evdev button codes (linux/input-event-codes.h).
@@ -606,6 +606,16 @@ pub enum Cmd {
         button: u8,
         down: bool,
     },
+    /// The input helper counts the keys and buttons that go in from now on
+    /// (`proto::HelperNote::Word`).
+    Word {
+        word: u64,
+        sent: u64,
+    },
+    /// The keys and buttons that follow were made so many ms ago, 0 as they
+    /// come (see `crate::late`). The system is told: two clicks a while
+    /// apart, which go in at once, are no double click.
+    Ago(u32),
 }
 
 /// Drops the keys, buttons and wheel of `batch` that came before the input
@@ -752,8 +762,11 @@ const STEP_FIRST: usize = 8;
 /// How the injector gets on with the commands sent.
 #[derive(Debug, Default)]
 struct Went {
-    /// Commands applied so far.
+    /// Commands sent and applied so far, through the queue or not.
+    sent: AtomicU64,
     applied: AtomicU64,
+    /// Told when more were applied (see [`CmdSender::settled`]).
+    more: (Mutex<()>, Condvar),
     /// See [`Steps`].
     steps: Arc<AtomicU64>,
     /// See [`CmdSender::set_hung`].
@@ -762,6 +775,15 @@ struct Went {
     /// took off the queue.
     kept: AtomicU64,
     kept_taken: AtomicU64,
+}
+
+impl Went {
+    fn applied(&self, n: usize) {
+        self.applied.fetch_add(n as u64, Ordering::AcqRel);
+        // Not between the look and the wait of who waits.
+        drop(self.more.0.lock());
+        self.more.1.notify_all();
+    }
 }
 
 impl CmdSender {
@@ -773,6 +795,7 @@ impl CmdSender {
         if cmd == Cmd::Kept {
             self.went.kept.fetch_add(1, Ordering::AcqRel);
         }
+        self.went.sent.fetch_add(1, Ordering::AcqRel);
         self.tx
             .send(cmd)
             .inspect(|_| self.follow(cmd))
@@ -794,6 +817,24 @@ impl CmdSender {
         self.backlog
             .as_ref()
             .is_none_or(|b| b.load(Ordering::Acquire) == 0)
+    }
+
+    /// Waits, up to `most`, until the commands sent before were applied, also
+    /// those another thread applies itself ([`DirectMotion::commands`]);
+    /// whether they were.
+    pub fn settled(&self, most: Duration) -> bool {
+        let sent = self.went.sent.load(Ordering::Acquire);
+        // Without a count nobody tells what was applied.
+        let counted = self.backlog.is_some();
+        let done = || !counted || self.went.applied.load(Ordering::Acquire) >= sent;
+        if done() {
+            return true;
+        }
+        let (told, more) = &self.went.more;
+        let told = told.lock().unwrap_or_else(|e| e.into_inner());
+        let waited = more.wait_timeout_while(told, most, |()| !done());
+        drop(waited);
+        done()
     }
 
     /// While commands wait to be applied: how many were so far, and how many
@@ -879,8 +920,8 @@ impl CmdReceiver {
     /// lock [`DirectMotion::motion`] takes, after applying them, so a motion
     /// never goes in ahead of a command sent before it.
     pub fn applied(&self, n: usize) {
-        self.went.applied.fetch_add(n as u64, Ordering::AcqRel);
         self.backlog.fetch_sub(n, Ordering::AcqRel);
+        self.went.applied(n);
     }
 
     /// [`drop_stale`] once the injector was found to hang. Call it once for
@@ -996,6 +1037,19 @@ pub trait DirectMotion: Send + Sync {
     fn helper_notes(&self) -> bool {
         false
     }
+
+    /// See [`MoveNow::helper_settles`].
+    fn helper_settles(&self) {}
+
+    /// See [`MoveNow::own_front`].
+    fn own_front(&self) -> Option<Duration> {
+        None
+    }
+
+    /// See [`MoveNow::helper_put_in`].
+    fn helper_put_in(&self, _word: u64, _first: u64, _presses: &[LatePress]) -> Option<u64> {
+        None
+    }
 }
 
 /// What an injector does with a motion injected on the motion thread.
@@ -1008,6 +1062,24 @@ pub trait MoveNow: Send {
     /// The injector goes along with an input helper that takes all of the
     /// client's input (see [`proto::KEEPALIVE_HELPER`]).
     const HELPER_NOTES: bool = false;
+
+    /// Waits for what the input helper of this computer is putting in, before
+    /// the cursor moves here (see `crate::late`).
+    fn helper_settles() {}
+
+    /// For how long the window in front has been, with no other between:
+    /// `None` for one that is not the user's own, and when that is not known.
+    fn own_front() -> Option<Duration> {
+        None
+    }
+
+    /// Has the input helper of this computer that was given `word`
+    /// (`proto::HelperNote::Word`) put in no more keys and buttons: up to
+    /// which of `presses`, the first one number `first`, none is to go in
+    /// here, `None` when that is not known (see `crate::late`).
+    fn helper_put_in(_word: u64, _first: u64, _presses: &[LatePress]) -> Option<u64> {
+        None
+    }
 
     /// Like applying `Cmd::Motion(p)` alone, without allocating; false when
     /// the injector cannot inject any more.
@@ -1031,6 +1103,18 @@ pub trait MoveNow: Send {
 impl<T: MoveNow> MoveNow for Option<T> {
     const FRACTIONS: bool = T::FRACTIONS;
     const HELPER_NOTES: bool = T::HELPER_NOTES;
+
+    fn helper_settles() {
+        T::helper_settles();
+    }
+
+    fn own_front() -> Option<Duration> {
+        T::own_front()
+    }
+
+    fn helper_put_in(word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
+        T::helper_put_in(word, first, presses)
+    }
 
     fn move_now(&mut self, p: Pos) -> bool {
         self.as_mut().is_some_and(|t| t.move_now(p))
@@ -1166,6 +1250,9 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
         now: &mut Vec<Cmd>,
         decide: &mut dyn FnMut(&mut Order, &mut Vec<Cmd>),
     ) -> bool {
+        // As one more, until it is in the queue or went in: another thread may
+        // answer a ping meanwhile.
+        cmds.went.sent.fetch_add(1, Ordering::AcqRel);
         let inner = self.lock_soon();
         let mut o = lock_order(order);
         decide(&mut o, now);
@@ -1173,11 +1260,15 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
         // right now, with the injector locked, or counted in the queue; one
         // decided on later finds these counted.
         let Some(mut inner) = inner.filter(|_| self.backlog.load(Ordering::Acquire) == 0) else {
-            return now.iter().all(|&c| cmds.send(c).is_ok());
+            let queued = now.iter().all(|&c| cmds.send(c).is_ok());
+            cmds.went.applied(1);
+            return queued;
         };
         drop(o);
         now.iter().for_each(|&c| cmds.follow(c));
-        inner.cmds_now(now) || now.iter().all(|&c| cmds.send(c).is_ok())
+        let went = inner.cmds_now(now) || now.iter().all(|&c| cmds.send(c).is_ok());
+        cmds.went.applied(1);
+        went
     }
 
     fn working(&self) -> Option<u64> {
@@ -1191,6 +1282,18 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
 
     fn helper_notes(&self) -> bool {
         T::HELPER_NOTES
+    }
+
+    fn helper_settles(&self) {
+        T::helper_settles();
+    }
+
+    fn own_front(&self) -> Option<Duration> {
+        T::own_front()
+    }
+
+    fn helper_put_in(&self, word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
+        T::helper_put_in(word, first, presses)
     }
 }
 
@@ -1786,7 +1889,9 @@ impl Tally {
             | Cmd::Beside { .. }
             | Cmd::Kept
             | Cmd::HoldsKey { .. }
-            | Cmd::HoldsButton { .. } => return,
+            | Cmd::HoldsButton { .. }
+            | Cmd::Word { .. }
+            | Cmd::Ago(_) => return,
         }
         if paused {
             self.off_turn += 1;
@@ -1922,6 +2027,14 @@ impl State {
             _ => None,
         }));
         self.overdue_at = Some(Instant::now());
+    }
+
+    /// What goes in is counted (see `crate::late`): the client's other
+    /// connection goes on from there, and puts right what went in too late.
+    /// It may have pressed that again itself.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn is_counted(&mut self) {
+        self.overdue.clear();
     }
 
     /// The cursor went over to another screen and stays where it crossed,
@@ -2071,7 +2184,7 @@ impl State {
                     out.push(self.screen.out_of_sight(y).move_to());
                 }
             }
-            Cmd::Turn | Cmd::Helped(_) => {}
+            Cmd::Turn | Cmd::Helped(_) | Cmd::Word { .. } | Cmd::Ago(_) => {}
             Cmd::Beside { here } => self.away = !self.entered && !here,
             Cmd::Kept => {
                 self.lost = None;
@@ -2138,6 +2251,65 @@ mod tests {
 
     fn one() -> Screen {
         Screen::new(vec![rect(0, 0, 1920, 1080)]).unwrap()
+    }
+
+    #[test]
+    fn what_another_thread_puts_in_itself_is_waited_for() {
+        /// Takes until it is told to get on.
+        struct Slow(mpsc::Sender<()>, mpsc::Receiver<()>);
+        impl MoveNow for Slow {
+            fn cmds_now(&mut self, _: &mut Vec<Cmd>) -> bool {
+                self.0.send(()).unwrap();
+                self.1.recv().unwrap();
+                true
+            }
+            fn move_now(&mut self, _: Pos) -> bool {
+                true
+            }
+        }
+        let (tx, rx) = cmd_channel();
+        let (at_it, is_at_it) = mpsc::channel();
+        let (on, goes_on) = mpsc::channel();
+        let shared = Shared::new(Slow(at_it, goes_on), &rx);
+        let order = Mutex::new(Order::default());
+        let short = Duration::from_millis(20);
+        thread::scope(|s| {
+            s.spawn(|| {
+                let down = Cmd::Button {
+                    button: 1,
+                    down: true,
+                };
+                shared.commands(&order, &tx, &mut Vec::new(), &mut |_, now| now.push(down))
+            });
+            is_at_it.recv().unwrap();
+            let settled = tx.settled(short);
+            on.send(()).unwrap();
+            assert!(!settled, "it was going in");
+            assert!(tx.settled(Duration::from_secs(20)));
+        });
+    }
+
+    #[test]
+    fn what_was_sent_before_is_waited_for_and_no_more() {
+        let (tx, rx) = cmd_channel();
+        let short = Duration::from_millis(20);
+        assert!(tx.settled(Duration::ZERO), "nothing was sent");
+        tx.send(Cmd::Stir).unwrap();
+        tx.send(Cmd::Stir).unwrap();
+        assert!(!tx.settled(short));
+        rx.applied(1);
+        assert!(!tx.settled(short), "one of two");
+        thread::scope(|s| {
+            let waits = s.spawn(|| tx.settled(Duration::from_secs(20)));
+            // More of them come all the while: one is always left.
+            while !waits.is_finished() {
+                tx.send(Cmd::Stir).unwrap();
+                rx.applied(1);
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(waits.join().unwrap());
+        });
+        assert!(!tx.settled(short), "the last");
     }
 
     #[test]
@@ -2539,7 +2711,7 @@ mod tests {
         let long_ago = Instant::now().checked_sub(OVERDUE).unwrap();
         // Ctrl was held before; A and the button were taken off the queue,
         // and went in at once or only after the input went elsewhere.
-        let let_go = |since: Instant, on_time: &[Cmd]| {
+        let let_go = |since: Instant, on_time: &[Cmd], there: bool| {
             let mut s = State::new(one());
             let mut out = Vec::new();
             s.handle(enter, &mut out);
@@ -2549,6 +2721,9 @@ mod tests {
             s.went_in(&batch, since);
             on_time.iter().for_each(|&c| s.handle(c, &mut out));
             out.clear();
+            if there {
+                s.is_counted();
+            }
             s.handle(Cmd::Kept, &mut out);
             assert_eq!(s.pressed().count(), 0);
             // Told once.
@@ -2559,9 +2734,11 @@ mod tests {
             assert_eq!(again, []);
             out
         };
-        assert_eq!(let_go(long_ago, &[]), [left_up, up(30)]);
-        assert_eq!(let_go(long_ago, &[key(30, false)]), [left_up]);
-        assert_eq!(let_go(Instant::now(), &[]), []);
+        assert_eq!(let_go(long_ago, &[], false), [left_up, up(30)]);
+        assert_eq!(let_go(long_ago, &[key(30, false)], false), [left_up]);
+        assert_eq!(let_go(Instant::now(), &[], false), []);
+        // The user may hold them there by now.
+        assert_eq!(let_go(long_ago, &[], true), []);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, JoinHandle, Thread};
@@ -29,6 +29,7 @@ use crate::drag_out::{self, DragOut, Pointer};
 use crate::inject::{
     Cmd, CmdSender, DirectMotion, Order, Pos, Screen, lock_order, queue_commands, queue_motions,
 };
+use crate::late::{self, Step};
 use crate::{ClientConfig, ClientError};
 use proto::sock::PrivateClone;
 
@@ -104,6 +105,12 @@ pub(crate) trait Turn: Send + Sync {
     /// goes, the user's Floe for a drag of files that comes to it.
     fn mine_helped(&self) -> bool {
         self.mine()
+    }
+
+    /// Whether the window in front is the user's own: not an administrator's,
+    /// nor none, nor one not known. [`Event::Look`] comes as it changes.
+    fn own_front(&self) -> bool {
+        false
     }
 
     /// Whether the turn may change: then the client asks for it, and looks
@@ -531,6 +538,7 @@ fn wait_conn(
     let mut said = !mode.helper;
     // The last drag from the server told to be over.
     let mut drags_told = 0;
+    let mut front_told = (0, false);
     let mut beat = Beat::default();
     tell_turn(conn, mode, &mut said);
     let mut settle = Settle::new(screen.clone());
@@ -568,6 +576,7 @@ fn wait_conn(
                 turn_at = Instant::now();
                 conn.beat(&mut beat);
                 tell_drags(conn, &mut drags_told);
+                tell_front(conn, mode, &mut front_told);
                 status.set_rate(conn.helped.rate());
                 if let Some(again) = &conn.files_again {
                     again.look();
@@ -682,6 +691,9 @@ struct Helped {
     control: AtomicU64,
     pings: Mutex<Pings>,
     heard: Mutex<Heard>,
+    /// How often the server asked to be told of the window in front
+    /// (`proto::HelperNote::AskFront`).
+    fronts: AtomicU32,
     /// To the main loop, for [`Event::Look`].
     events: OnceLock<Sender<Event>>,
 }
@@ -806,6 +818,22 @@ fn tell_drags(conn: &Connection, told: &mut u32) {
     if over != *told && conn.helped.on() && conn.cmds.idle() {
         *told = over;
         conn.send(Msg::Helper(HelperNote::DragDone(over)));
+    }
+}
+
+/// Tells the server that asked for it whether the window in front is the
+/// user's own, if it was not `told` that since it asked last
+/// (`proto::HelperNote::AskFront`).
+fn tell_front(conn: &Connection, mode: &Mode, told: &mut (u32, bool)) {
+    let asked = conn.helped.fronts.load(Ordering::Acquire);
+    if asked == 0 {
+        return;
+    }
+    let now = (asked, mode.turn.own_front());
+    if now != *told {
+        *told = now;
+        let own_ms = now.1.into();
+        conn.send(Msg::Helper(HelperNote::Front { n: 0, own_ms }));
     }
 }
 
@@ -1503,6 +1531,7 @@ fn kind(m: &Msg) -> &'static str {
         Msg::DragLanded { .. } => "DragLanded",
         Msg::Turn { .. } => "Turn",
         Msg::Helper(_) => "Helper",
+        Msg::Late { .. } => "Late",
     }
 }
 
@@ -1525,6 +1554,7 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
         Msg::Helper(HelperNote::Kept) => Cmd::Kept,
         Msg::Helper(HelperNote::HoldsKey { code, down }) => Cmd::HoldsKey { code, down },
         Msg::Helper(HelperNote::HoldsButton { button, down }) => Cmd::HoldsButton { button, down },
+        Msg::Helper(HelperNote::Word { word, sent }) => Cmd::Word { word, sent },
         _ => return None,
     })
 }
@@ -1538,6 +1568,8 @@ struct Injecting<'a> {
     /// Kept from press to press.
     now: Vec<Cmd>,
     path: Vec<Pos>,
+    /// Where the cursor entered last.
+    entered: Option<Pos>,
 }
 
 impl Injecting<'_> {
@@ -1569,7 +1601,41 @@ impl Injecting<'_> {
         }
     }
 
+    /// Puts in what [`late::steps`] has of keys and buttons the input helper
+    /// had yet to answer for, all at once: no motion comes between a button
+    /// and where it was made. The cursor is where it was after that. False
+    /// when the injector is gone.
+    fn late(&mut self, steps: &[Step]) -> bool {
+        let pointer = self.pointer;
+        let decide = &mut |o: &mut Order, now: &mut Vec<Cmd>| {
+            now.clear();
+            let mut moved = false;
+            for step in steps {
+                if let Step::Goes(p) = step {
+                    now.push(Cmd::Ago(p.ago_ms.max(1)));
+                    if let Some((_, (x, y))) = p.button {
+                        now.push(Cmd::Motion(Pos::new(x, y)));
+                        moved = true;
+                    }
+                }
+                now.extend(command_of(&step.msg()));
+            }
+            now.push(Cmd::Ago(0));
+            if moved && let Some(at) = o.at().or(self.entered) {
+                now.push(Cmd::Motion(at));
+                pointer.moved(at.x, at.y);
+            }
+        };
+        match self.direct {
+            Some(d) => d.commands(self.order, self.cmds, &mut self.now, decide),
+            None => queue_commands(self.order, self.cmds, &mut self.now, decide),
+        }
+    }
+
     fn command(&mut self, c: Cmd) -> bool {
+        if let Cmd::Enter { x, y } = c {
+            self.entered = Some(Pos::new(x, y));
+        }
         match c {
             Cmd::Button { .. } | Cmd::Key { .. } | Cmd::Wheel { .. } => {
                 self.put(Some(c), |_, _| {})
@@ -1618,6 +1684,11 @@ impl Beat {
         self.hung
     }
 }
+
+/// How long the answer to a ping waits for what came before it to go in, on a
+/// client whose input helper takes its input: a button takes Windows 20 ms.
+/// The next ping's answer tells of what takes longer.
+const ANSWER_WAIT: Duration = Duration::from_millis(300);
 
 /// Whether the injector hangs, as a ping came; the commands it leaves
 /// waiting are then dropped if the input goes elsewhere meanwhile.
@@ -1781,6 +1852,7 @@ fn control_loop(
         pointer,
         now: Vec::new(),
         path: Vec::new(),
+        entered: None,
     };
     let (mut beat, mut late) = (Beat::default(), Late::default());
     helped.heard().came(Instant::now());
@@ -1935,6 +2007,41 @@ fn control_loop(
             }
             m => m,
         };
+        if let Msg::Late {
+            word,
+            first,
+            presses,
+        } = &msg
+        {
+            // As for a `ButtonAt`: no press is kept back for a drag. One going
+            // on here has the buttons, and none go in past it.
+            if let Some(at) = inject.entered {
+                let _ = drag.cmd(Cmd::Motion(at));
+            }
+            let went = drag
+                .idle()
+                .then(|| direct.and_then(|d| d.helper_put_in(*word, *first, presses)))
+                .flatten();
+            let steps = late::steps(*first, presses, went);
+            let goes = steps.iter().filter(|s| matches!(s, Step::Goes(_)));
+            log(format!(
+                "the input helper had yet to answer for {} key(s) and button(s): {}",
+                presses.len(),
+                match went {
+                    Some(_) => format!("{} of them go in here", goes.count()),
+                    None => "none go in here, as it does not say which went in, or another \
+                             window is in front"
+                        .into(),
+                }
+            ));
+            for step in &steps {
+                drag_out.msg(&step.msg(), &clip);
+            }
+            if !inject.late(&steps) {
+                return "injector stopped".into();
+            }
+            continue;
+        }
         if drag_out.msg(&msg, &clip) {
             continue;
         }
@@ -1955,7 +2062,12 @@ fn control_loop(
             _ => {}
         }
         match &msg {
-            Msg::Enter { x, y } => log(format!("enter at ({x}, {y})")),
+            Msg::Enter { x, y } => {
+                if let Some(d) = direct {
+                    d.helper_settles();
+                }
+                log(format!("enter at ({x}, {y})"));
+            }
             Msg::Leave => log("leave"),
             Msg::Turn { mine: false } => {
                 log("the input goes to this client's other connection: letting go of what is held")
@@ -1974,6 +2086,9 @@ fn control_loop(
         match &msg {
             // Unanswered, the server sends the input to the other side.
             Msg::Ping { .. } if helped.on() && hangs(&mut beat, cmds, direct) => {}
+            // The answer says that what came before went in, also what went
+            // through the queue as the injector was busy.
+            Msg::Ping { .. } if helped.on() && !cmds.settled(ANSWER_WAIT) => {}
             Msg::Ping { t_us } => {
                 if out.send(Out::Send(Msg::Pong { t_us: *t_us })).is_err() {
                     return "writer stopped".into();
@@ -2004,6 +2119,19 @@ fn control_loop(
                     return "injector stopped".into();
                 }
                 helped.set(on);
+            }
+            if note == HelperNote::AskFront(0) {
+                helped.fronts.fetch_add(1, Ordering::AcqRel);
+                helped.look();
+            } else if let HelperNote::AskFront(n) = note {
+                let own = direct.and_then(|d| d.own_front());
+                let own_ms = own.map_or(0, |own| {
+                    u32::try_from(own.as_millis()).unwrap_or(u32::MAX).max(1)
+                });
+                let front = Msg::Helper(HelperNote::Front { n, own_ms });
+                if out.send(Out::Send(front)).is_err() {
+                    return "writer stopped".into();
+                }
             }
             if let HelperNote::Rate { hz, live } = note {
                 helped.set_rate(Some(if live { Rate::Live(hz) } else { Rate::Last(hz) }));
@@ -2299,7 +2427,7 @@ fn keepalive_x(direct: Option<&dyn DirectMotion>) -> i32 {
         0
     };
     let helper = if direct.is_some_and(|d| d.helper_notes()) {
-        proto::KEEPALIVE_HELPER
+        proto::KEEPALIVE_HELPER | proto::KEEPALIVE_LATE
     } else {
         0
     };
@@ -4162,6 +4290,67 @@ mod tests {
     }
 
     #[test]
+    fn what_a_helper_left_goes_in_where_it_was_made_and_the_cursor_back() {
+        use crate::inject::{Shared, cmd_channel};
+        let (cmds, rx) = cmd_channel();
+        let shared = Shared::new(Log(Vec::new()), &rx);
+        let order = Mutex::new(Order::default());
+        let system = crate::drag_out::System {
+            source: Box::new(|| None),
+            monitors: Box::new(Vec::new),
+            sink_dirs: Box::new(|_| Vec::new()),
+            local: Box::new(|| None),
+        };
+        let pointer = DragOut::new(system, Box::new(|_| {})).pointer();
+        let mut inject = Injecting {
+            cmds: &cmds,
+            direct: Some(&shared),
+            order: &order,
+            pointer: &pointer,
+            now: Vec::new(),
+            path: Vec::new(),
+            entered: Some(Pos::new(700, 8)),
+        };
+        let press = |code, button, down, ago_ms| proto::LatePress {
+            code,
+            button,
+            down,
+            ago_ms,
+        };
+        let at = Some((1, (30, 40)));
+        let all = [
+            press(29, None, true, 510),
+            press(0, at, true, 400),
+            press(0, at, false, 0),
+        ];
+        assert!(inject.late(&late::steps(9, &all, Some(9))));
+        let left = |down| Cmd::Button { button: 1, down };
+        let to = |x, y| Cmd::Motion(Pos::new(x, y));
+        assert_eq!(
+            std::mem::take(&mut shared.lock().0),
+            [
+                Cmd::HoldsKey {
+                    code: 29,
+                    down: true
+                },
+                Cmd::Ago(400),
+                to(30, 40),
+                left(true),
+                Cmd::Ago(1),
+                to(30, 40),
+                left(false),
+                Cmd::Ago(0),
+                to(700, 8),
+            ]
+        );
+        // Not known which went in: none goes in twice.
+        assert!(inject.late(&late::steps(9, &all, None)));
+        let got = std::mem::take(&mut shared.lock().0);
+        let goes = |c: &Cmd| matches!(c, Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Motion(_));
+        assert!(!got.iter().any(goes), "{got:?}");
+    }
+
+    #[test]
     fn the_keepalives_ask_for_fractions_only_where_they_go_in() {
         use crate::inject::{MoveNow, Shared, cmd_channel};
         struct Fine;
@@ -4182,7 +4371,10 @@ mod tests {
             proto::KEEPALIVE_FRACTIONS | strokes
         );
         let noted = Shared::new(Noted, &rx);
-        assert_eq!(keepalive_x(Some(&noted)), proto::KEEPALIVE_HELPER | strokes);
+        assert_eq!(
+            keepalive_x(Some(&noted)),
+            proto::KEEPALIVE_HELPER | proto::KEEPALIVE_LATE | strokes
+        );
     }
 
     #[test]
@@ -5079,6 +5271,83 @@ mod tests {
     }
 
     #[test]
+    fn what_a_helper_left_goes_in_right_after_the_cursor_entered() {
+        use crate::inject::{MoveNow, Shared, cmd_channel};
+        /// One whose helper put in as many as the word says.
+        struct Asked;
+        static SETTLED: AtomicBool = AtomicBool::new(false);
+        impl MoveNow for Asked {
+            fn helper_settles() {
+                SETTLED.store(true, Ordering::Release);
+            }
+            fn helper_put_in(word: u64, _: u64, _: &[proto::LatePress]) -> Option<u64> {
+                Some(word)
+            }
+            fn move_now(&mut self, _: Pos) -> bool {
+                true
+            }
+        }
+        let (listener, _udp) = loopback_ports();
+        let (cmd_tx, cmd_rx) = cmd_channel();
+        let shared = Arc::new(Shared::new(Asked, &cmd_rx));
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: listener.local_addr().unwrap().into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx,
+                    direct: Some(shared as Arc<dyn DirectMotion>),
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let mut conn = accept(&listener);
+        let press = |code, down| proto::LatePress {
+            code,
+            button: None,
+            down,
+            ago_ms: 300,
+        };
+        assert!(!SETTLED.load(Ordering::Acquire));
+        conn.send(&Msg::Enter { x: 1, y: 2 }).unwrap();
+        conn.send(&Msg::Late {
+            word: 7,
+            first: 7,
+            presses: vec![press(30, true), press(30, false)],
+        })
+        .unwrap();
+        conn.send(&Msg::Ping { t_us: 9 }).unwrap();
+        while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        let up = Cmd::Key {
+            code: 30,
+            down: false,
+        };
+        assert_eq!(
+            cmd_rx.try_iter().collect::<Vec<_>>(),
+            [
+                Cmd::Enter { x: 1, y: 2 },
+                Cmd::HoldsKey {
+                    code: 30,
+                    down: true
+                },
+                Cmd::Ago(300),
+                up,
+                Cmd::Ago(0),
+            ]
+        );
+        assert!(SETTLED.load(Ordering::Acquire), "before the cursor moved");
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
     fn a_stroke_goes_in_as_it_was_made_whatever_comes_late_or_not_at_all() {
         let to = |x| Cmd::Motion(Pos::new(x, 5));
         let button = |down| Cmd::Button {
@@ -5764,6 +6033,93 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_asks_is_told_what_is_in_front_and_each_time_that_changes() {
+        struct Fronted<'a>(&'a AtomicBool);
+        impl Turn for Fronted<'_> {
+            fn mine(&self) -> bool {
+                true
+            }
+
+            fn stays(&self) -> bool {
+                true
+            }
+
+            fn own_front(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmds, _rx) = crate::inject::cmd_channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr.into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let status = Arc::new(Status::new());
+        let own = AtomicBool::new(true);
+        thread::scope(|s| {
+            let client = {
+                let ev_tx = ev_tx.clone();
+                let (own, cfg, status) = (&own, &cfg, &status);
+                s.spawn(move || {
+                    let inj = InjectorHandle {
+                        cmds,
+                        direct: None,
+                        clip: None,
+                    };
+                    let mode = Mode {
+                        turn: &Fronted(own),
+                        grace: TURN_GRACE,
+                        drags: true,
+                        helper: false,
+                        remote: &|| false,
+                    };
+                    serve_with(cfg, screen(), &inj, status, &ev_tx, &ev_rx, &mode)
+                })
+            };
+            // Also as an assertion fails: the scope waits for the client.
+            struct Stops(mpsc::Sender<Event>);
+            impl Drop for Stops {
+                fn drop(&mut self) {
+                    let _ = self.0.send(Event::Stop);
+                }
+            }
+            let stops = Stops(ev_tx.clone());
+            let mut conn = accept(&listener);
+            let changes = |to: bool| {
+                own.store(to, Ordering::Release);
+                ev_tx.send(Event::Look).unwrap();
+            };
+            // One that does not ask (0.4) would end the connection.
+            changes(false);
+            changes(true);
+            conn.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            assert!(conn.recv().is_err(), "told before it asked");
+            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let ask = |n| Msg::Helper(HelperNote::AskFront(n));
+            let told = |n, own_ms| Msg::Helper(HelperNote::Front { n, own_ms });
+            conn.send(&ask(0)).unwrap();
+            assert_eq!(next(&mut conn), told(0, 1));
+            changes(false);
+            assert_eq!(next(&mut conn), told(0, 0));
+            changes(true);
+            assert_eq!(next(&mut conn), told(0, 1));
+            // Asked again, as the helper takes the input again.
+            conn.send(&ask(0)).unwrap();
+            assert_eq!(next(&mut conn), told(0, 1));
+            // For how long is not known here: as an administrator's.
+            conn.send(&ask(7)).unwrap();
+            assert_eq!(next(&mut conn), told(7, 0));
+            drop(stops);
+            assert!(client.join().unwrap().is_ok());
+        });
+    }
+
+    #[test]
     fn a_side_beside_the_helper_says_when_the_files_of_a_copy_are_in() {
         use crate::cliplink::tests::{Boxed, FakeClipboard};
         struct Sink;
@@ -6003,7 +6359,7 @@ mod tests {
         // Keys wait in the injector for a while: pings go unanswered.
         conn.send(&key(30, true)).unwrap();
         taken(&mut conn, &mut batch, down(30));
-        answered(&mut conn, true, 7001);
+        conn.send(&Msg::Ping { t_us: 7001 }).unwrap();
         thread::sleep(BEAT);
         conn.send(&Msg::Ping { t_us: 7002 }).unwrap();
         // The input went elsewhere: that key does not go in here any more.

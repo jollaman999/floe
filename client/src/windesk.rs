@@ -6,12 +6,12 @@
 //! input desktop on the injecting threads (the helper).
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, POINT};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, POINT};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -35,8 +35,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, MSG, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WindowFromPoint,
+    GetWindowThreadProcessId, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW,
+    SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP, WindowFromPoint,
 };
 
 use crate::session::{Event, Turn};
@@ -544,6 +544,11 @@ impl Turn for UserTurn {
         )
     }
 
+    fn own_front(&self) -> bool {
+        // Not where nothing tells of a change.
+        FRONTS.load(Ordering::Acquire) != 0 && look_front(false).own
+    }
+
     fn changes(&self) -> bool {
         self.service.running()
     }
@@ -655,7 +660,7 @@ pub(crate) fn tell_turns(events: Sender<Event>, agent: bool) {
     stir();
     static WATCHING: Once = Once::new();
     if !agent {
-        WATCHING.call_once(|| watch_with(on_user_switch));
+        WATCHING.call_once(|| watch_with(on_user_switch, Some(on_front)));
     }
 }
 
@@ -697,6 +702,7 @@ unsafe extern "system" {
     ) -> *mut core::ffi::c_void;
 }
 
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
 const WINEVENT_OUTOFCONTEXT: u32 = 0;
 
@@ -723,17 +729,115 @@ unsafe extern "system" fn on_user_switch(
     _: u32,
     _: u32,
 ) {
+    look_front(true);
     stir();
+}
+
+/// The user's Floe: the window in front, as last seen or heard of.
+#[derive(Clone, Copy)]
+struct Front {
+    window: usize,
+    /// It is the user's own: not an administrator's, nor none.
+    own: bool,
+    since: Instant,
+}
+
+static FRONT: Mutex<Option<Front>> = Mutex::new(None);
+/// The thread that is told of the windows that come to the front.
+static FRONTS: AtomicU32 = AtomicU32::new(0);
+
+/// Looks what is in front. `came`: one did since, be it the same again.
+fn look_front(came: bool) -> Front {
+    // SAFETY: a plain call.
+    let window = unsafe { GetForegroundWindow() };
+    let own = window_level(window).is_some_and(|l| !turn::raised(l));
+    let mut front = FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let window = window as usize;
+    let same = |f: &Front| !came && f.window == window && f.own == own;
+    if let Some(f) = front.filter(same) {
+        return f;
+    }
+    *front.insert(Front {
+        window,
+        own,
+        since: Instant::now(),
+    })
+}
+
+unsafe extern "system" fn on_front(
+    _: *mut core::ffi::c_void,
+    _: u32,
+    _: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let was = FRONT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|f| f.own);
+    // The turn does not change with it: only the one who told of it looks.
+    if look_front(true).own != was
+        && let Some(events) = &turns().events
+    {
+        let _ = events.send(Event::Look);
+    }
+}
+
+/// Asks the thread of [`FRONTS`], with a `Sender<Front>` it takes.
+const ASK_FRONT: u32 = WM_APP + 1;
+/// How long that may take.
+const FRONT_WAIT: Duration = Duration::from_millis(20);
+
+/// For how long the window in front on the user's desktop has been, with no
+/// other between; `None` for one that is not the user's own, or under the
+/// cursor, and when that is not known.
+pub(crate) fn own_front() -> Option<Duration> {
+    let thread = FRONTS.load(Ordering::Acquire);
+    let (tx, rx) = mpsc::channel::<Front>();
+    let tx = Box::into_raw(Box::new(tx));
+    // SAFETY: the thread takes the box, unless it was not sent there.
+    unsafe {
+        if thread == 0 || PostThreadMessageW(thread, ASK_FRONT, 0, tx as LPARAM) == 0 {
+            drop(Box::from_raw(tx));
+            return None;
+        }
+    }
+    let front = rx.recv_timeout(FRONT_WAIT).ok().filter(|f| f.own)?;
+    let here = input_desktop().is_some_and(|d| d.eq_ignore_ascii_case(turn::USER_DESKTOP));
+    (here && !input_raised()).then(|| front.since.elapsed())
+}
+
+/// Answers [`own_front`] on its thread, after all that came before.
+fn answer_front(msg: &MSG) {
+    let mut asked = vec![msg.lParam];
+    // SAFETY: as in `watch_with`; each box was sent here by `own_front`.
+    unsafe {
+        let mut next: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut next, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            if next.hwnd.is_null() && next.message == ASK_FRONT {
+                asked.push(next.lParam);
+            } else {
+                DispatchMessageW(&next);
+            }
+        }
+        let front = look_front(false);
+        for tx in asked {
+            let _ = Box::from_raw(tx as *mut Sender<Front>).send(front);
+        }
+    }
 }
 
 /// The input helper: hears of switches of the input desktop as Windows
 /// tells them, on a thread of its own, whose messages hold no injection up.
 /// The injecting thread looks now and then all the same.
 pub(crate) fn watch_switches() {
-    watch_with(on_switch);
+    watch_with(on_switch, None);
 }
 
-fn watch_with(told: WinEventProc) {
+/// `fronts`: told of the windows that come to the front.
+fn watch_with(told: WinEventProc, fronts: Option<WinEventProc>) {
     let spawned = std::thread::Builder::new()
         .name("desktops".into())
         .spawn(move || {
@@ -760,8 +864,31 @@ fn watch_with(told: WinEventProc) {
                 }
                 turns().heard.told = true;
                 let mut msg: MSG = std::mem::zeroed();
+                // Without it nobody is answered: what is in front is not known.
+                let hears = fronts.is_some_and(|told| {
+                    !SetWinEventHook(
+                        EVENT_SYSTEM_FOREGROUND,
+                        EVENT_SYSTEM_FOREGROUND,
+                        std::ptr::null_mut(),
+                        Some(told),
+                        0,
+                        0,
+                        WINEVENT_OUTOFCONTEXT,
+                    )
+                    .is_null()
+                });
+                if hears {
+                    look_front(true);
+                    // Has the thread get a queue, for what is posted to it.
+                    PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                    FRONTS.store(GetCurrentThreadId(), Ordering::Release);
+                }
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                    DispatchMessageW(&msg);
+                    if msg.hwnd.is_null() && msg.message == ASK_FRONT {
+                        answer_front(&msg);
+                    } else {
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
         });

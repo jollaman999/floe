@@ -301,6 +301,16 @@ fn keys_of(code: u32, vk_of: impl Fn(u16) -> u16) -> Vec<(u16, u16, bool)> {
     }
 }
 
+/// Whether the system has `code` (evdev) down; `vk_of` and `down` as for
+/// [`leftovers`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_down(code: u32, vk_of: impl Fn(u16) -> u16, down: impl Fn(u16) -> bool) -> bool {
+    match BUTTONS.iter().find(|(c, _)| *c == code) {
+        Some((_, vk)) => down(*vk),
+        None => keys_of(code, &vk_of).iter().any(|&(vk, ..)| down(vk)),
+    }
+}
+
 /// What puts right the keys and buttons the client's other connection had
 /// (`taken`, evdev codes, each with whether it was still held), once its own
 /// releases, if any, went in: one let go of there last that is down (`down`,

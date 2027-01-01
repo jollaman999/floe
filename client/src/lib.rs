@@ -43,6 +43,8 @@ use proto::status::Status;
 
 #[cfg(target_os = "linux")]
 mod answers;
+#[cfg(windows)]
+mod board;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod cliplink;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
@@ -57,6 +59,8 @@ mod ei;
 mod filelink;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod inject;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod late;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -71,6 +75,8 @@ mod pass;
 pub mod portal;
 #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 mod session;
+#[cfg(windows)]
+mod stray;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod turn;
 #[cfg(windows)]

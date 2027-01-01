@@ -138,6 +138,37 @@ pub enum HelperNote {
     /// do not come any more. The server only knows when it sent the last of
     /// them, which on a slow network is long before.
     FilesIn(u64),
+    /// Server -> the input helper that said [`crate::KEEPALIVE_LATE`], after
+    /// the `Enter` that brings the input to it: from now on it counts the
+    /// keys and buttons it puts in, `sent` of them having gone to it before.
+    /// `word`, new each time, is what the client's user's Floe asks for that
+    /// count with (`Msg::Late`).
+    Word { word: u64, sent: u64 },
+    /// Server -> the user's Floe that said [`crate::KEEPALIVE_LATE`]: what is
+    /// in front there? It answers with the number, before `Msg::Late`. Number
+    /// 0, after [`HelperNote::On`], is answered again each time the window in
+    /// front becomes the user's own or is not any more.
+    AskFront(u32),
+    /// The user's Floe -> server: the answer to [`HelperNote::AskFront`]
+    /// number `n`. For how long the window in front has been, with no other
+    /// between, at least 1; 0 for one of an administrator's, none, and one
+    /// not known. To number 0 only whether it is 0 counts.
+    Front { n: u32, own_ms: u32 },
+}
+
+/// Most keys and buttons in `Msg::Late`.
+pub const MAX_LATE: usize = 64;
+
+/// A key or a button of `Msg::Late`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatePress {
+    /// The key, 0 for a button.
+    pub code: u32,
+    /// The button, and where the cursor was then.
+    pub button: Option<(u8, (i32, i32))>,
+    pub down: bool,
+    /// How long ago the server sent it, in milliseconds.
+    pub ago_ms: u32,
 }
 
 /// Control channel message.
@@ -375,6 +406,19 @@ pub enum Msg {
     },
     /// See [`HelperNote`].
     Helper(HelperNote),
+    /// Server -> the user's Floe that said [`crate::KEEPALIVE_LATE`], after
+    /// the `Enter` that brings the input to it from an input helper that
+    /// hangs, when the window in front there was in front before the first
+    /// of them and is the user's own ([`HelperNote::Front`]): the keys and
+    /// buttons that one had yet to answer for, oldest first, at most
+    /// [`MAX_LATE`]. The first is number `first` of those sent
+    /// to it. Those it did not put in go in here: it says how many it did to
+    /// who knows its `word` ([`HelperNote::Word`]).
+    Late {
+        word: u64,
+        first: u64,
+        presses: Vec<LatePress>,
+    },
 }
 
 /// The most bytes the `trail` of `Msg::ButtonAt` takes.
@@ -410,6 +454,7 @@ const TAG_TURN: u8 = 27;
 const TAG_BUTTON_AT: u8 = 28;
 const TAG_HELPER: u8 = 29;
 const TAG_FILE_METAS: u8 = 30;
+const TAG_LATE: u8 = 31;
 
 /// What the first byte of an entry of `Msg::FileMetas` says: its time is
 /// known, whether it may be run is known, and it may.
@@ -451,6 +496,13 @@ fn check_exits(len: usize) -> Result<(), ProtoError> {
             len,
             max: MAX_DRAG_EXITS,
         });
+    }
+    Ok(())
+}
+
+fn check_late(len: usize) -> Result<(), ProtoError> {
+    if len > MAX_LATE {
+        return Err(ProtoError::TooLarge { len, max: MAX_LATE });
     }
     Ok(())
 }
@@ -520,6 +572,7 @@ impl Msg {
             Self::DragLanded { .. } => "DragLanded",
             Self::Turn { .. } => "Turn",
             Self::Helper(_) => "Helper",
+            Self::Late { .. } => "Late",
         }
     }
 
@@ -824,6 +877,43 @@ impl Msg {
                         e.u8(10);
                         e.u64(*id);
                     }
+                    HelperNote::Word { word, sent } => {
+                        e.u8(11);
+                        e.u64(*word);
+                        e.u64(*sent);
+                    }
+                    HelperNote::AskFront(n) => {
+                        e.u8(12);
+                        e.u32(*n);
+                    }
+                    HelperNote::Front { n, own_ms } => {
+                        e.u8(13);
+                        e.u32(*n);
+                        e.u32(*own_ms);
+                    }
+                }
+                e
+            }
+            Msg::Late {
+                word,
+                first,
+                presses,
+            } => {
+                check_late(presses.len())?;
+                let mut e = Enc::new(TAG_LATE);
+                e.u64(*word);
+                e.u64(*first);
+                e.count(presses.len())?;
+                for p in presses {
+                    e.u32(p.code);
+                    e.bool(p.button.is_some());
+                    if let Some((button, (x, y))) = p.button {
+                        e.u8(button);
+                        e.i32(x);
+                        e.i32(y);
+                    }
+                    e.bool(p.down);
+                    e.u32(p.ago_ms);
                 }
                 e
             }
@@ -1083,8 +1173,41 @@ impl Msg {
                 },
                 9 => HelperNote::Hears,
                 10 => HelperNote::FilesIn(d.u64()?),
+                11 => HelperNote::Word {
+                    word: d.u64()?,
+                    sent: d.u64()?,
+                },
+                12 => HelperNote::AskFront(d.u32()?),
+                13 => HelperNote::Front {
+                    n: d.u32()?,
+                    own_ms: d.u32()?,
+                },
                 n => return Err(ProtoError::BadHelperNote(n)),
             }),
+            TAG_LATE => {
+                let (word, first) = (d.u64()?, d.u64()?);
+                let n = d.count()?;
+                check_late(n)?;
+                let mut presses = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let code = d.u32()?;
+                    let button = match d.bool()? {
+                        true => Some((d.u8()?, (d.i32()?, d.i32()?))),
+                        false => None,
+                    };
+                    presses.push(LatePress {
+                        code,
+                        button,
+                        down: d.bool()?,
+                        ago_ms: d.u32()?,
+                    });
+                }
+                Msg::Late {
+                    word,
+                    first,
+                    presses,
+                }
+            }
             t => return Err(ProtoError::UnknownTag(t)),
         };
         d.finish()?;
@@ -1313,6 +1436,33 @@ mod tests {
             }),
             Msg::Helper(HelperNote::Hears),
             Msg::Helper(HelperNote::FilesIn(u64::MAX - 1)),
+            Msg::Helper(HelperNote::Word {
+                word: u64::MAX,
+                sent: 3,
+            }),
+            Msg::Helper(HelperNote::AskFront(7)),
+            Msg::Helper(HelperNote::Front {
+                n: 7,
+                own_ms: u32::MAX,
+            }),
+            Msg::Late {
+                word: 5,
+                first: u64::MAX,
+                presses: vec![
+                    LatePress {
+                        code: 30,
+                        button: None,
+                        down: true,
+                        ago_ms: 512,
+                    },
+                    LatePress {
+                        code: 0,
+                        button: Some((BUTTON_LEFT, (-4, 1079))),
+                        down: false,
+                        ago_ms: 0,
+                    },
+                ],
+            },
             Msg::Helper(HelperNote::Rate {
                 hz: 1000,
                 live: true,
@@ -1329,7 +1479,7 @@ mod tests {
             tags.insert(buf[0]);
             assert_eq!(&Msg::decode(&buf).unwrap(), m);
         }
-        assert_eq!(tags.len(), 30, "a sample of every variant");
+        assert_eq!(tags.len(), 31, "a sample of every variant");
     }
 
     #[test]
@@ -1536,8 +1686,8 @@ mod tests {
             [29, 4, 0, 0, 0, 7]
         );
         assert!(matches!(
-            Msg::decode(&[29, 11]),
-            Err(ProtoError::BadHelperNote(11))
+            Msg::decode(&[29, 14]),
+            Err(ProtoError::BadHelperNote(14))
         ));
         let hello = |helper| Msg::Hello {
             version: crate::PROTOCOL_VERSION,

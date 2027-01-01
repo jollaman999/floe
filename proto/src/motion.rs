@@ -61,6 +61,10 @@ pub const KEEPALIVE_STROKES: i32 = 2;
 /// [`crate::HelperNote`]). It does once both connections say so.
 pub const KEEPALIVE_HELPER: i32 = 4;
 
+/// Bit of the `x` of a keepalive: this connection takes
+/// [`crate::HelperNote::Word`] and `Msg::Late`.
+pub const KEEPALIVE_LATE: i32 = 8;
+
 /// The `y` of a keepalive, else 0, of a connection that takes `Msg::Helper`
 /// and gets on with what it is sent: several a second while the server pings
 /// it more often than usual. The server does not take it for one that hangs

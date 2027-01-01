@@ -57,6 +57,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use proto::LatePress;
 use proto::status::Status;
 
 use crate::ClientError;
@@ -65,6 +66,7 @@ use crate::inject::{
     Cmd, CmdReceiver, Ignored, InputCost, Keep, MoveNow, Op, Picked, Pos, Rect, Screen, Shared,
     State, Steps, Tally, apply_turns, cmd_channel, coalesce, evdev_button,
 };
+use crate::late::Gate;
 use crate::others::Others;
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
@@ -138,6 +140,14 @@ pub(crate) fn start(
     // First of all: what is pressed here before that is not seen.
     let note = HeldNote::new(held);
     let others = note.left().and_then(Others::watch);
+    let gate = agent.then(|| {
+        let board = crate::board::make().inspect_err(|e| {
+            log(format!(
+                "cannot count what goes in for the user's Floe: {e}"
+            ));
+        });
+        Gate::new(board.ok())
+    });
     let layout = Layout::read().ok_or_else(|| ClientError::Injector("no monitor found".into()))?;
     log(format!("virtual desktop {}", layout.desk));
     let clip = if agent { None } else { join_clipboard() };
@@ -175,6 +185,8 @@ pub(crate) fn start(
             taken: Taken::default(),
             note,
             others,
+            gate,
+            ago: 0,
             first_in: None,
             cost: INPUT_COST,
             steps: rx.steps(),
@@ -293,6 +305,14 @@ unsafe extern "system" fn add_monitor(_: HMONITOR, _: HDC, r: *mut RECT, data: L
     1
 }
 
+/// Tells a button of this process from one of the input helper's (see
+/// [`crate::stray`]).
+fn made_here(record: &mut INPUT) {
+    if record.r#type == INPUT_MOUSE {
+        record.Anonymous.mi.dwExtraInfo = crate::stray::OURS;
+    }
+}
+
 fn to_win(i: &Input) -> INPUT {
     match *i {
         Input::Mouse {
@@ -325,6 +345,14 @@ fn to_win(i: &Input) -> INPUT {
                 },
             },
         },
+    }
+}
+
+/// Has `record` go in as one made at `time`, as [`tick`] has it.
+fn made_at(record: &mut INPUT, time: u32) {
+    match record.r#type {
+        INPUT_MOUSE => record.Anonymous.mi.time = time,
+        _ => record.Anonymous.ki.time = time,
     }
 }
 
@@ -375,6 +403,10 @@ struct Injector {
     /// Looks at what others press while the helper before left something
     /// down.
     others: Option<Others>,
+    /// The input helper: counts the keys and buttons it puts in.
+    gate: Option<Gate>,
+    /// See [`Cmd::Ago`].
+    ago: u32,
     /// Since when, and after what, the first input that goes in is waited
     /// for, for the debug log.
     first_in: Option<(Instant, &'static str)>,
@@ -605,6 +637,10 @@ impl Injector {
     fn note(&mut self, c: Cmd) {
         match c {
             Cmd::Helped(true) => {
+                if !self.agent {
+                    // While there is a helper that has it.
+                    crate::board::open();
+                }
                 self.whole = true;
                 self.whole_until_left = false;
             }
@@ -642,13 +678,7 @@ impl Injector {
     /// See [`winmap::leftovers`].
     fn leftovers(&self, taken: &[(u32, bool)]) -> Vec<Input> {
         let held = self.state.state.pressed().collect();
-        // SAFETY: plain calls; the high bit is "down now".
-        winmap::leftovers(
-            taken,
-            &held,
-            |scan| unsafe { km::MapVirtualKeyW(scan.into(), km::MAPVK_VSC_TO_VK_EX) as u16 },
-            |vk| unsafe { km::GetAsyncKeyState(vk.into()) < 0 },
-        )
+        winmap::leftovers(taken, &held, vk_of, vk_down)
     }
 
     /// The release of what `c` presses that the other side did not get in:
@@ -733,8 +763,72 @@ impl Injector {
         self.layout = layout;
     }
 
-    /// Puts `batch` in, taken off the queue at `since`.
+    /// Puts `batch` in, taken off the queue at `since`. The input helper
+    /// counts the keys and buttons of it, or leaves them out, with the wheel
+    /// and the moves, once the user's Floe has the input instead (see
+    /// [`crate::late`]).
     fn apply(&mut self, batch: &mut Vec<Cmd>, since: Instant) {
+        if self.gate.is_none() {
+            return self.apply_all(batch, since);
+        }
+        loop {
+            // Up to where the count starts or ends.
+            let ends = |c: &Cmd| {
+                matches!(
+                    c,
+                    Cmd::Word { .. }
+                        | Cmd::Enter { .. }
+                        | Cmd::Leave
+                        | Cmd::Kept
+                        | Cmd::Disconnected
+                        | Cmd::Lost
+                )
+            };
+            let end = batch.iter().position(ends);
+            let rest = end.map(|at| batch.split_off(at + 1));
+            let press = |c: &&Cmd| matches!(c, Cmd::Key { .. } | Cmd::Button { .. });
+            let n = batch.iter().filter(press).count() as u64;
+            let shown = n != 0 && {
+                self.on_input_desktop();
+                crate::windesk::thread_desktop().is_some_and(|d| d == "Default")
+            };
+            let gate = self.gate.get_or_insert_default();
+            let goes = if n == 0 {
+                !gate.closed()
+            } else {
+                gate.goes(n, shown)
+            };
+            if gate.counts() {
+                self.state.state.is_counted();
+            }
+            if !goes {
+                batch.retain(|c| {
+                    !matches!(
+                        c,
+                        Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. } | Cmd::Motion(_)
+                    )
+                });
+            }
+            self.apply_all(batch, since);
+            let gate = self.gate.get_or_insert_default();
+            if goes && n != 0 {
+                gate.went(n, shown);
+            }
+            let Some(rest) = rest else {
+                return;
+            };
+            match batch.last() {
+                Some(&Cmd::Word { word, sent }) => gate.stamp(word, sent),
+                _ => gate.leaves(),
+            }
+            *batch = rest;
+            if batch.is_empty() {
+                return;
+            }
+        }
+    }
+
+    fn apply_all(&mut self, batch: &mut Vec<Cmd>, since: Instant) {
         if self.agent && self.whole {
             let on = self.on_input_desktop();
             self.pause(!on);
@@ -760,10 +854,16 @@ impl Injector {
         }
         self.coalesced += coalesce(batch, &self.state.state, self.cost.keep_shape()) as u64;
         let mut ops = Vec::new();
+        // The ops of those made a while ago, and when.
+        let mut made = Vec::new();
         let held = self.state.state.held().count_ones();
         let was = self.state.state.entered();
         let was_away = self.state.state.away();
         for c in batch.iter() {
+            if let Cmd::Ago(ms) = *c {
+                self.ago = ms;
+            }
+            let first = ops.len();
             self.note.hears(c);
             self.note(*c);
             if self.paused {
@@ -771,6 +871,10 @@ impl Injector {
             } else {
                 ops.extend(self.release_before(*c));
                 self.state.handle(*c, &mut ops);
+            }
+            if self.ago != 0 && ops.len() > first {
+                let at = tick().wrapping_sub(self.ago).max(1);
+                made.push((first..ops.len(), at));
             }
             if self.whole_until_left && !self.state.state.entered() {
                 self.whole = false;
@@ -794,6 +898,7 @@ impl Injector {
         self.turns
             .among(&ops, held, self.last_put, Instant::now(), &mut apart);
         let mut inputs = Vec::with_capacity(ops.len());
+        let mut times = Vec::new();
         for (i, op) in ops.iter().enumerate() {
             let first = inputs.len();
             if let Op::MoveTo { x, y } = *op {
@@ -820,12 +925,21 @@ impl Injector {
                     *input = winmap::uncoalesced(*input);
                 }
             }
+            if let Some((_, at)) = made.iter().find(|(ops, _)| ops.contains(&i)) {
+                times.push((first..inputs.len(), *at));
+            }
         }
         if inputs.is_empty() {
             self.note.holds(self.state.state.pressed());
             return;
         }
-        let records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        let mut records: Vec<INPUT> = inputs.iter().map(to_win).collect();
+        if crate::stray::armed() {
+            records.iter_mut().for_each(made_here);
+        }
+        for (some, at) in times {
+            records[some].iter_mut().for_each(|r| made_at(r, at));
+        }
         self.send(&records);
         self.state.state.went_in(batch, since);
     }
@@ -946,6 +1060,18 @@ pub(crate) fn last_input() -> Option<u32> {
     (unsafe { km::GetLastInputInfo(&mut last) } != 0).then_some(last.dwTime)
 }
 
+/// The virtual key of a scan code, with 0xE000 for an extended one, 0 for none.
+fn vk_of(scan: u16) -> u16 {
+    // SAFETY: a plain call.
+    unsafe { km::MapVirtualKeyW(scan.into(), km::MAPVK_VSC_TO_VK_EX) as u16 }
+}
+
+/// Whether the system has a virtual key down.
+fn vk_down(vk: u16) -> bool {
+    // SAFETY: a plain call; the high bit is "down now".
+    unsafe { km::GetAsyncKeyState(vk.into()) < 0 }
+}
+
 /// `SendInput`: how many of `records` the system took.
 fn send_input(records: &[INPUT]) -> usize {
     unsafe {
@@ -981,6 +1107,29 @@ impl Injector {
 impl MoveNow for Injector {
     const HELPER_NOTES: bool = true;
 
+    fn helper_settles() {
+        crate::board::settle();
+    }
+
+    fn own_front() -> Option<Duration> {
+        crate::windesk::own_front()
+    }
+
+    fn helper_put_in(word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
+        // What is in front now may not be what they were made for.
+        let made = Duration::from_millis(presses.first()?.ago_ms.into());
+        if crate::windesk::own_front().is_none_or(|own| own < made) {
+            return None;
+        }
+        crate::board::put_in(word, first, presses, |p| {
+            let code = match p.button {
+                Some((button, _)) => evdev_button(button),
+                None => Some(p.code),
+            };
+            code.is_some_and(|code| winmap::is_down(code, vk_of, vk_down))
+        })
+    }
+
     fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {
         if !self.takes_direct() {
             return false;
@@ -993,6 +1142,9 @@ impl MoveNow for Injector {
     /// motion, with no allocation. A failed `SendInput` (another desktop is
     /// active) is logged and not retried, as in `apply`.
     fn move_now(&mut self, p: Pos) -> bool {
+        if self.gate.as_ref().is_some_and(Gate::closed) {
+            return true;
+        }
         if self.state.state.held() != 0 {
             return self.path_now(&[p]);
         }
@@ -1028,6 +1180,9 @@ impl MoveNow for Injector {
     /// that come next: a window that is behind goes on to where the cursor
     /// is.
     fn path_now(&mut self, points: &[Pos]) -> bool {
+        if self.gate.as_ref().is_some_and(Gate::closed) {
+            return true;
+        }
         if !self.takes_direct() {
             return false;
         }

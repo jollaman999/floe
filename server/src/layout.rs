@@ -7,10 +7,11 @@
 //! client next to it, from a client to the screens next to it.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::Side;
+use crate::drag::Waker;
 use crate::edge::{self, Align, Border, Layout, Rect, Size};
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -600,6 +601,9 @@ pub struct Live {
     /// The session the capture took the cursor to with a drag, ahead of the
     /// hub: (slot, session).
     ahead: Mutex<Option<(usize, u64)>>,
+    /// [`Live::goes_now`] since [`Live::take_passed`].
+    passed: AtomicBool,
+    waker: Mutex<Option<Waker>>,
 }
 
 /// See [`Live::set_pair`].
@@ -632,6 +636,8 @@ impl Live {
             successors: Mutex::new(Vec::new()),
             pairs: Mutex::new(Vec::new()),
             ahead: Mutex::new(None),
+            passed: AtomicBool::new(false),
+            waker: Mutex::new(None),
         }
     }
 
@@ -746,6 +752,32 @@ impl Live {
             s.push((from, present.id));
         }
         self.set(slot, Some(present));
+    }
+
+    /// Has the capture go along to where the input of a client went
+    /// ([`Live::hand_over`]) also with the mouse at rest: what the connection
+    /// before had yet to put in goes in there.
+    pub(crate) fn goes_now(&self) {
+        self.passed.store(true, Ordering::Release);
+        let waker = lock(&self.waker).clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+
+    /// Calls `waker` from now on at each [`Live::goes_now`].
+    pub(crate) fn wake_with(&self, waker: Waker) {
+        *lock(&self.waker) = Some(waker);
+    }
+
+    /// `waker` is not called any more, unless another one took its place.
+    pub(crate) fn wake_no_more(&self, waker: &Waker) {
+        lock(&self.waker).take_if(|w| Arc::ptr_eq(w, waker));
+    }
+
+    /// Whether [`Live::goes_now`] was called since the last call.
+    pub fn take_passed(&self) -> bool {
+        self.passed.load(Ordering::Relaxed) && self.passed.swap(false, Ordering::AcqRel)
     }
 
     /// Whether session `to` took over from session `from`, directly or

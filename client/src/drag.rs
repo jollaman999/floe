@@ -96,7 +96,9 @@ impl Command for Cmd {
             | Cmd::Stir
             | Cmd::Beside { .. }
             | Cmd::HoldsKey { .. }
-            | Cmd::HoldsButton { .. } => Input::Other,
+            | Cmd::HoldsButton { .. }
+            | Cmd::Word { .. }
+            | Cmd::Ago(_) => Input::Other,
         }
     }
 
