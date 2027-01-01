@@ -138,8 +138,8 @@ pub trait CursorState: Send + Sync {
     /// Has `stir` called from now on, in place of the one before, whenever
     /// a drag may begin: a button went down here, or on a client, the cursor
     /// came here, where its buttons are then to be looked at until it is
-    /// away. On Windows also as the cursor comes near a border with a button
-    /// held ([`Approach`]). False when it is not told of that, as by default.
+    /// away, or its presses heard. On Windows also as the cursor comes near a
+    /// border with a button held ([`Approach`]). False when it is not told of that, as by default.
     fn on_stir(&self, stir: Stir) -> bool {
         let _ = stir;
         false

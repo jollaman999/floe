@@ -184,7 +184,8 @@ struct Sight {
     held: bool,
     /// A file drag is a strip's to decline ([`Watch::declines`]).
     drag: bool,
-    /// On a client: the cursor is on this screen. No press is told of there.
+    /// On a client: the cursor is on this screen, and no press is told of
+    /// there, as macOS lets none be heard (`hear_presses`).
     here: bool,
     /// A button whose press went on to what is below is down, or on its way.
     passed: bool,
@@ -1174,6 +1175,7 @@ mod imp {
     // libdispatch and libpthread, both in libSystem.
     unsafe extern "C" {
         static _dispatch_main_q: Opaque;
+        static _NSConcreteGlobalBlock: Opaque;
         fn dispatch_async_f(
             queue: *const Opaque,
             context: *mut c_void,
@@ -1236,6 +1238,9 @@ mod imp {
     // NSWindowStyleMaskBorderless, NSBackingStoreBuffered.
     const BORDERLESS: usize = 0;
     const BUFFERED: usize = 2;
+    /// NSEventMaskLeftMouseDown, NSEventMaskRightMouseDown and
+    /// NSEventMaskOtherMouseDown.
+    const MOUSE_DOWNS: u64 = 1 << 1 | 1 << 3 | 1 << 25;
     /// NSStatusWindowLevel: above normal and floating windows and the Dock.
     const STATUS_LEVEL: isize = 25;
     // NSWindowCollectionBehavior: on every Space, left in place by Mission
@@ -1341,6 +1346,12 @@ mod imp {
         /// The strip views of this (main) thread and whom each reports to.
         /// A cover's view is not here: it reports nothing and refuses all.
         static VIEWS: RefCell<Vec<(Id, Arc<Shared>)>> = const { RefCell::new(Vec::new()) };
+        static PRESSES: RefCell<Presses> = const {
+            RefCell::new(Presses {
+                monitor: null_mut(),
+                strips: Vec::new(),
+            })
+        };
         /// The buttons going on to what is below the strips, and their events
         /// still to be posted.
         static PASSED: RefCell<(Passed, Vec<(Id, Option<u64>)>)> =
@@ -1911,6 +1922,8 @@ mod imp {
                 if event.is_null() {
                     break;
                 }
+                // `hear_presses` hears those on other programs' windows only.
+                tell_press(event);
                 if !pass_on(event) {
                     msg!((); app, c"sendEvent:", event => Id);
                 }
@@ -2360,7 +2373,142 @@ mod imp {
         dragged: AtomicIsize,
         /// On a client (see [`MacDragSource::holding`]).
         hold: bool,
+        /// The presses on this screen are told of ([`hear_presses`]).
+        hears: AtomicBool,
     }
+
+    /// Who is told of the presses of a mouse button here; see
+    /// [`hear_presses`].
+    struct Presses {
+        /// What AppKit gave for it; null while none are heard.
+        monitor: Id,
+        strips: Vec<Weak<Strips>>,
+    }
+
+    /// Has `strips` told of each press of a mouse button on this computer, of
+    /// its own mouse or put in: what the capture does on a server. Without, a
+    /// client would have to look for one all the time the cursor is there.
+    /// False when AppKit does not do that. On the main thread.
+    fn hear_presses(strips: &Arc<Strips>) -> bool {
+        PRESSES.with(|p| {
+            let p = &mut *p.borrow_mut();
+            if p.monitor.is_null() {
+                let _pool = Pool::new();
+                // SAFETY: on the main thread; the block lives for good and has
+                // the signature asked for. Kept until `unhear_presses`.
+                p.monitor = unsafe {
+                    app();
+                    let m = msg!(Id; class(c"NSEvent"),
+                        c"addGlobalMonitorForEventsMatchingMask:handler:",
+                        MOUSE_DOWNS => u64, &PRESSED => *const Block);
+                    if m.is_null() {
+                        return false;
+                    }
+                    msg!(Id; m, c"retain")
+                };
+            }
+            p.strips.push(Arc::downgrade(strips));
+            true
+        })
+    }
+
+    /// Tells those stopped of no more presses, and hears none when no one is
+    /// left. On the main thread.
+    fn unhear_presses() {
+        PRESSES.with(|p| {
+            let p = &mut *p.borrow_mut();
+            p.strips
+                .retain(|s| s.upgrade().is_some_and(|s| !s.windows.stopped()));
+            if p.strips.is_empty() && !p.monitor.is_null() {
+                let monitor = std::mem::replace(&mut p.monitor, null_mut());
+                let _pool = Pool::new();
+                // SAFETY: on the main thread; given by AppKit, and kept since.
+                unsafe {
+                    msg!((); class(c"NSEvent"), c"removeMonitor:", monitor => Id);
+                    msg!((); monitor, c"release");
+                }
+            }
+        });
+    }
+
+    /// A mouse button went down on this computer, on another program's window.
+    unsafe extern "C" fn pressed(_block: *const Block, event: Id) {
+        // SAFETY: an event of AppKit's, on the main thread.
+        unsafe { tell_press(event) };
+    }
+
+    /// Tells the strips of `event` if a button went down with it: where it
+    /// did, as the cursor may be far from there by now.
+    ///
+    /// # Safety
+    /// Main thread only; an NSEvent.
+    unsafe fn tell_press(event: Id) {
+        unsafe {
+            if button_event(msg!(usize; event, c"type")) != Some(true) {
+                return;
+            }
+            let of = msg!(Id; event, c"CGEvent");
+            press_at(if of.is_null() {
+                pointer()
+            } else {
+                let at = CGEventGetLocation(of);
+                (at.x, at.y)
+            });
+        }
+    }
+
+    /// Tells the strips of a press `at` there.
+    fn press_at(at: (f64, f64)) {
+        let told: Vec<_> = PRESSES.with(|p| {
+            let p = p.borrow();
+            p.strips.iter().filter_map(Weak::upgrade).collect()
+        });
+        for strips in told {
+            if !strips.windows.stopped() && !strips.shared.on_files.away() {
+                strips.stir_from(at);
+            }
+        }
+    }
+
+    /// A block literal (the clang Blocks ABI) that captures nothing, so it
+    /// lives for good and copying it gives itself.
+    #[repr(C)]
+    struct Block {
+        isa: *const Opaque,
+        flags: i32,
+        reserved: i32,
+        invoke: unsafe extern "C" fn(*const Block, Id),
+        descriptor: &'static Descriptor,
+    }
+
+    /// The descriptor of a [`Block`], with its signature.
+    #[repr(C)]
+    struct Descriptor {
+        reserved: usize,
+        size: usize,
+        signature: *const c_char,
+    }
+
+    // SAFETY: never changed; they point to statics only.
+    unsafe impl Sync for Block {}
+    unsafe impl Sync for Descriptor {}
+
+    const BLOCK_IS_GLOBAL: i32 = 1 << 28;
+    const BLOCK_HAS_SIGNATURE: i32 = 1 << 30;
+
+    /// `void (^)(NSEvent *event)`.
+    static PRESSED: Block = Block {
+        isa: &raw const _NSConcreteGlobalBlock,
+        flags: BLOCK_IS_GLOBAL | BLOCK_HAS_SIGNATURE,
+        reserved: 0,
+        invoke: pressed,
+        descriptor: &PRESSED_DESCRIPTOR,
+    };
+    static PRESSED_DESCRIPTOR: Descriptor = Descriptor {
+        reserved: 0,
+        size: size_of::<Block>(),
+        signature: c"v16@?0@8".as_ptr(),
+    };
 
     impl Strips {
         fn look(&self) -> MutexGuard<'_, Look> {
@@ -2371,7 +2519,11 @@ mod imp {
         /// does. Not at once, for the press to reach the window it is on.
         /// Called with locks of the caller's held.
         fn stir(self: &Arc<Strips>) {
-            let at = pointer();
+            self.stir_from(pointer());
+        }
+
+        /// The same, for a button that went down `at` there.
+        fn stir_from(self: &Arc<Strips>, at: (f64, f64)) {
             if self.look().stir(at, Instant::now()) {
                 let strips = self.clone();
                 on_main_after(POLL, move || strips.look_now());
@@ -2391,6 +2543,12 @@ mod imp {
             }
         }
 
+        /// Whether the mouse is looked at with no word of a press either: on a
+        /// client, while the cursor is there, when it hears none.
+        fn looks_all_along(&self) -> bool {
+            self.hold && !self.hears.load(Ordering::Relaxed) && !self.shared.on_files.away()
+        }
+
         /// Looks at the mouse and has the strips take it or not; on the main
         /// thread.
         fn look_now(self: &Arc<Strips>) {
@@ -2398,7 +2556,7 @@ mod imp {
                 return;
             }
             // Asked before `look` is locked, as `stir` locks it last.
-            let here = self.hold && !self.shared.on_files.away();
+            let here = self.looks_all_along();
             // SAFETY: a plain query.
             let buttons = unsafe { msg!(usize; class(c"NSEvent"), c"pressedMouseButtons") };
             let down = buttons != 0;
@@ -2600,6 +2758,7 @@ mod imp {
                 rest: Mutex::default(),
                 dragged: AtomicIsize::new(0),
                 hold: self.hold,
+                hears: AtomicBool::new(false),
             });
             let _ = strips.shared.strips.set(Arc::downgrade(&strips));
             self.strips = Some(strips.clone());
@@ -2616,6 +2775,9 @@ mod imp {
                 if !strips.windows.stopped() {
                     strips.no_drag();
                     strips.place();
+                    if strips.hold && told {
+                        strips.hears.store(hear_presses(&strips), Ordering::Relaxed);
+                    }
                     if told {
                         // One may be going on already.
                         strips.stir();
@@ -2677,7 +2839,10 @@ mod imp {
             };
             strips.windows.stop();
             // Taken in the job: the one making them may not have run yet.
-            on_main(move || strips.close());
+            on_main(move || {
+                strips.close();
+                unhear_presses();
+            });
         }
     }
 
@@ -2709,6 +2874,51 @@ mod imp {
                     assert_ne!(yes, 0, "{name:?}");
                 }
             }
+        }
+
+        #[test]
+        fn a_client_is_told_of_a_press_while_the_cursor_is_there() {
+            struct At(AtomicBool);
+            impl crate::source::CursorState for At {
+                fn away(&self) -> bool {
+                    self.0.load(Ordering::Relaxed)
+                }
+                fn crossings(&self) -> u64 {
+                    0
+                }
+            }
+            let at = Arc::new(At(AtomicBool::new(true)));
+            let strips = Arc::new(Strips {
+                edges: Vec::new(),
+                shared: Arc::new(Shared {
+                    on_files: OnFiles::new(Box::new(|_| {}), at.clone()),
+                    watch: Mutex::default(),
+                    strips: OnceLock::new(),
+                }),
+                windows: Windows::default(),
+                look: Mutex::default(),
+                rest: Mutex::default(),
+                dragged: AtomicIsize::new(0),
+                hold: true,
+                hears: AtomicBool::new(true),
+            });
+            PRESSES.with(|p| p.borrow_mut().strips.push(Arc::downgrade(&strips)));
+            press_at((1.0, 2.0));
+            assert!(!strips.look().going, "on the server's screen");
+            at.0.store(false, Ordering::Relaxed);
+            assert!(!strips.looks_all_along(), "it is told of each press");
+            press_at((3.0, 4.0));
+            assert!(strips.look().going);
+            assert_eq!(strips.look().from, Some((3.0, 4.0)));
+            strips.hears.store(false, Ordering::Relaxed);
+            assert!(strips.looks_all_along(), "none can be heard");
+            // Stopped ones are told of no more.
+            strips.windows.stop();
+            *strips.look() = Look::default();
+            press_at((5.0, 6.0));
+            assert!(!strips.look().going);
+            unhear_presses();
+            assert!(PRESSES.with(|p| p.borrow().strips.is_empty()));
         }
 
         #[test]
