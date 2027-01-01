@@ -81,7 +81,10 @@
 //! comes onto it, or `SWEEP_MAX` after the cursor came back with no drag
 //! over it: a click right after the drag, with no move first, goes to what
 //! is below.
-//! No Escape goes in: it would reach X programs only.
+//! That button-up is the one of the first click back here, which would do
+//! nothing else. So once the cover is told of the drag with the cursor on
+//! the server, a [`StaleEscape`] ends it with Escape. (One put in on the X
+//! server would reach X programs only.)
 //!
 //! The parts that are not X11 ([`parse_uri_list`], [`strips`]) are shared with
 //! the Wayland source.
@@ -109,6 +112,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use crate::source::{DECLINE_WAIT, DragSource, Edge, OnFiles, late_for};
+use crate::source_wayland::{JUST_BACK, OpenEscape, StaleEscape};
 use crate::{Log, Rect, Side};
 
 /// How thick a drop target strip is, in pixels. The capture crosses on the
@@ -309,16 +313,19 @@ impl X11Source {
     /// Drop targets on Xwayland for the Wayland source on GNOME (see the
     /// module comment): on a client when `hold`, else on a server, where
     /// files reported within `late_drag` after the cursor crossed still go
-    /// over with it. `edges` number the monitors as [`monitors`] does. The
+    /// over with it, and a drag left here ends with `escape`. `edges` number the monitors as [`monitors`] does. The
     /// edges [`DragSource::start`] is given after are not looked at; it
     /// starts the source once.
     pub fn on_xwayland(
         log: Log,
         hold: bool,
-        late_drag: Duration,
+        (late_drag, escape): (Duration, Option<OpenEscape>),
         edges: &[Edge],
     ) -> Result<X11Source, String> {
-        let x = Xdnd::open(edges, log, Some(late_drag), hold)?;
+        let mut x = Xdnd::open(edges, log, Some(late_drag), hold)?;
+        if let Some(w) = &mut x.wayland {
+            w.escape = escape.map(|open| open());
+        }
         let mut s = X11Source::new(log);
         s.hold = hold;
         s.ready = Some(x);
@@ -565,6 +572,8 @@ struct OnWayland {
     late_drag: Duration,
     /// The window over the whole screen that takes a stale drag (a server).
     cover: Option<u32>,
+    /// Ends that drag (a server).
+    escape: Option<Box<dyn StaleEscape>>,
 }
 
 /// The X side of the source thread.
@@ -642,6 +651,7 @@ impl Xdnd {
                     colormap,
                     late_drag,
                     cover: None,
+                    escape: None,
                 })
             }
             None => None,
@@ -1151,6 +1161,21 @@ impl Xdnd {
         }
     }
 
+    /// Has Escape end the drag `over` the cover once the cursor is here: no
+    /// key goes in on a client, where the cover may be told of it too. The
+    /// cursor may rest since it came back: no event tells of the drag again
+    /// until it moves.
+    fn end_stale(&mut self, wl: &Wl, over: Option<&Over>, on_files: &OnFiles) {
+        let cover = self.cover();
+        if !on_files.away()
+            && over.is_some_and(|o| Some(o.strip) == cover)
+            && wl.touched.is_some_and(|t| t.elapsed() < JUST_BACK)
+            && let Some(e) = self.wayland.as_mut().and_then(|w| w.escape.as_mut())
+        {
+            e.drag_seen(wl.sweeping);
+        }
+    }
+
     /// The plain pointer (no drag) moved or pressed on window `w`, on
     /// Xwayland: no drag goes on. (An enter says nothing: the X server
     /// sends one when a window comes up where it last saw the pointer.) A drag still taken as over the windows ended without
@@ -1325,6 +1350,7 @@ impl Xdnd {
             if self.wayland.is_some() {
                 if !self.hold {
                     self.watch_crossings(&mut wl, &mut over, &mut declining, on_files);
+                    self.end_stale(&wl, over.as_ref(), on_files);
                 }
                 let on = self.wanted(&mut wl, over.is_some(), on_files);
                 if on != self.mapped {
@@ -1476,6 +1502,7 @@ impl Xdnd {
                     {
                         continue;
                     }
+                    wl.touched = Some(Instant::now());
                     if e.type_ == self.atoms.enter {
                         let types = if d[1] & 1 != 0 {
                             self.type_list(d[0])
@@ -1730,6 +1757,8 @@ struct Wl {
     /// A server: the drag that left the strips with its files reported or
     /// still asked for, and when (see [`LEAVE_GRACE`]).
     left: Option<(Instant, Over)>,
+    /// When a strip or the cover was last told of a drag.
+    touched: Option<Instant>,
     /// A server: when the cover went down as the drag on it left it.
     uncovered: Option<Instant>,
     /// A server: when the drag that went over with its files crossed, and
@@ -1856,6 +1885,8 @@ fn randr_monitors(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
@@ -2617,7 +2648,8 @@ mod tests {
         let log: Log = |a| eprintln!("{a}");
         // On a client, on a server.
         for hold in [true, false] {
-            let mut source = X11Source::on_xwayland(log, hold, Duration::ZERO, &[edge]).unwrap();
+            let mut source =
+                X11Source::on_xwayland(log, hold, (Duration::ZERO, None), &[edge]).unwrap();
             let (tx, reports) = mpsc::channel();
             let tx = std::sync::Mutex::new(tx);
             let report = Box::new(move |paths| {
@@ -2693,6 +2725,24 @@ mod tests {
     /// How long after the cursor crossed files still go over with it.
     const LATE: Duration = Duration::from_millis(300);
 
+    thread_local! {
+        /// The Escapes of the source this test started last.
+        static PRESSED: Arc<AtomicU32> = Arc::default();
+    }
+
+    fn presses() -> Box<dyn StaleEscape> {
+        struct Presses(Arc<AtomicU32>, Option<Instant>);
+        impl StaleEscape for Presses {
+            fn drag_seen(&mut self, sweeping: Option<Instant>) {
+                if sweeping.is_some() && self.1 != sweeping {
+                    self.1 = sweeping;
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        Box::new(Presses(PRESSED.with(Arc::clone), None))
+    }
+
     /// A server's source on Xwayland, its cursor and what it reports.
     fn serving() -> (X11Source, Arc<Cursor>, Receiver<Vec<PathBuf>>) {
         let edge = Edge {
@@ -2700,7 +2750,8 @@ mod tests {
             server_monitor: None,
         };
         let log: Log = |a| eprintln!("{a}");
-        let mut source = X11Source::on_xwayland(log, false, LATE, &[edge]).unwrap();
+        let mut source =
+            X11Source::on_xwayland(log, false, (LATE, Some(presses)), &[edge]).unwrap();
         let cursor = Arc::new(Cursor::default());
         let (tx, reports) = mpsc::channel();
         let tx = std::sync::Mutex::new(tx);
@@ -2933,6 +2984,55 @@ mod tests {
         assert_eq!(called_off(), 0);
         d.goes_on(false);
         assert_eq!(called_off(), 1);
+        d.button(false);
+        source.stop();
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
+    #[test]
+    #[ignore]
+    fn escape_ends_the_drag_on_the_cover_once_the_cursor_is_back() {
+        let (mut source, cursor, reports) = serving();
+        let pressed = || PRESSED.with(|p| p.load(Ordering::SeqCst));
+        let d = Dragger::open();
+        let (strip, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        let wait = Duration::from_secs(3);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        let middle = Dragger {
+            at: (d.at.0 / 2, d.at.1),
+            ..Dragger::open()
+        };
+        let settle = || thread::sleep(Duration::from_millis(100));
+        let a = &d.atoms;
+        let at = (middle.at.0 as u32) << 16 | middle.at.1 as u32;
+        let moves = |w| d.tell(w, a.position, [d.win, 0, at, 0, a.copy]);
+        moves(strip);
+        settle();
+        assert_eq!(pressed(), 0, "the drag has yet to cross");
+        cursor.set_away(true);
+        source.crossed();
+        source.end_drag();
+        let cover = middle.strip(wait).expect("no cover came");
+        d.tell(
+            cover,
+            a.enter,
+            [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+        );
+        moves(cover);
+        settle();
+        assert_eq!(pressed(), 0, "a key on the client");
+        // Told of it just before the cursor was back, and at rest since.
+        cursor.set_away(false);
+        settle();
+        assert_eq!(pressed(), 1, "it goes on here");
+        moves(cover);
+        settle();
+        assert_eq!(pressed(), 1, "once");
+        d.leave(cover, false);
+        settle();
+        assert!(middle.strip(Duration::ZERO).is_none(), "the cover stays up");
         d.button(false);
         source.stop();
     }

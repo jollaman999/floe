@@ -44,9 +44,11 @@
 //! for a while: the stale drag stays on Floe
 //! and the next button-up ends it declined instead of dropping the files on
 //! whatever is under the cursor. They shrink back as soon as that drag ends
-//! or the plain pointer (no drag) shows up on them. KWin gives them no
-//! button-up for it, so on the layer shell a [`StaleEscape`] ends it with
-//! Escape.
+//! or the plain pointer (no drag) shows up on them. That button-up is the
+//! one of the first click back here, which does nothing else, and KWin gives
+//! them none at all: so a [`StaleEscape`] ends that drag with Escape as soon
+//! as it is seen with the cursor here. On GNOME the cover may be told of it
+//! on a client too, where no key is to go in.
 //!
 //! On GNOME the capture cannot see the held button, so a drag that is not
 //! over a strip any more when the cursor reaches the edge crosses as a plain
@@ -172,7 +174,7 @@ const HOLE_EDGE: i32 = 4;
 const RING: i32 = PANEL_STRIP;
 /// How long after an event of a drag on the strips it is taken to go on, as
 /// the cursor comes back from a client where it was let go.
-const JUST_BACK: Duration = Duration::from_secs(1);
+pub(crate) const JUST_BACK: Duration = Duration::from_secs(1);
 /// How recently a file drag must have been on a toplevel strip for a plain
 /// crossing to count as that drag's (see the module comment).
 const RECENT: Duration = Duration::from_secs(3);
@@ -210,7 +212,7 @@ enum Mark {
     Crossed,
 }
 
-/// Ends a stale drag on the layer shell with an Escape press (see the module
+/// Ends a stale drag with an Escape press (see the module
 /// comment).
 pub trait StaleEscape: Send {
     /// A drag is over the drop target (a `wl_data_device` enter or motion);
@@ -219,7 +221,7 @@ pub trait StaleEscape: Send {
     fn drag_seen(&mut self, sweeping: Option<Instant>);
 }
 
-/// Opens the [`StaleEscape`] of a source on the layer shell.
+/// Opens the [`StaleEscape`] of a source on a server.
 pub type OpenEscape = fn() -> Box<dyn StaleEscape>;
 
 /// The Wayland drag source; see the module comment.
@@ -292,7 +294,8 @@ impl DragSource for WaylandSource {
             return Err("no screen border leads to a client".into());
         }
         if has_layer_shell() == Some(false) {
-            match X11Source::on_xwayland(self.log, self.hold, self.late_drag, &edges) {
+            match X11Source::on_xwayland(self.log, self.hold, (self.late_drag, self.escape), &edges)
+            {
                 Ok(mut x) => {
                     x.start(edges, on_files)?;
                     (self.log)(format_args!("file drag: drop targets on Xwayland"));
@@ -586,7 +589,7 @@ struct St {
     /// How many readings were started.
     readings: u64,
     errors: u32,
-    /// Ends a stale drag with Escape (layer shell only).
+    /// Ends a stale drag with Escape (a server).
     escape: Option<Box<dyn StaleEscape>>,
     /// On a client (see [`WaylandSource::holding`]).
     hold: bool,
@@ -696,7 +699,6 @@ impl St {
             }
         }
         if st.layer_shell.is_some() {
-            st.escape = escape.map(|open| open());
             st.edges = edges;
             // What the monitors tell comes now, not as a change.
             queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
@@ -711,6 +713,7 @@ impl St {
         } else {
             return Err("the compositor has neither the layer shell nor xdg-shell".into());
         }
+        st.escape = escape.map(|open| open());
         st.crossings = st.on_files.crossings();
         queue.roundtrip(&mut st).map_err(|e| e.to_string())?;
         Ok((conn, queue, st))
@@ -1138,12 +1141,27 @@ impl St {
         }
         self.decline(false);
         self.sweep(true, qh);
-        // The cursor may have come back just before, and rest by now: no
-        // event tells of the drag again until it moves.
+        self.end_stale();
+    }
+
+    /// Has Escape end the drag that goes on over the strips or the cover as
+    /// they sweep, once the cursor is here. It may have come back just before,
+    /// and rest by now: no event tells of the drag again until it moves.
+    fn end_stale(&mut self) {
         if !self.on_files.away()
             && self.touched.is_some_and(|t| t.elapsed() < JUST_BACK)
             && let Some(e) = &mut self.escape
         {
+            e.drag_seen(self.sweeping);
+        }
+    }
+
+    /// An event told of a drag over the strips or the cover.
+    fn touched(&mut self) {
+        self.touched = Some(Instant::now());
+        if self.toplevel {
+            self.end_stale();
+        } else if let Some(e) = &mut self.escape {
             e.drag_seen(self.sweeping);
         }
     }
@@ -1851,6 +1869,7 @@ fn run(
             st.catch_up(&conn, &qh);
         } else if st.toplevel {
             st.watch_crossings(&qh);
+            st.end_stale();
         } else {
             st.note_crossings();
         }
@@ -2240,10 +2259,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 x,
                 y,
             } => {
-                st.touched = Some(Instant::now());
-                if let Some(e) = &mut st.escape {
-                    e.drag_seen(st.sweeping);
-                }
+                st.touched();
                 let Some(offer) = id else {
                     return;
                 };
@@ -2295,13 +2311,14 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
                 }
             }
             wl_data_device::Event::Motion { x, y, .. } => {
-                st.touched = Some(Instant::now());
-                if let Some(e) = &mut st.escape {
-                    e.drag_seen(st.sweeping);
-                }
+                st.touched();
                 st.moved(x, y);
             }
             wl_data_device::Event::Leave => {
+                // It ended there, or is over the dock: no key for it.
+                if st.toplevel {
+                    st.touched = None;
+                }
                 if let Some(went) = st.went.filter(|t| t.elapsed() < ASK_FOR) {
                     st.left = Some((went, ASK_FOR));
                 } else if st.declining {
@@ -3078,6 +3095,46 @@ mod tests {
             st.end_unsent(&queue.handle());
             assert!(st.sweeping.is_none());
         }
+    }
+
+    #[test]
+    fn a_drag_left_on_gnome_gets_escape_only_with_the_cursor_here() {
+        struct Presses(Arc<AtomicU32>);
+        impl StaleEscape for Presses {
+            fn drag_seen(&mut self, sweeping: Option<Instant>) {
+                let now = u32::from(sweeping.is_some());
+                self.0.fetch_add(now, Ordering::Relaxed);
+            }
+        }
+        let Some((mut to, conn, mut queue, mut st, told)) = wired(false) else {
+            return;
+        };
+        st.toplevel = true;
+        let pressed = Arc::new(AtomicU32::new(0));
+        st.escape = Some(Box::new(Presses(pressed.clone())));
+        let presses = || pressed.swap(0, Ordering::Relaxed);
+        let device = files_over_a_strip(&mut to, &conn, &mut queue, &mut st);
+        st.end_stale();
+        assert_eq!(presses(), 0, "nothing crossed");
+        told.away.store(true, Ordering::Relaxed);
+        st.decline(true);
+        st.sweep(true, &queue.handle());
+        // `wl_data_device.motion`: the cover came up under the cursor held
+        // at the border.
+        let word = |v: u32| v.to_ne_bytes();
+        let motion = event(device, 3, &[&word(0), &word(256), &word(256)]);
+        tell(&motion, &mut to, &conn, &mut queue, &mut st);
+        st.end_stale();
+        assert_eq!(presses(), 0, "a key on the client");
+        told.away.store(false, Ordering::Relaxed);
+        st.end_stale();
+        assert_eq!(presses(), 1, "at rest since it came back");
+        tell(&motion, &mut to, &conn, &mut queue, &mut st);
+        assert_eq!(presses(), 1, "it moves");
+        // `wl_data_device.leave`: over the dock, or ended.
+        tell(&event(device, 2, &[]), &mut to, &conn, &mut queue, &mut st);
+        st.end_stale();
+        assert_eq!(presses(), 0, "it left the cover");
     }
 
     #[test]

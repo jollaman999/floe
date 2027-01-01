@@ -373,17 +373,16 @@ next. An X11 session asks nothing.
 - On KDE Plasma, tick "without asking next time" in that dialog. A client on
   GNOME or KDE Plasma asks once and remembers the answer.
 - Remote control on the server is asked once. With it, files dragged from a
-  client can be dropped on the server, and a KDE Plasma server presses Escape
-  after a file drag to a client so the drag ends there too. Without it,
-  everything else works. If the desktop ends it while the server runs, the
-  next file drag opens it again; a desktop that does not remember the
-  permission asks then.
+  client can be dropped on the server, and a GNOME or KDE Plasma server
+  presses Escape after a file drag to a client so the drag ends there too.
+  Without it, the first click back on the server after such a drag does
+  nothing, and everything else works. If the desktop ends it while the server
+  runs, the next file drag opens it again; a desktop that does not remember
+  the permission asks then.
 - Without FUSE on such a server (fuse3 not installed, or no /dev/fuse as in a
   container), a KDE program such as Dolphin does not take files from a client
   that are still arriving, as with a large folder: it waits a second at most.
   GNOME programs wait.
-- On a GNOME server, the first click back on the server after a file drag to
-  a client only ends that drag.
 - On a GNOME client, programs get about 1000 moves a second from a faster
   mouse, each time the newest. GNOME takes a program that is busy and gets
   more of them for one that hangs, and drops the clicks on it.

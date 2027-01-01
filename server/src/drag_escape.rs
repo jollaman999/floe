@@ -1,23 +1,24 @@
-//! Ends KWin's drag of files that crossed to a client (KDE Plasma), with one
-//! Escape key press.
+//! Ends the drag of files that crossed to a client on the server's desktop
+//! (KDE Plasma, GNOME), with one Escape key press.
 //!
 //! The button-up of a drag that crossed to a client goes to the client: the
 //! input capture swallows it, so KWin's drag lives on when the cursor comes
 //! back. KWin then gives the drop target no button event at all (the first
 //! click after coming back does nothing), and the program the drag came from
-//! never hears that it ended, so its later drags cross without files. An
-//! Escape press makes KWin call that drag off at once: the program gets
+//! never hears that it ended, so its later drags cross without files. GNOME
+//! ends its drag with the button-up of that click, which does nothing else. An
+//! Escape press makes both call the drag off at once: the program gets
 //! `cancelled`.
 //!
 //! The key goes through the RemoteDesktop portal session of
 //! `remote_desktop` (`NotifyKeyboardKeycode`), which the server opens next
 //! to the input capture's. Refused or unavailable: drags go on as before.
 //!
-//! The press is asked for only on a `wl_data_device` enter or motion while
-//! the drop target sweeps (after `end_drag`): those come only while a
-//! compositor drag is alive and the pointer is on the server (the input
-//! capture holds them back while the cursor is on a client), so the key is
-//! not sent with no drag to end. Once per sweep.
+//! The press is asked for only as the drop target is told of a drag while it
+//! sweeps (after `end_drag`): that comes only while a compositor drag is alive
+//! and the pointer is on the server (KWin's input capture holds it back while
+//! the cursor is on a client; on GNOME the drop target does), so the key is not
+//! sent with no drag to end. Once per sweep.
 
 use std::time::Instant;
 
