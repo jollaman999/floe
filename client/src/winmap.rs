@@ -290,6 +290,52 @@ impl Taken {
     }
 }
 
+/// The key or button `c` says the client's other connection had, evdev code,
+/// with whether it was still held.
+fn had(c: &Cmd) -> Option<(u32, bool)> {
+    match *c {
+        Cmd::HoldsKey { code, down } => Some((code, down)),
+        Cmd::HoldsButton { button, down } => evdev_button(button).map(|code| (code, down)),
+        _ => None,
+    }
+}
+
+/// When to note what a batch says the client's other connection had (see
+/// [`Taken`]).
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct Had {
+    /// The input goes back to that one ([`Cmd::Kept`]): what came before the
+    /// last of these is noted before [`Taken::leaves`], with which it is over.
+    /// Noted after that, a key held there would go up here once looked at.
+    pub first: Option<Vec<(u32, bool)>>,
+    /// How many [`Cmd::Kept`] are still to come: the rest is noted after the
+    /// last of them, each in its turn.
+    kepts: usize,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Had {
+    pub fn of(batch: &[Cmd]) -> Had {
+        let Some(kept) = batch.iter().rposition(|c| *c == Cmd::Kept) else {
+            return Had::default();
+        };
+        Had {
+            first: Some(batch[..kept].iter().filter_map(had).collect()),
+            kepts: batch.iter().filter(|c| **c == Cmd::Kept).count(),
+        }
+    }
+
+    /// What `c`, the next of the batch, has noted in its turn. Moves may have
+    /// been taken out of the batch since.
+    pub fn next(&mut self, c: &Cmd) -> Option<(u32, bool)> {
+        if *c == Cmd::Kept {
+            self.kepts = self.kepts.saturating_sub(1);
+        }
+        had(c).filter(|_| self.kepts == 0)
+    }
+}
+
 /// The virtual keys of the evdev key `code`, with its scan code and whether
 /// extended. `vk_of` is as [`leftovers`] takes it.
 fn keys_of(code: u32, vk_of: impl Fn(u16) -> u16) -> Vec<(u16, u16, bool)> {
@@ -2009,6 +2055,84 @@ mod tests {
         );
         let home = BTreeSet::from([102]);
         assert_eq!(leftovers(&gone(&[71]), &home, vk_of, down(&[0x24])), []);
+    }
+
+    /// The input comes and goes back in one batch: what the other side holds
+    /// is over with that, and stays down.
+    #[test]
+    fn what_the_other_side_had_is_noted_before_the_input_goes_back_to_it() {
+        let (w, shift) = (17, 42);
+        let enter = Cmd::Enter { x: 1, y: 1 };
+        let holds = |code, down| Cmd::HoldsKey { code, down };
+        // The last is what is looked at later.
+        type Keys<'a> = &'a [(u32, bool)];
+        let moves = Cmd::Motion(crate::inject::Pos::new(2, 2));
+        let cases: [(&[Cmd], Option<Keys>, Keys); 7] = [
+            (
+                &[moves, moves, moves, Cmd::Kept, enter, holds(w, true)],
+                Some(&[]),
+                &[(w, true)],
+            ),
+            (
+                &[enter, holds(w, true), holds(shift, true), Cmd::Kept],
+                Some(&[(w, true), (shift, true)]),
+                &[],
+            ),
+            (&[Cmd::Kept, enter, holds(w, true)], Some(&[]), &[(w, true)]),
+            (
+                &[
+                    holds(w, true),
+                    Cmd::Kept,
+                    enter,
+                    holds(shift, true),
+                    Cmd::Kept,
+                ],
+                Some(&[(w, true), (shift, true)]),
+                &[],
+            ),
+            (
+                &[holds(w, true), Cmd::Kept, enter, holds(w, false)],
+                Some(&[(w, true)]),
+                &[(w, false)],
+            ),
+            (
+                &[enter, holds(w, true), holds(shift, false)],
+                None,
+                &[(w, true), (shift, false)],
+            ),
+            (
+                &[
+                    Cmd::HoldsButton {
+                        button: 1,
+                        down: true,
+                    },
+                    Cmd::Kept,
+                ],
+                Some(&[(0x110, true)]),
+                &[],
+            ),
+        ];
+        for (batch, first, later) in cases {
+            let mut had = Had::of(batch);
+            assert_eq!(had.first.as_deref(), first, "{batch:?}");
+            let now = Instant::now();
+            let mut taken = Taken::default();
+            for &(code, held) in had.first.iter().flatten() {
+                taken.take(code, held, true, now);
+            }
+            if had.first.is_some() {
+                taken.leaves(now);
+                taken.all();
+            }
+            // The injector takes moves out before it gets to the rest.
+            for c in batch.iter().filter(|c| **c != moves) {
+                if let Some((code, held)) = had.next(c) {
+                    taken.take(code, held, true, now);
+                }
+            }
+            assert_eq!(taken.look_at().is_some(), !later.is_empty(), "{batch:?}");
+            assert_eq!(taken.all(), later, "{batch:?}");
+        }
     }
 
     #[test]

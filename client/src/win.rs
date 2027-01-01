@@ -710,12 +710,6 @@ impl Injector {
                 self.taking = false;
                 self.first_in = Some((Instant::now(), "the input came from the other side"));
             }
-            Cmd::HoldsKey { code, down } => self.takes(code, down),
-            Cmd::HoldsButton { button, down } => {
-                if let Some(code) = evdev_button(button) {
-                    self.takes(code, down);
-                }
-            }
             _ => {}
         }
     }
@@ -942,9 +936,13 @@ impl Injector {
             let on = self.on_input_desktop();
             self.pause(!on);
         }
-        if batch.contains(&Cmd::Kept) {
+        let mut had = winmap::Had::of(batch);
+        if let Some(first) = &had.first {
             // Looked at now: once the input left, what this side holds does
             // not tell any more what is to stay down.
+            for &(code, held) in first {
+                self.takes(code, held);
+            }
             self.taken.leaves(Instant::now());
             self.let_go_of_leftovers();
             self.taken.all();
@@ -977,6 +975,9 @@ impl Injector {
             let first = ops.len();
             self.note.hears(c);
             self.note(*c);
+            if let Some((code, held)) = had.next(c) {
+                self.takes(code, held);
+            }
             if !self.paused {
                 ops.extend(self.release_before(*c));
             }
