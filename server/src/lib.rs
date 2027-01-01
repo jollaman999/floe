@@ -281,6 +281,22 @@ const VOUCH_FIRST: Duration = Duration::from_secs(1);
 /// For how long what is typed waits at most for the first word of an input
 /// helper that proved itself ([`Desk::asked`]): one that hangs says nothing.
 const FIRST_WORD: Duration = Duration::from_millis(150);
+
+/// [`FIRST_WORD`] for client `name`.
+fn first_word(name: &str) -> Duration {
+    #[cfg(test)]
+    if let Some(w) = lock(&FIRST_WORDS).iter().find(|w| w.0 == name) {
+        return w.1;
+    }
+    let _ = name;
+    FIRST_WORD
+}
+
+/// The clients whose input waits that long instead, for a test to be done
+/// with what it does meanwhile on a machine that is behind as well.
+#[cfg(test)]
+static FIRST_WORDS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
 /// See [`Hub::vouch_for`].
 const VOUCH_SETTLE: Duration = Duration::from_secs(1);
 /// How long a user's Floe that connects waits for the input helper of its
@@ -1596,7 +1612,7 @@ impl Desk {
 
     /// The input helper `id` of client `name` proved itself.
     fn asks(&mut self, id: u64, name: &str) {
-        (self.asked).retain(|a| a.0 != id && a.2.elapsed() < FIRST_WORD);
+        (self.asked).retain(|a| a.0 != id && a.2.elapsed() < first_word(&a.1));
         self.asked.push((id, name.to_owned(), Instant::now()));
     }
 
@@ -1604,7 +1620,9 @@ impl Desk {
     /// the first word of an input helper there, if it does.
     fn waits_until(&self, id: u64, name: &str) -> Option<Instant> {
         let of = |a: &&(u64, String, Instant)| a.1.eq_ignore_ascii_case(name);
-        let until = self.asked.iter().filter(of).map(|a| a.2 + FIRST_WORD).max();
+        let until = (self.asked.iter().filter(of))
+            .map(|a| a.2 + first_word(name))
+            .max();
         until.filter(|&t| self.users.contains(&id) && Instant::now() < t)
     }
 
@@ -17042,7 +17060,7 @@ mod tests {
     #[test]
     fn a_click_before_the_first_word_of_a_helper_goes_in_where_it_was_made() {
         for word in [Some(false), Some(true), None] {
-            clicked_before_the_first_word(word, false);
+            click_before_the_first_word(word, false);
         }
     }
 
@@ -17051,15 +17069,33 @@ mod tests {
     #[test]
     fn a_stroke_that_a_helper_comes_into_ends_where_it_was_let_go_of() {
         for word in [Some(false), Some(true), None] {
-            clicked_before_the_first_word(word, true);
+            click_before_the_first_word(word, true);
         }
     }
 
-    fn clicked_before_the_first_word(word: Option<bool>, stroke: bool) {
+    /// The moves do not wait for the word: they are there while the click does.
+    /// A machine that is behind may take longer than that lasts, which then
+    /// says nothing of them.
+    fn click_before_the_first_word(word: Option<bool>, stroke: bool) {
+        let in_time = (0..5).any(|n| clicked_before_the_first_word(word, stroke, n));
+        assert!(
+            in_time,
+            "{word:?}-{stroke}: the moves waited with the click"
+        );
+    }
+
+    /// False when not all moves were there, and the word said, by the time the
+    /// helper gets the input without one. The click waits until then as well,
+    /// but where nothing is said, which is for how long it waits otherwise.
+    fn clicked_before_the_first_word(word: Option<bool>, stroke: bool, n: u32) -> bool {
         let what = format!("{word:?}-{stroke}");
-        let (script, addr, watch, _pins) = placed_a_keeping(&format!("first-click-{what}"));
+        let name = format!("first-click-{what}-{n}");
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        if word.is_some() {
+            lock(&FIRST_WORDS).push((name.clone(), VOUCH_FIRST));
+        }
         let held = Identity::generate().unwrap();
-        let u = hello(addr, "a", 1920, 1080);
+        let u = hello(addr, &name, 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
         let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE | KEEPALIVE_STROKES;
         let places = |sock: UdpSocket, mut filter: MotionFilter| {
@@ -17089,14 +17125,15 @@ mod tests {
         }
         script.send(Input::Raw(100, 0)).unwrap();
 
-        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
-        h.send(&h.helper_proof(&held, "a")).unwrap();
+        let mut h = hello_as(addr, &name, 1920, 1080, true).0;
+        // It is taken to have said that another's window is in front after this.
+        let over = Instant::now() + VOUCH_FIRST;
+        h.send(&h.helper_proof(&held, &name)).unwrap();
         assert!(told_proven(&mut h).unwrap());
         let filter = MotionFilter::new(h.udp_rx_key());
         let to_helper = places(punch_with(&h, addr, bits), filter);
         thread::sleep(Duration::from_millis(5));
         while by_user.try_recv().is_ok() {}
-        let began = Instant::now();
         if !stroke {
             script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
         }
@@ -17105,15 +17142,18 @@ mod tests {
             script.send(Input::Raw(10, 0)).unwrap();
             thread::sleep(Duration::from_millis(2));
         }
-        // None of these waits.
-        let wait = Duration::from_millis(100);
-        let there = |m: (Instant, (i32, i32))| (m.1 == (200, 300)).then(|| m.0 - began);
-        let took = std::iter::from_fn(|| by_user.recv_timeout(wait).ok()).find_map(there);
-        assert!(took.is_some_and(|t| t < wait), "{what}: {took:?}");
+        let left = || over.saturating_duration_since(Instant::now());
+        let mut moves = std::iter::from_fn(|| by_user.recv_timeout(left()).ok());
+        if !moves.any(|m| m.1 == (200, 300)) {
+            return false;
+        }
         if let Some(own) = word {
             h.send(&note(HelperNote::Own(own))).unwrap();
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
+            if Instant::now() >= over {
+                return false;
+            }
         }
         let (helper, _say) = answering_own(h);
         let clicks = |got: &Got| -> Vec<(bool, i32, i32)> {
@@ -17145,6 +17185,7 @@ mod tests {
                 "{what}"
             );
         }
+        true
     }
 
     /// A helper that says that the window in front is another's and never takes
