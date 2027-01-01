@@ -670,13 +670,14 @@ impl Starts {
     }
 
     /// How long to wait after the helper that ran for `ran` ended at `now`,
-    /// or could not be started. One that `held` something down left it so,
-    /// and only the next one lets go of it: that one is not waited for,
-    /// unless too many ended that way.
+    /// or could not be started. One that held something down left it so,
+    /// and only the next one lets go of it, or puts in what is typed where
+    /// the user's Floe cannot: with the input there (`used`) that one is not
+    /// waited for, unless too many ended that way.
     fn after(
         &mut self,
         ran: std::time::Duration,
-        held: bool,
+        used: bool,
         now: std::time::Instant,
     ) -> std::time::Duration {
         self.delay = if ran >= RAN_LONG {
@@ -684,7 +685,7 @@ impl Starts {
         } else {
             (self.delay * 2).min(START_DELAY_MAX)
         };
-        if !held {
+        if !used {
             return self.delay;
         }
         self.at_once
@@ -2024,8 +2025,9 @@ mod win {
 
     /// The memory in which a helper of a client notes what it holds down (see
     /// `client::HeldPage`). The service keeps it from helper to helper of
-    /// one session, and looks only at whether anything is held. Made as
-    /// [`StopEvent`] is, and for the same reasons: only SYSTEM opens it.
+    /// one session, and looks only at whether anything is held and whether
+    /// the input is there. Made as [`StopEvent`] is, and for the same reasons:
+    /// only SYSTEM opens it.
     struct HeldMemory {
         map: HANDLE,
         /// Null when it could not be mapped.
@@ -2060,6 +2062,13 @@ mod win {
             // atomics.
             unsafe { self.view.Value.cast::<client::HeldPage>().as_ref() }
                 .is_some_and(client::holds_any)
+        }
+
+        /// Whether the helper that ended had the input.
+        fn used(&self) -> bool {
+            // SAFETY: as in `holds`.
+            unsafe { self.view.Value.cast::<client::HeldPage>().as_ref() }
+                .is_some_and(client::has_input)
         }
     }
 
@@ -2214,14 +2223,14 @@ mod win {
                         "the helper ended (exit code {code}) after {:.1} s",
                         ran.as_secs_f32()
                     ));
-                    let holds = held
-                        .as_ref()
-                        .is_some_and(|(session, h)| *session == a.session && h.holds());
+                    let its = held.as_ref().filter(|(session, _)| *session == a.session);
+                    let holds = its.is_some_and(|(_, h)| h.holds());
                     if holds {
                         log("it held something down: the next one lets go of it");
                     }
+                    let used = holds || its.is_some_and(|(_, h)| h.used());
                     let now = Instant::now();
-                    next_start = now + starts.after(ran, holds, now);
+                    next_start = now + starts.after(ran, used, now);
                     a.stop();
                 } else if a.session != console {
                     log(format!(

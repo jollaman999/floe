@@ -16,6 +16,11 @@
 //! not in, and goes in here. With input since then, maybe of the computer's
 //! own mouse, it counts as in, rather than turn twice.
 //!
+//! What was typed for an administrator's window or on a UAC prompt, and how
+//! much, the user's Floe does not learn: that goes to the next helper, which
+//! has the count from where only helpers see it ([`HeldPage`]) and goes on
+//! with the word. So does the same helper on its next connection.
+//!
 //! Closing takes the word that the server gave the helper over its own
 //! connection, new each time the input comes to it. Nobody else can stop the
 //! helper with it.
@@ -25,6 +30,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use proto::{HelperNote, LatePress, LateWheel, Msg};
+
+use crate::winmap::{HeldPage, PAGE_COUNT, PAGE_INPUT, PAGE_WORD};
 
 /// What the helper and the user's Floe both see.
 #[derive(Debug, Default)]
@@ -122,6 +129,17 @@ pub(crate) struct Put {
     pub(crate) gone: bool,
 }
 
+/// What [`told`] says; `None` when it does not tell how many.
+fn put(count: u64, gone: bool) -> Option<Put> {
+    let (going, doubt) = (count & GOING != 0, count >> AT_ONCE & MOST_AT_ONCE);
+    let doubt = if going { doubt } else { 0 };
+    (!going || doubt != 0).then_some(Put {
+        went: count & COUNT,
+        doubt,
+        gone,
+    })
+}
+
 /// Has the helper that was given `word` put in no more: how many it did,
 /// `None` when that is not known. `gone`: whether there is no such helper any
 /// more.
@@ -138,16 +156,9 @@ pub(crate) fn ask(board: &Board, word: u64, gone: impl Fn() -> bool) -> Option<P
         if count >> 32 != word & u64::from(u32::MAX) {
             return None;
         }
-        let (going, doubt) = (count & GOING != 0, count >> AT_ONCE & MOST_AT_ONCE);
-        if going && doubt == 0 {
-            return None;
-        }
-        if !going || gone || last {
-            return Some(Put {
-                went: count & COUNT,
-                doubt: if going { doubt } else { 0 },
-                gone,
-            });
+        let put = put(count, gone)?;
+        if put.doubt == 0 || gone || last {
+            return Some(put);
         }
         thread::sleep(Duration::from_millis(1));
     }
@@ -227,6 +238,8 @@ pub(crate) fn leaves_button(
 #[derive(Debug, Default)]
 pub(crate) struct Gate {
     board: Option<&'static Board>,
+    /// Where the next helper reads the count, whatever window they went to.
+    page: Option<&'static HeldPage>,
     /// The word, and how many of those the server sent on this connection
     /// went in.
     now: Option<(u64, u64)>,
@@ -249,19 +262,85 @@ impl Gate {
         }
     }
 
+    /// The count is kept in `page` for the next helper, where the one before
+    /// kept its own.
+    pub(crate) fn passed_on(mut self, page: Option<&'static HeldPage>) -> Gate {
+        self.page = page;
+        self
+    }
+
+    /// What the page says: the word's low half, and the count as [`told`].
+    fn kept(&self) -> Option<u64> {
+        let of = |i: usize| self.page.map(|p| u64::from(p[i].load(Ordering::SeqCst)));
+        Some(of(PAGE_WORD)? << 32 | of(PAGE_COUNT)?)
+    }
+
+    fn keeps(&self, count: u64) {
+        if let Some(p) = self.page {
+            p[PAGE_COUNT].store(count as u32, Ordering::SeqCst);
+        }
+    }
+
+    /// Up to which of `presses`, the first one number `first`, went in with
+    /// `word`: at the helper before this one, which is gone, or here on
+    /// another connection, whose commands are all applied; `None` when that is
+    /// not known. `pressed` as for [`went_in`].
+    pub(crate) fn last_put_in(
+        &self,
+        word: u64,
+        first: u64,
+        presses: &[LatePress],
+        pressed: impl Fn(&LatePress) -> bool,
+    ) -> Option<u64> {
+        let kept = self.kept()?;
+        if kept >> 32 != word & u64::from(u32::MAX) {
+            return None;
+        }
+        // Nobody noted for it when the last input was: a wheel turn in doubt
+        // counts as in, rather than turn twice.
+        went_in(put(kept, true)?, first, presses, pressed, |_| false, false)
+    }
+
     /// The server gave `word` after it sent `sent` of them.
     pub(crate) fn stamp(&mut self, word: u64, sent: u64) {
+        self.counts_from(word, sent, false);
+    }
+
+    /// The helper goes on with the `word` of the one before it, or its own of
+    /// a connection before, `sent` of them being in. That count is of what
+    /// was typed where the user's Floe could not put it in: it is not told.
+    pub(crate) fn goes_on(&mut self, word: u64, sent: u64) {
+        self.counts_from(word, sent, true);
+    }
+
+    fn counts_from(&mut self, word: u64, sent: u64, hidden: bool) {
+        if let Some(p) = self.page {
+            if self
+                .kept()
+                .is_none_or(|kept| kept >> 32 != u64::from(word as u32))
+            {
+                // Ended amid these, the count is not known.
+                self.keeps(GOING);
+                p[PAGE_WORD].store(word as u32, Ordering::SeqCst);
+            }
+            p[PAGE_INPUT].store(1, Ordering::SeqCst);
+        }
         self.now = Some((word, sent));
         self.last = Some(word);
-        self.hidden = false;
+        self.hidden = hidden;
         self.asked = false;
-        self.went(0, true);
+        self.went(0, !hidden);
     }
 
     /// The input came or went, or the connection ended: the word is for what
     /// was before.
     pub(crate) fn leaves(&mut self) {
         self.now = None;
+        // The count stays: this helper may be asked for it on its next
+        // connection.
+        if let Some(p) = self.page {
+            p[PAGE_INPUT].store(0, Ordering::SeqCst);
+        }
     }
 
     /// What goes in is counted for the user's Floe.
@@ -313,6 +392,9 @@ impl Gate {
     pub(crate) fn goes(&mut self, n: u64, shown: bool) -> bool {
         let was_told = !self.hidden;
         self.hidden |= !shown;
+        if let Some((word, went)) = self.now {
+            self.keeps(told(word, went, Some(n)));
+        }
         if let Some((b, (word, went))) = self.board.zip(self.now) {
             let count = told(word, went, (!self.hidden).then_some(n));
             b.count.store(count, Ordering::SeqCst);
@@ -332,9 +414,11 @@ impl Gate {
             return;
         };
         *went += n;
+        let (word, went) = (*word, *went);
         self.hidden |= !shown;
+        self.keeps(told(word, went, Some(0)));
         if let Some(b) = self.board {
-            let count = told(*word, *went, (!self.hidden).then_some(0));
+            let count = told(word, went, (!self.hidden).then_some(0));
             b.count.store(count, Ordering::SeqCst);
         }
     }
@@ -441,6 +525,7 @@ pub(crate) fn steps(first: u64, presses: &[LatePress], went: Option<u64>) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::winmap::has_input;
 
     fn key(code: u32, down: bool) -> LatePress {
         LatePress {
@@ -885,6 +970,54 @@ mod tests {
             "all did"
         );
         assert_eq!(steps(5, &all, None), steps(5, &all, Some(9)), "not known");
+    }
+
+    #[test]
+    fn the_next_helper_knows_what_the_one_before_put_in_and_the_users_floe_does_not() {
+        let page: &'static HeldPage = Box::leak(Box::default());
+        let all = [key(30, true), key(30, false), key(31, true)];
+        let put_in =
+            |g: &Gate, word, down: &[u32]| g.last_put_in(word, 5, &all, |p| down.contains(&p.code));
+        let next = |word, down: &[u32]| put_in(&Gate::new(None).passed_on(Some(page)), word, down);
+        assert_eq!(next(word(7), &[]), None, "the first one");
+        let board: &'static Board = Box::leak(Box::default());
+        let mut g = Gate::new(Some(board)).passed_on(Some(page));
+        g.stamp(word(7), 0);
+        // An administrator's window is in front.
+        assert!(g.goes(5, false));
+        g.went(5, false);
+        assert_eq!(next(word(7), &[]), Some(5));
+        assert_eq!(went(board, word(7)), None, "not told");
+        assert_eq!(next(word(8), &[]), None, "another word");
+        // Ended as two more go in.
+        g.goes(2, false);
+        assert_eq!(next(word(7), &[]), Some(6), "it went up, and no more");
+        assert_eq!(next(word(7), &[31]), Some(7));
+        assert_eq!(next(word(7), &[30]), Some(5));
+        g.went(2, false);
+        assert_eq!(next(word(7), &[]), Some(7));
+        assert!(has_input(page), "the next one is started at once");
+        // Its connection ended: it knows on the next one what it put in.
+        g.leaves();
+        assert!(!has_input(page));
+        assert_eq!(put_in(&g, word(7), &[]), Some(7));
+        // The next helper goes on with the word, from what that one put in.
+        let mut n = Gate::new(Some(board)).passed_on(Some(page));
+        n.goes_on(word(7), 7);
+        assert_eq!(next(word(7), &[]), Some(7), "ended as it took the word");
+        assert_eq!(went(board, word(7)), None, "nor is that told");
+        assert!(!n.closed(), "so it is not stopped either");
+        assert!(n.goes(1, false));
+        n.went(1, false);
+        assert_eq!(next(word(7), &[]), Some(8));
+        // It counts anew as the input comes again.
+        g.stamp(word(9), 0);
+        assert_eq!(next(word(7), &[]), None);
+        assert_eq!(next(word(9), &[]), Some(0));
+        // A word whose low half is 0 is one as any.
+        g.stamp(5 << 32, 3);
+        assert_eq!(next(5 << 32, &[]), Some(3));
+        assert!(has_input(page));
     }
 
     #[test]

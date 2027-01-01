@@ -612,10 +612,12 @@ pub enum Cmd {
         code: u32,
     },
     /// The input helper counts the keys and buttons that go in from now on
-    /// (`proto::HelperNote::Word`).
+    /// (`proto::HelperNote::Word`). `on`: it goes on with the word of a
+    /// helper before, `sent` of them being in (`crate::late`).
     Word {
         word: u64,
         sent: u64,
+        on: bool,
     },
     /// The keys and buttons that follow were made so many ms ago, 0 as they
     /// come (see `crate::late`). The system is told: two clicks a while
@@ -1051,8 +1053,15 @@ pub trait DirectMotion: Send + Sync {
         None
     }
 
-    /// See [`MoveNow::helper_put_in`].
-    fn helper_put_in(&self, _word: u64, _first: u64, _presses: &[LatePress]) -> Option<u64> {
+    /// See [`MoveNow::helper_put_in`], and for the input helper itself
+    /// (`helper`) [`MoveNow::last_helper_put_in`].
+    fn helper_put_in(
+        &self,
+        _helper: bool,
+        _word: u64,
+        _first: u64,
+        _presses: &[LatePress],
+    ) -> Option<u64> {
         None
     }
 }
@@ -1096,6 +1105,17 @@ pub trait MoveNow: Send {
         None
     }
 
+    /// The same for the input helper, of the one before it or of itself on
+    /// a connection before this one.
+    fn last_helper_put_in(
+        &mut self,
+        _word: u64,
+        _first: u64,
+        _presses: &[LatePress],
+    ) -> Option<u64> {
+        None
+    }
+
     /// Like applying `Cmd::Motion(p)` alone, without allocating; false when
     /// the injector cannot inject any more.
     fn move_now(&mut self, p: Pos) -> bool;
@@ -1129,6 +1149,10 @@ impl<T: MoveNow> MoveNow for Option<T> {
 
     fn helper_put_in(word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
         T::helper_put_in(word, first, presses)
+    }
+
+    fn last_helper_put_in(&mut self, word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
+        self.as_mut()?.last_helper_put_in(word, first, presses)
     }
 
     fn move_now(&mut self, p: Pos) -> bool {
@@ -1307,8 +1331,17 @@ impl<T: MoveNow> DirectMotion for Shared<T> {
         T::own_front()
     }
 
-    fn helper_put_in(&self, word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
-        T::helper_put_in(word, first, presses)
+    fn helper_put_in(
+        &self,
+        helper: bool,
+        word: u64,
+        first: u64,
+        presses: &[LatePress],
+    ) -> Option<u64> {
+        match helper {
+            true => self.lock().last_helper_put_in(word, first, presses),
+            false => T::helper_put_in(word, first, presses),
+        }
     }
 }
 

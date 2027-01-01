@@ -114,6 +114,12 @@ pub(crate) trait Turn: Send + Sync {
         None
     }
 
+    /// How often another window, or another desktop, came to the front,
+    /// whosever: [`Event::Look`] comes as it does.
+    fn front_changes(&self) -> u32 {
+        0
+    }
+
     /// Whether the turn may change: then the client asks for it, and looks
     /// for a quit request, every [`TAKING_TURNS_POLL`].
     fn changes(&self) -> bool {
@@ -545,7 +551,7 @@ fn wait_conn(
     let mut said = !mode.helper;
     // The last drag from the server told to be over.
     let mut drags_told = 0;
-    let mut front_told = (0, None);
+    let mut front_told = (0, None, 0);
     let mut beat = Beat::default();
     tell_turn(conn, mode, &mut said);
     let mut settle = Settle::new(screen.clone());
@@ -689,6 +695,8 @@ impl Heard {
 /// What the server said of the input helper on a connection.
 #[derive(Default)]
 struct Helped {
+    /// This is the input helper.
+    helper: bool,
     /// The helper takes all of this client's input.
     on: AtomicBool,
     /// The rate of the motion that goes to it, once told.
@@ -832,16 +840,25 @@ fn tell_drags(conn: &Connection, told: &mut u32) {
 /// user's own, if it was not `told` that since it asked last
 /// (`proto::HelperNote::AskFront`); also of one that was not and is gone
 /// again.
-fn tell_front(conn: &Connection, mode: &Mode, told: &mut (u32, Option<Instant>)) {
+fn tell_front(conn: &Connection, mode: &Mode, told: &mut (u32, Option<Instant>, u32)) {
     let asked = conn.helped.fronts.load(Ordering::Acquire);
     if asked == 0 {
         return;
     }
-    let now = (asked, mode.turn.own_front());
-    if now != *told {
-        let between = told.0 == asked && told.1.is_some() && now.1.is_some();
+    let now = (asked, mode.turn.own_front(), mode.turn.front_changes());
+    // Also as another one that is not the user's own came to the front: what
+    // waits at the server for the next input helper was typed for the one
+    // before.
+    let came = now.2 != told.2 && now.1.is_none();
+    if (now.0, now.1) != (told.0, told.1) || came {
+        let again = told.0 == asked;
+        let between = again && told.1.is_some() && now.1.is_some();
+        // One that comes as it is asked anew is told beside the answer, which
+        // the server takes for no change.
+        let changed = !again && told.0 != 0 && (now.1 != told.1 || came);
         *told = now;
-        let own = [between.then_some(0), Some(now.1.is_some().into())];
+        let own = now.1.is_some().into();
+        let own = [between.then_some(0), changed.then_some(own), Some(own)];
         for own_ms in own.into_iter().flatten() {
             let only_ms = own_ms;
             conn.send(Msg::Helper(HelperNote::Front {
@@ -1226,7 +1243,10 @@ impl Connection {
             }));
         }
         let count: Arc<DragCount> = Arc::default();
-        let helped: Arc<Helped> = Arc::default();
+        let helped = Arc::new(Helped {
+            helper: mode.helper,
+            ..Helped::default()
+        });
         let _ = helped.events.set(events_tx.clone());
         let order = Arc::new(Mutex::new(Order::default()));
         let drag = {
@@ -1574,7 +1594,11 @@ pub(crate) fn command_of(m: &Msg) -> Option<Cmd> {
         Msg::Helper(HelperNote::HoldsKey { code, down }) => Cmd::HoldsKey { code, down },
         Msg::Helper(HelperNote::HoldsButton { button, down }) => Cmd::HoldsButton { button, down },
         Msg::Helper(HelperNote::LetGo { code }) => Cmd::LetGo { code },
-        Msg::Helper(HelperNote::Word { word, sent }) => Cmd::Word { word, sent },
+        Msg::Helper(HelperNote::Word { word, sent }) => Cmd::Word {
+            word,
+            sent,
+            on: false,
+        },
         _ => return None,
     })
 }
@@ -1625,10 +1649,13 @@ impl Injecting<'_> {
     /// answer for, all at once: no motion comes between a button or the wheel
     /// and where it was made. The cursor is where it was after that. False
     /// when the injector is gone.
-    fn late(&mut self, steps: &[Step]) -> bool {
+    fn late(&mut self, steps: &[Step], counts: Option<(u64, u64)>) -> bool {
         let pointer = self.pointer;
         let decide = &mut |o: &mut Order, now: &mut Vec<Cmd>| {
             now.clear();
+            // The input helper counts on from there.
+            let on = true;
+            now.extend(counts.map(|(word, sent)| Cmd::Word { word, sent, on }));
             // With none of them, a move of the helper may have come since.
             let mut moved = steps.is_empty();
             for step in steps {
@@ -2052,34 +2079,55 @@ fn control_loop(
             if let Some(at) = inject.entered {
                 let _ = drag.cmd(Cmd::Motion(at));
             }
-            let went = drag
-                .idle()
-                .then(|| direct.and_then(|d| d.helper_put_in(*word, *first, presses)))
+            // The helper: what came on a connection before this one is in
+            // first, and the count tells of it.
+            let ready = drag.idle() && (!helped.helper || cmds.settled(ANSWER_WAIT));
+            let went = ready
+                .then(|| {
+                    direct.and_then(|d| d.helper_put_in(helped.helper, *word, *first, presses))
+                })
                 .flatten();
+            // The helper goes on with the word: it counts from the last that
+            // went in, and all of them when that is not known.
+            let last = first.saturating_add(presses.len() as u64).saturating_sub(1);
+            let counted = went.map_or(last, |w| w.clamp(first.saturating_sub(1), last));
+            let counts = (helped.helper && !presses.is_empty()).then_some((*word, counted));
+            let went = if helped.helper { Some(counted) } else { went };
             let steps = late::steps(*first, presses, went);
             if presses.is_empty() {
                 // Only its moves may still come.
-                if went.is_some() && !inject.late(&steps) {
+                if went.is_some() && !inject.late(&steps, counts) {
                     return "injector stopped".into();
                 }
                 continue;
             }
             let goes = presses.len() - late::there(*first, presses.len(), went);
-            log(format!(
-                "the input helper had yet to answer for {} key(s), button(s) and wheel turn(s): \
-                 {}",
-                presses.len(),
-                match went {
-                    Some(_) => format!("{goes} of them go in here"),
-                    None => "none go in here, as it does not say which went in, or another \
-                             window is in front"
-                        .into(),
-                }
-            ));
+            if helped.helper {
+                // Not how many: they may have been typed on a UAC prompt.
+                log(format!(
+                    "input was yet to be answered for as the helper's connection ended: {}",
+                    match goes {
+                        0 => "none goes in here, as it went in or it is not known which did",
+                        _ => "what did not go in does here, where the same window is there",
+                    }
+                ));
+            } else {
+                log(format!(
+                    "the input helper had yet to answer for {} key(s), button(s) and wheel turn(s): \
+                     {}",
+                    presses.len(),
+                    match went {
+                        Some(_) => format!("{goes} of them go in here"),
+                        None => "none go in here, as it does not say which went in, or another \
+                                 window is in front"
+                            .into(),
+                    }
+                ));
+            }
             for step in &steps {
                 drag_out.msg(&step.msg(), &clip);
             }
-            if !inject.late(&steps) {
+            if !inject.late(&steps, counts) {
                 return "injector stopped".into();
             }
             continue;
@@ -4410,7 +4458,7 @@ mod tests {
             wheel(None, 30),
             wheel(Some((50, 60)), 20),
         ];
-        assert!(inject.late(&late::steps(9, &all, Some(9))));
+        assert!(inject.late(&late::steps(9, &all, Some(9)), None));
         let left = |down| Cmd::Button { button: 1, down };
         let to = |x, y| Cmd::Motion(Pos::new(x, y));
         assert_eq!(
@@ -4436,7 +4484,7 @@ mod tests {
             ]
         );
         // Not known which went in: none goes in twice.
-        assert!(inject.late(&late::steps(9, &all, None)));
+        assert!(inject.late(&late::steps(9, &all, None), None));
         let got = std::mem::take(&mut shared.lock().0);
         let goes = |c: &Cmd| {
             matches!(
@@ -5369,10 +5417,18 @@ mod tests {
 
     #[test]
     fn what_a_helper_left_goes_in_right_after_the_cursor_entered() {
+        for helper in [false, true] {
+            what_a_helper_left_goes_in_at(helper);
+        }
+    }
+
+    /// At the user's Floe, or at the next `helper`.
+    fn what_a_helper_left_goes_in_at(helper: bool) {
         use crate::inject::{MoveNow, Shared, cmd_channel};
         /// One whose helper put in as many as the word says.
-        struct Asked;
+        struct Asked(bool);
         static SETTLED: AtomicBool = AtomicBool::new(false);
+        SETTLED.store(false, Ordering::Release);
         impl MoveNow for Asked {
             fn helper_settles() {
                 SETTLED.store(true, Ordering::Release);
@@ -5380,13 +5436,22 @@ mod tests {
             fn helper_put_in(word: u64, _: u64, _: &[proto::LatePress]) -> Option<u64> {
                 Some(word)
             }
+            fn last_helper_put_in(
+                &mut self,
+                word: u64,
+                _: u64,
+                _: &[proto::LatePress],
+            ) -> Option<u64> {
+                assert!(self.0, "only a helper asks");
+                Some(word - 1)
+            }
             fn move_now(&mut self, _: Pos) -> bool {
                 true
             }
         }
         let (listener, _udp) = loopback_ports();
         let (cmd_tx, cmd_rx) = cmd_channel();
-        let shared = Arc::new(Shared::new(Asked, &cmd_rx));
+        let shared = Arc::new(Shared::new(Asked(helper), &cmd_rx));
         let (ev_tx, ev_rx) = mpsc::channel();
         let cfg = ClientConfig {
             server: listener.local_addr().unwrap().into(),
@@ -5402,7 +5467,15 @@ mod tests {
                     direct: Some(shared as Arc<dyn DirectMotion>),
                     clip: None,
                 };
-                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+                let mode = Mode {
+                    turn: &Always,
+                    grace: TURN_GRACE,
+                    drags: !helper,
+                    helper,
+                    remote: &|| false,
+                };
+                let status = Status::new();
+                serve_with(&cfg, screen(), &inj, &status, &ev_tx, &ev_rx, &mode)
             })
         };
         let mut conn = accept(&listener);
@@ -5416,30 +5489,37 @@ mod tests {
         assert!(!SETTLED.load(Ordering::Acquire));
         conn.send(&Msg::Enter { x: 1, y: 2 }).unwrap();
         conn.send(&Msg::Late {
-            word: 7,
+            word: if helper { 8 } else { 7 },
             first: 7,
             presses: vec![press(30, true), press(30, false)],
         })
         .unwrap();
+        // Applied as they come, as the injector does.
+        let mut got = Vec::new();
+        while got.last() != Some(&Cmd::Ago(0)) {
+            got.push(cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            cmd_rx.applied(1);
+        }
         conn.send(&Msg::Ping { t_us: 9 }).unwrap();
         while conn.recv().unwrap() != (Msg::Pong { t_us: 9 }) {}
+        got.retain(|c| *c != Cmd::Turn);
         let up = Cmd::Key {
             code: 30,
             down: false,
         };
-        assert_eq!(
-            cmd_rx.try_iter().collect::<Vec<_>>(),
-            [
-                Cmd::Enter { x: 1, y: 2 },
-                Cmd::HoldsKey {
-                    code: 30,
-                    down: true
-                },
-                Cmd::Ago(300),
-                up,
-                Cmd::Ago(0),
-            ]
-        );
+        let holds = Cmd::HoldsKey {
+            code: 30,
+            down: true,
+        };
+        let mut want = vec![Cmd::Enter { x: 1, y: 2 }];
+        // The helper goes on with the word, one of them being in.
+        want.extend(helper.then_some(Cmd::Word {
+            word: 8,
+            sent: 7,
+            on: true,
+        }));
+        want.extend([holds, Cmd::Ago(300), up, Cmd::Ago(0)]);
+        assert_eq!(got, want);
         assert!(SETTLED.load(Ordering::Acquire), "before the cursor moved");
         // With none left, a move of the helper may have taken the cursor
         // elsewhere since it entered.
@@ -6149,7 +6229,7 @@ mod tests {
 
     #[test]
     fn a_server_that_asks_is_told_what_is_in_front_and_each_time_that_changes() {
-        struct Fronted<'a>(&'a Mutex<Option<Instant>>);
+        struct Fronted<'a>(&'a Mutex<Option<Instant>>, &'a AtomicU32);
         impl Turn for Fronted<'_> {
             fn mine(&self) -> bool {
                 true
@@ -6162,7 +6242,12 @@ mod tests {
             fn own_front(&self) -> Option<Instant> {
                 *self.0.lock().unwrap()
             }
+
+            fn front_changes(&self) -> u32 {
+                self.1.load(Ordering::Acquire)
+            }
         }
+        let came = AtomicU32::new(0);
         let (listener, _udp) = loopback_ports();
         let addr = listener.local_addr().unwrap();
         let (cmds, _rx) = crate::inject::cmd_channel();
@@ -6178,7 +6263,7 @@ mod tests {
         thread::scope(|s| {
             let client = {
                 let ev_tx = ev_tx.clone();
-                let (own, cfg, status) = (&own, &cfg, &status);
+                let (own, came, cfg, status) = (&own, &came, &cfg, &status);
                 s.spawn(move || {
                     let inj = InjectorHandle {
                         cmds,
@@ -6186,7 +6271,7 @@ mod tests {
                         clip: None,
                     };
                     let mode = Mode {
-                        turn: &Fronted(own),
+                        turn: &Fronted(own, came),
                         grace: TURN_GRACE,
                         drags: true,
                         helper: false,
@@ -6227,8 +6312,15 @@ mod tests {
             assert_eq!(next(&mut conn), told(0, 1));
             changes(false);
             assert_eq!(next(&mut conn), told(0, 0));
+            // Another administrator's came in its place: said again.
+            came.fetch_add(1, Ordering::AcqRel);
+            ev_tx.send(Event::Look).unwrap();
+            assert_eq!(next(&mut conn), told(0, 0));
             changes(true);
             assert_eq!(next(&mut conn), told(0, 1));
+            // Another of the user's own came: nothing is said of it.
+            came.fetch_add(1, Ordering::AcqRel);
+            ev_tx.send(Event::Look).unwrap();
             // Another came between, and is gone again.
             changes(true);
             assert_eq!(next(&mut conn), told(0, 0));
@@ -6236,6 +6328,11 @@ mod tests {
             // Asked again, as the helper takes the input again.
             conn.send(&ask(0)).unwrap();
             assert_eq!(next(&mut conn), told(0, 1));
+            // Another window came by then: said beside the answer.
+            *own.lock().unwrap() = None;
+            conn.send(&ask(0)).unwrap();
+            assert_eq!(next(&mut conn), told(0, 0));
+            assert_eq!(next(&mut conn), told(0, 0));
             // For how long is not known here: as an administrator's.
             conn.send(&ask(7)).unwrap();
             assert_eq!(next(&mut conn), told(7, 0));

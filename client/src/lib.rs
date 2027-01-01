@@ -86,7 +86,7 @@ pub mod windesk;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winmap;
 #[cfg(windows)]
-pub use winmap::{HeldPage, holds_any};
+pub use winmap::{HeldPage, has_input, holds_any};
 #[cfg(target_os = "linux")]
 mod wlr;
 #[cfg(target_os = "linux")]

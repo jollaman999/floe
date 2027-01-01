@@ -34,9 +34,10 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowThreadProcessId, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-    SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP, WindowFromPoint,
+    DispatchMessageW, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    PostThreadMessageW, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP,
+    WindowFromPoint,
 };
 
 use crate::inject::OwnFront;
@@ -201,6 +202,39 @@ fn under_cursor_level() -> Option<Option<u32>> {
 /// user's client's input (see `turn::raised`). No window in front: no.
 pub fn front_raised() -> bool {
     front_level().is_some_and(turn::raised)
+}
+
+/// The input helper: the window in front on the calling thread's desktop, 0
+/// for none or one that is gone by now, and whether the user's Floe could put
+/// input in there. With none it could: no key reaches anything then.
+pub(crate) fn helper_front() -> (u32, bool) {
+    // SAFETY: a plain call.
+    let window = unsafe { GetForegroundWindow() };
+    let level = window_level(window);
+    let own = !level.is_some_and(turn::raised) && thread_desktop().is_some_and(|d| d == "Default");
+    // A handle has 32 bits that tell.
+    (level.map_or(0, |_| window as usize as u32), own)
+}
+
+/// The input helper: the window under the cursor on the calling thread's
+/// desktop, as [`helper_front`] has the one in front: buttons and the wheel
+/// go there. The window is the one at the top that it is in, its level that
+/// of the very one.
+pub(crate) fn helper_under() -> (u32, bool) {
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: the point is written into a local.
+    if unsafe { GetCursorPos(&mut at) } == 0 {
+        return (0, false);
+    }
+    // SAFETY: plain calls; a window that is gone has none above it.
+    let (hit, top) = unsafe {
+        let hit = WindowFromPoint(at);
+        (hit, GetAncestor(hit, GA_ROOT))
+    };
+    let level = window_level(hit);
+    let own = !level.is_some_and(turn::raised) && thread_desktop().is_some_and(|d| d == "Default");
+    let top = if top.is_null() { hit } else { top };
+    (level.map_or(0, |_| top as usize as u32), own)
 }
 
 /// Whether the window in front on the calling thread's desktop, or the one
@@ -554,6 +588,10 @@ impl Turn for UserTurn {
         front.own.then_some(front.only)
     }
 
+    fn front_changes(&self) -> u32 {
+        CAME.load(Ordering::Acquire)
+    }
+
     fn changes(&self) -> bool {
         self.service.running()
     }
@@ -736,6 +774,9 @@ unsafe extern "system" fn on_user_switch(
 ) {
     look_front(Came::Other);
     stir();
+    if let Some(events) = &turns().events {
+        let _ = events.send(Event::Look);
+    }
 }
 
 /// The user's Floe: the window in front, as last seen or heard of.
@@ -751,6 +792,8 @@ struct Front {
 }
 
 static FRONT: Mutex<Option<Front>> = Mutex::new(None);
+/// How often another window, or another desktop, came to the front there.
+static CAME: AtomicU32 = AtomicU32::new(0);
 /// The thread that is told of the windows that come to the front.
 static FRONTS: AtomicU32 = AtomicU32::new(0);
 
@@ -775,6 +818,9 @@ fn look_front(came: Came) -> Front {
     if let Some(f) = front.filter(same) {
         return f;
     }
+    if came == Came::Other || front.is_none_or(|f| f.window != window) {
+        CAME.fetch_add(1, Ordering::AcqRel);
+    }
     let now = Instant::now();
     let only = front
         .filter(|f| f.own && own && came != Came::Other)
@@ -798,13 +844,17 @@ unsafe extern "system" fn on_front(
 ) {
     let told = |f: Front| f.own.then_some(f.only);
     let was = *FRONT.lock().unwrap_or_else(|e| e.into_inner());
+    let came_before = CAME.load(Ordering::Acquire);
     // The one it came with may be behind another again.
     let came = match window_level(window).is_some_and(|l| !turn::raised(l)) {
         true => Came::Own,
         false => Came::Other,
     };
     // The turn does not change with it: only the one who told of it looks.
-    if told(look_front(came)) != was.and_then(told)
+    // Also as one that is not the user's own came in place of another: the
+    // server is told again ([`Turn::front_changes`]).
+    let now = look_front(came);
+    if (told(now) != was.and_then(told) || CAME.load(Ordering::Acquire) != came_before)
         && let Some(events) = &turns().events
     {
         let _ = events.send(Event::Look);

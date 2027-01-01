@@ -686,15 +686,207 @@ pub fn another_time(now: u32, last: u32) -> Option<u32> {
 
 /// The memory the service keeps from one input helper to the next: when the
 /// helper last put something in while it held anything (`GetTickCount`), then
-/// one bit for each evdev key and button it holds down.
-pub type HeldPage = [AtomicU32; HELD_WORDS];
+/// one bit for each evdev key and button it holds down. After those, how many
+/// keys and buttons went in (`crate::late::Gate`), and what is in front and
+/// under the cursor ([`InFront`]).
+pub type HeldPage = [AtomicU32; HELD_WORDS + 7];
 pub const HELD_WORDS: usize = 1 + HELD_CODES as usize / 32;
+/// The low half of the word the count is of, and the count.
+pub(crate) const PAGE_WORD: usize = HELD_WORDS;
+pub(crate) const PAGE_COUNT: usize = HELD_WORDS + 1;
+/// The window in front and the one under the cursor, each with since when
+/// (`GetTickCount`).
+const PAGE_SEEN: [(usize, usize); 2] = [
+    (HELD_WORDS + 2, HELD_WORDS + 3),
+    (HELD_WORDS + 4, HELD_WORDS + 5),
+];
+/// Not 0 while the input is at the helper.
+pub(crate) const PAGE_INPUT: usize = HELD_WORDS + 6;
 /// Above every evdev code (`KEY_MAX` is 0x2FF).
 const HELD_CODES: u32 = 0x300;
 
 /// Whether `page` says that anything is held down.
 pub fn holds_any(page: &HeldPage) -> bool {
-    page[1..].iter().any(|w| w.load(Ordering::Acquire) != 0)
+    held_bits(page).any(|w| w.load(Ordering::Acquire) != 0)
+}
+
+/// Whether `page` says that the input is at the helper: what is typed now is
+/// for the next one, should it end.
+pub fn has_input(page: &HeldPage) -> bool {
+    page[PAGE_INPUT].load(Ordering::Acquire) != 0
+}
+
+fn held_bits(page: &HeldPage) -> impl Iterator<Item = &AtomicU32> {
+    page[1..HELD_WORDS].iter()
+}
+
+/// How long the input helper did not look what is in front when it was held
+/// up, rather than late (it looks every 200 ms): the server takes one for
+/// hanging after as long.
+const HELD_UP: u32 = 500;
+/// How long after that what it finds to put in may have been made before.
+const CATCHES_UP: u32 = 500;
+
+/// A window the input helper saw.
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    /// 0 when it is not known, and since when it is known to be there.
+    window: u32,
+    since: u32,
+    /// It is the user's own.
+    own: bool,
+}
+
+/// The window in front, which takes the keys.
+pub const FRONT: usize = 0;
+/// The window under the cursor, which takes the buttons and the wheel.
+pub const UNDER: usize = 1;
+
+/// What is in front of the input helper and under its cursor, in
+/// `GetTickCount`'s time, for a key, a button or a wheel turn made a while
+/// ago: that goes in only where the same window was there as it was made.
+/// Kept from helper to helper.
+#[derive(Default)]
+pub struct InFront {
+    page: Option<&'static HeldPage>,
+    seen: [Seen; 2],
+    /// When it was looked last.
+    at: Option<u32>,
+    /// What was there before this helper was held up, and when it got on.
+    before: Option<([Seen; 2], u32)>,
+}
+
+impl InFront {
+    pub fn new(page: Option<&'static HeldPage>) -> InFront {
+        let of = |i: usize| page.map_or(0, |p| p[i].load(Ordering::Acquire));
+        let seen = PAGE_SEEN.map(|(window, since)| Seen {
+            window: of(window),
+            since: of(since),
+            own: false,
+        });
+        InFront {
+            page,
+            seen,
+            ..InFront::default()
+        }
+    }
+
+    /// What is in front and what is under the cursor at `now` ([`FRONT`],
+    /// [`UNDER`]): the window, and whether it is the user's own. With none
+    /// (0) it is not known whose it is.
+    pub fn look(&mut self, seen: [(u32, bool); 2], now: u32) {
+        if self.at.is_some_and(|at| now.wrapping_sub(at) >= HELD_UP) {
+            self.before = Some((self.seen, now));
+        }
+        self.at = Some(now);
+        for (which, (window, own)) in seen.into_iter().enumerate() {
+            let s = &mut self.seen[which];
+            s.own = own && window != 0;
+            if window != s.window {
+                s.window = window;
+                s.since = now;
+                if let Some(p) = self.page {
+                    let (at, since) = PAGE_SEEN[which];
+                    // Ended amid these, it is not known.
+                    p[at].store(0, Ordering::Release);
+                    p[since].store(now, Ordering::Release);
+                    p[at].store(window, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    /// The window `which` as it was looked last.
+    pub fn last(&self, which: usize) -> (u32, bool) {
+        (self.seen[which].window, self.seen[which].own)
+    }
+
+    /// Whether the user's Floe could put in there what the window `which`
+    /// takes.
+    pub fn own(&self, which: usize) -> bool {
+        self.seen[which].own
+    }
+
+    /// Whether the window `which` was there already at `made`.
+    pub fn was_there(&self, which: usize, made: u32) -> bool {
+        let s = self.seen[which];
+        s.window != 0 && not_after(Some(s.since), made)
+    }
+
+    /// Whether what comes at `now` for the window `which` may go in: it was
+    /// made a moment ago, or whenever it was made, no window of an
+    /// administrator's nor another desktop came there or went since.
+    pub fn takes(&mut self, which: usize, now: u32) -> bool {
+        self.before
+            .take_if(|(_, at)| now.wrapping_sub(*at) >= CATCHES_UP);
+        self.before.is_none_or(|(was, _)| {
+            let (was, is) = (was[which], self.seen[which]);
+            was.own && is.own || was.window != 0 && was.window == is.window
+        })
+    }
+
+    /// Whether what comes now may have been made before this helper was held
+    /// up.
+    pub fn catches_up(&self) -> bool {
+        self.before.is_some()
+    }
+}
+
+/// Which window takes `c`, if it is one that is looked at before it goes in:
+/// a key or a button pressed, or a wheel turn.
+fn taken_by(c: &Cmd) -> Option<usize> {
+    match c {
+        Cmd::Key { down: true, .. } => Some(FRONT),
+        Cmd::Button { down: true, .. } | Cmd::Wheel { .. } => Some(UNDER),
+        _ => None,
+    }
+}
+
+/// Where `batch` is cut for [`only_for_front`]: before the first button or
+/// wheel turn that is looked at with anything before it, so that the cursor
+/// is where that was made by the time the window under it is looked at.
+/// `ago` as there; `catching`: [`InFront::catches_up`].
+pub fn judged_at(batch: &[Cmd], ago: u32, catching: bool) -> Option<usize> {
+    let mut ago = ago;
+    for (i, c) in batch.iter().enumerate() {
+        if let Cmd::Ago(ms) = *c {
+            ago = ms;
+        }
+        if i != 0 && taken_by(c) == Some(UNDER) && (ago != 0 || catching) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Leaves out the presses and the wheel turns of `batch` that are not for the
+/// window that takes them now, and never a release: one let go of that is not
+/// down does nothing. `ago` and `off` go on from batch to batch: see
+/// [`Cmd::Ago`], and whether one of those made a while ago was left out. None
+/// of them after that one goes in, as a key may be another without the one
+/// held down before it, in however many `Msg::Late` they came.
+pub fn only_for_front(
+    batch: &mut Vec<Cmd>,
+    front: &mut InFront,
+    ago: u32,
+    off: &mut bool,
+    now: u32,
+) {
+    let mut ago = ago;
+    batch.retain(|c| {
+        if let Cmd::Ago(ms) = *c {
+            ago = ms;
+        }
+        let Some(which) = taken_by(c) else {
+            return true;
+        };
+        if ago == 0 {
+            *off = false;
+            return front.takes(which, now);
+        }
+        *off |= !front.was_there(which, now.wrapping_sub(ago));
+        !*off
+    });
 }
 
 /// Locks what threads share here; one that panicked left it whole.
@@ -840,6 +1032,56 @@ impl Pressed {
     }
 }
 
+/// What this input helper let go of for the one before it, each until its next
+/// press or release: that one had it down when it was ended, and the release
+/// the server may still send for it is done.
+#[derive(Debug, Default)]
+pub struct LetGo(BTreeSet<u32>);
+
+impl LetGo {
+    pub fn new(codes: impl Iterator<Item = u32>) -> LetGo {
+        LetGo(codes.collect())
+    }
+
+    pub fn has(&self, code: u32) -> bool {
+        self.0.contains(&code)
+    }
+
+    /// Has `state` handle `c` (off this side's turn when `paused`, see
+    /// [`Repeating::handle_paused`]), without the release of one of them in what it
+    /// comes to: that is done, but `state` may hold it, as the server says
+    /// what the one before pressed.
+    pub fn handles(
+        &mut self,
+        state: &mut Repeating,
+        c: Cmd,
+        paused: bool,
+        down: impl Fn(u32) -> bool,
+        out: &mut Vec<Op>,
+    ) {
+        let again = self.again(&c, down);
+        let from = out.len();
+        match paused {
+            true => state.handle_paused(c, out),
+            false => state.handle(c, out),
+        }
+        if again {
+            out.truncate(from);
+        }
+    }
+
+    /// Whether `c` lets go of one of them again, which is left out: not when
+    /// it is `down` all the same.
+    fn again(&mut self, c: &Cmd, down: impl Fn(u32) -> bool) -> bool {
+        let (code, presses) = match *c {
+            Cmd::Key { code, down } => (Some(code), down),
+            Cmd::Button { button, down } => (evdev_button(button), down),
+            _ => return false,
+        };
+        code.is_some_and(|code| self.0.remove(&code) && !presses && !down(code))
+    }
+}
+
 /// What this input helper holds down, for the next one: ended before it lets
 /// go (killed, or it crashed), nobody else knows. And what the one before
 /// left so, until the server says whether the user's Floe holds that now.
@@ -894,7 +1136,7 @@ impl HeldNote {
         };
         // Once this computer's own devices were used while something is down
         // here, the time stays behind that until nothing is.
-        self.alone = page[1..].iter().all(|w| w.load(Ordering::Relaxed) == 0)
+        self.alone = held_bits(page).all(|w| w.load(Ordering::Relaxed) == 0)
             || (self.alone && not_after(last_input(), page[0].load(Ordering::Relaxed)));
         for code in held.filter(|c| *c < HELD_CODES) {
             page[1 + code as usize / 32].fetch_or(1 << (code % 32), Ordering::AcqRel);
@@ -922,7 +1164,7 @@ impl HeldNote {
                 bits[1 + code as usize / 32] |= 1 << (code % 32);
             }
         }
-        for (word, bits) in page.iter().zip(bits).skip(1) {
+        for (word, bits) in held_bits(page).zip(bits.into_iter().skip(1)) {
             if word.load(Ordering::Relaxed) != bits {
                 word.store(bits, Ordering::Release);
             }
@@ -1027,9 +1269,215 @@ mod tests {
         assert!(!cover_waits(true, ms(250)), "one of this computer's own");
     }
 
+    #[test]
+    fn what_was_made_a_while_ago_goes_in_only_for_the_window_it_was_made_for() {
+        let key = |code, down| Cmd::Key { code, down };
+        let late = [
+            key(29, true),
+            Cmd::Ago(300),
+            key(30, true),
+            Cmd::Ago(100),
+            key(31, true),
+            key(30, false),
+            Cmd::Ago(0),
+            key(32, true),
+        ];
+        let goes = |window, since: u32| {
+            let page: &'static HeldPage = page();
+            InFront::new(Some(page)).look([(window, false), (0, false)], since);
+            // The next helper, at 1000.
+            let mut front = InFront::new(Some(page));
+            front.look([(7, false), (0, false)], 990);
+            let mut batch = late.to_vec();
+            let mut off = false;
+            only_for_front(&mut batch, &mut front, 0, &mut off, 1000);
+            assert!(!off, "over with the last of them");
+            let down = |c: &Cmd| match *c {
+                Cmd::Key { code, down: true } => Some(code),
+                _ => None,
+            };
+            assert!(
+                batch.contains(&key(30, false)),
+                "it goes up whatever is in front"
+            );
+            batch.iter().filter_map(down).collect::<Vec<_>>()
+        };
+        assert_eq!(goes(7, 600), [29, 30, 31, 32], "the same window all along");
+        assert_eq!(goes(7, 800), [29, 32], "none after one that is left out");
+        // Nor of those that come in the next message.
+        let mut front = InFront::default();
+        front.look([(7, false), (0, false)], 800);
+        let mut off = false;
+        for (some, now) in [(&late[1..3], 1000), (&late[3..7], 1001)] {
+            let mut batch = some.to_vec();
+            only_for_front(&mut batch, &mut front, 0, &mut off, now);
+            assert!(
+                off && !batch
+                    .iter()
+                    .any(|c| matches!(c, Cmd::Key { down: true, .. }))
+            );
+        }
+        assert_eq!(goes(8, 600), [29, 32], "another one");
+        assert_eq!(goes(0, 600), [29, 32], "not known");
+    }
+
+    #[test]
+    fn what_piled_up_as_a_helper_was_held_up_is_not_for_an_administrators_window_that_came() {
+        // The window before with whether it is the user's own, the one after.
+        for (before, after, goes) in [
+            ((1, true), (1, true), true),
+            ((1, true), (2, true), true),
+            ((1, true), (2, false), false),
+            ((1, false), (1, false), true),
+            ((1, false), (2, false), false),
+            ((1, false), (2, true), false),
+            ((0, false), (0, false), false),
+            ((0, true), (1, true), false),
+            ((1, true), (0, true), false),
+        ] {
+            let case = (before, after);
+            // The other window is another all the while: it does not count.
+            for which in [FRONT, UNDER] {
+                let seen = |now: (u32, bool), other: u32| match which {
+                    FRONT => [now, (other, false)],
+                    _ => [(other, false), now],
+                };
+                let mut front = InFront::default();
+                front.look(seen(before, 8), 100);
+                front.look(seen(after, 9), 300);
+                assert!(front.takes(which, 300), "{case:?}: not held up");
+                assert!(!front.catches_up());
+                let mut front = InFront::default();
+                front.look(seen(before, 8), 100);
+                front.look(seen(after, 9), 100 + HELD_UP);
+                front.look(seen(after, 9), 200 + HELD_UP);
+                assert!(front.catches_up());
+                assert_eq!(front.takes(which, 200 + HELD_UP), goes, "{case:?}");
+                assert!(front.takes(which, 100 + HELD_UP + CATCHES_UP), "{case:?}");
+                assert!(!front.catches_up(), "{case:?}: later");
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_and_the_wheel_go_by_the_window_under_the_cursor() {
+        let left = |down| Cmd::Button {
+            button: proto::BUTTON_LEFT,
+            down,
+        };
+        let (wheel, key) = (
+            Cmd::Wheel { dx: 0, dy: 1 },
+            Cmd::Key {
+                code: 30,
+                down: true,
+            },
+        );
+        let to = Cmd::Motion(crate::inject::Pos::new(5, 5));
+        // Made a while ago, for the next helper: window 3 is in front all
+        // along, and the cursor was on 7 last.
+        let late = [Cmd::Ago(200), key, to, left(true), left(false), Cmd::Ago(0)];
+        let goes = |under: u32| {
+            let page: &'static HeldPage = page();
+            InFront::new(Some(page)).look([(3, false), (7, false)], 500);
+            let mut front = InFront::new(Some(page));
+            let mut batch = late.to_vec();
+            // Cut where the cursor is to be by the time it is looked under.
+            assert_eq!(judged_at(&batch, 0, false), Some(3));
+            let mut rest = batch.split_off(3);
+            let mut off = false;
+            front.look([(3, false), (7, false)], 1000);
+            only_for_front(&mut batch, &mut front, 0, &mut off, 1000);
+            assert_eq!(batch, late[..3], "the key goes by what is in front");
+            assert_eq!(judged_at(&rest, 200, false), None);
+            front.look([(3, false), (under, false)], 1001);
+            only_for_front(&mut rest, &mut front, 200, &mut off, 1001);
+            rest.contains(&left(true))
+        };
+        assert!(goes(7));
+        assert!(!goes(8), "another window is under where it was made");
+        assert!(!goes(0), "not known");
+        // As they come, nothing is cut nor looked at.
+        assert_eq!(judged_at(&[to, left(true), wheel], 0, false), None);
+        // Piled up while the helper was held up: each after what is before it.
+        assert_eq!(judged_at(&[to, wheel, wheel], 0, true), Some(1));
+        assert_eq!(judged_at(&[wheel, to, wheel], 0, true), Some(2));
+        assert_eq!(judged_at(&[key, key, to], 0, true), None);
+        let mut front = InFront::default();
+        front.look([(3, true), (7, false)], 100);
+        front.look([(3, true), (8, false)], 100 + HELD_UP);
+        let mut batch = vec![key, wheel, left(true), left(false)];
+        only_for_front(&mut batch, &mut front, 0, &mut false, 100 + HELD_UP);
+        assert_eq!(batch, [key, left(false)], "the cursor is on another window");
+    }
+
+    #[test]
+    fn what_was_let_go_of_for_the_helper_before_is_not_let_go_of_again() {
+        let key = |code, down| Cmd::Key { code, down };
+        let button = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let mut go = LetGo::new([30, 31, 32, BTN_LEFT].into_iter());
+        assert!(go.has(30) && go.has(BTN_LEFT) && !go.has(33));
+        let up = |_| false;
+        assert!(!go.again(&key(33, false), up), "another key");
+        assert!(go.again(&key(30, false), up) && go.again(&button(false), up));
+        assert!(!go.again(&key(30, false), up), "only once");
+        assert!(!go.again(&key(31, true), up), "pressed again");
+        assert!(!go.again(&key(31, false), up), "and that one goes up");
+        assert!(
+            !go.again(&key(32, false), |c| c == 32),
+            "what is down all the same goes up"
+        );
+    }
+
+    #[test]
+    fn what_was_let_go_of_for_the_helper_before_goes_down_the_next_time() {
+        let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
+        let mut go = LetGo::new([30, BTN_LEFT].into_iter());
+        let mut ops = Vec::new();
+        let button = |down| Cmd::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        for c in [
+            Cmd::Enter { x: 1, y: 1 },
+            Cmd::HoldsKey {
+                code: 30,
+                down: true,
+            },
+            Cmd::HoldsButton {
+                button: BUTTON_LEFT,
+                down: true,
+            },
+        ] {
+            go.handles(&mut r, c, false, |_| false, &mut ops);
+        }
+        ops.clear();
+        for c in [
+            button(false),
+            Cmd::Key {
+                code: 30,
+                down: false,
+            },
+        ] {
+            go.handles(&mut r, c, false, |_| false, &mut ops);
+        }
+        assert_eq!(ops, [], "let go of before");
+        assert_eq!(r.state.pressed().count(), 0);
+        for down in [true, false] {
+            go.handles(&mut r, button(down), false, |_| false, &mut ops);
+        }
+        let op = |down| Op::Button {
+            code: BTN_LEFT,
+            down,
+        };
+        assert_eq!(ops, [op(true), op(false)], "the next click");
+    }
+
     /// A page as the service makes it, and the note of a helper that starts.
     fn page() -> &'static HeldPage {
-        Box::leak(Box::new([const { AtomicU32::new(0) }; HELD_WORDS]))
+        Box::leak(Box::default())
     }
 
     fn left_of(page: &'static HeldPage, last: Option<u32>) -> Vec<u32> {
@@ -1267,7 +1715,18 @@ mod tests {
             (&[enter, holds_key, holds_left, key], Some(&[])),
             (&[enter, Cmd::Kept, key], None),
             // One of 0.5 would have said so before.
-            (&[Cmd::Word { word: 1, sent: 0 }, enter, key], None),
+            (
+                &[
+                    Cmd::Word {
+                        word: 1,
+                        sent: 0,
+                        on: false,
+                    },
+                    enter,
+                    key,
+                ],
+                None,
+            ),
         ] {
             let page = page();
             let mut ended = HeldNote::new(Some(page));

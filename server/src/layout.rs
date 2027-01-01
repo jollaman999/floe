@@ -765,12 +765,21 @@ impl Live {
     /// turn now: the cursor on `from` goes over to it (see
     /// [`Live::succeeds`]).
     pub fn hand_over(&self, slot: usize, from: u64, present: Present) {
+        self.hand_over_by(slot, from, None, present);
+    }
+
+    /// [`Live::hand_over`] as if session `by` had had the input in between.
+    pub(crate) fn hand_over_by(&self, slot: usize, from: u64, by: Option<u64>, present: Present) {
         {
             let mut s = lock(&self.successors);
-            if s.len() == SUCCESSORS_KEPT {
-                s.remove(0);
+            let mut from = from;
+            for to in by.into_iter().chain([present.id]) {
+                if s.len() == SUCCESSORS_KEPT {
+                    s.remove(0);
+                }
+                s.push((from, to));
+                from = to;
             }
-            s.push((from, present.id));
         }
         self.set(slot, Some(present));
     }

@@ -71,7 +71,7 @@ use crate::others::Others;
 use crate::pass::pass;
 use crate::session::{Event, InjectorHandle};
 use crate::turn::{self, Sent};
-use crate::winmap::{self, HeldNote, HeldPage, Input, Repeating, Taken};
+use crate::winmap::{self, HeldNote, HeldPage, InFront, Input, LetGo, Repeating, Taken};
 
 const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
@@ -151,7 +151,7 @@ pub(crate) fn start(
                 "cannot count what goes in for the user's Floe: {e}"
             ));
         });
-        Gate::new(board.ok())
+        Gate::new(board.ok()).passed_on(held)
     });
     let layout = Layout::read().ok_or_else(|| ClientError::Injector("no monitor found".into()))?;
     log(format!("virtual desktop {}", layout.desk));
@@ -192,8 +192,11 @@ pub(crate) fn start(
             taken: Taken::default(),
             note,
             others,
+            let_go: LetGo::default(),
             gate,
+            front: InFront::new(held),
             ago: 0,
+            off: false,
             first_in: None,
             cost: INPUT_COST,
             steps: rx.steps(),
@@ -408,10 +411,16 @@ struct Injector {
     /// Looks at what others press while the helper before left something
     /// down.
     others: Option<Others>,
+    /// What the helper before left down and was let go of here.
+    let_go: LetGo,
     /// The input helper: counts the keys and buttons it puts in.
     gate: Option<Gate>,
+    /// The input helper: what is in front there.
+    front: InFront,
     /// See [`Cmd::Ago`].
     ago: u32,
+    /// See [`winmap::only_for_front`].
+    off: bool,
     /// Since when, and after what, the first input that goes in is waited
     /// for, for the debug log.
     first_in: Option<(Instant, &'static str)>,
@@ -540,6 +549,9 @@ fn follow_input(shared: &Shared<Injector>) {
     if crate::windesk::follow_moved() {
         inj.on_another_desktop();
     }
+    if on {
+        inj.look_front(true);
+    }
     inj.pause(!injects);
 }
 
@@ -612,6 +624,18 @@ impl Injector {
         });
         self.paused = paused;
         self.taking |= !paused;
+    }
+
+    /// The input helper: looks what is in front on the calling thread's
+    /// desktop, the one that gets the input, and with `under` what is under
+    /// the cursor there, which is else taken to be as it was.
+    fn look_front(&mut self, under: bool) {
+        let under = match under {
+            true => crate::windesk::helper_under(),
+            false => self.front.last(winmap::UNDER),
+        };
+        self.front
+            .look([crate::windesk::helper_front(), under], tick());
     }
 
     /// The input helper that takes all of the client's input: moves the
@@ -747,6 +771,7 @@ impl Injector {
         }
         let left = self.note.let_go(last);
         self.others = None;
+        self.let_go = LetGo::new(left.iter().map(|&(code, _)| code).filter(|&c| code_down(c)));
         let inputs = self.leftovers(&left);
         log(format!(
             "the helper before this one was ended as it held something: letting go of {}",
@@ -797,15 +822,31 @@ impl Injector {
                 )
             };
             let end = batch.iter().position(ends);
-            let rest = end.map(|at| batch.split_off(at + 1));
-            let press =
-                |c: &&Cmd| matches!(c, Cmd::Key { .. } | Cmd::Button { .. } | Cmd::Wheel { .. });
-            let n = batch.iter().filter(press).count() as u64;
-            let shown = n != 0 && {
-                self.on_input_desktop();
-                crate::windesk::thread_desktop().is_some_and(|d| d == "Default")
-                    && !crate::windesk::front_raised()
-            };
+            // Or up to a button or a wheel turn that is looked at once the
+            // cursor is where it was made.
+            let catching = self.front.catches_up();
+            let judged = winmap::judged_at(batch, self.ago, catching);
+            let judged = judged.filter(|at| end.is_none_or(|end| *at < end));
+            let rest = judged.or(end.map(|at| at + 1));
+            let rest = rest.map(|at| batch.split_off(at));
+            let count = |f: fn(&Cmd) -> bool| batch.iter().filter(|c| f(c)).count() as u64;
+            let keys = count(|c| matches!(c, Cmd::Key { .. }));
+            // With the wheel turns, which go where the buttons do.
+            let buttons = count(|c| matches!(c, Cmd::Button { .. } | Cmd::Wheel { .. }));
+            let n = keys + buttons;
+            let under = buttons != 0;
+            let on = (n != 0 || under) && self.on_input_desktop();
+            if on {
+                self.look_front(under);
+            }
+            // The count is told where the user's Floe could put them in:
+            // keys by the window in front, buttons and the wheel by the one
+            // under the cursor.
+            let own = |which| self.front.own(which);
+            let shown = on
+                && n != 0
+                && (keys == 0 || own(winmap::FRONT))
+                && (buttons == 0 || own(winmap::UNDER));
             let gate = self.gate.get_or_insert_default();
             let goes = if n == 0 {
                 !gate.closed()
@@ -828,6 +869,7 @@ impl Injector {
                     )
                 });
             }
+            winmap::only_for_front(batch, &mut self.front, self.ago, &mut self.off, tick());
             self.apply_all(batch, since);
             self.another_time = None;
             let gate = self.gate.get_or_insert_default();
@@ -838,7 +880,11 @@ impl Injector {
                 return;
             };
             match batch.last() {
-                Some(&Cmd::Word { word, sent }) => gate.stamp(word, sent),
+                _ if judged.is_some() => {}
+                Some(&Cmd::Word { word, sent, on }) => match on {
+                    true => gate.goes_on(word, sent),
+                    false => gate.stamp(word, sent),
+                },
                 _ => gate.leaves(),
             }
             *batch = rest;
@@ -887,12 +933,11 @@ impl Injector {
             let first = ops.len();
             self.note.hears(c);
             self.note(*c);
-            if self.paused {
-                self.state.handle_paused(*c, &mut ops);
-            } else {
+            if !self.paused {
                 ops.extend(self.release_before(*c));
-                self.state.handle(*c, &mut ops);
             }
+            self.let_go
+                .handles(&mut self.state, *c, self.paused, code_down, &mut ops);
             if self.ago != 0 && ops.len() > first {
                 let at = tick().wrapping_sub(self.ago).max(1);
                 made.push((first..ops.len(), at));
@@ -1137,6 +1182,24 @@ impl Injector {
     }
 }
 
+/// Whether the system has the evdev key or button `code` down.
+fn code_down(code: u32) -> bool {
+    winmap::is_down(code, vk_of, vk_down)
+}
+
+/// Whether the system has what `p` is of down.
+fn late_down(p: &LatePress) -> bool {
+    late_code(p).is_some_and(code_down)
+}
+
+/// The evdev code of `p`.
+fn late_code(p: &LatePress) -> Option<u32> {
+    match p.button {
+        Some((button, _)) => evdev_button(button),
+        None => Some(p.code),
+    }
+}
+
 impl MoveNow for Injector {
     const HELPER_NOTES: bool = true;
 
@@ -1156,13 +1219,18 @@ impl MoveNow for Injector {
                 return None;
             }
         }
-        crate::board::put_in(word, first, presses, |p| {
-            let code = match p.button {
-                Some((button, _)) => evdev_button(button),
-                None => Some(p.code),
-            };
-            code.is_some_and(|code| winmap::is_down(code, vk_of, vk_down))
-        })
+        crate::board::put_in(word, first, presses, late_down)
+    }
+
+    fn last_helper_put_in(&mut self, word: u64, first: u64, presses: &[LatePress]) -> Option<u64> {
+        if !self.on_input_desktop() {
+            return None;
+        }
+        // As that helper left it: what it had down may have been let go of
+        // here since.
+        let down =
+            |p: &LatePress| late_down(p) || late_code(p).is_some_and(|code| self.let_go.has(code));
+        self.gate.as_ref()?.last_put_in(word, first, presses, down)
     }
 
     fn cmds_now(&mut self, cmds: &mut Vec<Cmd>) -> bool {

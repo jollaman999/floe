@@ -148,7 +148,9 @@ pub enum HelperNote {
     /// Server -> the user's Floe that said [`crate::KEEPALIVE_LATE`]: what is
     /// in front there? It answers with the number, before `Msg::Late`. Number
     /// 0, after [`HelperNote::On`], is answered again each time the window in
-    /// front becomes the user's own or is not any more.
+    /// front becomes the user's own or is not any more, and each time another
+    /// one that is not comes in its place; also of one that did by the time it
+    /// is asked number 0 anew, beside the answer to that.
     AskFront(u32),
     /// The user's Floe -> server: the answer to [`HelperNote::AskFront`]
     /// number `n`. For how long the window in front has been, with no other
