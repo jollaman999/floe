@@ -14944,7 +14944,11 @@ mod tests {
     /// Whether the server closes `c` within `secs` seconds, pings answered.
     fn closed_within(c: &mut Conn, secs: u64) -> bool {
         let deadline = Instant::now() + Duration::from_secs(secs);
-        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        match c.set_read_timeout(Some(Duration::from_secs(5))) {
+            // What macOS says to this on a connection that was reset.
+            Err(ProtoError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput => return true,
+            set => set.unwrap(),
+        }
         let _ = c.send(&Msg::Ping { t_us: 1 });
         while Instant::now() < deadline {
             match c.recv() {
