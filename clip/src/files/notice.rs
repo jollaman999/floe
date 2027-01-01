@@ -67,6 +67,9 @@ pub enum Reason {
     NamesAtOnce,
     /// The copied files have nothing to send in them.
     NothingToSend,
+    /// A window run as administrator is in front, where Windows lets this
+    /// program drop nothing.
+    AdminInFront,
     /// Something went wrong with the files themselves.
     Failed(Fault),
 }
@@ -350,6 +353,7 @@ impl fmt::Display for Reason {
                 write!(f, "names past {COMING_NAMES_MAX} bytes coming in at once")
             }
             Reason::NothingToSend => f.write_str("nothing to send"),
+            Reason::AdminInFront => f.write_str("a window run as administrator is in front"),
             Reason::Failed(fault) => write!(f, "{fault}"),
         }
     }

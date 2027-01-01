@@ -1600,6 +1600,27 @@ impl Engine {
         self.sink_clicks &= !buttons;
     }
 
+    /// The buttons held here for a file drag that came over from a client
+    /// (bit `n`: button `n`): it goes on with the cursor until each goes up.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn sink_held(&self) -> u32 {
+        match self.is_remote() {
+            true => 0,
+            false => self.sink_buttons & self.local_buttons,
+        }
+    }
+
+    /// Those buttons went up, which the capture did not see: as it seen now.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn sink_went_up(&mut self, out: &mut Vec<Out>) {
+        let held = self.sink_held();
+        for button in BUTTON_LEFT..=BUTTON_FORWARD {
+            if held & bit(button) != 0 {
+                self.on_button(button, false, out);
+            }
+        }
+    }
+
     /// The session a drag goes to on the client in `slot`, whose input goes
     /// to session `id`; the cursor goes there with it.
     fn drags_session(&self, slot: usize, id: u64) -> u64 {
@@ -4346,6 +4367,41 @@ pub(crate) mod tests {
                 down: false
             })]
         );
+    }
+
+    #[test]
+    fn a_drag_dropped_on_the_server_unseen_does_not_go_on_to_a_client() {
+        for unseen in [false, true] {
+            let r = RemoteDrag::new();
+            let mut e = single(RIGHT, CLIENT).with_remote_drag(r.clone());
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            assert_eq!(e.sink_held(), 0);
+            assert!(e.on_button(BUTTON_LEFT, true, &mut out));
+            assert!(r.set_over(1, 0, vec!["a.txt".into()]));
+            e.on_raw_motion(-5, 0, &mut out);
+            let id = drag_send(&out);
+            assert!(!e.is_remote());
+            assert_eq!(e.sink_held(), bit(BUTTON_LEFT));
+            out.clear();
+            if unseen {
+                e.sink_went_up(&mut out);
+                assert_eq!(out, [Out::SinkUp(BUTTON_LEFT)]);
+                assert_eq!(e.sink_held(), 0);
+                out.clear();
+            }
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            assert!(e.is_remote());
+            let went_on = out.iter().any(
+                |o| matches!(o, Out::Send(Msg::DragFiles { transfer_id, .. }) if *transfer_id == id),
+            );
+            assert_eq!(went_on, !unseen, "{out:?}");
+            let pressed = out.contains(&Out::Send(Msg::Button {
+                button: BUTTON_LEFT,
+                down: true,
+            }));
+            assert_eq!(pressed, !unseen, "{out:?}");
+        }
     }
 
     #[test]

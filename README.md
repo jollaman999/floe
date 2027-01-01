@@ -568,7 +568,8 @@ in the process list, where other users of the computer may see it.
 - A copy made in a Chrome private window on macOS is not marked, so it is
   sent.
 - Files dragged from a client cannot be dropped on a server on a wlroots
-  desktop.
+  desktop, nor on a Windows server if a window run as administrator is in
+  front as they come over.
 - On a Wayland server, `cross = held` and `next_screen_hotkey` reach as far as
   the desktop lets them. On GNOME `held` does not work, as it does not tell
   which keys are held: the cursor then does not leave at the edges. On KDE

@@ -403,6 +403,8 @@ mod imp {
         /// Set once the drag begun next is called off
         /// ([`DragSink::watch`]).
         off: Arc<AtomicBool>,
+        /// See [`WinSink::own_buttons`].
+        own: bool,
         log: Log,
     }
 
@@ -416,6 +418,8 @@ mod imp {
         /// the files.
         told: Cell<u32>,
         took: Cell<u32>,
+        /// The button had gone up before the drag loop had the mouse.
+        early: Cell<bool>,
     }
 
     impl Dropped {
@@ -441,8 +445,16 @@ mod imp {
                 follows: None,
                 grip: Arc::default(),
                 off: Arc::default(),
+                own: false,
                 log,
             }
+        }
+
+        /// Its buttons are put in by this process, not by one of more rights:
+        /// one this process finds up as the drag loop begins went up before.
+        pub fn own_buttons(mut self) -> WinSink {
+            self.own = true;
+            self
         }
     }
 
@@ -476,6 +488,7 @@ mod imp {
             let told = Told {
                 follows: follows_tx,
                 grip: self.grip.clone(),
+                own: self.own,
             };
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
@@ -855,6 +868,8 @@ mod imp {
     struct Told {
         follows: mpsc::Sender<()>,
         grip: Arc<AtomicIsize>,
+        /// See [`WinSink::own_buttons`].
+        own: bool,
     }
 
     fn drag_thread(
@@ -949,7 +964,7 @@ mod imp {
             let data = Offered::new(formats, contents, "file drag", log);
             give_image(data.as_raw(), &picture, log);
             let dropped = Rc::new(Dropped::default());
-            let follows = Some(told.follows);
+            let follows = Some((told.follows, told.own));
             let source = DropSource::create(cancelled, taking, dropped.clone(), follows, button);
             let mut effect = 0u32;
             // SAFETY: both objects are live COM objects of this thread; OLE
@@ -979,6 +994,14 @@ mod imp {
                         class_at(x, y),
                         dropped.said()
                     ));
+                    landed.landed(false);
+                    false
+                }
+                DRAGDROP_S_CANCEL if dropped.early.get() => {
+                    log(format_args!(
+                        "file drag: cancelled: its button went up before it started"
+                    ));
+                    landed.tell_blocked();
                     landed.landed(false);
                     false
                 }
@@ -1356,8 +1379,9 @@ mod imp {
         /// Told the effect the target under the cursor gives.
         taking: Arc<Taking>,
         dropped: Rc<Dropped>,
-        /// Dropped at the first call: the loop has the mouse.
-        follows: Cell<Option<mpsc::Sender<()>>>,
+        /// Dropped at the first call: the loop has the mouse. With whether
+        /// its button is looked for then ([`WinSink::own_buttons`]).
+        follows: Cell<Option<(mpsc::Sender<()>, bool)>>,
         asked: Cell<Asked>,
         hold: Hold,
     }
@@ -1367,7 +1391,7 @@ mod imp {
             cancelled: Arc<AtomicBool>,
             taking: Arc<Taking>,
             dropped: Rc<Dropped>,
-            follows: Option<mpsc::Sender<()>>,
+            follows: Option<(mpsc::Sender<()>, bool)>,
             button: u32,
         ) -> *mut DropSource {
             Box::into_raw(Box::new(DropSource {
@@ -1422,8 +1446,15 @@ mod imp {
         ) -> HRESULT {
             // SAFETY: see `this`.
             let me = unsafe { Self::this(this) };
-            drop(me.follows.take());
-            let cancelled = me.cancelled.load(Ordering::SeqCst);
+            // The core puts the button up in only once the loop has the mouse:
+            // gone up before, unseen with a window run as administrator in
+            // front, the drag would go on to the next click.
+            let gone = me
+                .follows
+                .take()
+                .is_some_and(|(_, own)| own && !button_down());
+            me.dropped.early.set(me.dropped.early.get() || gone);
+            let cancelled = me.cancelled.load(Ordering::SeqCst) || gone;
             // SAFETY: tells of the message this thread took last.
             let at = unsafe { GetMessagePos() };
             let mut asked = me.asked.get();

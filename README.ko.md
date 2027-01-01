@@ -533,7 +533,8 @@ Linux의 GNOME·KDE Plasma(Wayland)에서는 데스크톱이 서버에는 입력
 - KDE의 Klipper는 비워진 클립보드를 되돌려 놓으므로 KDE에서는 지운 내용이
   남습니다. GNOME도 Floe가 비운 클립보드를 되돌려 놓습니다.
 - macOS의 Chrome 시크릿 창에서 한 복사는 표시가 없어 보냅니다.
-- wlroots 데스크톱의 서버에는 클라이언트에서 끌어 온 파일을 놓을 수 없습니다.
+- wlroots 데스크톱의 서버에는 클라이언트에서 끌어 온 파일을 놓을 수 없습니다. Windows
+  서버에서도 파일을 끌고 넘어올 때 관리자 권한으로 실행한 창이 앞에 있으면 놓을 수 없습니다.
 - 서버가 Wayland면 `cross = held`와 `next_screen_hotkey`는 데스크톱이 허용하는 만큼만
   동작합니다. GNOME은 어떤 키가 눌려 있는지 알려 주지 않아 `held`를 쓸 수 없고, 이때
   커서는 가장자리를 넘지 않습니다. KDE Plasma에서는 Ctrl, Alt, Shift, Meta로만 됩니다.

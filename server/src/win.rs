@@ -754,6 +754,7 @@ impl Ctx {
     fn got_to(&mut self, at: (i32, i32)) -> Option<(i32, i32)> {
         self.local_pt = Some(at);
         let hits = probe(&self.roots, POINT { x: at.0, y: at.1 }, &mut self.monitors);
+        self.end_unseen_drop(!hits.is_empty());
         self.engine.on_local_move(&hits, &mut self.out);
         if self.engine.is_remote() {
             let said = LINK.with(|l| {
@@ -786,6 +787,25 @@ impl Ctx {
             self.engine.on_local_move(&hits, &mut self.out);
         }
         self.flush()
+    }
+
+    /// At a client's border: a file drag that came over from a client and is
+    /// over, its button having gone up unseen by the hook, does not go on
+    /// with the cursor.
+    fn end_unseen_drop(&mut self, at_border: bool) {
+        let held = self.engine.sink_held();
+        if !at_border || held == 0 {
+            return;
+        }
+        let starts = (self.sink_out.iter()).any(|c| matches!(c, SinkCall::Start { .. }));
+        let (down, over) =
+            (crate::lock(&self.sink).as_ref()).map_or((0, false), |s| (s.put_down(), s.is_over()));
+        if !starts && drop_unseen(held, down, over, button_state) {
+            self.log(
+                "file drag from a client: its button went up unseen: it does not go on".into(),
+            );
+            self.engine.sink_went_up(&mut self.out);
+        }
     }
 
     /// Gives the cursor back to the server, left at `at`, if it went there
@@ -908,7 +928,8 @@ impl Ctx {
                     monitor_at(pt).map_or([false; 4], |area| dnd::source::near_edges(pt, area))
                 });
                 let hits = probe(&self.roots, info.pt, &mut self.monitors);
-                self.engine.on_local_move(&hits, out)
+                self.end_unseen_drop(!hits.is_empty());
+                self.engine.on_local_move(&hits, &mut self.out)
             }
             WM_LBUTTONDOWN => self.engine.on_button(BUTTON_LEFT, true, out),
             WM_LBUTTONUP => self.engine.on_button(BUTTON_LEFT, false, out),
@@ -1625,16 +1646,24 @@ fn key_state(code: u32) -> Option<bool> {
     Some(unsafe { GetAsyncKeyState(vk) } < 0)
 }
 
+/// Whether the buttons `held` of a file drag from a client went up though no
+/// one told: Windows has none down as `state` says, asked only once the sink
+/// put them in `down`, the press having been the client's before. Where
+/// `state` cannot tell, by whether the drag is `over`.
+fn drop_unseen(held: u32, down: u32, over: bool, state: impl FnOnce() -> Option<bool>) -> bool {
+    match state() {
+        Some(down) if down => false,
+        Some(_) => over || held & !down == 0,
+        None => over,
+    }
+}
+
 /// Whether a mouse button is down, as Windows knows, which the strips of the
 /// drag source come up by too: the hook may miss a press as [`key_state`]
 /// says. "Up" is not believed while such a window is in front.
 fn button_state() -> Option<bool> {
-    // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2.
-    // SAFETY: plain calls.
-    let down = [1, 2, 4, 5, 6]
-        .into_iter()
-        .any(|vk| unsafe { GetAsyncKeyState(vk) } < 0);
-    if !down && LINK.with(|l| l.try_borrow().is_ok_and(|l| l.raised)) {
+    let down = sink_button_is_down();
+    if !down && LINK.with(|l| l.try_borrow().is_ok_and(|l| l.may_be_raised())) {
         return None;
     }
     Some(down)
@@ -1807,6 +1836,17 @@ fn let_go_of_carried_drag(buttons: u32) {
 /// [`INJECTED_SINK`] so the hooks pass it on without the engine seeing it.
 pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
     send_sink(&[sink_button(button, down)?])
+}
+
+/// Whether Windows has a button down, as it does right after
+/// [`put_sink_button`] put one in, unless a window run as administrator is in
+/// front.
+pub(crate) fn sink_button_is_down() -> bool {
+    // VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2.
+    // SAFETY: plain calls.
+    [1, 2, 4, 5, 6]
+        .into_iter()
+        .any(|vk| unsafe { GetAsyncKeyState(vk) } < 0)
 }
 
 /// [`put_sink_button`] at `at`, with the cursor back where it was right
@@ -2961,6 +3001,26 @@ mod tests {
         // The same one again later too, as with a clock that stands.
         assert_eq!(pass_key_once(&key(5), || take(true), || 7), 1);
         assert_eq!(taken.get(), 4);
+    }
+
+    #[test]
+    fn a_drag_is_over_as_windows_has_its_button_up_or_says_so_itself() {
+        let (up, held, cannot_tell) = (Some(false), Some(true), None);
+        for (down, over, state, ended) in [
+            (2, false, up, true),
+            (2, false, held, false),
+            (2, false, cannot_tell, false),
+            (2, true, cannot_tell, true),
+            // Called off, and held still.
+            (2, true, held, false),
+            // Its press is yet to go in, and did not get through.
+            (0, false, up, false),
+            (0, true, up, true),
+            (0, true, cannot_tell, true),
+        ] {
+            let said = drop_unseen(2, down, over, || state);
+            assert_eq!(said, ended, "{down} {over} {state:?}");
+        }
     }
 
     /// Needs a desktop that takes input; puts in keys that mean nothing.

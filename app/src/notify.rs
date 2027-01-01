@@ -1812,6 +1812,7 @@ pub fn reason_text(why: &Reason, lang: Lang) -> String {
         | Reason::EntriesAtOnce
         | Reason::NamesAtOnce
         | Reason::NothingToSend
+        | Reason::AdminInFront
         | Reason::Failed(_) => crate::error_text::copy_reason(why, lang),
     }
 }

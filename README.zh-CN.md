@@ -469,7 +469,8 @@ Deskflow 的商业构建。
 - KDE 的 Klipper 会恢复被清空的剪贴板，所以在 KDE 上清空的内容仍会留着。GNOME 也会恢复
   Floe 清空的剪贴板。
 - macOS 上 Chrome 无痕窗口中复制的内容没有标记，会被发送。
-- wlroots 桌面上的服务端不能放下从客户端拖来的文件。
+- wlroots 桌面上的服务端不能放下从客户端拖来的文件；Windows 服务端上，如果拖着文件过来时
+  以管理员身份运行的窗口在前台，也不能放下。
 - 服务端为 Wayland 时，`cross = held` 和 `next_screen_hotkey` 只能在桌面允许的范围内工作。
   GNOME 不告知哪些键被按住，因此不能使用 `held`，此时光标不会越过边缘。KDE Plasma 上只能用
   Ctrl、Alt、Shift、Meta。快捷键可在 GNOME 48 及以上和 KDE Plasma 上使用，桌面会询问一次是否

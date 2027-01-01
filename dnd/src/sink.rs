@@ -238,6 +238,10 @@ pub trait DragSink: Send {
         let _ = button;
     }
 
+    /// That button-down did not get through ([`Host::got_through`]): the drag
+    /// is called off. Does nothing by default.
+    fn blocked(&mut self) {}
+
     /// The files of the drag begun last are all in and checked, while its
     /// button may still be down: a sink that holds back what a target
     /// asks for until the drop may hand it out now. Does nothing by
@@ -481,13 +485,24 @@ impl Copies {
 pub struct Landing {
     id: u64,
     copies: Option<Weak<Mutex<Copies>>>,
+    /// Told as the drag ended ([`Landing::telling`]).
+    told: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Landing {
+    /// Tells `f` too, as the drag ended, its button seen to go up or not.
+    pub fn telling(mut self, f: Box<dyn FnOnce() + Send>) -> Landing {
+        self.told = Some(f);
+        self
+    }
+
     /// The drag dropped and its target took it (`took`), or it ended with
     /// nothing taking it: let go where nothing takes files, a drop the
     /// target declined, or called off.
     pub fn landed(mut self, took: bool) {
+        if let Some(f) = self.told.take() {
+            f();
+        }
         if let Some(c) = self.copies.take().and_then(|c| c.upgrade()) {
             lock(&c).with(self.id, |c| {
                 c.landed.get_or_insert(took);
@@ -579,6 +594,17 @@ impl Kept {
         }
         if let Some(f) = not_taken {
             f();
+        }
+    }
+
+    /// Tells the user that the drag ended as a window run as administrator is
+    /// in front. Before [`Kept::landed`].
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn tell_blocked(&self) {
+        let id = lock(&self.0).landing.as_ref().map(|l| l.id);
+        if let Some(id) = id {
+            let why = Reason::AdminInFront;
+            clip::files::report(&Notice::DragCalledOff { id, why });
         }
     }
 
@@ -813,6 +839,7 @@ impl Begin {
             sink.landing(Landing {
                 id: self.id,
                 copies: Some(self.copies.clone()),
+                told: None,
             });
             sink.keep(std::mem::take(&mut self.lease));
         }
@@ -1019,6 +1046,13 @@ pub trait Host: Send {
     /// Puts a mouse button in on this system: the presses and button-ups
     /// the drag held back.
     fn button(&self, button: u8, down: bool);
+
+    /// Whether the press just put in with [`Host::button`] got through: not
+    /// one that Windows keeps from a window run as administrator. True by
+    /// default.
+    fn got_through(&self) -> bool {
+        true
+    }
 
     /// Where the button on its way in was made; `None` when not known.
     fn place(&self) -> Option<Spot> {
@@ -1427,6 +1461,7 @@ impl Drag {
             lock(&self.sink).landing(Landing {
                 id,
                 copies: Some(Arc::downgrade(&self.copies)),
+                told: None,
             });
             lock(&self.sink).keep(self.host.lease(id));
         }
@@ -1548,6 +1583,11 @@ impl Drag {
         if ok && let Some(button) = b.press {
             self.drag_press(button);
             self.button(button, true);
+            if !self.host.got_through() {
+                self.beginning = Some(b);
+                self.blocked();
+                return;
+            }
             self.pressed(button);
             if self.waits_to_follow(stage) {
                 (b.pressed, b.press) = (true, None);
@@ -1976,6 +2016,14 @@ impl Drag {
         if self.active.as_ref().is_some_and(|a| a.id == id) {
             self.call_off(Why::Quiet, "called off by the server");
         }
+    }
+
+    /// The press of the drag did not get through ([`Host::got_through`]): it
+    /// is called off, and the user told.
+    fn blocked(&mut self) {
+        lock(&self.sink).blocked();
+        let tell = Tell::Always(Reason::AdminInFront);
+        self.call_off_as(Why::Here, &Reason::AdminInFront.to_string(), tell);
     }
 
     /// The drag of copy `id` goes on somewhere else (the server carried it
@@ -5096,6 +5144,8 @@ pub(crate) mod tests {
         put: Sender<(Cmd, bool)>,
         placed: Sender<Option<(Cmd, Option<Spot>)>>,
         cursor: Cursor,
+        /// The presses do not get through.
+        blocks: Arc<AtomicBool>,
         /// Whether the core holds its lease on a drag.
         leased: Arc<AtomicBool>,
         /// Whether the leaving waits for a drop, and whether the cursor left
@@ -5107,6 +5157,10 @@ pub(crate) mod tests {
     impl Host for LateHost {
         fn button(&self, button: u8, down: bool) {
             let _ = self.put.send((Cmd::Button { button, down }, false));
+        }
+
+        fn got_through(&self) -> bool {
+            !self.blocks.load(Ordering::SeqCst)
         }
 
         fn place(&self) -> Option<Spot> {
@@ -5151,6 +5205,7 @@ pub(crate) mod tests {
         injected: Receiver<(Cmd, bool)>,
         placed: Receiver<Option<(Cmd, Option<Spot>)>>,
         cursor: Cursor,
+        blocks: Arc<AtomicBool>,
         leaves: Arc<AtomicBool>,
         gone: Arc<AtomicBool>,
         leased: Arc<AtomicBool>,
@@ -5192,6 +5247,7 @@ pub(crate) mod tests {
         let cursor = Cursor::default();
         let leased = Arc::new(AtomicBool::new(false));
         let (leaves, gone) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+        let blocks = Arc::new(AtomicBool::new(false));
         let (reply_tx, replies) = mpsc::channel();
         let mut drag = Drag::new(
             beginner.sink().clone(),
@@ -5199,6 +5255,7 @@ pub(crate) mod tests {
                 put,
                 placed: placed_tx,
                 cursor: cursor.clone(),
+                blocks: blocks.clone(),
                 leased: leased.clone(),
                 leaves: leaves.clone(),
                 gone: gone.clone(),
@@ -5218,6 +5275,7 @@ pub(crate) mod tests {
             injected,
             placed,
             cursor,
+            blocks,
             leased,
             leaves,
             gone,
@@ -5692,6 +5750,38 @@ pub(crate) mod tests {
         assert_eq!(a.ctl.cmd(ESC), Some(ESC));
         assert_eq!(a.ctl.cmd(UP), None, "its press did not go in");
         (a, refuse)
+    }
+
+    /// Nothing of it is left to drop where the user clicks next.
+    #[test]
+    fn a_drag_whose_press_does_not_get_through_is_called_off() {
+        for up in [false, true] {
+            let (_follows, starting) = mpsc::channel::<()>();
+            let a = apart_with(FakeSink {
+                press_after: true,
+                starting: Arc::new(Mutex::new(Some(starting))),
+                ..FakeSink::default()
+            });
+            a.blocks.store(true, Ordering::SeqCst);
+            a.begin();
+            if up {
+                a.held(UP, 8);
+            }
+            a.go.send(Ok(())).unwrap();
+            let press = a.injected.recv_timeout(THREAD_WAIT).unwrap();
+            assert_eq!(press, (DOWN, false), "{up}");
+            a.cancelled();
+            a.ended_drop();
+            assert_eq!(a.ended(), ["begin", "cancel"], "{up}");
+            let told = a.replies.recv_timeout(THREAD_WAIT).unwrap();
+            assert_eq!(told, Msg::DragCancel { transfer_id: 42 });
+            if !up {
+                assert_eq!(a.ctl.cmd(UP), None, "its press did not go in");
+            }
+            assert!(a.injected().is_empty(), "{up}");
+            // The clicks after it are the user's own.
+            assert_eq!(a.ctl.cmd(RIGHT_DOWN), Some(RIGHT_DOWN), "{up}");
+        }
     }
 
     #[test]

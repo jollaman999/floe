@@ -182,6 +182,7 @@ pub enum E {
     ReasonCopiesAtOnce,
     ReasonEntriesAtOnce,
     ReasonNamesAtOnce,
+    ReasonAdminInFront,
     ReasonNothingToSend,
     NameEmpty,
     NameTooLong,
@@ -225,7 +226,7 @@ pub enum E {
 
 impl E {
     #[cfg(test)]
-    const ALL: [E; 200] = [
+    const ALL: [E; 201] = [
         E::WeakSecret,
         E::NotASize,
         E::ZeroSize,
@@ -387,6 +388,7 @@ impl E {
         E::ReasonCopiesAtOnce,
         E::ReasonEntriesAtOnce,
         E::ReasonNamesAtOnce,
+        E::ReasonAdminInFront,
         E::ReasonNothingToSend,
         E::NameEmpty,
         E::NameTooLong,
@@ -2087,6 +2089,16 @@ impl E {
                 "Les copies qui arrivent dépasseraient {a} fichiers et dossiers.",
                 "Las copias que llegan superarían {a} archivos y carpetas.",
             ],
+            E::ReasonAdminInFront => [
+                "A window run as administrator is in front. Files dragged from another computer cannot be dropped then.",
+                "관리자 권한으로 실행한 창이 앞에 있습니다. 그동안에는 다른 컴퓨터에서 끌어온 파일을 놓을 수 없습니다.",
+                "管理者として実行したウィンドウが前面にあります。その間は、ほかのコンピューターからドラッグしたファイルをドロップできません。",
+                "以管理员身份运行的窗口在前台。此时无法放下从其他电脑拖来的文件。",
+                "以系統管理員身分執行的視窗在最前面。此時無法放下從其他電腦拖來的檔案。",
+                "Ein als Administrator ausgeführtes Fenster ist im Vordergrund. Dateien, die von einem anderen Computer gezogen werden, lassen sich dann nicht ablegen.",
+                "Une fenêtre exécutée en tant qu'administrateur est au premier plan. Les fichiers glissés depuis un autre ordinateur ne peuvent alors pas être déposés.",
+                "Hay en primer plano una ventana ejecutada como administrador. Mientras tanto no se pueden soltar archivos arrastrados desde otro equipo.",
+            ],
             E::ReasonNamesAtOnce => [
                 "The names of the copies coming in would take more than {a}.",
                 "받고 있는 복사들의 이름이 합쳐서 {a}를 넘습니다.",
@@ -2813,6 +2825,7 @@ pub fn copy_reason(why: &Reason, lang: Lang) -> String {
             E::ReasonNamesAtOnce.fill(lang, &size, "")
         }
         Reason::NothingToSend => E::ReasonNothingToSend.text(lang).to_string(),
+        Reason::AdminInFront => E::ReasonAdminInFront.text(lang).to_string(),
         Reason::Failed(f) => fault(f, lang),
         other => crate::notify::reason_text(other, lang),
     }
@@ -3513,6 +3526,7 @@ mod tests {
             Reason::EntriesAtOnce,
             Reason::NamesAtOnce,
             Reason::NothingToSend,
+            Reason::AdminInFront,
         ];
         all.extend(faults.into_iter().map(Reason::Failed));
         all
