@@ -13013,10 +13013,14 @@ mod tests {
             });
             // Neither answers for longer than one that hangs is waited for.
             thread::sleep(HANG + PING_QUICK * 2);
+            // The server waits from when it hears the helper again, which is
+            // no sooner than now. On a slow computer all of that may be over
+            // before the helper was told that the input is elsewhere.
+            let back = Instant::now();
             let (helper, _helper_say) = answering(h);
             let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
             wait_got(&helper, 5, |m| (m == note(HelperNote::Kept)).then_some(m));
-            for _ in 0..25 {
+            while back.elapsed() < HANG / 2 {
                 script.send(Input::Raw(1, 0)).unwrap();
                 none_within(&helper, 10, enters);
             }
