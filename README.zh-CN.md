@@ -56,15 +56,15 @@ floe 在英语中指海上的浮冰。把每台电脑比作一块浮冰，光标
 | macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 |
 | X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 |
 | Wayland 上的 Linux | GNOME 45+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
-| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.21 / 1.87 ms | 0.41 / 2.91 ms | 0.41 / 2.93 ms | 0.25 / 5.65 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
+| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.22 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 4.23 / 8.35 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
 | 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
 | 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |
 | 加密 | 两台电脑的 CPU 都支持 AES 加速时用 AES-256-GCM，否则用 ChaCha20-Poly1305，始终开启 | TLS 1.2 及以上（AES-256-GCM），默认开启 | TLS（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | AES-256-GCM，始终开启 | Synergy 3 Plus、Max 提供 TLS 1.2 及以上（AES-256-GCM） |
 | 如何确认对方电脑 | 配对密钥（CPace）加服务端自己的密钥 | 证书指纹 | 证书指纹 | 接收端校验发送端的证书指纹 | 共享安全密钥 | 证书指纹，以两边屏幕上的代码核对 |
 | 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 |
 
-- 2026 年 12 月对照 Floe 0.4.0、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
-  0.11.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
+- 2027 年 1 月对照 Floe 0.5.0、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
+  0.12.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
   Synergy 一列除非注明其他版本，均指 Synergy 3。Input Leap 的仓库已归档，
   Synergy 4 处于抢先体验阶段。
 - 延迟与下方图表是同一次测量，第二个数是 1% 丢包加 2 ms 抖动时的结果。
@@ -98,7 +98,7 @@ floe 在英语中指海上的浮冰。把每台电脑比作一块浮冰，光标
 | 屏幕布局 | 按实际桌面拖动摆放（错开或尺寸不同也行）；客户端之间也可相邻 | 屏幕彼此环绕 | 每个客户端位于左、右、上或下 |
 | 许可证 | Apache-2.0 | GPL-2.0（Synergy：商业） | GPL-3.0 |
 
-2026 年 12 月对照 Deskflow v1.27.0、Lan Mouse v0.11.0 的源代码核实。Synergy 是
+2027 年 1 月对照 Deskflow v1.27.0、Lan Mouse v0.12.0 的源代码核实。Synergy 是
 Deskflow 的商业构建。
 
 ### 光标延迟
@@ -106,8 +106,9 @@ Deskflow 的商业构建。
 <p align="center"><img src="docs/latency-windows.svg" alt="从 Windows 11 服务端到 Ubuntu 26.04 GNOME 客户端，Floe、Deskflow 和 Lan Mouse 的光标延迟：1000 Hz 和 125 Hz 鼠标，干净网络、1% 丢包加 2 ms 抖动" width="860" /></p>
 
 从 Windows 11 服务端测到 2.5 Gbit 有线局域网上的 Ubuntu 26.04 GNOME（Wayland）
-客户端。1000 Hz、干净网络下，三者的中位数相差不到 0.3 毫秒。125 Hz 以及 1% 丢包加
-2 ms 抖动时，Floe 的中位数和第 99 百分位数都最低。
+客户端。四种条件下，Floe 的中位数和第 99 百分位数都最低。Lan Mouse 0.12.0 用 raw
+input 读取鼠标，而 Windows 11 每秒最多只向后台程序传递 125 次，因此即使使用 1000 Hz
+鼠标，光标也是每 8 毫秒移动一次。
 
 ## 主要功能
 

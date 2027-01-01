@@ -60,14 +60,14 @@ floe는 바다에 떠다니는 넓적한 얼음, 곧 유빙을 뜻하는 영어 
 | macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
 | X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
 | Wayland의 Linux | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
-| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.21 / 1.87ms | 0.41 / 2.91ms | 0.41 / 2.93ms | 0.25 / 5.65ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
+| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.22 / 1.88ms | 0.42 / 2.91ms | 0.41 / 2.93ms | 4.23 / 8.35ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
 | 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
 | 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
 | 암호화 | 두 CPU 모두 AES 가속을 지원하면 AES-256-GCM, 아니면 ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS 1.2 이상(AES-256-GCM) |
 | 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 인증서 지문. 두 화면에 뜬 코드를 비교 |
 | 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
 
-- 2026년 12월에 Floe 0.4.0, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.11.0,
+- 2027년 1월에 Floe 0.5.0, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.12.0,
   PowerToys 0.103과 Synergy 웹사이트를 각 프로젝트의 README, 문서, 소스로
   확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
   Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.
@@ -103,7 +103,7 @@ Deskflow, Lan Mouse와 더 자세히 비교하면 이렇습니다.
 | 화면 배치 | 실제 책상대로 끌어 배치(어긋나거나 크기가 달라도). 클라이언트끼리도 나란히 | 화면끼리 서로 둘러싸는 방식 | 클라이언트마다 왼쪽, 오른쪽, 위, 아래 |
 | 라이선스 | Apache-2.0 | GPL-2.0(Synergy: 상용) | GPL-3.0 |
 
-2026년 12월에 Deskflow v1.27.0, Lan Mouse v0.11.0 소스로 확인했습니다. Synergy는
+2027년 1월에 Deskflow v1.27.0, Lan Mouse v0.12.0 소스로 확인했습니다. Synergy는
 Deskflow의 상용 빌드입니다.
 
 ### 커서 지연
@@ -111,9 +111,10 @@ Deskflow의 상용 빌드입니다.
 <p align="center"><img src="docs/latency-windows.svg" alt="Windows 11 서버에서 Ubuntu 26.04 GNOME 클라이언트로 가는 Floe, Deskflow, Lan Mouse의 커서 지연. 1000Hz와 125Hz 마우스, 깨끗한 네트워크, 손실 1%와 흔들림 2ms" width="860" /></p>
 
 Windows 11 서버에서 2.5Gbit 유선 LAN의 Ubuntu 26.04 GNOME(Wayland) 클라이언트로
-쟀습니다. 1000Hz, 깨끗한 네트워크에서는 세 도구의 중앙값이 0.3ms 안에 모입니다.
-125Hz와, 손실 1%·흔들림 2ms에서는 중앙값과 99번째 백분위수 모두 Floe가 가장
-낮습니다.
+쟀습니다. 네 조건 모두에서 Floe의 중앙값과 99번째 백분위수가 가장 낮습니다. Lan
+Mouse 0.12.0은 마우스를 raw input으로 읽는데, Windows 11은 이것을 백그라운드
+프로그램에 초당 최대 125번만 넘깁니다. 그래서 1000Hz 마우스에서도 커서가 8ms마다
+움직였습니다.
 
 ## 주요 기능
 

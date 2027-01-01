@@ -61,15 +61,15 @@ command.
 | macOS | Yes | Yes | Yes | Yes | No | Yes |
 | Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes |
 | Linux on Wayland | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
-| Cursor latency, 1000 Hz median: clean / 1% loss | 0.21 / 1.87 ms | 0.41 / 2.91 ms | 0.41 / 2.93 ms | 0.25 / 5.65 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
+| Cursor latency, 1000 Hz median: clean / 1% loss | 0.22 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 4.23 / 8.35 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
 | Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
 | Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
 | Encryption | AES-256-GCM when both CPUs have AES acceleration, ChaCha20-Poly1305 otherwise, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max |
 | How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Certificate fingerprints, as a code to compare on both screens |
 | License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
 
-- Checked in December 2026 against Floe 0.4.0, Deskflow 1.27.0, Input Leap
-  3.0.3, Lan Mouse 0.11.0, PowerToys 0.103 and the Synergy website, from each
+- Checked in January 2027 against Floe 0.5.0, Deskflow 1.27.0, Input Leap
+  3.0.3, Lan Mouse 0.12.0, PowerToys 0.103 and the Synergy website, from each
   project's README, documentation and source. The Synergy column is Synergy 3
   unless another version is named. Input Leap's repository is archived, and
   Synergy 4 is in early access.
@@ -106,7 +106,7 @@ Against Deskflow and Lan Mouse in more detail:
 | Screen layout | Dragged to match the real desk, offset or of different sizes; clients beside clients | Screens around each other | Each client left, right, above or below |
 | License | Apache-2.0 | GPL-2.0 (Synergy: commercial) | GPL-3.0 |
 
-Checked against Deskflow v1.27.0 and Lan Mouse v0.11.0 in December 2026.
+Checked against Deskflow v1.27.0 and Lan Mouse v0.12.0 in January 2027.
 Synergy is the commercial build of Deskflow.
 
 ### Cursor latency
@@ -114,9 +114,10 @@ Synergy is the commercial build of Deskflow.
 <p align="center"><img src="docs/latency-windows.svg" alt="Cursor latency of Floe, Deskflow and Lan Mouse from a Windows 11 server to an Ubuntu 26.04 GNOME client at 1000 Hz and 125 Hz, on a clean network and with 1% loss and 2 ms jitter" width="860" /></p>
 
 Measured from a Windows 11 server to an Ubuntu 26.04 GNOME (Wayland) client
-on a 2.5 Gbit wired LAN. At 1000 Hz on a clean network the three medians are
-within 0.3 ms of each other. At 125 Hz, and with 1% loss and 2 ms jitter, Floe
-is lowest at both the median and the 99th percentile.
+on a 2.5 Gbit wired LAN. Floe is lowest at both the median and the 99th
+percentile in all four cases. Lan Mouse 0.12.0 reads the mouse as raw input,
+which Windows 11 hands to a program in the background at most 125 times a
+second: with a 1000 Hz mouse its cursor moved every 8 ms.
 
 ## Features
 
