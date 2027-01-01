@@ -795,6 +795,7 @@ mod tests {
         /// Both sides' datagrams come here.
         udp: UdpSocket,
         client: SocketAddr,
+        server: SocketAddr,
         from_server: TcpStream,
         to_client: TcpStream,
     }
@@ -814,9 +815,11 @@ mod tests {
         let sender = MotionSender::new(socket.try_clone().unwrap(), here, key(C2S));
         let mut reader = InputReader::new(reader, socket, key(S2C), sender).unwrap();
         reader.set_read_timeout(Some(Duration::ZERO), Duration::ZERO);
+        let out = at();
+        let server = out.local_addr().unwrap();
         Between {
             inputs: InputSender::new(
-                MotionSender::new(at(), here, key(S2C)),
+                MotionSender::new(out, here, key(S2C)),
                 key(S2C),
                 peer.clone(),
             ),
@@ -826,6 +829,7 @@ mod tests {
             reader,
             udp,
             client,
+            server,
             from_server,
             to_client,
         }
@@ -838,14 +842,17 @@ mod tests {
         }
 
         /// The datagrams that came here: the server's, and the client's.
+        /// Not one of another test that still sends to a port it had.
         fn datagrams(&self) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             let (mut server, mut client) = (Vec::new(), Vec::new());
             let mut buf = [0; 2048];
             while let Ok((n, from)) = self.udp.recv_from(&mut buf) {
                 let side = if from == self.client {
                     &mut client
-                } else {
+                } else if from == self.server {
                     &mut server
+                } else {
+                    continue;
                 };
                 side.push(buf[..n].to_vec());
             }
@@ -1157,10 +1164,8 @@ mod tests {
         for (i, (c, s)) in came.iter().zip(&sent).enumerate() {
             assert_eq!(c, s, "message {i}, seed {seed}, {net:?}");
         }
-        assert!(
-            indexes.windows(2).all(|w| w[0] < w[1]),
-            "a nonce was used twice"
-        );
+        let twice = indexes.windows(2).find(|w| w[0] >= w[1]);
+        assert_eq!(twice, None, "a nonce was used twice, seed {seed}, {net:?}");
         first
     }
 
