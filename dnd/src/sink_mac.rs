@@ -554,7 +554,10 @@ mod imp {
     /// How often it looks meanwhile.
     const SHOW_POLL: Duration = Duration::from_millis(2);
     /// How long the window the drag starts from waits for the press after
-    /// `begin`: over the whole display, it takes every click there until then.
+    /// `begin`, for one that never goes in, and after the button went up: over
+    /// the whole display, it takes every click there until then. In between,
+    /// with the press in and the button held, a busy Mac may hand it over much
+    /// later: [`PRESS_WAIT_MAX`].
     const PRESS_WAIT: Duration = Duration::from_secs(2);
     /// A wait on the main thread that ends this much later than it was due
     /// found that thread held up: what came for it meanwhile, as the press,
@@ -606,6 +609,8 @@ mod imp {
         area: CocoaRect,
         /// What to drag, until the press starts the session.
         waiting: Option<Items>,
+        /// When the window goes if no press came on it ([`wait_for_press`]).
+        press_by: Option<Instant>,
         cancelled: bool,
         /// Set once it is called off, `begin` returned or not
         /// ([`DragSink::watch`]).
@@ -1470,6 +1475,7 @@ mod imp {
                     view,
                     area,
                     waiting: Some(items),
+                    press_by: None,
                     cancelled: false,
                     off,
                     generation,
@@ -1478,7 +1484,6 @@ mod imp {
                     _going: Going::new(going),
                 })
             });
-            drop_unpressed_later(generation);
             Ok(generation)
         }
     }
@@ -1519,6 +1524,7 @@ mod imp {
                 SHOW_WAIT.as_millis()
             ));
         }
+        wait_for_press(generation, PRESS_WAIT);
         if tx.send(Ok(())).is_err() {
             // SAFETY: on the main thread.
             unsafe {
@@ -1553,24 +1559,34 @@ mod imp {
         });
     }
 
-    /// Takes the panel of drag `generation` away later when no press came
-    /// on it by then.
-    fn drop_unpressed_later(generation: u64) {
-        let start = Instant::now();
-        unpressed_after(generation, PRESS_WAIT, start + PRESS_WAIT, start);
+    /// Has the panel of drag `generation` wait for its press for `wait` from
+    /// now on, however long it was to wait before, and go when none came.
+    /// Main thread only.
+    fn wait_for_press(generation: u64, wait: Duration) {
+        let now = Instant::now();
+        look_for_press(generation, wait, now + wait, now);
     }
 
-    /// Takes the panel of drag `generation`, put there at `start`, away
-    /// after `delay`, due at `due`, when no press came on it. When the main
-    /// thread gets to it [`LATE`] or more after `due`, it was held up and the
-    /// press may be queued behind: looked for again after [`PRESS_AGAIN`],
-    /// up to [`PRESS_WAIT_MAX`] after `start`.
-    fn unpressed_after(generation: u64, delay: Duration, due: Instant, start: Instant) {
+    /// Takes the panel of drag `generation`, which waits since `start`, away
+    /// after `delay`, at `due`, when no press came on it and no other wait
+    /// began since. When the main thread gets to it [`LATE`] or more after
+    /// `due`, it was held up and the press may be queued behind: looked for
+    /// again after [`PRESS_AGAIN`], up to [`PRESS_WAIT_MAX`] after `start`.
+    fn look_for_press(generation: u64, delay: Duration, due: Instant, start: Instant) {
+        CURRENT.with(|c| {
+            if let Some(c) = c
+                .borrow_mut()
+                .as_mut()
+                .filter(|c| c.generation == generation)
+            {
+                c.press_by = Some(due);
+            }
+        });
         on_main_after(delay, move || {
             let unpressed = CURRENT.with(|c| {
-                c.borrow()
-                    .as_ref()
-                    .is_some_and(|c| c.generation == generation && c.waiting.is_some())
+                c.borrow().as_ref().is_some_and(|c| {
+                    c.generation == generation && c.waiting.is_some() && c.press_by == Some(due)
+                })
             });
             if !unpressed {
                 return;
@@ -1581,7 +1597,7 @@ mod imp {
                     "file drag: the main thread was held up {} ms; looking for the press again",
                     late.as_millis()
                 ));
-                unpressed_after(generation, PRESS_AGAIN, Instant::now() + PRESS_AGAIN, start);
+                look_for_press(generation, PRESS_AGAIN, Instant::now() + PRESS_AGAIN, start);
                 return;
             }
             log("file drag: no press came on the drag window, taken away");
@@ -1763,6 +1779,11 @@ mod imp {
         if let Some(l) = landing {
             l.landed(false);
         }
+    }
+
+    /// The generation of the drag going on. Main thread only.
+    fn current() -> Option<u64> {
+        CURRENT.with(|c| c.borrow().as_ref().map(|c| c.generation))
     }
 
     /// Takes the window of drag `generation` away later, when its session
@@ -1963,11 +1984,19 @@ mod imp {
             });
         }
 
+        /// The press is in: it only takes a busy Mac a while to hand it over.
+        fn pressed(&mut self, _button: u8) {
+            on_main(|| {
+                if let Some(generation) = current() {
+                    wait_for_press(generation, PRESS_WAIT_MAX);
+                }
+            });
+        }
+
         fn dropped(&mut self) {
             on_main(|| {
-                if let Some(generation) =
-                    CURRENT.with(|c| c.borrow().as_ref().map(|c| c.generation))
-                {
+                if let Some(generation) = current() {
+                    wait_for_press(generation, PRESS_WAIT);
                     cleanup_later(generation);
                 }
             });
