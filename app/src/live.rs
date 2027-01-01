@@ -1488,13 +1488,21 @@ mod tests {
                 })
             })
             .collect();
-        // At least a second, and longer where a slow computer needs it.
-        let start = Instant::now();
+        // At least a second, and longer where a slow computer needs it. The
+        // lock goes again only once it was taken since it last went: one that
+        // finds the folder gone each time it made it opens no lock in it, and
+        // gives up after `GOING_WAIT`.
+        let (start, mut last) = (Instant::now(), 0);
         while start.elapsed() < Duration::from_secs(1)
             || (taken.load(Ordering::SeqCst) <= 100 && start.elapsed() < Duration::from_secs(60))
         {
+            if taken.load(Ordering::SeqCst) == last {
+                thread::yield_now();
+                continue;
+            }
             forget_locks(&dir, &[("x.lock", &[])]).unwrap();
             let _ = fs::remove_dir(&*dir);
+            last = taken.load(Ordering::SeqCst);
         }
         end.store(true, Ordering::SeqCst);
         for t in takers {
