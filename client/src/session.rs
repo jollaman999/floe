@@ -6260,7 +6260,17 @@ mod tests {
         };
         let answered = |conn: &mut Conn, answer: bool, t_us| {
             conn.send(&Msg::Ping { t_us }).unwrap();
-            hear(conn, answer, &mut |got| got.contains(&Msg::Pong { t_us }))
+            hear(conn, answer, &mut |got| {
+                // That its turn changed may get to the injector only now,
+                // after what was there was applied: no ping is answered
+                // while that waits.
+                let mut late: Vec<Cmd> = rx.try_iter().collect();
+                assert!(late.iter().all(|c| *c == Cmd::Turn), "{late:?}");
+                let n = late.len();
+                rx.drop_stale(&mut late);
+                rx.applied(n);
+                got.contains(&Msg::Pong { t_us })
+            })
         };
         // Takes commands off the queue until `last` is there. They are not
         // applied yet: to the client they wait still.
