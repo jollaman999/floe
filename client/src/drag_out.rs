@@ -53,6 +53,10 @@ const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 /// How long after a drag was seen at a border a crossing with none over it
 /// still ends that drag here.
 const RECENT: Duration = Duration::from_secs(2);
+/// How long after the cursor came to a border with a button held a drag of
+/// files is seen there at the latest: let go sooner, the button-up waits this
+/// long for it (see [`DragOut::let_go`]). Measured on Windows 11: 25 to 50 ms.
+const SEEN_WITHIN: Duration = Duration::from_millis(150);
 /// How close to a border, in pixels, the cursor with a button held counts
 /// as a drag on its way there: on GNOME the drop target comes up then, and
 /// without Xwayland lies next to the dock or the top bar, which the drag
@@ -470,11 +474,20 @@ struct Seen {
     away: bool,
     /// The cursor is here, moved by the input helper.
     by_helper: bool,
+    /// The cursor left, moved by the input helper until then.
+    helper_left: bool,
     /// The drag that left the border last, while the input helper had the
-    /// input: its button-up can come before the `DragSend` of its crossing.
+    /// input or let go as it came there: its button-up can come before the
+    /// `DragSend` of its crossing.
     left: Option<(Side, Vec<PathBuf>, Instant)>,
     /// How many times the cursor left this screen.
     crossings: u64,
+    /// The border the cursor is at with a button held, and since when.
+    edge: Option<(Side, Instant)>,
+    /// It has been there since the button went down.
+    pressed_there: bool,
+    /// See [`DragOut::let_go`].
+    thrown: Option<Thrown>,
     /// The buttons the server holds down here, a bit each.
     buttons: u32,
     /// The size of this screen, as the server's positions see it.
@@ -482,18 +495,65 @@ struct Seen {
     /// By side number, the monitors whose border there leads on (see
     /// [`borders`]).
     borders: [Vec<proto::Monitor>; 4],
+    /// By side number, whether a border there leads on.
+    exits: [bool; 4],
     /// The sources', to hear of the cursor coming here, and near a border
     /// with a button held.
     stirs: Vec<Stir>,
     approach: Approach,
 }
 
+/// A button-up kept back at a border for a drag that may be seen there yet.
+struct Thrown {
+    /// It goes in by then.
+    until: Instant,
+    /// The cursor left since: to the sources it did not before that.
+    left: bool,
+    /// Lets it go in, when dropped.
+    _over: mpsc::Sender<()>,
+}
+
 impl Seen {
+    /// A button-up is kept back (see [`DragOut::let_go`]).
+    fn throwing(&self) -> Option<&Thrown> {
+        self.thrown.as_ref().filter(|t| Instant::now() < t.until)
+    }
+
+    /// The cursor is on its way out with a drag that may be seen yet.
+    fn leaving(&self) -> bool {
+        self.throwing().is_some_and(|t| t.left)
+    }
+
     /// The cursor came to this screen, moved by the input helper or not.
     fn here(&mut self, by_helper: bool) {
         self.away = false;
+        self.edge = None;
+        self.thrown = None;
         self.by_helper = by_helper;
+        self.helper_left = false;
         self.stir();
+    }
+
+    /// The cursor goes to `at` with a button held: notes the border it is at,
+    /// of those with a source.
+    fn comes_to(&mut self, at: (i32, i32)) {
+        let side = SIDES.into_iter().find(|&side| {
+            let n = usize::from(number(side));
+            self.exits[n] && near(side, Some(at), self.size, &self.borders[n], 1)
+        });
+        if self.edge.map(|e| e.0) != side {
+            self.edge = side.map(|side| (side, Instant::now()));
+            self.pressed_there = false;
+        }
+    }
+
+    /// The button goes down at `at`, none held before.
+    fn press_at(&mut self, at: Option<(i32, i32)>) {
+        (self.edge, self.thrown, self.left) = (None, None, None);
+        if let Some(at) = at {
+            self.comes_to(at);
+        }
+        self.pressed_there = self.edge.is_some();
     }
 
     /// The server holds `buttons` down here now.
@@ -572,11 +632,13 @@ struct Watch {
 
 impl CursorState for Watch {
     fn away(&self) -> bool {
-        lock(&self.shared.seen).away
+        let seen = lock(&self.shared.seen);
+        seen.away && !seen.leaving()
     }
 
     fn crossings(&self) -> u64 {
-        lock(&self.shared.seen).crossings
+        let seen = lock(&self.shared.seen);
+        seen.crossings - u64::from(seen.leaving())
     }
 
     fn catch_up(&self) -> u64 {
@@ -623,7 +685,7 @@ impl CursorState for Watch {
         let (at, held) = match seen.by_helper {
             true if sinking => return false,
             true => (self.shared.local)().map_or((None, false), |(at, held)| (Some(at), held)),
-            false => (at, seen.buttons != 0),
+            false => (at, seen.buttons != 0 || seen.throwing().is_some()),
         };
         held && !sinking && near(self.side, at, seen.size, borders, NEAR)
     }
@@ -645,8 +707,7 @@ impl Pointer {
     /// The server moved the cursor to `(x, y)` on this screen.
     pub fn moved(&self, x: i32, y: i32) {
         self.0.at.store(pack(x, y), Ordering::Relaxed);
-        // Elsewhere the sources look at the button themselves.
-        if cfg!(any(windows, test)) && self.0.held.load(Ordering::Relaxed) {
+        if self.0.held.load(Ordering::Relaxed) {
             self.0.dragged((x, y));
         }
     }
@@ -681,6 +742,11 @@ impl Shared {
         let seen = &mut *seen;
         if seen.buttons == 0 || seen.by_helper {
             self.held.store(false, Ordering::Relaxed);
+            return;
+        }
+        seen.comes_to(at);
+        // Elsewhere the sources look at the button themselves.
+        if !cfg!(any(windows, test)) {
             return;
         }
         let near = SIDES.map(|side| {
@@ -846,7 +912,7 @@ impl Shared {
             if seen.over.as_ref().is_some_and(|(s, _)| *s == side) {
                 let left = seen.over.take();
                 seen.left = left
-                    .filter(|_| seen.by_helper)
+                    .filter(|_| seen.by_helper || seen.thrown.is_some() || seen.helper_left)
                     .map(|(s, paths)| (s, paths, Instant::now()));
                 log(format!("file drag left the {side} border"));
                 (self.send)(Msg::DragOver {
@@ -889,6 +955,8 @@ pub(crate) struct DragOut {
     sending: Option<u64>,
     /// This system has no source; logged once.
     no_source: bool,
+    /// Whether it watches the borders itself (see [`DragOut::for_helper`]).
+    watches: bool,
 }
 
 /// How far [`DragOut::watch`] got.
@@ -938,6 +1006,7 @@ impl DragOut {
             crossed: None,
             sending: None,
             no_source: false,
+            watches: true,
         }
     }
 
@@ -1037,9 +1106,13 @@ impl DragOut {
             Msg::Leave | Msg::Helper(HelperNote::Away) => {
                 let mut seen = lock(&self.shared.seen);
                 seen.away = true;
+                seen.helper_left |= seen.by_helper;
                 seen.by_helper = false;
                 seen.crossings += 1;
                 seen.hold(0);
+                if let Some(t) = &mut seen.thrown {
+                    t.left = true;
+                }
                 false
             }
             Msg::Button { button, down } => {
@@ -1060,11 +1133,33 @@ impl DragOut {
         }
     }
 
+    /// The input helper's: the user's Floe watches the borders, and only the
+    /// buttons come here ([`DragOut::let_go`]).
+    pub fn for_helper(&mut self) {
+        self.watches = false;
+    }
+
+    /// A button goes down next, at `at` if that is told with it.
+    pub fn press(&mut self, at: Option<(i32, i32)>) {
+        let at = at.or_else(|| unpack(self.shared.at.load(Ordering::Relaxed)));
+        let mut seen = lock(&self.shared.seen);
+        if seen.buttons == 0 {
+            seen.press_at(at);
+        }
+    }
+
     /// Watches the borders of `exits`, in place of the ones before: at once,
     /// or where the system takes longer than [`START_WAIT`] to answer, as
     /// soon as a message comes after it did.
     fn watch(&mut self, exits: &[DragExit]) {
-        lock(&self.shared.seen).borders = borders(exits, &self.hello);
+        {
+            let mut seen = lock(&self.shared.seen);
+            seen.borders = borders(exits, &self.hello);
+            seen.exits = SIDES.map(|side| exits.iter().any(|e| e.side == number(side)));
+        }
+        if !self.watches {
+            return;
+        }
         // Sources of borders before that still start are not wanted.
         if let Some(Starting::Sources(..)) = self.starting {
             self.stop();
@@ -1224,6 +1319,8 @@ impl DragOut {
         };
         // The cursor is on the other screen either way: the drag here ends.
         self.end_crossed();
+        // Kept back until the drag is declined, which is waited for next.
+        let thrown = lock(&self.shared.seen).thrown.take();
         let Some(side) = side else {
             return;
         };
@@ -1233,6 +1330,47 @@ impl DragOut {
             }
             self.crossed = Some(side);
         }
+        drop(thrown);
+    }
+
+    /// The button-up of `button`, made at `at`, comes next. As soon after the
+    /// cursor came to a border that leads on, it may let go of a drag of files
+    /// thrown over there, which the source there has yet to see: it is kept
+    /// back until the server took that drag over (`Msg::DragSend`), or none
+    /// can be seen there any more ([`SEEN_WITHIN`]). The cursor leaving after
+    /// it waits as well; on the server it is over at once. Not what was
+    /// pressed there already: a click at the border is none.
+    pub fn let_go(&mut self, button: u8, at: Option<(i32, i32)>) {
+        let mut seen = lock(&self.shared.seen);
+        let held = seen.buttons == 1u32 << u32::from(button).min(31);
+        let sinking = (seen.own.iter()).any(|o| o.leases > 0 && o.button != Button::Up);
+        if !held || sinking || seen.by_helper || seen.away {
+            return;
+        }
+        let Some(at) = at.or_else(|| unpack(self.shared.at.load(Ordering::Relaxed))) else {
+            return;
+        };
+        seen.comes_to(at);
+        let Some((side, since)) = seen.edge.filter(|_| !seen.pressed_there) else {
+            return;
+        };
+        let (until, now) = (since + SEEN_WITHIN, Instant::now());
+        let (true, Some(holder)) = (until > now, self.shared.holder.get()) else {
+            return;
+        };
+        let (tell, over) = mpsc::channel();
+        seen.thrown = Some(Thrown {
+            until,
+            left: false,
+            _over: tell,
+        });
+        drop(seen);
+        log(format!(
+            "button let go {} ms after the cursor came to the {side} border: a file drag may be \
+             seen there yet",
+            (now - since).as_millis()
+        ));
+        holder.thrown(over, until - now);
     }
 
     /// Tells the source of the drag that crossed that it is over.
@@ -1734,7 +1872,45 @@ mod tests {
             (w, decline)
         }
 
+        /// The cursor on this screen, no button down.
+        fn idle() -> (Way, mpsc::Sender<()>) {
+            let (mut w, decline) = Way::dragging();
+            w.r.report(0, &[]);
+            w.msg(LEFT_UP);
+            w.msg(KEY_UP);
+            w.got.try_iter().count();
+            w.r.to_server();
+            w.r.out
+                .set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+            (w, decline)
+        }
+
+        fn moved(&mut self, x: i32, y: i32) {
+            self.r.out.pointer().moved(x, y);
+        }
+
+        fn press(&mut self) {
+            self.msg(LEFT_DOWN);
+        }
+
+        /// A button pressed inside, taken to the right border and let go
+        /// there, no drag seen yet.
+        fn thrown() -> (Way, mpsc::Sender<()>) {
+            let (mut w, decline) = Way::idle();
+            w.moved(900, 500);
+            w.press();
+            w.moved(1919, 500);
+            w.got.try_iter().count();
+            w.msg(LEFT_UP);
+            (w, decline)
+        }
+
         fn msg(&mut self, m: Msg) {
+            match m {
+                Msg::Button { down: true, .. } => self.r.out.press(None),
+                Msg::Button { button, .. } => self.r.out.let_go(button, None),
+                _ => {}
+            }
             if !self.r.msg(m.clone())
                 && let Some(c) = command_of(&m).and_then(|c| self.ctl.cmd(c))
             {
@@ -1754,6 +1930,106 @@ mod tests {
         fn next(&self, n: usize) -> Vec<Option<Cmd>> {
             let wait = Duration::from_secs(5);
             (0..n).map(|_| self.got.recv_timeout(wait).ok()).collect()
+        }
+    }
+
+    /// Thrown over: the button goes up as the cursor came to the border, and
+    /// the source sees the drag only then, with the cursor gone already.
+    #[test]
+    fn the_button_up_of_a_drag_thrown_over_waits_until_the_drag_is_seen_and_crossed() {
+        let (mut w, decline) = Way::thrown();
+        w.msg(Msg::Leave);
+        assert_eq!(w.got.try_iter().count(), 0, "neither goes in yet");
+        assert_eq!(w.r.away(), (false, 0), "to the sources it is here");
+        w.r.report(0, &["/home/u/a.txt"]);
+        assert!(w.r.to_server().contains(&over(1, &["a.txt"])));
+        w.msg(Msg::DragSend { transfer_id: 7 });
+        assert_eq!(lock(&w.r.files.sent).len(), 1, "its files go out");
+        assert_eq!(w.r.away(), (true, 1));
+        assert_eq!(w.got.try_iter().count(), 0, "it would still drop here");
+        drop(decline);
+        let up = command_of(&LEFT_UP);
+        assert_eq!(w.next(2), [up, Some(Cmd::Leave)]);
+    }
+
+    /// The button-up may have to go in before the server answers: the strip
+    /// then reports the drag gone, whose files go out all the same.
+    #[test]
+    fn a_drag_thrown_over_goes_out_though_it_was_let_go_at_the_border_by_then() {
+        let (mut w, _decline) = Way::thrown();
+        w.msg(Msg::Leave);
+        w.r.report(0, &["/home/u/a.txt"]);
+        let up = command_of(&LEFT_UP);
+        assert_eq!(w.next(2), [up, Some(Cmd::Leave)], "after SEEN_WITHIN");
+        w.r.report(0, &[]);
+        w.msg(Msg::DragSend { transfer_id: 7 });
+        assert_eq!(lock(&w.r.files.sent).len(), 1);
+    }
+
+    /// With the input helper's input the buttons go there, and it only tells
+    /// that the cursor left.
+    #[test]
+    fn a_drag_thrown_over_by_the_helpers_button_goes_out_once_it_was_let_go_here() {
+        let mut r = rig();
+        r.settled(exits(0b0010));
+        r.msg(Msg::Helper(HelperNote::Here));
+        r.msg(Msg::Helper(HelperNote::Away));
+        r.report(0, &["/home/u/a.txt"]);
+        r.report(0, &[]);
+        r.msg(Msg::DragSend { transfer_id: 7 });
+        assert_eq!(lock(&r.files.sent).len(), 1);
+    }
+
+    /// The helper watches no border, and keeps the button-up back at those it
+    /// is told of.
+    #[test]
+    fn a_helper_keeps_a_button_up_back_as_well() {
+        let mut r = rig();
+        r.out.for_helper();
+        r.msg(exits(0b0010));
+        assert_eq!(r.sources(), 0);
+        r.out.set_screen(1920, 1080, vec![hello(0, 0, 1920, 1080)]);
+        r.msg(Msg::Enter { x: 5, y: 5 });
+        r.out.press(None);
+        r.msg(LEFT_DOWN);
+        r.out.pointer().moved(1919, 5);
+        r.out.let_go(0, None);
+        let seen = lock(&r.out.shared.seen);
+        assert_eq!(seen.edge.map(|e| e.0), Some(Side::Right));
+    }
+
+    #[test]
+    fn a_button_up_waits_only_just_after_the_cursor_came_to_a_border_that_leads_on() {
+        type Before = fn(&mut Way);
+        let cases: [(&str, Before); 4] = [
+            ("inside", |w| {
+                w.moved(5, 5);
+                w.press();
+                w.moved(900, 5);
+            }),
+            ("at a border that leads nowhere", |w| {
+                w.moved(5, 5);
+                w.press();
+                w.moved(0, 5);
+            }),
+            ("pressed there", |w| {
+                w.moved(1919, 5);
+                w.press();
+                w.moved(1919, 9);
+            }),
+            ("there for long", |w| {
+                w.moved(5, 5);
+                w.press();
+                w.moved(1919, 5);
+                thread::sleep(SEEN_WITHIN);
+            }),
+        ];
+        for (what, before) in cases {
+            let (mut w, _decline) = Way::idle();
+            before(&mut w);
+            w.got.try_iter().count();
+            w.msg(LEFT_UP);
+            assert_eq!(w.got.try_recv().ok(), command_of(&LEFT_UP), "{what}");
         }
     }
 

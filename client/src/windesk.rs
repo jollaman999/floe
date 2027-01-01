@@ -254,7 +254,7 @@ fn steady_raised() -> bool {
 
 /// Whether a mouse button is down on the input desktop, as Windows has it
 /// (Floe's own injected presses included).
-fn button_held() -> bool {
+pub(crate) fn button_held() -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
     };

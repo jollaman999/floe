@@ -531,6 +531,9 @@ struct RemoteInner {
     on: Option<u64>,
     /// The side and names of the drag that session reported last.
     over: Option<(Side, Vec<String>)>,
+    /// The session and side a button went up at that may have held a drag
+    /// not reported yet, and the names once it is (see [`RemoteDrag::throw`]).
+    thrown: Option<(u64, Side, Option<Vec<String>>)>,
 }
 
 /// A file drag a client reports over a side of its screen
@@ -577,13 +580,45 @@ impl RemoteDrag {
             return false;
         };
         let mut inner = lock(&self.inner);
+        // Kept as its strip reports it gone: with the button up, it was let
+        // go there.
+        let thrown = match &mut inner.thrown {
+            Some((of, at, told)) if (*of, *at) == (session, side) && !names.is_empty() => {
+                *told = Some(names.clone());
+                true
+            }
+            _ => false,
+        };
         if inner.on != Some(session) {
-            return false;
+            return thrown;
         }
         let over = !names.is_empty();
         inner.over = over.then_some((side, names));
         self.over.store(over, Ordering::Release);
         true
+    }
+
+    /// The button went up with the cursor stopped at `side` of the screen of
+    /// `session`, before the drag it may have held crossed: what is reported
+    /// there is kept, also once the cursor left it, for
+    /// [`RemoteDrag::take_thrown`].
+    pub fn throw(&self, session: u64, side: Side) {
+        let mut inner = lock(&self.inner);
+        let told = (inner.over.as_ref())
+            .filter(|(at, _)| inner.on == Some(session) && *at == side)
+            .map(|(_, names)| names.clone());
+        inner.thrown = Some((session, side, told));
+    }
+
+    /// The names of the drag reported since [`RemoteDrag::throw`]; then, and
+    /// with `done`, no more is waited for.
+    pub fn take_thrown(&self, done: bool) -> Option<Vec<String>> {
+        let mut inner = lock(&self.inner);
+        let told = inner.thrown.as_mut().and_then(|t| t.2.take());
+        if done || told.is_some() {
+            inner.thrown = None;
+        }
+        told
     }
 
     /// Whether a file drag is reported over a side; no lock.

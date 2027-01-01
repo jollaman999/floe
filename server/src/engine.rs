@@ -184,6 +184,9 @@ pub struct Engine {
     /// press is called off. Its report may still come, which counts for
     /// nothing until the next press.
     remote_off: bool,
+    /// The button that went up last on a client, against a side that leads
+    /// on, before that client could tell of a drag (see [`Thrown`]).
+    thrown: Option<Thrown>,
     /// Bit `n` set: button `n` holds a file drag that came over from a
     /// client to the server; its release is the drop there.
     sink_buttons: u32,
@@ -392,6 +395,21 @@ struct LateUp {
     input_since: bool,
 }
 
+/// A button that went up on a client as soon as the cursor came to a side of
+/// it. Files it held there, which the client sees at its border only some ten
+/// milliseconds later, were thrown over that side: reported within
+/// [`LATE_DRAG`], and the cursor gone over there, they come after it and are
+/// dropped where it is.
+#[derive(Debug, Clone, Copy)]
+struct Thrown {
+    session: u64,
+    side: Side,
+    button: u8,
+    until: Instant,
+    /// The cursor went over that side since.
+    over: bool,
+}
+
 fn bit(button: u8) -> u32 {
     1 << u32::from(button)
 }
@@ -514,6 +532,7 @@ impl Engine {
             own: None,
             remote: RemoteDrag::new(),
             remote_off: false,
+            thrown: None,
             sink_buttons: 0,
             sink_copy: None,
             sink_dropped: 0,
@@ -581,6 +600,7 @@ impl Engine {
             self.end_called_off(out);
         }
         self.carry_late_drag(out);
+        self.carry_thrown(out);
         self.go_on_from_client(out);
         self.rests_at_edge()
     }
@@ -649,6 +669,7 @@ impl Engine {
             self.call_off();
         }
         self.remote_off |= self.is_remote() && self.held_buttons != 0 && self.drag_buttons == 0;
+        self.throw_over();
     }
 
     /// Sees whether a button went down, or the last one up, that was not
@@ -1514,6 +1535,71 @@ impl Engine {
         }
     }
 
+    /// The files thrown over a side of a client (see [`Thrown`]) come after
+    /// the cursor once it is over and they are reported, whichever is last:
+    /// they are dropped where it is now.
+    fn carry_thrown(&mut self, out: &mut Vec<Out>) {
+        let Some(t) = self.thrown else {
+            return;
+        };
+        if Instant::now() > t.until || self.locked() {
+            self.throw_over();
+            return;
+        }
+        if !t.over {
+            return;
+        }
+        let Some(names) = self.remote.take_thrown(false) else {
+            return;
+        };
+        self.thrown = None;
+        let (id, held) = (clip::files::copy_id(), bit(t.button));
+        if let Mode::Remote(_) = self.mode {
+            self.to_drags_session(out);
+            let Mode::Remote(r) = self.mode else {
+                return;
+            };
+            if r.id == t.session {
+                return;
+            }
+            out.push(Out::Target(t.session));
+            out.push(Out::Send(Msg::DragSend { transfer_id: id }));
+            out.push(Out::Target(r.id));
+            self.carry_drag(
+                Msg::DragFiles {
+                    transfer_id: id,
+                    names: names.clone(),
+                },
+                held,
+                out,
+            );
+            self.relayed = Some((id, names));
+        } else {
+            // What goes to a client still goes to the one just left.
+            out.push(Out::Send(Msg::DragSend { transfer_id: id }));
+            self.start_sink(id, names, held, out);
+        }
+        self.on_button(t.button, false, out);
+    }
+
+    /// Nothing thrown is waited for any more.
+    fn throw_over(&mut self) {
+        if self.thrown.take().is_some() {
+            self.remote.take_thrown(true);
+        }
+    }
+
+    /// The server's sink takes over the drag of copy `id`, which came from a
+    /// client with the cursor, `buttons` held.
+    fn start_sink(&mut self, id: u64, names: Vec<String>, buttons: u32, out: &mut Vec<Out>) {
+        self.sink_copy = Some((id, names.clone()));
+        out.push(Out::SinkStart { id, names, buttons });
+        self.local_buttons |= buttons;
+        self.sink_buttons = buttons;
+        self.sink_dropped = 0;
+        self.sink_clicks &= !buttons;
+    }
+
     /// The session a drag goes to on the client in `slot`, whose input goes
     /// to session `id`; the cursor goes there with it.
     fn drags_session(&self, slot: usize, id: u64) -> u64 {
@@ -1622,6 +1708,7 @@ impl Engine {
         let (dx, dy) = self.scaled(r.slot, r.v, dx, dy);
         if dx != 0 || dy != 0 {
             self.step(r, dx, dy, out);
+            self.carry_thrown(out);
         }
     }
 
@@ -1699,6 +1786,12 @@ impl Engine {
         } else {
             None
         };
+        // Over that side it goes after the cursor, over another it stays.
+        match &mut self.thrown {
+            Some(t) if !t.over && (t.session, t.side) == (r.id, side) => t.over = true,
+            Some(_) => self.throw_over(),
+            None => {}
+        }
         let handed = match &self.relayed {
             Some((id, names)) if self.drag_buttons != 0 => Some((*id, names.clone())),
             _ => None,
@@ -1733,12 +1826,7 @@ impl Engine {
                     out.push(Out::Send(Msg::DragSend { transfer_id: id }));
                 }
                 self.leave(LeaveReason::Edge, out);
-                self.sink_copy = Some((id, names.clone()));
-                out.push(Out::SinkStart { id, names, buttons });
-                self.local_buttons |= buttons;
-                self.sink_buttons = buttons;
-                self.sink_dropped = 0;
-                self.sink_clicks &= !buttons;
+                self.start_sink(id, names, buttons, out);
             }
             Hop::Client { slot, v } => {
                 let Some(next) = next else {
@@ -1979,6 +2067,10 @@ impl Engine {
     pub fn on_button(&mut self, button: u8, down: bool, out: &mut Vec<Out>) -> bool {
         self.check_live(out);
         self.carry_late_drag(out);
+        self.carry_thrown(out);
+        if down {
+            self.throw_over();
+        }
         if !(BUTTON_LEFT..=BUTTON_FORWARD).contains(&button) {
             return self.is_remote();
         }
@@ -2059,6 +2151,24 @@ impl Engine {
         }
         if self.held_buttons & b != 0 {
             self.held_buttons &= !b;
+            if let Mode::Remote(Remote {
+                id,
+                stopped_at: Some(side),
+                ..
+            }) = self.mode
+                && self.held_buttons == 0
+                && self.drag_buttons == 0
+                && !self.remote_off
+            {
+                self.remote.throw(id, side);
+                self.thrown = Some(Thrown {
+                    session: id,
+                    side,
+                    button,
+                    until: Instant::now() + LATE_DRAG,
+                    over: false,
+                });
+            }
             out.push(Out::Send(Msg::Button { button, down }));
             if self.drag_buttons & b != 0 {
                 self.drag_buttons &= !b;
@@ -2223,6 +2333,9 @@ impl Engine {
     /// Leaves remote mode, with the local cursor put at `warp`.
     fn leave_to(&mut self, reason: LeaveReason, warp: (i32, i32), out: &mut Vec<Out>) {
         self.late_drag = None;
+        if reason != LeaveReason::Edge {
+            self.throw_over();
+        }
         self.cancel_carried(out);
         self.release_held(false, out);
         self.orphan_keys.clear();
@@ -3162,6 +3275,78 @@ pub(crate) mod tests {
             }
             e.files_told(&mut out);
             assert!(e.is_remote() && out.is_empty(), "side {side}: {out:?}");
+        }
+    }
+
+    /// Files thrown over: the button goes up as the cursor comes to the side
+    /// of the client, which sees the drag at its border only then.
+    #[test]
+    fn files_thrown_over_a_side_of_a_client_come_after_the_cursor() {
+        // Reported with the cursor over already, or before its next move.
+        for over_first in [true, false] {
+            let (mut e, r, d, mut out) = stopped_on_client();
+            assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+            let cross = |e: &mut Engine, out: &mut Vec<Out>| e.on_raw_motion(-20, 0, out);
+            if over_first {
+                cross(&mut e, &mut out);
+                assert!(!e.is_remote());
+            }
+            reports(&r, &d, 0, &["a.txt"]);
+            // Let go on its border, it is gone from there.
+            r.set_over(1, 0, Vec::new());
+            e.files_told(&mut out);
+            if !over_first {
+                assert!(e.is_remote(), "let go here so far");
+                cross(&mut e, &mut out);
+                assert!(!e.is_remote());
+            }
+            let at = |f: &dyn Fn(&Out) -> bool| out.iter().position(f);
+            let left = at(&|o| matches!(o, Out::Left { .. }));
+            let sent = at(&|o| matches!(o, Out::Send(Msg::DragSend { .. })));
+            let start = at(&|o| {
+                matches!(o, Out::SinkStart { names, buttons, .. }
+                if names == &["a.txt"] && *buttons == 1 << BUTTON_LEFT)
+            });
+            let up = at(&|o| *o == Out::SinkUp(BUTTON_LEFT));
+            assert!(left.is_some(), "{out:?}");
+            assert!(left < sent && sent < start && start < up, "{out:?}");
+            // Once.
+            out.clear();
+            d.tell();
+            e.files_told(&mut out);
+            assert!(out.is_empty(), "{out:?}");
+        }
+    }
+
+    #[test]
+    fn files_reported_after_their_button_went_up_stay_unless_they_were_thrown_over() {
+        type Since = fn(&mut Engine, &mut Vec<Out>);
+        let cases: [(&str, Since); 4] = [
+            ("pressed since", |e, out| {
+                e.on_raw_motion(-20, 0, out);
+                e.on_button(BUTTON_LEFT, true, out);
+            }),
+            ("too late", |e, out| {
+                e.on_raw_motion(-20, 0, out);
+                e.thrown.as_mut().unwrap().until = Instant::now() - Duration::from_millis(1);
+            }),
+            ("escape", |e, out| {
+                e.on_raw_motion(-20, 0, out);
+                e.on_key(0x1B, 1, false, true, out);
+            }),
+            ("still on the client", |e, out| e.on_raw_motion(40, 0, out)),
+        ];
+        for (what, since) in cases {
+            let (mut e, r, d, mut out) = stopped_on_client();
+            assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+            since(&mut e, &mut out);
+            out.clear();
+            if r.set_over(1, 0, vec!["a.txt".into()]) {
+                d.tell();
+            }
+            e.files_told(&mut out);
+            let started = |o: &Out| matches!(o, Out::SinkStart { .. });
+            assert!(!out.iter().any(started), "{what}: {out:?}");
         }
     }
 

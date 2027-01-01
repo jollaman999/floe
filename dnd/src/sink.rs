@@ -946,6 +946,9 @@ enum Held {
     /// This system's own drag, which crossed to another screen, to be
     /// declined ([`Holder::hold`]): a button-up before would drop it here.
     Crossed,
+    /// This system's own drag, maybe, let go as it came to a border, to be
+    /// seen there and to cross ([`Holder::thrown`]).
+    Thrown,
 }
 
 /// A drag that is done with, but for what is [`Held`] back for it.
@@ -1682,7 +1685,7 @@ impl Drag {
             Some(e) => {
                 e.waits.push(self.waits);
                 e.until = e.until.max(until);
-                if matches!(e.why, Held::Dropped | Held::Beginning) {
+                if matches!(e.why, Held::Dropped | Held::Beginning | Held::Thrown) {
                     e.why = why;
                 }
             }
@@ -1720,7 +1723,8 @@ impl Drag {
     /// How long a drag that a button-up could still drop may take to refuse
     /// it; `None` when there is none.
     fn refusing(&self, now: Instant) -> Option<Duration> {
-        let refuses = |e: &&Ending| !matches!(e.why, Held::Dropped | Held::Beginning);
+        let refuses =
+            |e: &&Ending| !matches!(e.why, Held::Dropped | Held::Beginning | Held::Thrown);
         let e = self.ending.as_ref().filter(refuses)?;
         Some(e.until.saturating_duration_since(now))
     }
@@ -1731,9 +1735,20 @@ impl Drag {
             return Some(declined);
         };
         let todo = beginner.todo.clone();
-        self.end_over();
+        // The button-up of the one thrown over waits on.
+        if self.ending.as_ref().is_none_or(|e| e.why != Held::Thrown) {
+            self.end_over();
+        }
         self.hold_back(&todo, declined, DECLINE_WAIT, Held::Crossed);
         None
+    }
+
+    /// See [`Holder::thrown`]. Not while others are held back.
+    fn thrown(&mut self, over: Receiver<()>, wait: Duration) {
+        if let Some(beginner) = self.apart.as_ref().filter(|_| !self.holds_back()) {
+            let todo = beginner.todo.clone();
+            self.hold_back(&todo, over, wait, Held::Thrown);
+        }
     }
 
     /// The cursor left: true when that waits, with the button-up before it,
@@ -1742,7 +1757,7 @@ impl Drag {
     fn leaves_later(&mut self) -> bool {
         let after_drop = self.host.leaves_after_drop();
         if let Some(e) = &mut self.ending {
-            let crossed = e.why == Held::Crossed;
+            let crossed = matches!(e.why, Held::Crossed | Held::Thrown);
             e.left |= crossed;
             return crossed;
         }
@@ -2638,6 +2653,16 @@ impl Holder {
             return Some(declined);
         };
         s.run(s.refused(), |d| d.crossed(declined))
+    }
+
+    /// Keeps them back the same way until `over` tells or is hung up on, for
+    /// up to `wait`, or until the drag crossed and was declined
+    /// ([`Holder::hold`]): the button-up that comes next may be of a drag
+    /// that is not seen at the border yet.
+    pub fn thrown(&self, over: Receiver<()>, wait: Duration) {
+        if let Some(s) = self.0.upgrade() {
+            s.run(lock(&s.drag), |d| d.thrown(over, wait));
+        }
     }
 }
 

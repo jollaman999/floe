@@ -90,6 +90,11 @@ const WM_COVER: u32 = WM_APP + 1;
 /// just after this side hears of it, and the cover follows them this much
 /// later, in ms.
 const COVER_AGAIN: u32 = 60;
+/// The cover's timers: to follow the cursor ([`COVER_AGAIN`]), and to look
+/// every [`COVER_WAITS`] ms whether the button it waits for is up.
+const FOLLOW: WPARAM = 1;
+const WAIT: WPARAM = 2;
+const COVER_WAITS: u32 = 10;
 
 const _: () = {
     assert!(winmap::MOUSEEVENTF_MOVE == km::MOUSEEVENTF_MOVE);
@@ -1254,7 +1259,10 @@ impl MoveNow for Injector {
 /// there. It is the server's veil over one pixel only: the windows around it
 /// get this computer's own input as before, and the first move of its own
 /// mouse takes the cursor off the cover, where it shows at once. A press on
-/// the cover takes it down. Nothing of the system's is changed, so nothing
+/// the cover takes it down. While the input helper keeps a button of a drag
+/// thrown over a border down here, the cover waits for it
+/// ([`winmap::cover_waits`]): on top of the strip there, it would take the
+/// drag. Nothing of the system's is changed, so nothing
 /// stays hidden when Floe ends. The window lives on a thread of its own,
 /// which ends when this is dropped.
 struct Cover {
@@ -1333,17 +1341,38 @@ fn cover_thread(ready: &Sender<Option<u32>>) {
     // The window made this thread's message queue: what is posted from now
     // on waits there.
     let _ = ready.send(Some(unsafe { GetCurrentThreadId() }));
+    // Since when it waits for a button.
+    let mut asked = None;
     let mut msg: MSG = unsafe { zeroed() };
     while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
-        if msg.hwnd.is_null() && msg.message == WM_COVER {
-            unsafe { KillTimer(hwnd, 1) };
-            if msg.wParam != 0 {
-                cover_cursor(hwnd);
-                if msg.wParam == 2 {
-                    unsafe { SetTimer(hwnd, 1, COVER_AGAIN, None) };
-                }
-            } else {
-                unsafe { ShowWindow(hwnd, SW_HIDE) };
+        let told = msg.hwnd.is_null() && msg.message == WM_COVER;
+        let looks = msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam == WAIT;
+        if told {
+            unsafe {
+                KillTimer(hwnd, FOLLOW);
+                KillTimer(hwnd, WAIT);
+            }
+            asked = (msg.wParam == 2).then(Instant::now);
+        }
+        if (told || looks)
+            && let Some(since) = asked
+        {
+            if winmap::cover_waits(crate::windesk::button_held(), since.elapsed()) {
+                unsafe { SetTimer(hwnd, WAIT, COVER_WAITS, None) };
+                continue;
+            }
+            asked = None;
+            unsafe { KillTimer(hwnd, WAIT) };
+            cover_cursor(hwnd);
+            unsafe { SetTimer(hwnd, FOLLOW, COVER_AGAIN, None) };
+            continue;
+        }
+        if told {
+            match msg.wParam {
+                0 => unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                },
+                _ => cover_cursor(hwnd),
             }
             continue;
         }

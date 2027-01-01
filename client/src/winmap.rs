@@ -960,11 +960,35 @@ impl HeldNote {
     }
 }
 
+/// How long the cover waits for a button at the most: longer than the input
+/// helper keeps one down for a drag that may be seen at a border yet.
+pub const COVER_WAITS_AT_MOST: Duration = Duration::from_millis(250);
+
+/// Whether the window that hides the cursor the input helper moved away waits
+/// `waited` after it was asked for, a button `held` here: it goes on top of
+/// the strip at the border, which has yet to see the drag of files the button
+/// holds.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn cover_waits(held: bool, waited: Duration) -> bool {
+    held && waited < COVER_WAITS_AT_MOST
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::inject::Screen;
     use proto::{BUTTON_BACK, BUTTON_FORWARD, BUTTON_LEFT, WHEEL_DELTA};
+
+    /// Over the strip at the border it would take a drag thrown over there
+    /// from it, while the helper keeps the button-up back for that.
+    #[test]
+    fn the_cover_waits_for_a_button_kept_down_but_not_for_ever() {
+        let ms = Duration::from_millis;
+        assert!(cover_waits(true, ms(0)));
+        assert!(cover_waits(true, ms(150)), "kept down as long as it may be");
+        assert!(!cover_waits(false, ms(0)), "up: at once");
+        assert!(!cover_waits(true, ms(250)), "one of this computer's own");
+    }
 
     /// A page as the service makes it, and the note of a helper that starts.
     fn page() -> &'static HeldPage {

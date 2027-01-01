@@ -7811,12 +7811,13 @@ where
     /// Tells each placed client which borders of its screen lead to another
     /// screen, when that changed: a drag of files there may go over. A
     /// client that is not placed is told nothing: the cursor never leaves it.
+    /// So is its input helper, which keeps a button-up back at such a border.
     fn send_edges(&mut self) {
         let live = self.shared.live.read();
         // Without a sink here, a drag that went over to the server would
         // only lose its files: the client keeps it.
         let to_server = lock(&self.sink).as_ref().is_some_and(|s| s.drops());
-        for m in self.members.iter_mut().filter(|m| !m.helper) {
+        for m in &mut self.members {
             let Some(slot) = m.slot else {
                 continue;
             };

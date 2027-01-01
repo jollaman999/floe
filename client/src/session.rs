@@ -1216,6 +1216,9 @@ impl Connection {
             )
         };
         drag_out.set_screen(b.w, b.h, screen.monitors());
+        if !drags {
+            drag_out.for_helper();
+        }
         {
             let cmds = inj.cmds.clone();
             drag_out.look_again_by(Box::new(move || {
@@ -1982,6 +1985,18 @@ fn control_loop(
             }
             (m, _) => m,
         };
+        let button = match &msg {
+            Msg::Button { button, down } => Some((*button, *down, None)),
+            Msg::ButtonAt {
+                button, down, at, ..
+            } => Some((*button, *down, Some((at.x, at.y)))),
+            _ => None,
+        };
+        match button {
+            Some((_, true, at)) => drag_out.press(at),
+            Some((button, false, at)) => drag_out.let_go(button, at),
+            None => {}
+        }
         // A button that says where it was made goes in there.
         let mut placed = false;
         let msg = match msg {
