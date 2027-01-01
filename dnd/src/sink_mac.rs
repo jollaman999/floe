@@ -612,6 +612,9 @@ mod imp {
         /// When the window goes if no press came on it ([`wait_for_press`]).
         press_by: Option<Instant>,
         cancelled: bool,
+        /// Hung up on once it is over, for who called it off
+        /// ([`DragSink::cancelling`]).
+        refusals: Vec<mpsc::Sender<()>>,
         /// Set once it is called off, `begin` returned or not
         /// ([`DragSink::watch`]).
         off: Arc<AtomicBool>,
@@ -822,6 +825,8 @@ mod imp {
         });
         if let Some(cur) = current {
             let dropped = !cur.cancelled && operation != 0;
+            // Before its window is closed, which can take a busy Mac long.
+            drop(cur.refusals);
             if cur.cancelled {
                 log("file drag cancelled");
             } else if operation == 0 {
@@ -1477,6 +1482,7 @@ mod imp {
                     waiting: Some(items),
                     press_by: None,
                     cancelled: false,
+                    refusals: Vec::new(),
                     off,
                     generation,
                     promised: false,
@@ -1952,7 +1958,8 @@ mod imp {
             true
         }
 
-        /// Told by the main thread, once it refuses the drop.
+        /// Hung up on once the session is over: a button-up before the system
+        /// got to the Escape drops, on a target that took the files already.
         fn cancelling(&mut self) -> Option<mpsc::Receiver<()>> {
             let (tx, rx) = mpsc::channel();
             on_main(move || {
@@ -1960,7 +1967,11 @@ mod imp {
                 if let Some(generation) = unsafe { cancel_current() } {
                     cleanup_later(generation);
                 }
-                let _ = tx.send(());
+                CURRENT.with(|c| {
+                    if let Some(c) = c.borrow_mut().as_mut().filter(|c| c.cancelled) {
+                        c.refusals.push(tx);
+                    }
+                });
             });
             Some(rx)
         }
