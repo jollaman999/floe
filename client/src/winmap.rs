@@ -209,13 +209,19 @@ const NUMPAD: [(u16, u16); 11] = [
 ];
 
 /// The buttons as evdev codes, with their virtual keys.
-const BUTTONS: [(u32, u16); 5] = [
+pub const BUTTONS: [(u32, u16); 5] = [
     (BTN_LEFT, 0x01),
     (BTN_RIGHT, 0x02),
     (BTN_MIDDLE, 0x04),
     (BTN_SIDE, 0x05),
     (BTN_EXTRA, 0x06),
 ];
+
+/// Whether `code` (evdev) is a mouse button.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_button(code: u32) -> bool {
+    BUTTONS.iter().any(|(c, _)| *c == code)
+}
 
 /// The evdev codes of the control, shift, alt and Windows keys.
 const MODIFIERS: [u32; 8] = [29, 42, 54, 56, 97, 100, 125, 126];
@@ -260,6 +266,11 @@ impl Taken {
     /// They cannot be put right at `now`: looked at later.
     pub fn again(&mut self, now: Instant) {
         self.at = Some(now + LEFTOVERS_AFTER);
+    }
+
+    /// That side cannot have let go of them itself: looked at right away.
+    pub fn now(&mut self, now: Instant) {
+        self.at = self.at.and(Some(now));
     }
 
     /// The input goes back to the other side: what that let go of last is
@@ -2156,6 +2167,21 @@ mod tests {
         taken.leaves(ms(5));
         assert_eq!(taken.look_at(), Some(ms(5)));
         assert_eq!(taken.all(), [(30, false)]);
+    }
+
+    /// The user's Floe lets go of a drag with a window in front for which
+    /// Windows drops that: the files are to drop where the cursor is then.
+    #[test]
+    fn what_the_other_side_cannot_let_go_of_is_looked_at_right_away() {
+        let t = Instant::now();
+        let mut taken = Taken::default();
+        taken.now(t);
+        assert_eq!(taken.look_at(), None, "there is nothing to look at");
+        taken.take(BTN_LEFT, false, true, t);
+        taken.now(t);
+        assert_eq!(taken.look_at(), Some(t));
+        assert_eq!(taken.all(), [(BTN_LEFT, false)]);
+        assert!(is_button(BTN_LEFT) && !is_button(30));
     }
 
     #[test]

@@ -11,7 +11,8 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, POINT};
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::PtInRect;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -31,14 +32,15 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     OpenInputDesktop, SetThreadDesktop, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowThreadProcessId, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    DispatchMessageW, GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsWindowVisible, MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
     PostThreadMessageW, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_APP,
-    WindowFromPoint,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
 use crate::inject::OwnFront;
@@ -203,15 +205,97 @@ fn front_level() -> Option<Option<u32>> {
     window_level(unsafe { GetForegroundWindow() })
 }
 
-/// The window under the cursor on the calling thread's desktop.
-fn under_cursor_level() -> Option<Option<u32>> {
+/// Where the cursor is, in pixels of the whole desktop.
+pub(crate) fn cursor() -> Option<(i32, i32)> {
     let mut at = POINT { x: 0, y: 0 };
     // SAFETY: the point is written into a local.
-    if unsafe { GetCursorPos(&mut at) } == 0 {
-        return None;
-    }
+    (unsafe { GetCursorPos(&mut at) } != 0).then_some((at.x, at.y))
+}
+
+/// The window under the cursor on the calling thread's desktop.
+fn under_cursor_level() -> Option<Option<u32>> {
+    let (x, y) = cursor()?;
     // SAFETY: a plain call.
-    window_level(unsafe { WindowFromPoint(at) })
+    window_level(unsafe { WindowFromPoint(POINT { x, y }) })
+}
+
+/// The input helper: whether the window under the cursor is the one with which
+/// the user's Floe waits for the press of a drag of files
+/// ([`dnd::GRIP_CLASS`]), a press on which reaches no window above the user's
+/// integrity level: there is none at all at that place, and no program of the
+/// user's can put one there as it takes its own away meanwhile. Any may make
+/// one that looks like the one waited for, and gets no more by it than a click
+/// on a window of the user's. Else why not.
+pub(crate) fn on_drag_grip() -> Result<(), String> {
+    let Some((x, y)) = cursor() else {
+        return Err("where the cursor is cannot be had".into());
+    };
+    let at = POINT { x, y };
+    // SAFETY: a plain call.
+    let grip = unsafe { WindowFromPoint(at) };
+    if class_of(grip) != dnd::GRIP_CLASS
+        || window_level(grip).is_none_or(turn::raised)
+        || !runs_floe(grip)
+    {
+        return Err("the cursor is not on its window for that".into());
+    }
+    let mut below = grip;
+    // As many as there may be, should they change places all the while.
+    for _ in 0..4096 {
+        let mut r = RECT::default();
+        // SAFETY: plain calls; a window that is gone has none below it, and
+        // the rectangle is written into a local.
+        let there = unsafe {
+            below = GetWindow(below, GW_HWNDNEXT);
+            if below.is_null() {
+                return Ok(());
+            }
+            // Clicks go through one drawn over the others that wants none.
+            let through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            IsWindowVisible(below) != 0
+                && GetWindowLongW(below, GWL_EXSTYLE) as u32 & through != through
+                && GetWindowRect(below, &mut r) != 0
+                && PtInRect(&r, at) != 0
+        };
+        if there && window_level(below).is_none_or(turn::raised) {
+            let class = class_of(below);
+            return Err(format!("a window above its rights is there ({class:?})"));
+        }
+    }
+    Err("the windows there do not stay".into())
+}
+
+/// The name of the class of `window`, empty for none.
+fn class_of(window: HWND) -> String {
+    let mut class = [0u16; 256];
+    // SAFETY: fills the buffer, as long as it is said to be.
+    let n = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };
+    String::from_utf16_lossy(&class[..n.max(0) as usize])
+}
+
+/// Whether the process of `window` runs a program named as Floe is: `floe.exe`
+/// once it is installed, and with more in its name as it was downloaded. No
+/// proof, as any program may have that name: what that could gain is up to
+/// [`on_drag_grip`].
+fn runs_floe(window: HWND) -> bool {
+    let mut pid = 0u32;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: plain calls; the handle is closed before returning, and the path
+    // is read from the buffer it was written into.
+    let read = unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let read =
+            QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        read != 0
+    };
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    read && turn::named_floe(&path)
 }
 
 /// Whether the window in front on the calling thread's desktop drops the

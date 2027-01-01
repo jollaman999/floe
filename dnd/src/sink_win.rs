@@ -112,6 +112,8 @@ impl Drop for Gripping {
 /// Width and height of the grip, in pixels, centred on the cursor, when the
 /// monitor the cursor is on cannot be had.
 const GRIP: i32 = 64;
+/// The window class of the grip, by which the client's input helper knows it.
+pub const GRIP_CLASS: &str = "FloeDragGrip";
 /// The count badge of the drag image, `0xRRGGBB`: Windows' own blue.
 const BADGE: u32 = 0x0078d7;
 
@@ -241,11 +243,11 @@ struct Hold(u32);
 impl Hold {
     /// The answer to `QueryContinueDrag(escape, keys)`. Escape and
     /// `cancelled` cancel; letting go of every button the drag is held with
-    /// drops.
-    fn step(&self, escape: bool, cancelled: bool, keys: u32) -> Step {
+    /// drops, and nothing yet while the files have yet to come (`waits`).
+    fn step(&self, escape: bool, cancelled: bool, waits: bool, keys: u32) -> Step {
         if escape || cancelled {
             Step::Cancel
-        } else if keys & self.0 == 0 {
+        } else if keys & self.0 == 0 && !waits {
             Step::Drop
         } else {
             Step::Continue
@@ -405,6 +407,8 @@ mod imp {
         off: Arc<AtomicBool>,
         /// See [`WinSink::own_buttons`].
         own: bool,
+        /// Set as the drag begun last drops ([`DragSink::dropping`]).
+        drops: Arc<AtomicBool>,
         log: Log,
     }
 
@@ -446,6 +450,7 @@ mod imp {
                 grip: Arc::default(),
                 off: Arc::default(),
                 own: false,
+                drops: Arc::default(),
                 log,
             }
         }
@@ -485,10 +490,14 @@ mod imp {
             let taking = Arc::new(Taking::default());
             let said = taking.clone();
             let (follows_tx, follows) = mpsc::channel();
+            self.drops = Arc::default();
+            // What is streamed drops before it is in.
+            let waits = matches!(offer, Offer::Paths(_)).then(|| self.drops.clone());
             let told = Told {
                 follows: follows_tx,
                 grip: self.grip.clone(),
                 own: self.own,
+                waits,
             };
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
@@ -585,6 +594,10 @@ mod imp {
             })
         }
 
+        fn dropping(&mut self) {
+            self.drops.store(true, Ordering::SeqCst);
+        }
+
         fn cancel(&mut self) {
             if let Some((cancelled, _)) = &self.current {
                 // Set before this returns: the button-up the core injects
@@ -671,7 +684,7 @@ mod imp {
     /// an error, once `called_off`: it would take the clicks that go in then.
     /// `shown` is told of it before.
     fn show_grip(shown: &AtomicIsize, called_off: impl Fn() -> bool) -> Result<HWND, String> {
-        let class = wide("FloeDragGrip");
+        let class = wide(super::GRIP_CLASS);
         // SAFETY: GetModuleHandleW(null) is this program; the class name is
         // copied by RegisterClassExW and the window is this thread's.
         unsafe {
@@ -870,6 +883,8 @@ mod imp {
         grip: Arc<AtomicIsize>,
         /// See [`WinSink::own_buttons`].
         own: bool,
+        /// See [`DropSource::waits`].
+        waits: Option<Arc<AtomicBool>>,
     }
 
     fn drag_thread(
@@ -965,7 +980,13 @@ mod imp {
             give_image(data.as_raw(), &picture, log);
             let dropped = Rc::new(Dropped::default());
             let follows = Some((told.follows, told.own));
-            let source = DropSource::create(cancelled, taking, dropped.clone(), follows, button);
+            let source = DropSource::create(
+                cancelled,
+                taking,
+                dropped.clone(),
+                follows,
+                (button, told.waits),
+            );
             let mut effect = 0u32;
             // SAFETY: both objects are live COM objects of this thread; OLE
             // takes its own references for the length of the call.
@@ -1384,6 +1405,9 @@ mod imp {
         follows: Cell<Option<(mpsc::Sender<()>, bool)>>,
         asked: Cell<Asked>,
         hold: Hold,
+        /// The button may be up before the files are in, which drops nothing
+        /// until this is set ([`DragSink::dropping`]).
+        waits: Option<Arc<AtomicBool>>,
     }
 
     impl DropSource {
@@ -1392,7 +1416,7 @@ mod imp {
             taking: Arc<Taking>,
             dropped: Rc<Dropped>,
             follows: Option<(mpsc::Sender<()>, bool)>,
-            button: u32,
+            (button, waits): (u32, Option<Arc<AtomicBool>>),
         ) -> *mut DropSource {
             Box::into_raw(Box::new(DropSource {
                 vtbl: &DROP_SOURCE_VTBL,
@@ -1403,6 +1427,7 @@ mod imp {
                 follows: Cell::new(follows),
                 asked: Cell::new(Asked::default()),
                 hold: Hold(button),
+                waits,
             }))
         }
 
@@ -1455,10 +1480,12 @@ mod imp {
                 .is_some_and(|(_, own)| own && !button_down());
             me.dropped.early.set(me.dropped.early.get() || gone);
             let cancelled = me.cancelled.load(Ordering::SeqCst) || gone;
+            let waits = (me.waits.as_ref()).is_some_and(|w| !w.load(Ordering::SeqCst));
+            let step = me.hold.step(escape != 0, cancelled, waits, keys);
             // SAFETY: tells of the message this thread took last.
             let at = unsafe { GetMessagePos() };
             let mut asked = me.asked.get();
-            let step = asked.step(me.hold.step(escape != 0, cancelled, keys), at);
+            let step = asked.step(step, at);
             me.asked.set(asked);
             if step != Step::Continue {
                 me.dropped.up_at.set(asked.up_at().unwrap_or(at));
@@ -1498,9 +1525,24 @@ mod tests {
     #[test]
     fn letting_go_of_the_held_button_drops() {
         let h = Hold(MK_LBUTTON);
-        assert_eq!(h.step(false, false, MK_LBUTTON), Step::Continue);
-        assert_eq!(h.step(false, false, MK_LBUTTON | 0x4), Step::Continue);
-        assert_eq!(h.step(false, false, 0x4), Step::Drop, "shift alone");
+        assert_eq!(h.step(false, false, false, MK_LBUTTON), Step::Continue);
+        assert_eq!(
+            h.step(false, false, false, MK_LBUTTON | 0x4),
+            Step::Continue
+        );
+        assert_eq!(h.step(false, false, false, 0x4), Step::Drop, "shift alone");
+    }
+
+    /// The client's input helper lets go of the button where the user's Floe
+    /// cannot, as soon as it goes up on the server.
+    #[test]
+    fn a_button_that_is_up_before_the_files_are_in_drops_them_then() {
+        let h = Hold(MK_LBUTTON);
+        assert_eq!(h.step(false, false, true, MK_LBUTTON), Step::Continue);
+        assert_eq!(h.step(false, false, true, 0), Step::Continue);
+        assert_eq!(h.step(false, false, false, 0), Step::Drop);
+        assert_eq!(h.step(false, true, true, 0), Step::Cancel);
+        assert_eq!(h.step(true, false, true, 0), Step::Cancel);
     }
 
     #[cfg(windows)]
@@ -1544,22 +1586,22 @@ mod tests {
     #[test]
     fn a_right_button_drag_follows_the_right_button() {
         let h = Hold(MK_RBUTTON);
-        assert_eq!(h.step(false, false, MK_RBUTTON), Step::Continue);
-        assert_eq!(h.step(false, false, MK_LBUTTON), Step::Drop);
+        assert_eq!(h.step(false, false, false, MK_RBUTTON), Step::Continue);
+        assert_eq!(h.step(false, false, false, MK_LBUTTON), Step::Drop);
     }
 
     #[test]
     fn cancel_and_escape_win_over_a_release() {
         let h = Hold(MK_LBUTTON);
-        assert_eq!(h.step(false, true, 0), Step::Cancel);
-        assert_eq!(h.step(true, false, MK_LBUTTON), Step::Cancel);
+        assert_eq!(h.step(false, true, false, 0), Step::Cancel);
+        assert_eq!(h.step(true, false, false, MK_LBUTTON), Step::Cancel);
     }
 
     #[test]
     fn a_button_up_before_the_loop_first_asks_drops() {
         for held in [MK_LBUTTON, MK_RBUTTON, MK_MBUTTON] {
-            assert_eq!(Hold(held).step(false, false, 0), Step::Drop);
-            assert_eq!(Hold(held).step(false, true, 0), Step::Cancel);
+            assert_eq!(Hold(held).step(false, false, false, 0), Step::Drop);
+            assert_eq!(Hold(held).step(false, true, false, 0), Step::Cancel);
         }
     }
 

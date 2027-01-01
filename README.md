@@ -302,9 +302,12 @@ second: with a 1000 Hz mouse its cursor moved every 8 ms.
      otherwise. Turning the helper off removes the rules.
    - While it runs, it puts in all of the server's mouse and keyboard input,
      so nothing pauses when a window run as administrator opens or closes.
-     Files you drag, and the clipboard, stay with Floe in your account. If the
-     helper stops or hangs, Floe takes the input over, with the keys and clicks
-     the helper left out just before.
+     Files you drag, and the clipboard, stay with Floe in your account. While
+     a window run as administrator is in front, the helper presses and lets go
+     of the button of such a drag, so that the files drop on your other windows
+     and the desktop, though not on that window. This needs 0.5.0 on both
+     computers. If the helper stops or hangs, Floe takes the input over, with
+     the keys and clicks the helper left out just before.
    - It keeps its own copy of the server's address, the pairing string and this
      client's name. When you change one in the settings window, or switch
      between client and server, UAC asks once to give it the new ones.

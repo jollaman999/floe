@@ -77,6 +77,10 @@ const SCREEN_POLL: Duration = Duration::from_secs(1);
 const STATS_EVERY: Duration = Duration::from_secs(1);
 /// How often the input helper looks for another input desktop.
 const DESKTOP_POLL: Duration = Duration::from_millis(200);
+/// How long the window that takes the press of a drag of files is waited for
+/// (`Injector::press_for_drag`), and how often that is looked for.
+const PRESS_WAIT: Duration = Duration::from_secs(10);
+const PRESS_POLL: Duration = Duration::from_millis(10);
 /// How long what is in front and under the cursor is taken to be there still
 /// with no word of a change, while the cursor is here.
 const SCENE_SURE: Duration = Duration::from_secs(1);
@@ -193,6 +197,8 @@ pub(crate) fn start(
             whole_until_left: false,
             taking: false,
             taken: Taken::default(),
+            to_press: None,
+            not_pressed: String::new(),
             note,
             others,
             let_go: LetGo::default(),
@@ -410,6 +416,11 @@ struct Injector {
     taking: bool,
     /// The keys and buttons that side had.
     taken: Taken,
+    /// The input helper: a button the user's Floe is to press for a drag of
+    /// files, and until when that is waited for ([`Injector::press_for_drag`]).
+    to_press: Option<(u32, Instant)>,
+    /// Why it was not pressed yet, as the log said last.
+    not_pressed: String,
     /// What the input helper holds down, for the next one.
     note: HeldNote,
     /// Looks at what others press while the helper before left something
@@ -479,6 +490,9 @@ fn run(shared: &Shared<Injector>, rx: &CmdReceiver, agent: bool) -> String {
         }
         let due = {
             let inj = shared.lock();
+            if inj.to_press.is_some() {
+                wait = wait.min(PRESS_POLL);
+            }
             [inj.taken.look_at(), inj.state.state.lost()]
         };
         for at in due.into_iter().flatten() {
@@ -539,6 +553,7 @@ fn run(shared: &Shared<Injector>, rx: &CmdReceiver, agent: bool) -> String {
             return "stopped".into();
         }
         inj.let_go_of_leftovers();
+        inj.press_for_drag();
         inj.let_go_of_the_last_helpers();
         inj.log_stats();
     }
@@ -738,7 +753,57 @@ impl Injector {
     /// desktop than the one that has the input.
     fn takes(&mut self, code: u32, held: bool) {
         let down = self.paused || (self.agent && !self.on_input_desktop()) || code_down(code);
-        self.taken.take(code, held, down, Instant::now());
+        let now = Instant::now();
+        self.taken.take(code, held, down, now);
+        // Windows drops what the user's Floe puts in then: a drop is not to
+        // wait, and land where the cursor is by then.
+        if !held && self.agent && crate::windesk::front_raised() {
+            self.taken.now(now);
+        }
+        let button = winmap::is_button(code);
+        self.to_press = (held && !down && self.agent && button).then(|| (code, now + PRESS_WAIT));
+        self.not_pressed.clear();
+    }
+
+    /// The press of a drag of files that the user's Floe cannot put in, as
+    /// Windows drops it with a window above the user's integrity level in
+    /// front, wherever the cursor is: put in here, on the window with which
+    /// that Floe waits for it and nowhere else. The server says which is held
+    /// ([`Cmd::HoldsButton`]); nothing that the user's Floe says counts.
+    fn press_for_drag(&mut self) {
+        let Some((code, until)) = self.to_press else {
+            return;
+        };
+        if Instant::now() >= until || !self.state.state.pressed().any(|c| c == code) {
+            self.to_press = None;
+            return;
+        }
+        if self.paused || !self.on_input_desktop() {
+            return;
+        }
+        if code_down(code) {
+            self.to_press = None;
+            return;
+        }
+        if !crate::windesk::front_raised() {
+            return;
+        }
+        if let Err(why) = crate::windesk::on_drag_grip() {
+            if self.not_pressed != why {
+                log(&format!(
+                    "no press yet for the file drag of the user's Floe: {why}"
+                ));
+                self.not_pressed = why;
+            }
+            return;
+        }
+        self.to_press = None;
+        log("pressing for the file drag of the user's Floe, which Windows lets press nothing now");
+        let mut inputs = Vec::new();
+        let op = Op::Button { code, down: true };
+        winmap::inputs_of(&op, &self.layout.desk, &mut inputs);
+        let records = self.records(&inputs);
+        self.send(&records);
     }
 
     /// See [`winmap::leftovers`].
@@ -1046,6 +1111,20 @@ impl Injector {
                     }
                 }
             }
+        }
+        if self.agent
+            && let [Op::MoveTo { x, y }] = ops[..]
+            && winmap::BUTTONS.iter().any(|&(code, _)| code_down(code))
+            && crate::windesk::cursor() == Some((x as i32, y as i32))
+        {
+            // The input comes here in the middle of a drag, which is there
+            // already. A window that gets in front right now would not, with
+            // input of another program in between. The next helper is to know
+            // all the same that what came before this was looked at, or it
+            // leaves the button down.
+            inputs.clear();
+            self.note
+                .puts(self.state.state.pressed(), tick(), last_input);
         }
         if inputs.is_empty() {
             self.note.holds(self.state.state.pressed());

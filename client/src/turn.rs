@@ -86,6 +86,17 @@ pub(crate) fn raised(level: Option<u32>) -> bool {
     level.is_none_or(|l| l > MEDIUM_LEVEL)
 }
 
+/// Whether the program at `path` has the name Floe is installed or downloaded
+/// under: `floe.exe`, `floe-windows-x86_64.exe`.
+pub(crate) fn named_floe(path: &str) -> bool {
+    let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+    let name = name.to_ascii_lowercase();
+    let more = name
+        .strip_prefix("floe")
+        .and_then(|n| n.strip_suffix(".exe"));
+    more.is_some_and(|n| n.is_empty() || n.starts_with(['-', '_', ' ', '(']))
+}
+
 /// Whether the user's client's input is dropped on the user's desktop:
 /// the window in front (`front`) or the one under the cursor (`under`) is
 /// raised (see [`raised`]). Each is `None` when there is no such window,
@@ -422,6 +433,27 @@ mod tests {
     use super::*;
 
     const AGENT: Who = Who::Agent { service: true };
+
+    #[test]
+    fn floe_is_known_as_installed_and_as_downloaded() {
+        for its in [
+            r"C:\Users\me\AppData\Local\floe\floe.exe",
+            r"C:\Users\me\Downloads\floe-windows-x86_64.exe",
+            r"D:\Floe-Windows-AArch64 (1).EXE",
+            "floe (2).exe",
+        ] {
+            assert!(named_floe(its), "{its}");
+        }
+        for other in [
+            "",
+            r"C:\floe\other.exe",
+            r"C:\floe.exe\",
+            "floes.exe",
+            "floe",
+        ] {
+            assert!(!named_floe(other), "{other}");
+        }
+    }
 
     #[test]
     fn the_user_has_the_user_desktop_and_the_helper_the_others() {

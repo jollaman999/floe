@@ -173,6 +173,11 @@ pub trait DragSink: Send {
         let _ = off;
     }
 
+    /// The button-up of the drop goes in next. Another program may have let go
+    /// of the button before: files that are not in yet are not dropped until
+    /// this. Does nothing by default.
+    fn dropping(&mut self) {}
+
     /// The held button-up was just injected: the drop happens.
     fn dropped(&mut self) {}
 
@@ -2511,6 +2516,7 @@ impl Drag {
         };
         self.host
             .log(format_args!("files of copy {:016x} in: dropping", a.id));
+        lock(&self.sink).dropping();
         self.button(button, false);
         lock(&self.sink).dropped();
         self.drop_ends();

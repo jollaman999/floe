@@ -42,7 +42,7 @@ pub mod stream_linux;
 pub mod stream_nfs;
 
 #[cfg(windows)]
-pub use sink_win::WinSink;
+pub use sink_win::{GRIP_CLASS, WinSink};
 #[cfg(windows)]
 pub use source_win::WinSource;
 

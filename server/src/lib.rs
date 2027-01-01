@@ -1460,6 +1460,12 @@ struct Sessions {
     /// Messages of the capture ([`MotionOut::put`]) the hub has yet to pass
     /// on.
     behind: AtomicUsize,
+    /// A session and another that hears each of its positions with a button
+    /// held too ([`Hub::helps_drag`]).
+    along: Mutex<Option<(u64, u64)>>,
+    /// Where the cursor is at the client it is on while a button is held
+    /// there, else where the last one went up.
+    at: Mutex<(i32, i32)>,
 }
 
 /// How often [`Sessions::send_now`] found another thread at what it takes, in
@@ -1495,6 +1501,9 @@ struct Desk {
     asked: Vec<(u64, String, Instant)>,
     /// The sessions there that are users' Floes.
     users: Vec<u64>,
+    /// A user's Floe whose client's input helper hears of each button from the
+    /// hub ([`Hub::helps_drag`]).
+    helped_drag: Option<u64>,
     /// The buttons an input helper was told of as let go of
     /// ([`HelperNote::HoldsButton`]) and did not answer for yet.
     unheard: Vec<Unheard>,
@@ -1737,6 +1746,7 @@ impl Sessions {
         if of.is_some_and(|o| {
             desk.presses_anew(id, &o.name, &msg).is_some()
                 || desk.waits_until(id, &o.name).is_some()
+                || desk.helped_drag == Some(id) && !matches!(msg, Msg::Key { .. })
                 || matches!(msg, Msg::Key { .. })
                     && (desk.mute.contains(&id) || desk.says_other(id, &o.name))
         }) {
@@ -1800,6 +1810,34 @@ impl Sessions {
             }
             p.sent
         })
+    }
+
+    /// Sends the position of `q` to the session that hears those of its
+    /// session too, if one does and that does not wait: the next one makes up
+    /// for it.
+    fn send_along(&self, targets: &mut HashMap<u64, MotionTarget>, q: &Queued) {
+        let along = lock(&self.along).filter(|&(of, _)| q.down && of == q.id);
+        let Some(t) = along.and_then(|(_, to)| targets.get_mut(&to)) else {
+            return;
+        };
+        if t.peer.changed.load(Ordering::Acquire) {
+            let Some(addr) = try_lock(&t.peer.addr) else {
+                return;
+            };
+            t.peer.changed.store(false, Ordering::Release);
+            t.sender.set_peer(*addr);
+        }
+        if writable(&t.socket) {
+            let index = t.sender.numbers().fetch_add(1, Ordering::Relaxed);
+            let _ = t.send(
+                &Queued {
+                    index,
+                    held: false,
+                    ..*q
+                },
+                &[],
+            );
+        }
     }
 
     /// The next input helper is waited for in place of session `id`, or not
@@ -2012,7 +2050,9 @@ struct Queued {
     id: u64,
     /// Its number in the session, taken as it is queued.
     index: u64,
-    /// A button is held on the client, which takes strokes.
+    /// A button is held on the client.
+    down: bool,
+    /// One is, and the client takes strokes.
     held: bool,
     /// [`Pending::count`] as it was made.
     count: u8,
@@ -2095,6 +2135,7 @@ impl Pending {
         let mut q = Queued {
             id,
             index: 0,
+            down: false,
             held: false,
             count: self.count,
             at,
@@ -2105,7 +2146,8 @@ impl Pending {
             return q;
         };
         q.index = line.next.fetch_add(1, Ordering::Relaxed);
-        q.held = self.buttons != 0 && line.strokes.load(Ordering::Relaxed);
+        q.down = self.buttons != 0;
+        q.held = q.down && line.strokes.load(Ordering::Relaxed);
         if q.held {
             if !line.fine.load(Ordering::Relaxed) {
                 q.frac = (0, 0);
@@ -2313,6 +2355,9 @@ impl MotionOut {
                     p.buttons |= bit;
                 }
                 p.count = (p.count + 1) % proto::BUTTON_COUNTS;
+                if let Some(s) = self.spot {
+                    *lock(&self.targets.at) = (s.x, s.y);
+                }
                 let (Some(line), Some(mut at)) = (&self.line, self.spot) else {
                     return msg;
                 };
@@ -2353,6 +2398,9 @@ impl MotionOut {
             return;
         }
         self.spot = Some(Spot { x, y, frac });
+        if lock(&self.shared.pending).buttons != 0 {
+            *lock(&self.targets.at) = (x, y);
+        }
         if self.direct {
             if self.held.len() == QUEUE_MAX {
                 if let Some((_, at, frac)) = self.held.pop_front() {
@@ -2510,11 +2558,11 @@ impl MotionOut {
 /// been kept from running since it took `q`, and `q` would follow the Enter.
 fn send_queued(
     shared: &MotionShared,
-    targets: &Motions,
+    sessions: &Motions,
     q: &Queued,
     trail: &[Spot],
 ) -> Option<Option<bool>> {
-    let mut targets = lock(&targets.targets);
+    let mut targets = lock(&sessions.targets);
     if shared.selection.load(Ordering::Acquire) != q.selection {
         return None;
     }
@@ -2528,6 +2576,7 @@ fn send_queued(
         failed = t.sender.take_source_failure();
         sent
     });
+    sessions.send_along(&mut targets, q);
     drop(targets);
     if let Some((ip, e)) = failed {
         // The caller may hold the queue the capture puts positions in: the
@@ -2544,8 +2593,8 @@ fn send_queued(
 /// Sends `q` to its session as [`send_queued`] does, but only when nothing
 /// on the way can wait: `None` when another thread holds the sessions or the
 /// peer address, or the socket's send buffer has no room.
-fn send_now(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<Option<bool>> {
-    let mut targets = try_lock(&targets.targets)?;
+fn send_now(sessions: &Motions, q: &Queued, trail: &[Spot]) -> Option<Option<bool>> {
+    let mut targets = try_lock(&sessions.targets)?;
     let Some(t) = targets.get_mut(&q.id) else {
         return Some(None);
     };
@@ -2563,7 +2612,9 @@ fn send_now(targets: &Motions, q: &Queued, trail: &[Spot]) -> Option<Option<bool
     }
     // A failure to send from the client's address is logged by the next
     // send of the thread, not here in the hook.
-    Some(Some(t.send(q, trail).is_ok()))
+    let sent = t.send(q, trail).is_ok();
+    sessions.send_along(&mut targets, q);
+    Some(Some(sent))
 }
 
 /// Whether `socket` has room for a datagram now, so sending one does not
@@ -5843,6 +5894,17 @@ const FRONT_WAIT: Duration = Duration::from_millis(50);
 /// that one is asked first, and the capture goes along then.
 const COMES_WAIT: Duration = Duration::from_millis(200);
 
+/// A drag of files whose buttons and moves the input helper puts in for the
+/// user's Floe ([`Hub::helps_drag`]).
+struct Helps {
+    /// The user's Floe and the helper.
+    pair: (u64, u64),
+    /// The buttons the helper was told are down.
+    down: Vec<Press>,
+    /// It was told of any: it has the input, as far as it knows.
+    told: bool,
+}
+
 /// The drag of files from here a user's Floe has the input for, or whose
 /// files it still waits for.
 struct Dragging {
@@ -6219,6 +6281,7 @@ struct Hub<F, C> {
     lost_helpers: Vec<LostHelper>,
     /// What [`Desk::mute`] holds.
     muted: Vec<u64>,
+    helps: Option<Helps>,
     /// How many [`Front`] there were.
     fronts: u32,
     /// An input helper that waits to join until this session, its client's
@@ -6332,6 +6395,7 @@ where
             vouch_left: Vec::new(),
             lost_helpers: Vec::new(),
             muted: Vec::new(),
+            helps: None,
             fronts: 0,
             comes: None,
             waiting: VecDeque::new(),
@@ -6579,6 +6643,7 @@ where
             self.hold_proven();
             self.vouch_over();
             self.mutes();
+            self.helps_drag();
             self.lost_over();
             self.turn_over();
             self.tell_left_now();
@@ -8831,13 +8896,24 @@ where
                 most.as_secs()
             );
         }
-        m.dragging = None;
+        self.call_drag_off(id);
+        true
+    }
+
+    /// Calls the drag of files off that went to session `id`, if one did.
+    fn call_drag_off(&mut self, id: u64) {
+        let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
+            return;
+        };
+        let Some(d) = m.dragging.take() else {
+            return;
+        };
+        let transfer_id = d.transfer;
         self.motions.drags(id, None);
         m.out.send(Msg::DragCancel { transfer_id });
-        if !ended {
+        if !d.ended {
             self.stop_dragged(id, transfer_id);
         }
-        true
     }
 
     /// How far the files of the drag of copy `id` are on their way to the
@@ -9275,6 +9351,85 @@ where
             lock(&self.motions.desk).mute.clone_from(&mute);
             self.muted = mute;
         }
+    }
+
+    /// While a drag of files goes on at a user's Floe with a window of an
+    /// administrator in front, as its client's input helper that proved itself
+    /// says, Windows drops all that the user's Floe puts in, wherever the
+    /// cursor is. The drag is that one's all the same: the helper is told of
+    /// the buttons and where the cursor goes, and puts those in. That is the
+    /// input coming there and leaving again, in the words of any time it does
+    /// ([`HelperNote::Here`], [`HelperNote::HoldsButton`],
+    /// [`HelperNote::Kept`]). Nothing the user's Floe says has it do that.
+    fn helps_drag(&mut self) {
+        let on_client = matches!(self.watch.get().cursor, layout::Cursor::Client(_));
+        let of = |id: u64| self.members.iter().find(|m| m.id == id);
+        let user = self.target.filter(|_| on_client).and_then(of);
+        let user = user.filter(|u| !u.helper && u.drags_here() && u.can_take());
+        let pair = user.and_then(|u| {
+            let h = self.proven_helper(&u.name)?;
+            let blocked = h.vouch_due.is_none() && !h.vouch_own;
+            (h.helped && h.hears && h.can_take() && blocked).then_some((u.id, h.id))
+        });
+        if self.helps.as_ref().map(|h| h.pair) != pair {
+            *lock(&self.motions.along) = pair;
+            lock(&self.motions.desk).helped_drag = pair.map(|p| p.0);
+            let next = pair.map(|pair| Helps {
+                pair,
+                down: Vec::new(),
+                told: false,
+            });
+            if let Some(was) = std::mem::replace(&mut self.helps, next)
+                && was.told
+            {
+                let (user, helper) = was.pair;
+                if !self.members.iter().any(|m| m.id == helper) && !was.down.is_empty() {
+                    // The next one lets go of what this one held down there,
+                    // wherever the cursor is: nothing is to drop then.
+                    log!(
+                        "the input helper that held the button of a file drag is gone: called off"
+                    );
+                    self.call_drag_off(user);
+                } else if self.target != Some(helper) {
+                    self.send_to(helper, Msg::Helper(HelperNote::Kept));
+                }
+            }
+        }
+        let Some(mut helps) = self.helps.take() else {
+            return;
+        };
+        let (user, helper) = helps.pair;
+        let mut desk = lock(&self.motions.desk);
+        let its = desk.pressed.iter().find(|p| p.session == user);
+        let down = its.iter().flat_map(|p| &p.presses).filter(|p| p.1);
+        let down: Vec<Press> = down
+            .map(|p| p.0)
+            .filter(|p| matches!(p, Press::Button(_)))
+            .collect();
+        if down != helps.down {
+            let up = helps.down.iter().filter(|p| !down.contains(p)).copied();
+            let up: Vec<Press> = up.collect();
+            let (x, y) = *lock(&self.motions.at);
+            let helper = self.members.iter().find(|m| m.id == helper);
+            if let Some(h) = helper {
+                if helps.told {
+                    h.out.send(Msg::Helper(HelperNote::Kept));
+                }
+                h.out.send(Msg::Helper(HelperNote::Here));
+                h.out.send(Msg::Enter { x, y });
+                for p in &up {
+                    h.out.send(p.note(false));
+                }
+                for p in &down {
+                    h.out.send(p.note(true));
+                }
+                desk.told_up(h, &up);
+            }
+            helps.told = true;
+            helps.down = down;
+        }
+        drop(desk);
+        self.helps = Some(helps);
     }
 
     /// For how long a keepalive of `h` holds ([`VOUCH_IDLE`]). While the two
@@ -14049,6 +14204,144 @@ mod tests {
         }
     }
 
+    /// With an administrator's window in front Windows drops what the user's
+    /// Floe puts in, wherever the cursor is: the button of a drag of files and
+    /// where the cursor goes with it held are told to the input helper that
+    /// says so too, and it is told to forget of it once that is over. What the
+    /// user's Floe gets stays the same.
+    #[test]
+    fn a_proven_helper_helps_with_a_drag_while_an_administrators_window_is_in_front() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Then {
+            /// The user's own windows are in front all the while.
+            Own,
+            /// The button goes up.
+            Up,
+            /// The user's own windows get in front, and it goes up then.
+            OwnFirst,
+            /// The helper is gone, and it goes up then.
+            Gone,
+            /// A UAC prompt: the user's Floe gives the input away.
+            Uac,
+        }
+        let held_up = |down| Press::Button(BUTTON_LEFT).note(down);
+        let button = |down| Msg::Button {
+            button: BUTTON_LEFT,
+            down,
+        };
+        let here = [note(HelperNote::Here), note(HelperNote::Kept)];
+        let told = |got: &Got| {
+            let mut all = all_within(got, 400);
+            all.retain(|m| tells_input(m) || here.contains(m));
+            all
+        };
+        for then in [Then::Own, Then::Up, Then::OwnFirst, Then::Gone, Then::Uac] {
+            let two = two_clients(&format!("front-drag-{then:?}"), false, true);
+            let held = Identity::generate().unwrap();
+            let (h, socket, _vouches) = proved_helper(two.addr, &held, then == Then::Own);
+            socket
+                .set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut motion = h.motion_receiver(socket);
+            let (helper, say) = answering(h);
+            lock(&say).send(&note(HelperNote::Hears)).unwrap();
+            wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            says(&say, Msg::Turn { mine: true });
+            thread::sleep(VOUCH_FIRST);
+            told(&helper);
+            let id = two.drag_onto_a("one.txt");
+            assert_eq!(next_got(&two.a), button(true), "{then:?}");
+            let (kept, came) = (note(HelperNote::Kept), note(HelperNote::Here));
+            if then == Then::Own {
+                assert_eq!(told(&helper), [], "{then:?}");
+            } else {
+                let want = [came.clone(), Msg::Enter { x: 0, y: 300 }, held_up(true)];
+                assert_eq!(told(&helper), want, "{then:?}");
+            }
+
+            two.script.send(Input::Raw(100, 5)).unwrap();
+            let at =
+                std::iter::from_fn(|| motion.recv().ok()).any(|(m, _)| (m.x, m.y) == (100, 305));
+            assert_eq!(at, then != Then::Own, "{then:?}");
+            let up = |user: &[Msg]| {
+                two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+                let mut got = all_within(&two.a, 300);
+                got.retain(tells_input);
+                assert_eq!(got, user, "{then:?}");
+            };
+            match then {
+                Then::Own => {
+                    up(&[button(false)]);
+                    assert_eq!(told(&helper), [], "{then:?}");
+                }
+                Then::Up => {
+                    up(&[button(false)]);
+                    let want = [kept, came, Msg::Enter { x: 100, y: 305 }, held_up(false)];
+                    let mut got = told(&helper);
+                    // Once more, as the drag has all the files there.
+                    if got.len() > want.len() {
+                        assert_eq!(got.pop().as_ref(), Some(&want[0]), "{got:?}");
+                    }
+                    assert_eq!(got, want);
+                }
+                Then::OwnFirst => {
+                    lock(&say).send(&note(HelperNote::Own(true))).unwrap();
+                    assert_eq!(told(&helper), [kept], "{then:?}");
+                    up(&[button(false)]);
+                    assert_eq!(told(&helper), [], "{then:?}");
+                }
+                Then::Gone => {
+                    ends(&say);
+                    wait_for("the helper's end", || {
+                        helper.try_iter().any(|(_, m)| m.is_err())
+                    });
+                    wait_got(&two.a, 2, |m| {
+                        (m == Msg::DragCancel { transfer_id: id }).then_some(())
+                    });
+                    up(&[button(false)]);
+                }
+                Then::Uac => {
+                    two.say_a(Msg::Turn { mine: false });
+                    assert_eq!(told(&helper), [kept]);
+                    // Called off as the button goes up, which both hear of.
+                    up(&[button(false)]);
+                    let want = [came, Msg::Enter { x: 100, y: 305 }, held_up(false)];
+                    let mut got = told(&helper);
+                    // Maybe once more, as the user's Floe has got to it.
+                    got.dedup();
+                    assert_eq!(got, want);
+                }
+            }
+            // Once it is over there the helper hears no more of it.
+            if matches!(then, Then::Own | Then::Up | Then::OwnFirst) {
+                two.say_a(Msg::DragLanded {
+                    transfer_id: id,
+                    taken: true,
+                });
+                two.say_a(note(HelperNote::DragDone(1)));
+                thread::sleep(Duration::from_millis(200));
+                two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
+                wait_got(&helper, 5, |m| (m == key(48, true)).then_some(()));
+                two.script.send(Input::Key(0x42, 0x30, false)).unwrap();
+                assert_eq!(next_got(&helper), key(48, false), "{then:?}");
+            }
+        }
+    }
+
+    /// An input helper that did not prove itself, as one of 0.4 does not, is
+    /// told nothing of a drag whatever it says of what is in front.
+    #[test]
+    fn a_helper_with_no_proof_is_told_nothing_of_a_drag() {
+        let two = two_clients("front-drag-old", false, true);
+        let (helper, say, _socket) = helper_of_a(&two);
+        lock(&say).send(&note(HelperNote::Own(false))).unwrap();
+        thread::sleep(VOUCH_FIRST);
+        two.drag_onto_a("one.txt");
+        two.script.send(Input::Raw(100, 5)).unwrap();
+        two.script.send(Input::Button(BUTTON_LEFT, false)).unwrap();
+        none_within(&helper, 500, tells_input);
+    }
+
     /// A program of the client's user in its user's Floe's place has files
     /// dragged to it, and never says that they are there or dropped: with a UAC
     /// prompt in front, what is typed after the button is up is the helper's.
@@ -14067,8 +14360,10 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
         two.script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         two.script.send(Input::Key(0x41, 0x1E, false)).unwrap();
-        none_within(&helper, 300, |m| matches!(m, Msg::Enter { .. }));
+        none_within(&helper, 300, |m| !keys_in(m).is_empty());
         button(false);
+        let left_up = Press::Button(BUTTON_LEFT).note(false);
+        wait_got(&helper, 2, |m| (m == left_up).then_some(()));
         wait_moving(&two.script, &helper, |m| matches!(m, Msg::Enter { .. }));
         two.script.send(Input::Key(0x42, 0x30, true)).unwrap();
         wait_got(&helper, 2, |m| (m == key(48, true)).then_some(()));
