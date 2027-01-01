@@ -650,6 +650,10 @@ pub(crate) enum Event {
     Closed(String),
     /// From the capture: later `Send`s go to the client of this session.
     Target(u64),
+    /// An input helper of the client of this name, there, finished the
+    /// handshake, and joins once the sender is dropped: what the one before
+    /// it had yet to put in goes to the user's Floe first.
+    Comes(String, IpAddr, mpsc::Sender<()>),
     /// A client finished the handshake.
     Joined(Box<Joined>),
     /// The session ended.
@@ -4305,6 +4309,15 @@ pub(crate) fn session(
         },
     );
 
+    if helper {
+        let (ready, is_ready) = mpsc::channel();
+        if hub
+            .send(Event::Comes(name.clone(), client_ip.to_canonical(), ready))
+            .is_ok()
+        {
+            let _ = is_ready.recv_timeout(COMES_WAIT);
+        }
+    }
     let (mut reader, mut writer) = conn.split();
     writer.set_write_timeout(Some(WRITE_TIMEOUT))?;
     let heard = reader.last_heard();
@@ -4908,6 +4921,11 @@ struct Front {
 /// How long the input waits for that answer.
 const FRONT_WAIT: Duration = Duration::from_millis(50);
 
+/// How long an input helper that connects waits at most until what the one
+/// before it had yet to put in went to the user's Floe ([`Event::Comes`]):
+/// that one is asked first, and the capture goes along then.
+const COMES_WAIT: Duration = Duration::from_millis(200);
+
 /// The drag of files from here a user's Floe has the input for, or whose
 /// files it still waits for.
 struct Dragging {
@@ -5192,6 +5210,9 @@ struct Hub<F, C> {
     front: Option<Front>,
     /// How many [`Front`] there were.
     fronts: u32,
+    /// An input helper that waits to join until this session, its client's
+    /// user's Floe, was entered ([`Event::Comes`]).
+    comes: Option<(u64, mpsc::Sender<()>)>,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
@@ -5286,12 +5307,44 @@ where
             forgets: Vec::new(),
             front: None,
             fronts: 0,
+            comes: None,
             tx,
             watch,
             status,
             start_capture,
             open_clipboard,
         }
+    }
+
+    /// An input helper of client `name` is about to join. When its network
+    /// dropped the connection of the one before, that may be there still:
+    /// with keys, buttons or wheel turns left it is over like one that was
+    /// killed, and the new one joins once the user's Floe has them
+    /// ([`Hub::pass_pressed`]). It would have the input back before that.
+    fn comes(&mut self, name: &str, ip: IpAddr, ready: mpsc::Sender<()>) {
+        let of = |m: &&Member| m.name.eq_ignore_ascii_case(name);
+        let Some(user) = self.members.iter().filter(of).find(|m| !m.helper) else {
+            return;
+        };
+        if user.ip != ip {
+            return;
+        }
+        let user = user.id;
+        let old = self.members.iter().filter(of).find(|m| m.helper);
+        if let Some(old) = old {
+            let id = old.id;
+            if !self.leaves_some(id) {
+                return;
+            }
+            log!("client {name:?} connected again: closing its older input helper's connection");
+            let _ = old.socket.shutdown(std::net::Shutdown::Both);
+            if !self.asks_for_gone(id) {
+                self.gone(id);
+            }
+        } else if !self.leaves_some_of(name) {
+            return;
+        }
+        self.comes = Some((user, ready));
     }
 
     /// The connection of session `id` ended.
@@ -5350,6 +5403,7 @@ where
                     passed_on = true;
                 }
                 Event::Target(id) => self.goes_to(id),
+                Event::Comes(name, ip, ready) => self.comes(&name, ip, ready),
                 Event::Joined(j) => self.join(*j),
                 Event::Gone(id) => {
                     if !self.asks_for_gone(id) {
@@ -6264,6 +6318,7 @@ where
         let id = m.id;
         if entered {
             self.pass_pressed(id);
+            self.comes.take_if(|(user, _)| *user == id);
             self.tell_left(id);
         }
         if let Some(c) = cursor {
@@ -7010,6 +7065,14 @@ where
             .pressed
             .iter()
             .any(|p| p.session == id && p.late_since().is_some())
+    }
+
+    /// [`Hub::leaves_some`] of an input helper of client `name` that is gone.
+    fn leaves_some_of(&self, name: &str) -> bool {
+        lock(&self.motions.desk)
+            .pressed
+            .iter()
+            .any(|p| !p.user && p.name.eq_ignore_ascii_case(name) && p.late_since().is_some())
     }
 
     /// Asks the user's Floe `user` what is in front there, for what `helper`
@@ -12721,6 +12784,71 @@ mod tests {
             assert_eq!(first, 1);
             let all: Vec<_> = presses.iter().map(|p| (p.code, p.down)).collect();
             assert_eq!(all, [(30, true), (30, false)]);
+        }
+    }
+
+    #[test]
+    fn what_a_helper_had_yet_to_put_in_is_not_lost_as_it_connects_again_at_once() {
+        // Whether the server knows that the connection before is over; whether
+        // the user's Floe answers what is in front there.
+        for (known, answers) in [(false, true), (true, true), (false, false)] {
+            let case = (known, answers);
+            let (script, addr, watch) = placed_a();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+            let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+            let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+            let (user, user_say) = answering(u);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            assert_eq!(next_got(&user), note(HelperNote::On));
+            assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
+            says(&user_say, front_told(0, u32::MAX));
+            thread::sleep(Duration::from_millis(100));
+            script.send(Input::Local(1919, 300)).unwrap();
+            assert_eq!(next_got(&user), note(HelperNote::Here));
+            for down in [true, false] {
+                script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+            }
+            thread::sleep(Duration::from_millis(20));
+            // It put in none of these, and is there again.
+            if known {
+                let socket = h.try_clone_socket().unwrap();
+                socket.shutdown(std::net::Shutdown::Both).unwrap();
+            }
+            let next = thread::spawn(move || {
+                let n = hello_as(addr, "a", 1920, 1080, true).0;
+                let socket = punch_with(&n, addr, takes);
+                let (got, say) = answering(n);
+                says(&say, note(HelperNote::Hears));
+                says(&say, Msg::Turn { mine: true });
+                (got, say, socket)
+            });
+            let since = Instant::now();
+            let mut late = None;
+            while since.elapsed() < Duration::from_millis(1000) && late.is_none() {
+                let Ok((_, Ok(m))) = user.recv_timeout(Duration::from_millis(50)) else {
+                    continue;
+                };
+                match m {
+                    Msg::Helper(HelperNote::AskFront(n)) if answers => {
+                        says(&user_say, front_told(n, u32::MAX));
+                    }
+                    Msg::Late { .. } => late = Some(m),
+                    _ => {}
+                }
+            }
+            let _next = next.join().unwrap();
+            drop(h);
+            let Some(Msg::Late { first, presses, .. }) = late else {
+                assert!(!answers, "{case:?}: lost");
+                continue;
+            };
+            assert!(answers, "{case:?}: told");
+            let all: Vec<_> = presses.iter().map(|p| (p.code, p.down)).collect();
+            assert_eq!(first, 1, "{case:?}");
+            assert_eq!(all, [(30, true), (30, false)], "{case:?}");
         }
     }
 

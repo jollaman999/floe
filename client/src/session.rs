@@ -399,8 +399,8 @@ fn serve_turns(
                 let quit = status.quit_requested();
                 lost = mode.helper
                     && !quit
-                    && matches!(&r, Wait::Ended(Some(why)) if why != SAID_BYE)
-                    && conn.helped.heard().lost(Instant::now());
+                    && matches!(&r, Wait::Ended(Some(why)) if why != SAID_BYE
+                        && (why != CLOSED || conn.helped.heard().lost(Instant::now())));
                 let reason = conn.end(quit, lost);
                 // One that is lost again and again waits like any other.
                 lost &= since.elapsed() >= RECONNECT_DELAY;
@@ -509,6 +509,12 @@ fn failure_of(e: &ClientError) -> Failure {
 
 /// Why a connection ended whose server let go of the client.
 const SAID_BYE: &str = "server said Bye";
+
+/// Why one ended that the server's system closed in order, as it does for a
+/// server that ended without a word. One that broke off instead may have
+/// done so for this connection alone, however lately the server was heard:
+/// the user's Floe may still have its own.
+const CLOSED: &str = "server closed the connection";
 
 enum Wait {
     /// The connection ended; `Some` overrides the reason the threads saw.
@@ -1884,7 +1890,7 @@ fn control_loop(
         let msg = match again.map_or_else(&mut next, Ok) {
             Ok(m) => m,
             Err(proto::ProtoError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return "server closed the connection".into();
+                return CLOSED.into();
             }
             Err(proto::ProtoError::Io(e))
                 if matches!(
@@ -5848,13 +5854,18 @@ mod tests {
 
     #[test]
     fn a_helper_that_lost_its_server_keeps_what_is_held_and_connects_again_at_once() {
-        // (the helper, the server says that it ends, it was heard until then)
-        for (helper, bye, heard) in [
-            (true, false, false),
-            (true, true, false),
-            (false, false, false),
+        use std::io::Read;
+        // (the helper, the server says that it ends, it was heard until then,
+        // the connection broke off and was not closed in order)
+        for (helper, bye, heard, broke) in [
+            (true, false, false, false),
+            (true, true, false, false),
+            (false, false, false, false),
             // It ended there, and the user's Floe has nothing of its.
-            (true, false, true),
+            (true, false, true, false),
+            // The user's Floe may have its own connection still.
+            (true, false, true, true),
+            (false, false, true, true),
         ] {
             let (listener, _udp) = loopback_ports();
             let addr = listener.local_addr().unwrap();
@@ -5892,15 +5903,25 @@ mod tests {
                     conn.send(&Msg::Ping { t_us: i }).unwrap();
                 }
             }
+            // Its answers are there, unread: none meets the end on its way.
+            thread::sleep(Duration::from_millis(300));
             while cmd_rx.try_recv().is_ok() {}
+            let socket = conn.try_clone_socket().unwrap();
             let mut conn = Some(conn);
-            if bye {
+            if heard && !broke {
+                // With nothing left to read there: what is not read makes
+                // the end of a socket a reset.
+                socket.shutdown(Shutdown::Write).unwrap();
+                while matches!((&socket).read(&mut [0; 4096]), Ok(1..)) {}
+                conn = None;
+            } else if bye {
                 // Closed only once that was read, as the server does: Windows
                 // drops what is not read yet.
                 conn.as_mut().unwrap().send(&Msg::Bye).unwrap();
             } else {
                 conn = None;
             }
+            drop(socket);
             let since = Instant::now();
             let ended = loop {
                 match cmd_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
@@ -5909,9 +5930,9 @@ mod tests {
                 }
             };
             drop(conn);
-            let lost = helper && !bye && !heard;
+            let lost = helper && !bye && (!heard || broke);
             let want = if lost { Cmd::Lost } else { Cmd::Disconnected };
-            assert_eq!(ended, want, "helper {helper}, bye {bye}, heard {heard}");
+            assert_eq!(ended, want, "{helper} {bye} {heard} {broke}");
             let again = reached_within(&listener, RECONNECT_DELAY * 3);
             let took = since.elapsed();
             assert_eq!(took < RECONNECT_DELAY, lost, "{took:?}");
