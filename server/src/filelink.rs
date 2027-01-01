@@ -486,6 +486,8 @@ impl Left {
 /// another id, and those it went to may be away then, as when the server's own
 /// network was gone.
 struct Lost {
+    /// The id it came in as.
+    id: u64,
     /// The client it came from.
     from: String,
     entries: Arc<[Entry]>,
@@ -575,6 +577,10 @@ struct Relayed {
     /// The copies it goes on as are all queued: `going` holds those not
     /// ended.
     passed: bool,
+    /// The sessions it is to go on to, as it came.
+    to: Vec<u64>,
+    /// Its client is gone: [`Lost`] was told then.
+    lost: bool,
     /// The copies it goes on as, by the session they go to.
     going: Vec<(u64, u64)>,
     /// Called off: what is sent of it from now on is called off too.
@@ -704,6 +710,8 @@ impl Passing {
                     name,
                     coming: true,
                     passed: false,
+                    to: targets.iter().map(|(s, _)| *s).collect(),
+                    lost: false,
                     going: Vec::new(),
                     off: false,
                     owned: false,
@@ -787,6 +795,8 @@ impl Passing {
                         name: None,
                         coming: false,
                         passed: true,
+                        to: Vec::new(),
+                        lost: false,
                         going: Vec::new(),
                         off: false,
                         owned: false,
@@ -806,26 +816,45 @@ impl Passing {
         self.settle(id);
     }
 
-    /// Copy `id` from the client `from`, going on as `going`, was cut off with
-    /// the connection of that client: see [`Lost`].
-    fn lost(&self, id: u64, from: String, going: &[(u64, u64)], feed: &Feed) {
-        let Some(peers) = self.peers.upgrade() else {
-            return;
-        };
-        let p = lock(&peers);
+    /// The client of `session` is gone: what was coming in from it and goes
+    /// on was cut off with it, see [`Lost`]. The threads of its file channel
+    /// may tell so only after it is back and sends that again.
+    fn gone(&self, p: &Peers, session: u64) {
+        let mut r = lock(&self.relays);
+        for (id, c) in &mut r.copies {
+            if c.from == session && c.coming && !c.off {
+                c.lost = true;
+                if let Some(name) = c.name.clone() {
+                    Passing::lost(p, *id, name, c);
+                }
+            }
+        }
+    }
+
+    /// Copy `id`, `c`, from the client `from` was cut off with the connection
+    /// of that client: see [`Lost`].
+    fn lost(p: &Peers, id: u64, from: String, c: &Relayed) {
         let mut left = lock(&p.left.0);
         let waits = p.files.iter().filter(|(_, f)| f.waits_for(id));
-        let there = going.iter().map(|(s, _)| s).chain(waits.map(|(s, _)| s));
+        let waits = waits.map(|(s, _)| s);
+        let queued = c.to.iter().filter(|_| !c.passed);
+        let there = c.going.iter().map(|(s, _)| s).chain(queued).chain(waits);
         let mut to: Vec<String> = there.filter_map(|s| p.names.get(s).cloned()).collect();
         for (name, cut) in &mut left.cuts {
             if cut.unsent.take_if(|l| l.waits_for(id)).is_some() {
                 to.push(name.clone());
             }
         }
+        if let Some(before) = left.lost.take_if(|l| l.id == id) {
+            to.extend(before.to);
+        }
+        to.sort_unstable();
+        to.dedup();
         if !to.is_empty() {
             left.lost = Some(Lost {
+                id,
                 from,
-                entries: feed.entries().into(),
+                entries: c.feed.entries().into(),
                 to,
                 at: Instant::now(),
             });
@@ -834,24 +863,33 @@ impl Passing {
 
     /// Copy `id` from `from` did not come in: called off where it went on.
     fn not_coming(&self, from: u64, id: u64, why: &str) {
-        let (going, feed, name) = {
+        let cut_off = Reason::of(why) == Reason::ConnectionLost;
+        let peers = self.peers.upgrade();
+        let (going, feed) = {
+            let p = peers.as_deref().map(lock);
             let mut r = lock(&self.relays);
             let Some(c) = r.copies.get_mut(&id).filter(|c| c.from == from && c.coming) else {
                 return;
             };
             c.coming = false;
             let name = c.name.take().filter(|_| !c.off);
-            (c.going.clone(), c.feed.clone(), name)
+            if let Some(p) = &p {
+                // Told as its client went, and taken up or given up since.
+                let told = c.lost && lock(&p.left.0).lost.as_ref().is_none_or(|l| l.id != id);
+                if !cut_off {
+                    lock(&p.left.0).lost.take_if(|l| l.id == id);
+                } else if let Some(name) = name
+                    && !told
+                {
+                    Passing::lost(p, id, name, c);
+                }
+            }
+            (c.going.clone(), c.feed.clone())
         };
-        if let Some(name) = name
-            && Reason::of(why) == Reason::ConnectionLost
-        {
-            self.lost(id, name, &going, &feed);
-        }
         log!("copy {id:016x} of session {from} did not come in ({why}): not passed on");
         // Called off before the feed fails, so that each stops as called
         // off rather than as a copy whose files could not be read.
-        if let Some(peers) = self.peers.upgrade() {
+        if let Some(peers) = peers {
             call_off(&peers, vec![(id, None, going)]);
         }
         feed.fail(why);
@@ -871,6 +909,9 @@ impl Passing {
             c.coming = false;
             c.owned = taken;
             c.feed.done();
+        }
+        if let Some(peers) = self.peers.upgrade() {
+            lock(&lock(&peers).left.0).lost.take_if(|l| l.id == id);
         }
         log!("copy {id:016x} of session {from} in: its end goes on to the other clients");
         self.settle(id);
@@ -1240,6 +1281,7 @@ impl FileShare {
     /// back: see [`FileShare::back`].
     pub(crate) fn gone(&self, session: u64, name: &str) {
         let p = lock(&self.peers);
+        self.passing().gone(&p, session);
         if let Some(f) = p.of(session) {
             let mut left = lock(&p.left.0);
             let name = name.to_lowercase();
@@ -2391,6 +2433,51 @@ mod tests {
                     share.close_all();
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_copy_cut_off_with_both_goes_on_though_its_end_is_told_after_its_client_is_back() {
+        for clipboard in [true, false] {
+            let t = Scratch::new("relay-late-end");
+            let big = t.file("big.bin", 24 << 20, 5);
+            let share = FileShare::new(t.0.join("in"));
+            if clipboard {
+                share.deliver_to(Some(Arc::new(|_| {})));
+            }
+            // The thread that tells of the end is held up.
+            let (goes_on, held) = mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            share.watch(Some(Arc::new(move |session, f: &Finished| {
+                if session == 1 && matches!(f, Finished::ReceiveFailed { .. }) {
+                    let _ = lock(&held).recv_timeout(WAIT);
+                }
+                false
+            })));
+            let (a, _a_end) = client(&share, 1, t.0.join("a"), Duration::from_millis(5));
+            share.back(1, "a");
+            let (b, b_end) = client(&share, 2, t.0.join("b"), Duration::ZERO);
+            share.back(2, "b");
+            a.send(vec![big.clone()]).unwrap();
+            next_coming(&b_end);
+            share.gone(1, "a");
+            share.gone(2, "b");
+            drop((a, b));
+            let (a, _a_end) = client(&share, 3, t.0.join("a2"), Duration::ZERO);
+            share.back(3, "a");
+            let id = a.send(vec![big.clone()]).unwrap();
+            let in_here = share.of(3).unwrap().dir_of(id).join("big.bin");
+            assert!(
+                until(|| in_here.exists() && same(&in_here, &big)),
+                "clipboard: {clipboard}"
+            );
+            goes_on.send(()).unwrap();
+            let (_b, b_end) = client(&share, 4, t.0.join("b2"), Duration::ZERO);
+            share.back(4, "b");
+            assert!(comes_whole(&b_end, &big), "clipboard: {clipboard}");
+            assert!(until(|| lock(&share.relays).copies.is_empty()));
+            assert!(lock(&share.left().0).lost.is_none(), "it does not go again");
+            share.close_all();
         }
     }
 
