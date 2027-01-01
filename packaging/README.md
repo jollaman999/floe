@@ -85,7 +85,7 @@ edit the manifests by hand first.
 
 ## winget
 
-The three files in `winget/` are a manifest set (schema 1.6.0): version,
+The three files in `winget/` are a manifest set (schema 1.28.0): version,
 installer and default locale. The installer is `portable` (a bare `.exe`), with
 the command alias `floe`, one installer for x64 and one for arm64.
 
