@@ -133,7 +133,11 @@ EOF
     commit="$(gh api "repos/$fork/git/commits" -f message="$title" -f tree="$tree" -f "parents[]=$parent" --jq .sha)" || return 1
     cat > "$tmp/body.md" <<EOF
 ## 📖 Description
-$title: the portable exe from the GitHub release https://github.com/$owner/floe/releases/tag/v$ver.
+$title.
+
+Floe shares one mouse and keyboard between Windows, macOS and Linux computers on the same network. Move the cursor past the edge of one screen and it carries on across the next computer's. The clipboard is shared too, and files can be dragged across. It is open source (Apache-2.0).
+
+The package is the portable exe from the GitHub release, for x64 and arm64: https://github.com/$owner/floe/releases/tag/v$ver
 
 ## ✅ Checklist
 
