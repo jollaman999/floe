@@ -1486,8 +1486,8 @@ struct Desk {
     /// which client, which the hub did not get to yet: its user's Floe hears
     /// of no key pressed now either.
     other: Vec<(u64, String)>,
-    /// The sessions that are input helpers.
-    helpers: Vec<u64>,
+    /// The sessions there that are users' Floes.
+    users: Vec<u64>,
     /// The buttons an input helper was told of as let go of
     /// ([`HelperNote::HoldsButton`]) and did not answer for yet.
     unheard: Vec<Unheard>,
@@ -1575,7 +1575,7 @@ impl Desk {
     /// there just said that another window is in front.
     fn says_other(&self, id: u64, name: &str) -> bool {
         let of = |(_, n): &(u64, String)| n.eq_ignore_ascii_case(name);
-        self.other.iter().any(of) && !self.helpers.contains(&id)
+        self.other.iter().any(of) && self.users.contains(&id)
     }
 
     /// Whether `msg`, for session `id` of client `name`, does not go there
@@ -7601,8 +7601,8 @@ where
             ),
         }
         (self.shared.live).tells_places(j.id, &j.motion.strokes);
-        if j.helper {
-            lock(&self.motions.desk).helpers.push(j.id);
+        if !j.helper {
+            lock(&self.motions.desk).users.push(j.id);
         }
         self.motions.insert(j.id, j.motion);
         let socket = j.socket.keep();
@@ -8895,7 +8895,7 @@ where
         {
             let mut desk = lock(&self.motions.desk);
             desk.unheard.retain(|u| u.helper != m.id);
-            desk.helpers.retain(|&h| h != m.id);
+            desk.users.retain(|&u| u != m.id);
         }
         if !replaced {
             let held = self.seat_held.take_if(|h| m.slot == Some(h.slot));
@@ -16427,6 +16427,55 @@ mod tests {
         drop(go_on);
         let keys: Vec<_> = got.iter().flat_map(keys_in).collect();
         assert!(keys.is_empty(), "{got:?}");
+    }
+
+    /// An input helper is gone with an administrator's window in front, and the
+    /// input waits for the next one, whose first word is that such a window is
+    /// there: what is typed before the hub gets to that is for it all the same.
+    #[test]
+    fn a_key_typed_as_the_next_helper_says_what_is_in_front_waits_for_it() {
+        let (script, addr, watch, pins) = placed_a_keeping("next-says");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        let (mut h, socket, _says) = proved_helper(addr, &held, true);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (helper, say) = answering_own(h);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        says(&say, note(HelperNote::Own(false)));
+        thread::sleep(Duration::from_millis(300));
+        let _ = (all_within(&user, 0), all_within(&helper, 0));
+        lock(&say).shutdown().unwrap();
+        drop(socket);
+        thread::sleep(Duration::from_millis(100));
+
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel();
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Other, there, goes_on));
+        let (mut next, _socket, _says) = proved_helper(addr, &held, false);
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+        for down in [true, false] {
+            script.send(Input::Key(31 + 0x100, 31, down)).unwrap();
+        }
+        // Said again while the key waits for the hub.
+        thread::sleep(Duration::from_millis(50));
+        next.send(&note(HelperNote::Own(false))).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        drop(go_on);
+        next.send(&note(HelperNote::Hears)).unwrap();
+        next.send(&Msg::Turn { mine: true }).unwrap();
+        let (next, _say) = answering_own(next);
+        let got = all_within(&next, 1500);
+        let keys: Vec<_> = got.iter().flat_map(keys_in).collect();
+        assert_eq!(keys, [(31, true), (31, false)], "{got:?}");
+        let user = all_within(&user, 0);
+        assert!(!user.iter().any(tells_input), "{user:?}");
     }
 
     /// What puts the input in hangs in the helper, as in `SendInput`, while
