@@ -237,9 +237,17 @@ pub struct Taken {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Taken {
-    /// The other side had `code`, still held or not.
-    pub fn take(&mut self, code: u32, held: bool, now: Instant) {
+    /// The other side had `code`, still held or not, and it is `down` here now
+    /// or not. What that side let go of and is up went in: looked at later, it
+    /// could be down by a press that side has put in since.
+    pub fn take(&mut self, code: u32, held: bool, down: bool, now: Instant) {
         self.presses.retain(|&(c, _)| c != code);
+        if !held && !down {
+            if self.presses.is_empty() {
+                self.at = None;
+            }
+            return;
+        }
         self.presses.push((code, held));
         self.again(now);
     }
@@ -2006,18 +2014,18 @@ mod tests {
         let ms = |n| t + Duration::from_millis(n);
         let mut taken = Taken::default();
         assert_eq!(taken.look_at(), None);
-        taken.take(29, true, t);
-        taken.take(30, false, ms(10));
-        taken.take(29, true, ms(20));
+        taken.take(29, true, true, t);
+        taken.take(30, false, true, ms(10));
+        taken.take(29, true, true, ms(20));
         assert_eq!(taken.look_at(), Some(ms(270)));
         assert_eq!(taken.all(), [(30, false), (29, true)]);
         assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
         // The input goes back before that: the key held is held there.
-        taken.take(29, true, t);
+        taken.take(29, true, true, t);
         taken.leaves(ms(5));
         assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
-        taken.take(29, true, t);
-        taken.take(30, false, t);
+        taken.take(29, true, true, t);
+        taken.take(30, false, true, t);
         taken.leaves(ms(5));
         assert_eq!(taken.look_at(), Some(ms(5)));
         assert_eq!(taken.all(), [(30, false)]);
@@ -2027,8 +2035,8 @@ mod tests {
     fn what_the_other_side_let_go_of_goes_up_before_it_is_pressed_again() {
         let t = Instant::now();
         let mut taken = Taken::default();
-        taken.take(29, true, t);
-        taken.take(BTN_LEFT, false, t);
+        taken.take(29, true, true, t);
+        taken.take(BTN_LEFT, false, true, t);
         assert!(!taken.pressed(30), "the other side did not have it");
         assert!(!taken.pressed(29), "it is held");
         assert!(taken.pressed(BTN_LEFT));
@@ -2036,9 +2044,28 @@ mod tests {
         // The rest is looked at as before.
         assert!(taken.look_at().is_some());
         assert_eq!(taken.all(), [(29, true)]);
-        taken.take(BTN_LEFT, false, t);
+        taken.take(BTN_LEFT, false, true, t);
         assert!(taken.pressed(BTN_LEFT));
         assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
+    }
+
+    #[test]
+    fn what_the_other_side_let_go_of_and_is_up_is_not_looked_at_again() {
+        let t = Instant::now();
+        let mut taken = Taken::default();
+        // The release went in there: a press that comes before this would be
+        // looked at is a new one.
+        taken.take(BTN_LEFT, false, false, t);
+        assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
+        // Nor is what was told of it before.
+        taken.take(BTN_LEFT, true, true, t);
+        taken.take(BTN_LEFT, false, false, t);
+        assert_eq!((taken.look_at(), taken.all()), (None, vec![]));
+        // What is held there and up here is: it may have to go down again.
+        taken.take(29, true, false, t);
+        taken.take(BTN_LEFT, false, false, t);
+        assert!(taken.look_at().is_some());
+        assert_eq!(taken.all(), [(29, true)]);
     }
 
     #[test]

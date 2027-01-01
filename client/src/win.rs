@@ -710,10 +710,10 @@ impl Injector {
                 self.taking = false;
                 self.first_in = Some((Instant::now(), "the input came from the other side"));
             }
-            Cmd::HoldsKey { code, down } => self.taken.take(code, down, Instant::now()),
+            Cmd::HoldsKey { code, down } => self.takes(code, down),
             Cmd::HoldsButton { button, down } => {
                 if let Some(code) = evdev_button(button) {
-                    self.taken.take(code, down, Instant::now());
+                    self.takes(code, down);
                 }
             }
             _ => {}
@@ -737,6 +737,14 @@ impl Injector {
             );
             self.apply(&mut vec![Cmd::Disconnected], now);
         }
+    }
+
+    /// The other side had `code`, still `held` or not: see
+    /// [`winmap::Taken::take`]. Nothing tells what is down from another
+    /// desktop than the one that has the input.
+    fn takes(&mut self, code: u32, held: bool) {
+        let down = self.paused || (self.agent && !self.on_input_desktop()) || code_down(code);
+        self.taken.take(code, held, down, Instant::now());
     }
 
     /// See [`winmap::leftovers`].
