@@ -1106,6 +1106,7 @@ fn vk_down(vk: u16) -> bool {
 
 /// `SendInput`: how many of `records` the system took.
 fn send_input(records: &[INPUT]) -> usize {
+    let _in = crate::stray::puts_in();
     unsafe {
         SendInput(
             records.len() as u32,

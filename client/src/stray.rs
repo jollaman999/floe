@@ -8,7 +8,7 @@
 
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -49,6 +49,16 @@ static STRAY: Mutex<Option<Stray>> = Mutex::new(None);
 /// A button or a wheel turn went no further since [`catch_moves`].
 static CAUGHT: AtomicBool = AtomicBool::new(false);
 
+/// Held while anything is put in here, and alone as the hook is taken out:
+/// the hooks of other programs do not see what goes in just then, though the
+/// windows get it.
+static PUTS_IN: RwLock<()> = RwLock::new(());
+
+/// To be held around each `SendInput`.
+pub(crate) fn puts_in() -> RwLockReadGuard<'static, ()> {
+    PUTS_IN.read().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn stray() -> MutexGuard<'static, Option<Stray>> {
     STRAY.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -82,10 +92,21 @@ pub(crate) fn catch_moves(board: &Arc<View>, word: u64) -> bool {
             let _ = tx.send(());
             SetTimer(null_mut(), 0, LOOKS, None);
             let mut msg: MSG = std::mem::zeroed();
-            while !is_over() && GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            loop {
+                // Never waited for: what goes in waits for this thread, which
+                // looks again at the next timer.
+                if let Ok(_none) = PUTS_IN.try_write()
+                    && is_over()
+                {
+                    UnhookWindowsHookEx(hook);
+                    break;
+                }
+                if GetMessageW(&mut msg, null_mut(), 0, 0) <= 0 {
+                    UnhookWindowsHookEx(hook);
+                    break;
+                }
                 DispatchMessageW(&msg);
             }
-            UnhookWindowsHookEx(hook);
         }
     };
     let caught = thread::Builder::new()
