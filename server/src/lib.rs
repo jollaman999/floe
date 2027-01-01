@@ -12747,9 +12747,11 @@ mod tests {
             thread::spawn(move || {
                 while !ended.load(Ordering::Acquire) {
                     senders[0].send(takes, KEEPALIVE_BEAT).unwrap();
-                    if helper_on.load(Ordering::Acquire) {
-                        senders[1].send(takes, KEEPALIVE_BEAT).unwrap();
-                    }
+                    // Nor is one that comes before the server has the session
+                    // the only one.
+                    let on = helper_on.load(Ordering::Acquire);
+                    let beat = if on { KEEPALIVE_BEAT } else { 0 };
+                    senders[1].send(takes, beat).unwrap();
                     thread::sleep(Duration::from_millis(50));
                 }
             })
