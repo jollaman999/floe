@@ -824,7 +824,10 @@ impl Ctx {
         let int = |field| unsafe { CGEventGetIntegerValueField(event, field) };
         let out = &mut self.out;
         if button_goes(ty) == Some(false) {
-            *crate::lock(&UP_AT) = Some(unsafe { CGEventGetLocation(event) });
+            // Let go of on a client, it went up at no place here: a drag gone
+            // on to there ends over its own window, where the cursor is held.
+            let here = !self.engine.is_remote();
+            *crate::lock(&UP_AT) = here.then(|| unsafe { CGEventGetLocation(event) });
         }
         match ty {
             MOUSE_MOVED | LEFT_MOUSE_DRAGGED | RIGHT_MOUSE_DRAGGED | OTHER_MOUSE_DRAGGED => {
