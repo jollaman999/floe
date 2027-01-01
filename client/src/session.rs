@@ -3524,6 +3524,42 @@ mod tests {
         }
     }
 
+    /// A connection read on a thread of its own, to wait for a message for a
+    /// while: a read that times out may lose what came (see
+    /// [`proto::ConnReader::set_read_timeout`]).
+    struct Aside(mpsc::Receiver<Result<Msg, ProtoError>>, proto::ConnWriter);
+
+    impl Aside {
+        fn new(conn: Conn) -> Self {
+            conn.set_read_timeout(None).unwrap();
+            let (mut reader, writer) = conn.split();
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                loop {
+                    let r = reader.recv();
+                    let over = r.is_err();
+                    if tx.send(r).is_err() || over {
+                        return;
+                    }
+                }
+            });
+            Self(rx, writer)
+        }
+
+        fn send(&mut self, msg: &Msg) -> Result<(), ProtoError> {
+            self.1.send(msg)
+        }
+
+        /// What comes within `wait`.
+        fn within(&self, wait: Duration) -> Option<Msg> {
+            match self.0.recv_timeout(wait) {
+                Ok(r) => Some(r.expect("the connection ended")),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(e) => panic!("the connection ended: {e}"),
+            }
+        }
+    }
+
     /// The server of `cfg`, connected to.
     fn reach(cfg: &ClientConfig) -> (TcpStream, SocketAddr) {
         Dialer::default().connect(&cfg.server, &|| false).unwrap()
@@ -5703,22 +5739,10 @@ mod tests {
         *turn.1.lock().unwrap() = None;
         turn.0.store(false, Ordering::Release);
         let ended = Instant::now();
-        conn.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let closed = loop {
-            match conn.recv() {
-                Ok(_) => {}
-                Err(ProtoError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    assert!(ended.elapsed() < Duration::from_secs(5), "still open");
-                }
-                Err(_) => break Instant::now(),
-            }
-        };
+        while conn.recv().is_ok() {
+            assert!(ended.elapsed() < Duration::from_secs(5), "still open");
+        }
+        let closed = Instant::now();
         let found = turn.1.lock().unwrap().expect("the client never asked");
         let closed = closed - found;
         assert!(
@@ -6130,10 +6154,10 @@ mod tests {
             // One that does not ask (0.4) would end the connection.
             changes(false);
             changes(true);
-            conn.set_read_timeout(Some(Duration::from_millis(300)))
-                .unwrap();
-            assert!(conn.recv().is_err(), "told before it asked");
-            conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            conn.send(&Msg::Ping { t_us: 1 }).unwrap();
+            let first = next(&mut conn);
+            assert_eq!(first, Msg::Pong { t_us: 1 }, "told before it asked");
             let ask = |n| Msg::Helper(HelperNote::AskFront(n));
             let told = |n, own_ms| {
                 Msg::Helper(HelperNote::Front {
@@ -6232,16 +6256,16 @@ mod tests {
                 assert!(since.elapsed() < Duration::from_secs(5), "not in");
                 thread::sleep(Duration::from_millis(5));
             }
-            control
-                .set_read_timeout(Some(Duration::from_millis(500)))
-                .unwrap();
+            thread::sleep(Duration::from_millis(500));
+            control.send(&Msg::Ping { t_us: 2 }).unwrap();
             let mut notes = Vec::new();
-            while let Ok(m) = control.recv() {
-                if let Msg::Helper(n) = m {
-                    notes.push(n);
+            loop {
+                match control.recv().unwrap() {
+                    Msg::Pong { t_us: 2 } => return (id, notes),
+                    Msg::Helper(n) => notes.push(n),
+                    _ => {}
                 }
             }
-            (id, notes)
         };
         assert_eq!(said(false).1, []);
         let (id, notes) = said(true);
@@ -6282,27 +6306,25 @@ mod tests {
         };
         let key = |code, down| Msg::Key { code, down };
         let kept = || Msg::Helper(HelperNote::Kept);
-        let mut conn = accept(&listener);
+        let conn = accept(&listener);
         // Hears the client out until `done` says so of all it said, answering
         // its own pings only when `answer`. However long that takes on a
         // busy computer: what is waited for either comes or is missing.
-        let hear = |conn: &mut Conn, answer: bool, done: &mut dyn FnMut(&[Msg]) -> bool| {
-            conn.set_read_timeout(Some(Duration::from_millis(10)))
-                .unwrap();
+        let hear = |conn: &mut Aside, answer: bool, done: &mut dyn FnMut(&[Msg]) -> bool| {
             let (mut got, since) = (Vec::new(), Instant::now());
             while !done(&got) {
                 assert!(since.elapsed() < Duration::from_secs(10), "only {got:?}");
-                match conn.recv() {
-                    Ok(Msg::Ping { t_us }) if answer => {
+                match conn.within(Duration::from_millis(10)) {
+                    Some(Msg::Ping { t_us }) if answer => {
                         conn.send(&Msg::Pong { t_us }).unwrap();
                     }
-                    Ok(m) => got.push(m),
-                    Err(_) => {}
+                    Some(m) => got.push(m),
+                    None => {}
                 }
             }
             got
         };
-        let answered = |conn: &mut Conn, answer: bool, t_us| {
+        let answered = |conn: &mut Aside, answer: bool, t_us| {
             conn.send(&Msg::Ping { t_us }).unwrap();
             hear(conn, answer, &mut |got| {
                 // That its turn changed may get to the injector only now,
@@ -6318,7 +6340,7 @@ mod tests {
         };
         // Takes commands off the queue until `last` is there. They are not
         // applied yet: to the client they wait still.
-        let taken = |conn: &mut Conn, batch: &mut Vec<Cmd>, last: Cmd| {
+        let taken = |conn: &mut Aside, batch: &mut Vec<Cmd>, last: Cmd| {
             hear(conn, true, &mut |_| {
                 batch.extend(rx.try_iter());
                 batch.contains(&last)
@@ -6338,6 +6360,7 @@ mod tests {
         let (_, from) = first_to(&udp, &mut filter);
         let heard_on = udp.try_clone().unwrap();
         let mut motion = conn.motion_sender(udp, from);
+        let mut conn = Aside::new(conn);
         motion
             .send(proto::MOTION_PROBE, proto::MOTION_PROBE)
             .unwrap();
@@ -6976,22 +6999,10 @@ mod tests {
         // the grace of a turn.
         remote.store(true, Ordering::Release);
         let became = Instant::now();
-        conn.set_read_timeout(Some(Duration::from_millis(50)))
-            .unwrap();
-        let closed = loop {
-            match conn.recv() {
-                Ok(_) => {}
-                Err(ProtoError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    assert!(became.elapsed() < Duration::from_secs(5), "still open");
-                }
-                Err(_) => break became.elapsed(),
-            }
-        };
+        while conn.recv().is_ok() {
+            assert!(became.elapsed() < Duration::from_secs(5), "still open");
+        }
+        let closed = became.elapsed();
         assert!(
             closed < TURN_POLL * 3 + SCHED_SLACK,
             "closed {closed:?} after it became remote"

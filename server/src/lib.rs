@@ -10688,24 +10688,29 @@ mod tests {
     }
 
     /// Nothing but pings, which are answered, and `DragExits` comes on `c`
-    /// for `ms` milliseconds.
+    /// for `ms` milliseconds: known by what comes before the answers to its
+    /// own pings. A read that times out may lose what came (see
+    /// [`proto::ConnReader::set_read_timeout`]).
     fn quiet(c: &mut Conn, ms: u64) {
         let until = Instant::now() + Duration::from_millis(ms);
-        c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-        while Instant::now() < until {
-            match c.recv() {
-                Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
-                Ok(Msg::DragExits { .. }) => {}
-                Ok(m) => panic!("unexpected {m:?}"),
-                Err(ProtoError::Io(e))
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
-                Err(e) => panic!("connection lost: {e}"),
-            }
-        }
         c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for n in 1.. {
+            let over = Instant::now() >= until;
+            c.send(&Msg::Ping { t_us: n }).unwrap();
+            loop {
+                match c.recv() {
+                    Ok(Msg::Pong { t_us }) if t_us == n => break,
+                    Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
+                    Ok(Msg::DragExits { .. }) => {}
+                    Ok(m) => panic!("unexpected {m:?}"),
+                    Err(e) => panic!("connection lost: {e}"),
+                }
+            }
+            if over {
+                return;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// One client, "a", on the right of the server, with a scripted
@@ -11507,8 +11512,8 @@ mod tests {
             wait_for("the client", || watch.get().clients.len() == 1);
             let h = hello_as(addr, "a", 1920, 1080, true).0;
             let _sockets = [&u, &h].map(|c| punch_with(c, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE));
-            let stopped = Arc::new(AtomicBool::new(false));
-            let user = answering_until(u, stopped.clone());
+            let gate = Arc::default();
+            let (_user, user_say) = answering_held(u, &gate, true);
             let (helper, say) = answering(h);
             says(&say, note(HelperNote::Hears));
             says(&say, Msg::Turn { mine: true });
@@ -11516,16 +11521,14 @@ mod tests {
             script.send(Input::Key(0x41, 0x1E, true)).unwrap();
             script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
             input_until(&helper, &left(true), 0);
-            let mut user = Some(user);
-            let quiet = (does != User::Answers).then(|| {
-                stopped.store(true, Ordering::Release);
-                user.take().unwrap().join().unwrap()
-            });
+            let _quiet = (does != User::Answers).then(|| lock(&gate));
             lock(&say).shutdown().unwrap();
             thread::sleep(Duration::from_millis(200));
             script.send(Input::Raw(1, 0)).unwrap();
             thread::sleep(Duration::from_millis(500));
-            let _quiet = quiet.filter(|_| does == User::Silent);
+            if does == User::Gone {
+                lock(&user_say).shutdown().unwrap();
+            }
             thread::sleep(Duration::from_millis(200));
 
             let h = hello_as(addr, "a", 1920, 1080, true).0;
@@ -11552,7 +11555,6 @@ mod tests {
             } else {
                 assert_eq!(kept, None, "{does:?}: {got:?}");
             }
-            stopped.store(true, Ordering::Release);
         }
     }
 
@@ -12276,22 +12278,25 @@ mod tests {
         assert_eq!(next_got(&two.a), note(HelperNote::Kept));
     }
 
-    /// Client "a" answers pings until told to stop, as a process that hangs
-    /// with its connection open.
-    fn answering_until(mut c: Conn, stopped: Arc<AtomicBool>) -> thread::JoinHandle<Conn> {
-        thread::spawn(move || {
-            c.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-            while !stopped.load(Ordering::Acquire) {
-                match c.recv() {
-                    Ok(Msg::Ping { t_us }) => c.send(&Msg::Pong { t_us }).unwrap(),
-                    Ok(Msg::Helper(HelperNote::AskFront(n))) => {
-                        c.send(&front_told(n, u32::MAX)).unwrap();
-                    }
-                    _ => {}
-                }
-            }
-            c
-        })
+    /// [`answering`] for a Floe that hangs with its connection open for as
+    /// long as `gate` is held: it reads nothing, and what it read before is
+    /// through once that is taken. If `own`, as [`answering_own`].
+    fn answering_held(
+        client: Conn,
+        gate: &Arc<Mutex<()>>,
+        own: bool,
+    ) -> (Got, Arc<Mutex<ConnWriter>>) {
+        let (mut reader, writer) = client.split();
+        answering_front(move || reader.recv(), writer, own, gate.clone())
+    }
+
+    /// The words among what `got` has by now, each with what had been sent.
+    fn words_of(got: &Got) -> Vec<(u64, u64)> {
+        let word = |(_, m)| match m {
+            Ok(Msg::Helper(HelperNote::Word { word, sent })) => Some((word, sent)),
+            _ => None,
+        };
+        got.try_iter().filter_map(word).collect()
     }
 
     #[test]
@@ -12304,8 +12309,8 @@ mod tests {
         let (user, _user_say) = answering(u);
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let hung = answering_until(h, stopped.clone());
+        let gate = Arc::default();
+        let (helper, _helper_say) = answering_held(h, &gate, true);
         assert_eq!(next_got(&user), note(HelperNote::On));
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Local(1919, 300)).unwrap();
@@ -12314,9 +12319,8 @@ mod tests {
         let phase = std::time::UNIX_EPOCH.elapsed().unwrap().subsec_millis() % 200;
         thread::sleep(PING_QUICK * 2 + Duration::from_millis(phase.into()));
 
-        stopped.store(true, Ordering::Release);
-        let hung = hung.join().unwrap();
-        hung.set_read_timeout(None).unwrap();
+        let hangs = lock(&gate);
+        input_of(&helper, 0);
         // Goes to it all the same, and in only once it gets on again.
         script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         let since = Instant::now();
@@ -12336,7 +12340,7 @@ mod tests {
 
         // Its connection stays. Once it answers, it looks at the key it had
         // yet to press as it has the input again.
-        let (helper, _say) = answering(hung);
+        drop(hangs);
         let kept = |m: &Msg| *m == note(HelperNote::Kept);
         wait_moving(&script, &user, kept);
         wait_moving(&script, &helper, kept);
@@ -12378,8 +12382,8 @@ mod tests {
         let (user, _user_say) = answering_own(u);
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let hung = answering_until(h, stopped.clone());
+        let gate = Arc::default();
+        let (_helper, helper_say) = answering_held(h, &gate, true);
         assert_eq!(next_got(&user), note(HelperNote::On));
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Local(1919, 300)).unwrap();
@@ -12387,12 +12391,11 @@ mod tests {
         // Known to have gone in before it hangs: nothing to look at.
         script.send(Input::Key(0x42, 0x30, true)).unwrap();
         thread::sleep(PING_QUICK * 3);
-        stopped.store(true, Ordering::Release);
-        let hung = hung.join().unwrap();
+        let _hangs = lock(&gate);
         script.send(Input::Key(0x41, 0x1E, true)).unwrap();
         wait_moving(&script, &user, |m| matches!(m, Msg::Late { .. }));
         script.send(Input::Key(0x41, 0x1E, false)).unwrap();
-        drop(hung);
+        lock(&helper_say).shutdown().unwrap();
         wait_moving(&script, &user, |m| *m == note(HelperNote::Off));
 
         // It gets on, lost its connection and is there again.
@@ -12444,31 +12447,15 @@ mod tests {
             let (user, user_say) = answering(u);
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
-            let stopped = Arc::new(AtomicBool::new(false));
-            let hung = {
-                let stopped = stopped.clone();
-                if front == Front::Secure {
-                    // The helper let go of it later, so it goes over there.
-                    says(&user_say, Msg::Turn { mine: false });
-                    for mine in [false, true] {
-                        h.send(&Msg::Turn { mine }).unwrap();
-                    }
+            if front == Front::Secure {
+                // The helper let go of it later, so it goes over there.
+                says(&user_say, Msg::Turn { mine: false });
+                for mine in [false, true] {
+                    h.send(&Msg::Turn { mine }).unwrap();
                 }
-                thread::spawn(move || {
-                    h.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-                    let mut given = None;
-                    while !stopped.load(Ordering::Acquire) {
-                        match h.recv() {
-                            Ok(Msg::Ping { t_us }) => h.send(&Msg::Pong { t_us }).unwrap(),
-                            Ok(Msg::Helper(HelperNote::Word { word, sent })) => {
-                                given = Some((word, sent));
-                            }
-                            _ => {}
-                        }
-                    }
-                    (h, given)
-                })
-            };
+            }
+            let gate = Arc::default();
+            let (helper, _helper_say) = answering_held(h, &gate, false);
             assert_eq!(next_got(&user), note(HelperNote::On));
             assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
             if front != Front::Untold {
@@ -12479,9 +12466,9 @@ mod tests {
             assert_eq!(next_got(&user), note(HelperNote::Here));
             script.send(Input::Key(0x42, 0x30, true)).unwrap();
             thread::sleep(PING_QUICK * 3);
-            stopped.store(true, Ordering::Release);
-            let (mut hung, given) = hung.join().unwrap();
-            let (word, sent) = given.expect("a word as the cursor enters");
+            let hangs = lock(&gate);
+            let words = words_of(&helper);
+            let &(word, sent) = words.last().expect("a word as the cursor enters");
             assert_eq!(sent, 0);
             for down in [true, false] {
                 script.send(Input::Key(0x41, 0x1E, down)).unwrap();
@@ -12536,14 +12523,14 @@ mod tests {
                 assert!(told.is_empty() && keys.is_empty(), "{told:?} {keys:?}");
             }
             // The helper lets go of these itself, once it gets on.
+            drop(hangs);
             let mut lets_go = Vec::new();
-            loop {
-                match hung.recv().unwrap() {
-                    Msg::Helper(HelperNote::LetGo { code }) => lets_go.push(code),
-                    Msg::Helper(HelperNote::Kept) => break,
-                    _ => {}
+            wait_got(&helper, 5, |m| {
+                if let Msg::Helper(HelperNote::LetGo { code }) = m {
+                    lets_go.push(code);
                 }
-            }
+                (m == note(HelperNote::Kept)).then_some(())
+            });
             lets_go.sort_unstable();
             assert_eq!(lets_go, if knows { vec![] } else { vec![30, 48] });
             let Some(Msg::Late {
@@ -12668,23 +12655,8 @@ mod tests {
         let (user, user_say) = answering(u);
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
-        let (stopped, words) = (Arc::new(AtomicBool::new(false)), Arc::default());
-        let hung = {
-            let (stopped, words) = (stopped.clone(), Arc::<Mutex<Vec<_>>>::clone(&words));
-            thread::spawn(move || {
-                h.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-                while !stopped.load(Ordering::Acquire) {
-                    match h.recv() {
-                        Ok(Msg::Ping { t_us }) => h.send(&Msg::Pong { t_us }).unwrap(),
-                        Ok(Msg::Helper(HelperNote::Word { word, sent })) => {
-                            lock(&words).push((word, sent));
-                        }
-                        _ => {}
-                    }
-                }
-                h
-            })
-        };
+        let gate = Arc::default();
+        let (helper, _helper_say) = answering_held(h, &gate, false);
         assert_eq!(next_got(&user), note(HelperNote::On));
         assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
         says(&user_say, front_told(0, 1));
@@ -12702,8 +12674,7 @@ mod tests {
         // This one went in, and is down still.
         script.send(Input::Key(0x10, 42, true)).unwrap();
         thread::sleep(PING_QUICK * 3);
-        stopped.store(true, Ordering::Release);
-        let _hung = hung.join().unwrap();
+        let _hangs = lock(&gate);
         for down in [true, false] {
             script.send(Input::Key(0x41, 0x1E, down)).unwrap();
         }
@@ -12720,7 +12691,7 @@ mod tests {
             }
             late.is_some()
         });
-        let words = lock(&words).clone();
+        let words = words_of(&helper);
         assert_eq!(words.len(), 2, "one more as its own window is in front");
         assert!(words.iter().all(|&(_, sent)| sent == 0));
         assert_eq!(late, Some((words[1].0, 2)));
@@ -12912,20 +12883,8 @@ mod tests {
         };
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let hung = {
-            let stopped = stopped.clone();
-            thread::spawn(move || {
-                h.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
-                while !stopped.load(Ordering::Acquire) {
-                    if let Ok(Msg::Ping { t_us }) = h.recv() {
-                        h.send(&Msg::Pong { t_us }).unwrap();
-                    }
-                }
-                h.set_read_timeout(None).unwrap();
-                h
-            })
-        };
+        let gate = Arc::default();
+        let (helper, _helper_say) = answering_held(h, &gate, false);
         assert_eq!(next_got(&user), note(HelperNote::On));
         let tells = |n| front_told(n, 5000);
         assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
@@ -12934,8 +12893,8 @@ mod tests {
         script.send(Input::Local(1919, 300)).unwrap();
         assert_eq!(next_got(&user), note(HelperNote::Here));
         thread::sleep(PING_QUICK * 3);
-        stopped.store(true, Ordering::Release);
-        let h = hung.join().unwrap();
+        let hangs = lock(&gate);
+        input_of(&helper, 0);
         for down in [true, false] {
             script.send(Input::Key(0x41, 0x1E, down)).unwrap();
         }
@@ -12946,7 +12905,7 @@ mod tests {
             matches!(m, Msg::Late { .. })
         });
         helper_on.store(true, Ordering::Release);
-        let (helper, _helper_say) = answering(h);
+        drop(hangs);
         let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
         // The one from before it hung.
         wait_got(&helper, 5, |m| (m == note(HelperNote::Kept)).then_some(m));
@@ -12998,8 +12957,8 @@ mod tests {
             };
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
-            let stopped = Arc::new(AtomicBool::new(false));
-            let hung = answering_until(h, stopped.clone());
+            let gate = Arc::default();
+            let (helper, _helper_say) = answering_held(h, &gate, true);
             assert_eq!(next_got(&user), note(HelperNote::On));
             let tells = |n| front_told(n, 5000);
             assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
@@ -13008,9 +12967,8 @@ mod tests {
             script.send(Input::Local(1919, 300)).unwrap();
             assert_eq!(next_got(&user), note(HelperNote::Here));
             thread::sleep(PING_QUICK * 3);
-            stopped.store(true, Ordering::Release);
-            let h = hung.join().unwrap();
-            h.set_read_timeout(None).unwrap();
+            let hangs = lock(&gate);
+            input_of(&helper, 0);
             for down in [true, false] {
                 script.send(Input::Key(0x41, 0x1E, down)).unwrap();
             }
@@ -13026,7 +12984,7 @@ mod tests {
             // no sooner than now. On a slow computer all of that may be over
             // before the helper was told that the input is elsewhere.
             let back = Instant::now();
-            let (helper, _helper_say) = answering(h);
+            drop(hangs);
             let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
             wait_got(&helper, 5, |m| (m == note(HelperNote::Kept)).then_some(m));
             while back.elapsed() < HANG / 2 {
@@ -13195,18 +13153,26 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn closed_soon(c: &mut Conn) -> bool {
         let deadline = Instant::now() + Duration::from_secs(5);
-        c.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = c.send(&Msg::Ping { t_us: 1 });
         while Instant::now() < deadline {
             match c.recv() {
                 Ok(Msg::Ping { t_us }) => {
                     let _ = c.send(&Msg::Pong { t_us });
+                }
+                Ok(Msg::Pong { .. }) => {
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = c.send(&Msg::Ping { t_us: 1 });
                 }
                 Ok(_) => {}
                 Err(ProtoError::Io(e))
                     if matches!(
                         e.kind(),
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) => {}
+                    ) =>
+                {
+                    return false;
+                }
                 Err(_) => return true,
             }
         }
@@ -13938,20 +13904,21 @@ mod tests {
         recv: impl FnMut() -> Result<Msg, ProtoError> + Send + 'static,
         writer: ConnWriter,
     ) -> (Got, Arc<Mutex<ConnWriter>>) {
-        answering_front(recv, writer, false)
+        answering_front(recv, writer, false, Arc::default())
     }
 
     /// [`answering`] for a user's Floe with only its user's windows in front,
     /// which says so (`own`).
     fn answering_own(client: Conn) -> (Got, Arc<Mutex<ConnWriter>>) {
         let (mut reader, writer) = client.split();
-        answering_front(move || reader.recv(), writer, true)
+        answering_front(move || reader.recv(), writer, true, Arc::default())
     }
 
     fn answering_front(
         mut recv: impl FnMut() -> Result<Msg, ProtoError> + Send + 'static,
         writer: ConnWriter,
         own: bool,
+        gate: Arc<Mutex<()>>,
     ) -> (Got, Arc<Mutex<ConnWriter>>) {
         let writer = Arc::new(Mutex::new(writer));
         let (tx, rx) = mpsc::channel();
@@ -13960,6 +13927,7 @@ mod tests {
             let mut joiner = proto::ClipJoiner::new();
             loop {
                 let r = recv();
+                let _gate = lock(&gate);
                 let now = Instant::now();
                 let m = match r {
                     Ok(Msg::Ping { t_us }) => {
