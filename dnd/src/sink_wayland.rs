@@ -70,6 +70,18 @@
 //! drop target strips leave it alone. On GNOME the toplevel is full
 //! screen: the cursor comes back at the screen edge, where the dock or the
 //! top bar may be.
+//!
+//! On KWin the server's capture goes on until the surface is under the
+//! cursor, and the press goes in as the capture ends (`Kept` in the server's
+//! `linux`): the user's button-up is told to the capture until then and to
+//! the surface after. One the surface gets before the press means nobody
+//! holds the drag that press starts, which is let go of over its target as
+//! above. KWin also keeps a drag over the surface it began on, which is
+//! gone, until the cursor moves: the sink has it look again
+//! ([`Held::nudge`]). A drag dropped before the window under the cursor
+//! could take it, by the user or by a server that knew of the button-up
+//! already, is not lost either: it begins again, once, with the button put
+//! in down, and is let go of over its target.
 
 use std::fs::File;
 use std::io::Write;
@@ -170,6 +182,12 @@ pub struct Held {
     pub click: Arc<dyn Fn(u64) + Send + Sync>,
     /// Puts button `n` (`proto::BUTTON_*`) of the drag in, down or up.
     pub press: Arc<dyn Fn(u64, u8, bool) + Send + Sync>,
+    /// On KWin: has it look again at what is under the cursor, which it
+    /// does not on its own while the cursor rests. There the surface is
+    /// told of the user's button-up too, and a drag dropped before the
+    /// window under the cursor could take it begins again (see the module
+    /// comment).
+    pub nudge: Option<Stir>,
 }
 
 impl Held {
@@ -268,6 +286,7 @@ impl WaylandSink {
         let (click, press) = held.unzip();
         let press = press.or_else(|| self.press.clone());
         let stir = self.stir.clone();
+        let nudge = self.held.as_ref().and_then(|h| h.nudge.clone());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (tx, rx, wake) = Cmds::new()?;
         let kept = Arc::new(Kept::default());
@@ -286,6 +305,7 @@ impl WaylandSink {
                         st.asks = Asks::new(ready);
                         st.press = press;
                         st.stir = stir;
+                        st.nudge = nudge;
                         st.taking = said;
                         st.off = off;
                         st.settling = Some(settling);
@@ -470,6 +490,11 @@ struct St {
     again: Option<Instant>,
     press: Option<Press>,
     stir: Option<Stir>,
+    /// On a server: see [`Held::nudge`].
+    nudge: Option<Stir>,
+    /// The drag is over the surface it began on, which is gone: the
+    /// compositor has not looked yet at what is under the cursor.
+    on_own: bool,
     /// On a client: the press went in again.
     repressed: bool,
     /// The button put in here and to go up again.
@@ -526,6 +551,8 @@ impl St {
             again: None,
             press: None,
             stir: None,
+            nudge: None,
+            on_own: false,
             repressed: false,
             down: None,
             pressed: None,
@@ -702,6 +729,19 @@ impl St {
         self.phase = Phase::Dragging;
     }
 
+    /// Whether the drop that is told now was made before the window under
+    /// the cursor could take the drag, and the drag begins again for it (see
+    /// [`Grip::again`]): it is over its own surface still, or came over
+    /// another just now.
+    fn begins_again(&mut self, now: Instant) -> bool {
+        self.nudge.is_some()
+            && (self.on_own || self.said.just_came(now))
+            && self.phase == Phase::Dragging
+            && self.press.is_some()
+            && !self.off.load(Ordering::SeqCst)
+            && self.grip.again()
+    }
+
     /// Puts the drag's button in down, to go up over its target.
     fn hold(&mut self) {
         if let (Some(press), Some(n)) = (&self.press, self.grip.button.and_then(proto_button)) {
@@ -787,6 +827,9 @@ struct Grip {
     /// The button is up but for the one put in, which is to go up once the
     /// drag is over its target.
     gone_up: bool,
+    /// On a server whose compositor tells of each button: this one went up
+    /// on the surface before the press put in came.
+    up_first: Option<u32>,
 }
 
 impl Grip {
@@ -802,8 +845,9 @@ impl Grip {
         if !self.clicked {
             if down {
                 self.button = Some(code);
-                // Counted, it would not come with the user's button down.
-                self.gone_up = self.counted;
+                // Counted, it would not come with the user's button down;
+                // nor is that one down that went up here before.
+                self.gone_up = self.counted || self.up_first == Some(code);
                 return Do::Start;
             }
             return Do::Nothing;
@@ -828,6 +872,23 @@ impl Grip {
     fn up(&mut self) -> Do {
         self.gone_up = true;
         Do::Hold
+    }
+
+    /// The user's button `code` went up on the armed surface of a server,
+    /// where the press put in has yet to come: nobody holds the drag that
+    /// one starts.
+    fn up_before(&mut self, code: u32) {
+        if !self.counted && !self.clicked && !self.gone_up {
+            self.up_first = Some(code);
+        }
+    }
+
+    /// Whether a drag that was dropped before its target could take it
+    /// begins again, held by the button put in. Once for a drag.
+    fn again(&mut self) -> bool {
+        let again = !self.counted && !self.gone_up && self.button.is_some();
+        self.gone_up |= again;
+        again
     }
 }
 
@@ -907,6 +968,9 @@ struct Said {
     left: Option<Instant>,
     /// No window is under the cursor (see [`BARE`]).
     bare: bool,
+    /// When the last `target` of no type came: of none, or an empty one
+    /// (KWin).
+    none: Option<Instant>,
 }
 
 impl Said {
@@ -916,6 +980,16 @@ impl Said {
         if mime.is_none() {
             self.left = Some(now);
         }
+        if mime.is_none_or(str::is_empty) {
+            self.none = Some(now);
+        }
+    }
+
+    /// Whether the surface under the cursor, which does not take the drag,
+    /// may not have answered yet: the drag came over it less than
+    /// [`ANSWER_WAIT`] ago.
+    fn just_came(&self, now: Instant) -> bool {
+        self.taking(now) != Some(true) && self.none.is_some_and(|t| now < t + ANSWER_WAIT)
     }
 
     fn action(&mut self, action: DndAction) {
@@ -1058,6 +1132,11 @@ fn run(
                 // KWin takes the surface that is gone for the one under the
                 // cursor until the cursor moves.
                 stir();
+            } else if st.stirred.is_none_or(|t| t.elapsed() >= POLL)
+                && let Some(nudge) = &st.nudge
+            {
+                nudge();
+                st.stirred = Some(Instant::now());
             }
         }
         // The user's own button-up, which no one waited for.
@@ -1074,7 +1153,7 @@ fn run(
             if settles != Settles::Done
                 && st.down.is_none()
                 && st.stirred.is_none_or(|t| t.elapsed() >= POLL)
-                && let Some(stir) = &st.stir
+                && let Some(stir) = st.stir.as_ref().or(st.nudge.as_ref())
             {
                 stir();
                 st.stirred = Some(Instant::now());
@@ -1121,7 +1200,9 @@ fn run(
             st.took = Some(false);
             break;
         }
-        if armed_at.is_some_and(|t| t.elapsed() >= PRESS_WAIT) && st.phase == Phase::Armed {
+        // From when it began again, if it did.
+        let armed = armed_at.max(st.again.filter(|_| armed_at.is_some()));
+        if armed.is_some_and(|t| t.elapsed() >= PRESS_WAIT) && st.phase == Phase::Armed {
             (st.log)(format_args!(
                 "drag: the button-down did not come; drag called off"
             ));
@@ -1137,9 +1218,16 @@ fn run(
         if st.phase == Phase::Done {
             break;
         }
-        if let Err(e) = queue.dispatch_pending(&mut st) {
-            (st.log)(format_args!("drag: Wayland: {e}"));
-            break;
+        match queue.dispatch_pending(&mut st) {
+            // On KWin, where the server's capture goes on until the press is
+            // to go in: what they changed is looked at before the wait, not
+            // after it.
+            Ok(n) if n > 0 && st.nudge.is_some() => continue,
+            Ok(_) => {}
+            Err(e) => {
+                (st.log)(format_args!("drag: Wayland: {e}"));
+                break;
+            }
         }
         if let Err(e) = exchange(&conn, &queue, Some(wake), Some(POLL)) {
             (st.log)(format_args!("drag: Wayland connection lost: {e}"));
@@ -1237,17 +1325,22 @@ impl Dispatch<wl_buffer::WlBuffer, ()> for St {
 
 impl Dispatch<wl_data_device::WlDataDevice, ()> for St {
     fn event(
-        _: &mut Self,
+        st: &mut Self,
         _: &wl_data_device::WlDataDevice,
         ev: wl_data_device::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // Offers made to Floe itself (its own drag passing over the surface
-        // before it is unmapped, the clipboard) are not taken.
-        if let wl_data_device::Event::DataOffer { id } = ev {
-            id.destroy();
+        match ev {
+            // Offers made to Floe itself (its own drag passing over the
+            // surface before it is unmapped, the clipboard) are not taken.
+            wl_data_device::Event::DataOffer { id } => id.destroy(),
+            wl_data_device::Event::Enter { surface, .. } => {
+                st.on_own = st.surface.as_ref() == Some(&surface);
+            }
+            wl_data_device::Event::Leave => st.on_own = false,
+            _ => {}
         }
     }
 
@@ -1392,6 +1485,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for St {
                 ..
             } if BUTTONS.contains(&button) => {
                 let down = state == wl_pointer::ButtonState::Pressed;
+                if st.nudge.is_some() && st.phase == Phase::Armed && !down {
+                    st.grip.up_before(button);
+                }
                 let act = match st.phase {
                     Phase::Armed => st.grip.armed(button, down),
                     Phase::Starting => st.grip.starting(button, down),
@@ -1432,7 +1528,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
         ev: wl_data_source::Event,
         _: &(),
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if st.source.as_ref() != Some(source) {
             // Of a drag that did not start: KWin calls that one off right
@@ -1454,6 +1550,14 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for St {
             } => {
                 st.said.action(action);
                 st.taking.set(st.said.taking(Instant::now()));
+            }
+            wl_data_source::Event::DndDropPerformed if st.begins_again(Instant::now()) => {
+                (st.log)(format_args!(
+                    "drag: let go before the window under the cursor could take it; it begins again"
+                ));
+                st.on_own = false;
+                st.said = Said::default();
+                st.map_again(qh);
             }
             wl_data_source::Event::DndDropPerformed => {
                 st.dropped = true;
@@ -1728,6 +1832,7 @@ mod tests {
             ended: Arc::new(move |id, d| e.lock().unwrap().push((id, Some(d)))),
             click: Arc::new(move |id| c.lock().unwrap().push((id, None))),
             press: Arc::new(move |id, _, down| p.lock().unwrap().push((id, Some(down)))),
+            nudge: None,
         };
         let (ended, (click, press)) = held.of_drag();
         held.drag.store(2, Ordering::Release);
@@ -1756,6 +1861,7 @@ mod tests {
             clicked,
             button: clicked.then_some(LEFT),
             gone_up: false,
+            up_first: None,
         };
         // On a client or KWin: the user's button-up drops it.
         let mut g = grip(false, false);
@@ -1802,6 +1908,139 @@ mod tests {
         let mut g = grip(true, true);
         assert_eq!(g.armed(LEFT, true), Do::Nothing);
         assert_eq!(g.armed(LEFT, false), Do::Hold);
+    }
+
+    #[test]
+    fn a_servers_drag_let_go_before_its_press_came_is_held_by_that_press() {
+        const LEFT: u32 = 0x110;
+        const RIGHT: u32 = 0x111;
+        // KWin: the user's button-up reaches the surface, and the press put
+        // in comes after it.
+        let mut g = Grip::default();
+        g.up_before(LEFT);
+        assert_eq!(g.armed(LEFT, true), Do::Start);
+        assert!(g.gone_up, "nobody else holds it");
+        // Another button's.
+        let mut g = Grip::default();
+        g.up_before(RIGHT);
+        assert_eq!(g.armed(LEFT, true), Do::Start);
+        assert!(!g.gone_up);
+        // GNOME tells of the last release only, and a click has its own.
+        for (counted, clicked) in [(true, false), (false, true)] {
+            let mut g = Grip {
+                counted,
+                clicked,
+                ..Grip::default()
+            };
+            g.up_before(LEFT);
+            assert_eq!(g.up_first, None);
+        }
+
+        // Dropped on its own surface: it begins again, once, held by the
+        // press asked for.
+        let mut g = Grip::default();
+        assert!(!g.again(), "no press came");
+        assert_eq!(g.armed(LEFT, true), Do::Start);
+        assert!(g.again() && g.gone_up);
+        assert!(!g.again());
+        assert_eq!(g.armed(LEFT, false), Do::Nothing);
+        assert_eq!(g.armed(LEFT, true), Do::Start);
+        let mut g = Grip {
+            counted: true,
+            button: Some(LEFT),
+            ..Grip::default()
+        };
+        assert!(!g.again());
+
+        let mut st = St::new(String::new(), |_| {}, Some(Arc::new(|| {})));
+        st.press = Some(Arc::new(|_, _| {}));
+        st.phase = Phase::Dragging;
+        st.grip.button = Some(LEFT);
+        st.on_own = true;
+        assert!(!st.begins_again(Instant::now()), "not on KWin");
+        st.on_own = false;
+        st.nudge = Some(Arc::new(|| {}));
+        st.grip.button = Some(LEFT);
+        let now = Instant::now();
+        assert!(!st.begins_again(now), "over a window: the user's drop");
+        st.on_own = true;
+        assert!(st.begins_again(now));
+        assert!(!st.begins_again(now));
+        // Over a window that had no time to answer; KWin tells of no type
+        // with an empty one.
+        for none in [None, Some("")] {
+            st.grip = Grip {
+                button: Some(LEFT),
+                ..Grip::default()
+            };
+            st.on_own = false;
+            st.said.target(none, now);
+            st.said.action(DndAction::empty());
+            assert!(!st.begins_again(now + ANSWER_WAIT), "it had");
+            assert!(st.begins_again(now + ANSWER_WAIT / 2));
+        }
+        st.grip.gone_up = false;
+        st.said.target(Some(URI_LIST), now);
+        st.said.action(DndAction::Copy);
+        assert!(!st.begins_again(now), "taken");
+    }
+
+    #[test]
+    fn what_an_event_changed_is_looked_at_before_the_wait() {
+        use std::io::Write as _;
+        let mut least = Duration::MAX;
+        for _ in 0..5 {
+            let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+            let conn = match Connection::from_socket(ours) {
+                Err(e @ wayland_client::ConnectError::NoWaylandLib) => {
+                    eprintln!("no libwayland-client here ({e}): test skipped");
+                    return;
+                }
+                c => c.unwrap(),
+            };
+            let queue = conn.new_event_queue();
+            let mut st = St::new(String::new(), |_| {}, None);
+            let (settling, settled) = mpsc::channel();
+            // The compositor has yet to answer after the drag's start; its
+            // target takes it.
+            st.phase = Phase::Starting;
+            st.starts = 1;
+            st.said.target(Some(URI_LIST), Instant::now());
+            st.said.action(DndAction::Copy);
+            st.settling = Some(settling);
+            st.nudge = Some(Arc::new(|| {}));
+            let answer = conn.display().sync(&queue.handle(), Started(1));
+            let (ready, _begun) = mpsc::sync_channel(1);
+            let (tx, rx, wake) = Cmds::new().unwrap();
+            let drag = thread::spawn(move || {
+                run(
+                    conn,
+                    queue,
+                    st,
+                    &ready,
+                    (&rx, &wake),
+                    &mut Told(None),
+                    &Kept::default(),
+                );
+            });
+            thread::sleep(3 * POLL);
+            assert_eq!(settled.try_recv(), Err(mpsc::TryRecvError::Empty));
+            // `wl_callback.done`.
+            let done = [answer.id().protocol_id(), 12 << 16, 0].map(u32::to_ne_bytes);
+            let t = Instant::now();
+            theirs.write_all(&done.concat()).unwrap();
+            let told: Result<(), _> = settled.recv_timeout(Duration::from_secs(5));
+            assert_eq!(told, Err(mpsc::RecvTimeoutError::Disconnected));
+            least = least.min(t.elapsed());
+            tx.send(Cmd::Cancel);
+            drag.join().unwrap();
+            if least < POLL / 2 {
+                break;
+            }
+        }
+        // Not a wait later, with nothing more to come: a press that waits
+        // for the surface goes in that much later.
+        assert!(least < POLL / 2, "{least:?}");
     }
 
     #[test]
@@ -1884,6 +2123,7 @@ mod tests {
                 clicked: false,
                 button: evdev(proto::BUTTON_LEFT),
                 gone_up,
+                up_first: None,
             };
             st.pressed = Some((proto::BUTTON_LEFT, Instant::now()));
             let (ready, _begun) = mpsc::sync_channel(1);

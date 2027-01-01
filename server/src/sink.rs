@@ -321,7 +321,16 @@ fn open_portal_sink(
             return;
         }
         down.store(button, Ordering::Release);
-        if let Err(e) = crate::remote_desktop::button(button, true) {
+        let put = if crate::remote_desktop::on_kwin() {
+            down_again(
+                button,
+                crate::remote_desktop::let_go,
+                crate::remote_desktop::button,
+            )
+        } else {
+            crate::remote_desktop::button(button, true)
+        };
+        if let Err(e) = put {
             down.store(NONE, Ordering::Release);
             log(format_args!(
                 "file drag from a client: press: {e}; drag called off"
@@ -329,11 +338,15 @@ fn open_portal_sink(
             not_pressed(id, false);
         }
     });
+    // A move by nothing: KWin looks under the cursor for it.
+    let nudge: Option<dnd::sink_wayland::Stir> = crate::remote_desktop::on_kwin()
+        .then(|| Arc::new(|| crate::remote_desktop::push(vec![(0, 0)])) as _);
     let held = dnd::sink_wayland::Held {
         drag: drag.clone(),
         ended: ended.clone(),
         click,
         press,
+        nudge,
     };
     let sink = Box::new(Pressed {
         inner: Box::new(dnd::sink_wayland::WaylandSink::held(log, held)),
@@ -1381,6 +1394,98 @@ impl DragSink for Pressed {
 #[cfg(target_os = "linux")]
 const NONE: u8 = u8::MAX;
 
+/// Puts `button` in down for a drag that begins again. Up first: KWin drops
+/// a press of a button it has down from here already, as the drag's first
+/// press is still when the user's own button-up ended that drag.
+#[cfg(target_os = "linux")]
+fn down_again(
+    button: u8,
+    let_go: impl Fn(u8),
+    put: impl Fn(u8, bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let_go(button);
+    put(button, true)
+}
+
+/// How long the press of a drag waits at most for the capture to be let go
+/// of ([`Keeps`]): the capture lets go on its own well before.
+#[cfg(target_os = "linux")]
+const KEEP_ASK: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// The input capture kept for a file drag that comes back from a client
+/// (see `linux::Kept`), and the press of the drag, which would go to the
+/// capture and not to the drag's surface while it is: the press asks, the
+/// capture lets go, and the press goes in then.
+#[cfg(target_os = "linux")]
+pub(crate) struct Keeps {
+    state: Mutex<Keep>,
+    freed: std::sync::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+enum Keep {
+    Free,
+    /// Kept; what wakes the capture's thread.
+    Kept(Box<dyn Fn() + Send>),
+    /// The press waits.
+    Asked,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) static KEEPS: Keeps = Keeps::new();
+
+#[cfg(target_os = "linux")]
+impl Keeps {
+    const fn new() -> Keeps {
+        Keeps {
+            state: Mutex::new(Keep::Free),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// The capture is kept from now on; `wake` has its thread look at
+    /// [`Keeps::asked`].
+    pub(crate) fn keep(&self, wake: Box<dyn Fn() + Send>) {
+        *lock(&self.state) = Keep::Kept(wake);
+    }
+
+    /// Whether the press waits for the capture to be let go of.
+    pub(crate) fn asked(&self) -> bool {
+        matches!(*lock(&self.state), Keep::Asked)
+    }
+
+    /// The capture is let go of, or gone.
+    pub(crate) fn free(&self) {
+        *lock(&self.state) = Keep::Free;
+        self.freed.notify_all();
+    }
+
+    /// Waits until the capture is not kept, `most` at most. Returns at once
+    /// when it is not.
+    fn ask(&self, most: std::time::Duration) {
+        let mut state = lock(&self.state);
+        match std::mem::replace(&mut *state, Keep::Asked) {
+            Keep::Free => *state = Keep::Free,
+            Keep::Asked => {}
+            Keep::Kept(wake) => wake(),
+        }
+        let until = std::time::Instant::now() + most;
+        while !matches!(*state, Keep::Free) {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                // Not waited for again: the press after this one goes in
+                // at once.
+                *state = Keep::Free;
+                break;
+            }
+            state = match self.freed.wait_timeout(state, left) {
+                Ok((s, _)) => s,
+                Err(e) => e.into_inner().0,
+            };
+        }
+    }
+}
+
 /// Puts the buttons in through the RemoteDesktop portal.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
@@ -1405,6 +1510,8 @@ impl Host for PortalHost {
         let what = if down { "down" } else { "up" };
         if down {
             self.pressed.store(button, Ordering::Release);
+            // It would go to the capture while that is kept.
+            KEEPS.ask(KEEP_ASK);
         } else if self
             .pressed
             .compare_exchange(button, NONE, Ordering::AcqRel, Ordering::Acquire)
@@ -2626,6 +2733,60 @@ mod tests {
             [(42, false)],
             "the capture lets go of its button"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_press_of_a_drag_waits_for_the_capture_that_goes_on() {
+        use std::time::{Duration, Instant};
+        let keeps = Arc::new(Keeps::new());
+        // None goes on: at once.
+        let t = Instant::now();
+        keeps.ask(Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let (wake, woken) = mpsc::channel();
+        keeps.keep(Box::new(move || {
+            let _ = wake.send(());
+        }));
+        assert!(!keeps.asked());
+        let k = keeps.clone();
+        let press = thread::spawn(move || {
+            k.ask(Duration::from_secs(30));
+            Instant::now()
+        });
+        woken.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(keeps.asked());
+        thread::sleep(Duration::from_millis(30));
+        assert!(!press.is_finished(), "it would go to the capture");
+        let freed = Instant::now();
+        keeps.free();
+        assert!(press.join().unwrap() >= freed);
+        assert!(!keeps.asked());
+        // One that is not let go of: the press does not wait for ever.
+        keeps.keep(Box::new(|| {}));
+        let t = Instant::now();
+        keeps.ask(Duration::from_millis(30));
+        assert!(t.elapsed() >= Duration::from_millis(30));
+        assert!(!keeps.asked());
+        let t = Instant::now();
+        keeps.ask(Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(5), "once");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drag_that_begins_again_has_its_button_let_go_of_first() {
+        let put = Mutex::new(Vec::new());
+        let r = down_again(
+            BUTTON_LEFT,
+            |b| lock(&put).push((b, false)),
+            |b, down| {
+                lock(&put).push((b, down));
+                Ok(())
+            },
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(*lock(&put), [(BUTTON_LEFT, false), (BUTTON_LEFT, true)]);
     }
 
     #[cfg(target_os = "linux")]

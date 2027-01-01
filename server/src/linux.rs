@@ -77,6 +77,9 @@ const ACTIVATION_WAIT: Duration = Duration::from_millis(50);
 /// How long the capture goes on for the click that has KWin count the buttons
 /// as up (see [`Clicked`]).
 const CLICK_WAIT: Duration = Duration::from_millis(500);
+/// How long the capture is kept at most as a file drag comes back from a
+/// client on KWin, from when its click was asked for ([`Kept`]).
+const KEEP_MOST: Duration = Duration::from_millis(50);
 /// How long the modifiers held may come after a capture started: KWin sends
 /// them with it.
 const MODIFIERS_WAIT: Duration = Duration::from_millis(50);
@@ -676,6 +679,10 @@ struct Active {
     /// The buttons that hold a drag of the sink.
     sunk: Sunk,
     clicked: Clicked,
+    kept: Option<Kept>,
+    /// How far the pointer moved since the click was asked for, which the
+    /// cursor has yet to follow.
+    slid: (f32, f32),
 }
 
 /// A capture that started at `pt` on the edge of the monitor `zone`.
@@ -792,6 +799,8 @@ struct Clicked {
     left: VecDeque<(u8, bool)>,
     /// Until when what is to be done waits, if it does.
     until: Option<Instant>,
+    /// When the click was asked for, once the capture saw all of it.
+    seen: Option<Instant>,
 }
 
 impl Clicked {
@@ -800,6 +809,7 @@ impl Clicked {
             .flat_map(|b| [(b, true), (b, false)])
             .collect();
         self.until = Some(until);
+        self.seen = None;
     }
 
     /// Whether the capture got `button` from there and not from the user.
@@ -807,6 +817,9 @@ impl Clicked {
         let ours = self.left.front() == Some(&(button, down));
         if ours {
             self.left.pop_front();
+            if self.left.is_empty() {
+                self.seen = self.until.and_then(|t| t.checked_sub(CLICK_WAIT));
+            }
         }
         ours
     }
@@ -820,6 +833,45 @@ impl Clicked {
 
     fn waits(&self, now: Instant) -> bool {
         !self.left.is_empty() && self.until.is_some_and(|t| now < t)
+    }
+}
+
+/// The capture that goes on after the cursor came back from a client with a
+/// file drag, on KWin. A button-up is known only to who gets it: the capture
+/// while it goes on, the drag's surface once that is under the cursor, and
+/// nobody in between. The surface comes under the cursor while the capture
+/// goes on, but a press put in then goes to the capture. So the capture is
+/// kept until the drag's press is to go in (`sink::Keeps`), which is once
+/// its surface is there, or until [`KEEP_MOST`] after the click.
+struct Kept {
+    until: Instant,
+    /// When the click was asked for.
+    since: Instant,
+    /// The capture, and where it was to put the cursor.
+    id: u32,
+    warp: (i32, i32),
+}
+
+/// Where the cursor goes that was to go to `warp` and moved by `slid` since,
+/// on the monitors `zones`: as far that way as `warp`'s monitor goes, where
+/// there is none.
+fn slid_to(warp: (i32, i32), slid: (f32, f32), zones: &[Rect]) -> (i32, i32) {
+    let to = (
+        warp.0.saturating_add(slid.0.round() as i32),
+        warp.1.saturating_add(slid.1.round() as i32),
+    );
+    let holds = |z: &Rect, p: (i32, i32)| {
+        (z.left..z.right).contains(&p.0) && (z.top..z.bottom).contains(&p.1)
+    };
+    if zones.iter().any(|z| holds(z, to)) {
+        return to;
+    }
+    match zones.iter().find(|z| holds(z, warp)) {
+        Some(z) => (
+            to.0.clamp(z.left, (z.right - 1).max(z.left)),
+            to.1.clamp(z.top, (z.bottom - 1).max(z.top)),
+        ),
+        None => warp,
     }
 }
 
@@ -991,6 +1043,8 @@ impl Capturer {
             sink: p.sink,
             sunk: Sunk::default(),
             clicked: Clicked::default(),
+            kept: None,
+            slid: (0.0, 0.0),
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
@@ -1132,6 +1186,10 @@ impl Capturer {
             self.flush();
             return;
         }
+        if (a.kept.as_ref()).is_some_and(|k| now >= k.until || crate::sink::KEEPS.asked()) {
+            self.let_go_of_kept();
+            return;
+        }
         if !a.enabled {
             return;
         }
@@ -1162,11 +1220,39 @@ impl Capturer {
         let a = self.active.as_ref()?;
         let reached = a.reached.as_ref().map(|r| r.until);
         let push = a.push.as_ref().map(|p| p.until);
-        let due = [reached, push, a.clicked.until]
+        let kept = a.kept.as_ref().map(|k| k.until);
+        let due = [reached, push, a.clicked.until, kept]
             .into_iter()
             .flatten()
             .min()?;
         Some(due.saturating_duration_since(Instant::now()))
+    }
+
+    /// Lets go of the capture that was kept for a drag's surface ([`Kept`]),
+    /// the cursor put where the pointer went meanwhile.
+    fn let_go_of_kept(&mut self) {
+        if let Some(a) = &mut self.active
+            && let Some(k) = a.kept.take()
+        {
+            let (x, y) = slid_to(k.warp, std::mem::take(&mut a.slid), &a.zones);
+            log!(
+                "file drag from a client: the capture went on for {:.1} ms; server cursor at ({x}, {y})",
+                k.since.elapsed().as_micros() as f64 / 1000.0
+            );
+            if let Err(e) = (self.portal).release(Some(k.id), Some((f64::from(x), f64::from(y)))) {
+                log!("releasing the capture: {e}");
+            }
+        }
+        crate::sink::KEEPS.free();
+    }
+
+    /// The capture that was kept ([`Kept`]) is over on its own.
+    fn kept_is_over(&mut self) {
+        if let Some(a) = &mut self.active
+            && a.kept.take().is_some()
+        {
+            crate::sink::KEEPS.free();
+        }
     }
 
     /// Lets go of the capture that waits for the modifiers, the pointer where
@@ -1264,6 +1350,7 @@ impl Capturer {
             a.engine.release(&mut self.out);
             self.flush();
         }
+        self.kept_is_over();
         let why = if why == portal::CLOSED || self.closing() {
             portal::CLOSED.into()
         } else {
@@ -1298,6 +1385,7 @@ impl Capturer {
         a.engine.release(&mut self.out);
         a.clicked.give_up();
         self.flush();
+        self.let_go_of_kept();
         if let Some(a) = &self.active
             && let Some(sink) = crate::lock(&a.sink).clone()
         {
@@ -1324,6 +1412,10 @@ impl Capturer {
     }
 
     fn signal(&mut self, s: Signal) -> Result<(), String> {
+        if matches!(s, Signal::Activated { .. }) {
+            // Another capture: the one kept is over.
+            self.kept_is_over();
+        }
         if matches!(s, Signal::Activated { .. } | Signal::Deactivated { .. })
             && let Some(a) = &mut self.active
         {
@@ -1390,6 +1482,10 @@ impl Capturer {
                 if a.reached.as_ref().is_some_and(|r| r.id == id) {
                     a.reached = None;
                 }
+                if (a.kept.as_ref()).is_some_and(|k| id.is_none() || id == Some(k.id)) {
+                    self.kept_is_over();
+                    return Ok(());
+                }
                 if a.engine.is_remote() && (id.is_none() || id == a.activation) {
                     // The compositor ended the capture on its own.
                     a.activation = None;
@@ -1402,6 +1498,10 @@ impl Capturer {
             Signal::Disabled if !a.enabled => {}
             Signal::Disabled | Signal::ZonesChanged => {
                 log!("{s:?}: placing the barriers again");
+                self.kept_is_over();
+                let Some(a) = &mut self.active else {
+                    return Ok(());
+                };
                 if a.engine.is_remote() {
                     a.engine.release(&mut self.out);
                     self.flush();
@@ -1477,12 +1577,17 @@ impl Capturer {
             && crate::lock(&a.sink).is_some()
         {
             a.clicked.wait(buttons, now + CLICK_WAIT);
+            a.slid = (0.0, 0.0);
             for button in held(buttons) {
                 // One that late might come after the capture.
                 remote_desktop::click(button, now + CLICK_WAIT / 2);
             }
             return;
         }
+        // With the click seen in time, the capture goes on for the drag.
+        let keep = (a.clicked.seen.take())
+            .filter(|t| clicked && now < *t + KEEP_MOST)
+            .filter(|_| comes_back(&self.out).is_some() && crate::lock(&a.sink).is_some());
         let mut unsunk = None;
         for out in self.out.drain(..) {
             if !matches!(out, Out::Motion(..)) {
@@ -1535,12 +1640,25 @@ impl Capturer {
                         warp.1
                     );
                     // After Deactivated the activation is gone already.
-                    if let Some(id) = a.activation.take()
-                        && let Err(e) = self
-                            .portal
-                            .release(Some(id), Some((f64::from(warp.0), f64::from(warp.1))))
-                    {
-                        log!("releasing the capture: {e}");
+                    match (a.activation.take(), keep) {
+                        (Some(id), Some(since)) => {
+                            let wake = self.portal.waker();
+                            crate::sink::KEEPS.keep(Box::new(move || wake.wake()));
+                            a.kept = Some(Kept {
+                                until: since + KEEP_MOST,
+                                since,
+                                id,
+                                warp,
+                            });
+                        }
+                        (Some(id), None) => {
+                            if let Err(e) = (self.portal)
+                                .release(Some(id), Some((f64::from(warp.0), f64::from(warp.1))))
+                            {
+                                log!("releasing the capture: {e}");
+                            }
+                        }
+                        (None, _) => {}
                     }
                 }
                 Out::SinkStart { id, names, buttons } => {
@@ -1631,7 +1749,9 @@ impl Capturer {
             }
             return Ok(());
         }
-        if input && (self.active.as_ref()).is_none_or(|a| a.clicked.until.is_none()) {
+        if input
+            && (self.active.as_ref()).is_none_or(|a| a.clicked.until.is_none() && a.kept.is_none())
+        {
             self.await_activation()?;
         }
         match ev {
@@ -1672,6 +1792,10 @@ impl Capturer {
             }
             EiEvent::PointerMotion(m) => {
                 if let Some(a) = &mut self.active {
+                    if a.clicked.until.is_some() || a.kept.is_some() {
+                        a.slid.0 += m.dx;
+                        a.slid.1 += m.dy;
+                    }
                     if let Some(at) = a.pushed {
                         if at.elapsed() >= PUSH_WAIT {
                             a.pushed = None;
@@ -1780,7 +1904,13 @@ mod tests {
         assert!(c.takes(1, true) && c.takes(1, false) && c.takes(2, true));
         assert!(!c.takes(1, true), "the user's");
         assert!(c.waits(now) && !c.waits(now + CLICK_WAIT));
+        assert_eq!(c.seen, None);
         assert!(c.takes(2, false) && !c.waits(now));
+        assert_eq!(c.seen, Some(now), "the capture may go on for the drag");
+        c.wait(1 << 1, now + CLICK_WAIT);
+        assert_eq!(c.seen, None);
+        c.give_up();
+        assert_eq!(c.seen, None, "not seen: the button may be down still");
         let start = Out::SinkStart {
             id: 7,
             names: Vec::new(),
@@ -1788,6 +1918,24 @@ mod tests {
         };
         assert_eq!(comes_back(&[Out::SinkUp(1), start]), Some(2));
         assert_eq!(comes_back(&[Out::SinkUp(1)]), None);
+    }
+
+    #[test]
+    fn the_cursor_goes_where_the_pointer_went_while_the_capture_went_on() {
+        let zone = |left| Rect {
+            left,
+            top: 0,
+            right: left + 1920,
+            bottom: 1080,
+        };
+        let zones = [zone(0), zone(1920)];
+        assert_eq!(slid_to((1917, 500), (0.0, 0.0), &zones), (1917, 500));
+        assert_eq!(slid_to((1917, 500), (-40.4, 12.6), &zones), (1877, 513));
+        assert_eq!(slid_to((1917, 500), (10.0, 0.0), &zones), (1927, 500));
+        // Not off the monitors.
+        assert_eq!(slid_to((3837, 500), (10.0, -900.0), &zones), (3839, 0));
+        assert_eq!(slid_to((2, 1075), (-10.0, 30.0), &zones[..1]), (0, 1079));
+        assert_eq!(slid_to((5000, 500), (1.0, 1.0), &zones), (5000, 500));
     }
 
     #[test]
