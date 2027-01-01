@@ -648,6 +648,9 @@ pub(crate) enum Event {
     /// To a session: the client read this many more bytes of clipboard parts.
     ClipAcked(u32),
     Closed(String),
+    /// To a session: all that was queued for it before this is written. It
+    /// notes so, with this number ([`Pulse::marked`]).
+    Mark(u64),
     /// From the capture: later `Send`s go to the client of this session.
     Target(u64),
     /// An input helper of the client of this name, there, finished the
@@ -4506,6 +4509,11 @@ fn queued_or_part(
     Ok(Event::Write(part))
 }
 
+/// The client of a test whose sessions' threads are held up after each
+/// `Enter` they wrote.
+#[cfg(test)]
+const HELD_UP: &str = "held-up";
+
 /// Writes queued messages, the clipboard and pings until the session ends.
 ///
 /// Messages from the hub go first; the clipboard goes in parts between them,
@@ -4552,6 +4560,12 @@ fn pump(
         match event {
             Ok(Event::Send(msg) | Event::Write(msg)) => {
                 writer.send(&msg)?;
+                // As on a busy computer: this thread gets on only after the
+                // hub queued what follows, with a ping due by then.
+                #[cfg(test)]
+                if name == HELD_UP && matches!(msg, Msg::Enter { .. }) {
+                    thread::sleep(PING_QUICK);
+                }
                 if matches!(msg, Msg::Pong { .. }) {
                     lock(inputs).aside(&msg);
                 }
@@ -4568,6 +4582,7 @@ fn pump(
                 }
             }
             Ok(Event::ClipAcked(len)) => out.acked(len),
+            Ok(Event::Mark(n)) => lock(pulse).marked(n),
             Ok(Event::Closed(reason)) => {
                 log!("client {name:?}: {reason}");
                 return Ok(());
@@ -4614,6 +4629,11 @@ struct Pulse {
     /// The newest one answered: when it went, and the keys and buttons
     /// before it.
     answered: Option<(Instant, u64)>,
+    /// What the last one that went said, and the newest one answered.
+    last: Option<u64>,
+    newest: Option<u64>,
+    /// The last [`Event::Mark`], and what the last ping before it said.
+    mark: Option<(u64, Option<u64>)>,
     /// When its last answer came.
     heard: Option<Instant>,
     /// When one came after it had answered nothing for [`HANG`].
@@ -4633,6 +4653,22 @@ type Answers = (Option<Instant>, Option<Instant>, bool);
 impl Pulse {
     fn ping(&mut self, t_us: u64, now: Instant, presses: u64) {
         self.waiting.push_back((t_us, now, presses));
+        self.last = Some(t_us);
+    }
+
+    /// What the hub queued before its mark `n` is written: the pings that go
+    /// from now on are behind it.
+    fn marked(&mut self, n: u64) {
+        self.mark = Some((n, self.last));
+    }
+
+    /// Whether the client answered a ping that went behind the hub's mark
+    /// `n`: it took all that was queued before that. When a ping went does
+    /// not tell: the session's thread may be at one as the hub queues more,
+    /// and looks at the clock after that.
+    fn past(&self, n: u64) -> bool {
+        self.mark
+            .is_some_and(|(mark, before)| mark == n && self.newest > before)
     }
 
     fn pong(&mut self, t_us: u64, now: Instant) {
@@ -4649,6 +4685,7 @@ impl Pulse {
         {
             self.waiting.pop_front();
             self.answered = Some((at, presses));
+            self.newest = Some(t);
         }
     }
 
@@ -5030,6 +5067,9 @@ struct Member {
     /// gets the input back after that, as two that put some in at once keep
     /// no order.
     catches_up: Option<Instant>,
+    /// How many [`Event::Mark`] went to its session: the last one behind the
+    /// `Msg::Late` it is to catch up with.
+    marks: u64,
     /// It was told that the helper takes the client's input
     /// ([`HelperNote::On`]).
     helped: bool,
@@ -5618,6 +5658,7 @@ where
                 }
                 Event::Clip
                 | Event::ClipAcked(_)
+                | Event::Mark(_)
                 | Event::Closed(_)
                 | Event::PingEvery(_)
                 | Event::Write(_) => {}
@@ -6588,6 +6629,7 @@ where
             late: j.late,
             own: false,
             catches_up: None,
+            marks: 0,
             helped: false,
             hears: false,
             pulse: j.pulse,
@@ -6886,6 +6928,10 @@ where
             && let Some(m) = self.members.iter_mut().find(|m| m.id == id)
         {
             m.catches_up = catches_up;
+            // Behind the `Msg::Late`: what it answers after this, it answers
+            // after that.
+            m.marks += 1;
+            let _ = m.out.tx.send(Event::Mark(m.marks));
         }
     }
 
@@ -6984,6 +7030,9 @@ where
             && u.late.load(Ordering::Acquire)
         {
             u.catches_up = Some(Instant::now());
+            // Behind those notes, as behind a `Msg::Late`.
+            u.marks += 1;
+            let _ = u.out.tx.send(Event::Mark(u.marks));
         }
     }
 
@@ -7033,9 +7082,9 @@ where
             };
             let pulse = lock(&m.pulse);
             let (behind, quiet) = (pulse.behind(answered), pulse.quiet(beat));
-            let went = pulse.answered.map(|(at, _)| at);
+            let caught_up = pulse.past(m.marks);
             drop(pulse);
-            if m.catches_up.is_some() && went > m.catches_up && all_in.contains(&(id, true)) {
+            if m.catches_up.is_some() && caught_up && all_in.contains(&(id, true)) {
                 m.catches_up = None;
                 seat = true;
             }
@@ -10775,9 +10824,14 @@ mod tests {
     /// One client, "a", on the right of the server, with a scripted
     /// capture.
     fn placed_a() -> (mpsc::Sender<Input>, SocketAddr, Running) {
+        placed("a")
+    }
+
+    /// [`placed_a`] for a client of another name.
+    fn placed(name: &str) -> (mpsc::Sender<Input>, SocketAddr, Running) {
         let (script, inputs) = mpsc::channel();
         let cfg = config(vec![Placement {
-            name: Some("a".into()),
+            name: Some(name.into()),
             ..Placement::unnamed(Side::Right)
         }]);
         let (addr, server) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
@@ -12179,6 +12233,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_ping_that_went_behind_the_hubs_mark_tells_that_all_before_it_was_taken() {
+        let t = Instant::now();
+        let mut p = Pulse::default();
+        p.ping(10, t, 0);
+        // One went as the hub queued something and its mark.
+        p.ping(20, t, 0);
+        p.marked(1);
+        p.pong(20, t);
+        assert!(!p.past(1), "that one went before");
+        p.ping(30, t, 0);
+        assert!(!p.past(1), "not answered yet");
+        p.pong(30, t);
+        assert!(p.past(1));
+        assert!(!p.past(2), "the next mark is not written yet");
+        p.marked(2);
+        assert!(!p.past(2) && !p.past(1));
+        // With no ping before the mark.
+        let mut p = Pulse::default();
+        assert!(!p.past(0), "none was queued");
+        p.marked(1);
+        assert!(!p.past(1));
+        p.ping(0, t, 0);
+        p.pong(0, t);
+        assert!(p.past(1));
+    }
+
+    #[test]
     fn only_a_session_whose_client_answers_later_pings_elsewhere_hangs() {
         let t = Instant::now();
         let ms = |n| t + Duration::from_millis(n);
@@ -13135,11 +13216,24 @@ mod tests {
 
     #[test]
     fn a_users_floe_held_up_with_its_helper_is_waited_for_once_the_helper_gets_on() {
+        waits_for_a_users_floe_held_up("a");
+    }
+
+    /// The server's thread of the user's Floe's session is held up as it
+    /// wrote the `Enter`: the ping that is due by then goes before the
+    /// `Msg::Late` the hub queued meanwhile, and after it by the clock. The
+    /// user's Floe answers it before it is held up itself.
+    #[test]
+    fn a_ping_written_before_what_the_helper_left_does_not_tell_that_it_went_in() {
+        waits_for_a_users_floe_held_up(HELD_UP);
+    }
+
+    fn waits_for_a_users_floe_held_up(name: &str) {
         for gets_on in [true, false] {
-            let (script, addr, watch) = placed_a();
-            let u = hello(addr, "a", 1920, 1080);
+            let (script, addr, watch) = placed(name);
+            let u = hello(addr, name, 1920, 1080);
             wait_for("the client", || watch.get().clients.len() == 1);
-            let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+            let mut h = hello_as(addr, name, 1920, 1080, true).0;
             let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
             let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
             // Held up as it puts in what the helper left.
