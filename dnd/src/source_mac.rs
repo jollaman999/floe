@@ -287,14 +287,49 @@ struct Watch {
     /// Counts the drags entering, so a late check of one that left is not
     /// taken for the next.
     generation: u64,
+    /// The change count of the dragging pasteboard with the drag last
+    /// reported.
+    board: isize,
+    /// It was found there, and macOS has yet to tell a strip of it.
+    found: bool,
 }
 
 impl Watch {
-    /// A drag with files entered a strip; it is reported.
-    fn entered(&mut self) {
+    /// macOS tells a strip of a drag with files, at change `board` of the
+    /// dragging pasteboard: whether it is to be reported. Not the one that is
+    /// known to be there, or that crossed, from [`Watch::find`].
+    fn entered(&mut self, board: isize) -> bool {
+        self.found = false;
+        let known = self.board == board && (self.over || self.crossed);
+        if !known {
+            self.reported(board);
+        }
+        !known
+    }
+
+    /// The cursor is on a strip with a drag of files going on, at change
+    /// `board` of the dragging pasteboard: whether it is to be reported, macOS
+    /// not having told of it yet.
+    fn find(&mut self, board: isize) -> bool {
+        let new = !self.over && !(self.crossed && self.board == board);
+        if new {
+            self.reported(board);
+            self.found = true;
+        }
+        new
+    }
+
+    fn reported(&mut self, board: isize) {
         self.over = true;
         self.crossed = false;
         self.generation += 1;
+        self.board = board;
+    }
+
+    /// Whether a drag only found on a strip is not there any more, which
+    /// macOS does not tell either.
+    fn lost(&self) -> bool {
+        self.found && self.over && !self.crossed
     }
 
     /// The cursor crossed to a client with the drag.
@@ -315,6 +350,7 @@ impl Watch {
     /// moved the cursor away on crossing comes before the crossing is known.
     fn left(&mut self) -> u64 {
         self.over = false;
+        self.found = false;
         self.generation
     }
 
@@ -1158,6 +1194,7 @@ mod imp {
         ) -> *mut c_void;
         fn CGEventPost(tap: u32, event: *mut c_void);
         fn CGEventSourceButtonState(state: i32, button: u32) -> u8;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> u8;
         fn CGEventGetFlags(event: *mut c_void) -> u64;
         fn CGEventSetFlags(event: *mut c_void, flags: u64);
         fn CGEventGetType(event: *mut c_void) -> u32;
@@ -1324,6 +1361,8 @@ mod imp {
     const HID_STATE: i32 = 1;
     /// kCGEventSourceStateCombinedSessionState.
     const SESSION_STATE: i32 = 0;
+    /// kVK_Escape.
+    const KEY_ESCAPE: u16 = 53;
     /// How long after a press of this client's own mouse was posted it is
     /// looked at whether its button-up went by before it, and between looks.
     const LOOK: Duration = Duration::from_millis(5);
@@ -1404,7 +1443,8 @@ mod imp {
             let during =
                 down && !again && PASSED.with(|p| p.borrow().0.drags(button, held, Instant::now()));
             let files = during
-                && (shared.watch().over || strips.as_ref().is_some_and(|s| s.files_dragged()));
+                && (shared.watch().over
+                    || strips.as_ref().is_some_and(|s| s.files_dragged().is_some()));
             let goes = PASSED.with(|p| {
                 let passed = &mut p.borrow_mut().0;
                 if files {
@@ -1932,18 +1972,29 @@ mod imp {
     }
 
     /// The file paths on the dragging pasteboard of `info` (an object of
-    /// `NSDraggingInfo`).
+    /// `NSDraggingInfo`), and the change count it has with them.
     ///
     /// # Safety
     /// Main thread, inside a drag message.
-    unsafe fn dragged_files(info: Id) -> Vec<PathBuf> {
+    unsafe fn dragged_files(info: Id) -> (Vec<PathBuf>, isize) {
         let _pool = Pool::new();
-        let mut paths = Vec::new();
+        // SAFETY: as the caller says.
         unsafe {
             let pb = msg!(Id; info, c"draggingPasteboard");
             if pb.is_null() {
-                return paths;
+                return (Vec::new(), 0);
             }
+            (files_on(pb), msg!(isize; pb, c"changeCount"))
+        }
+    }
+
+    /// The file paths on the pasteboard `pb`.
+    ///
+    /// # Safety
+    /// Main thread only; a pasteboard.
+    unsafe fn files_on(pb: Id) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        unsafe {
             let classes = msg!(Id; class(c"NSArray"), c"arrayWithObject:",
                 class(c"NSURL") => Id);
             let yes = msg!(Id; class(c"NSNumber"), c"numberWithBool:", 1u8 => u8);
@@ -2013,13 +2064,14 @@ mod imp {
             return DRAG_NONE;
         };
         // SAFETY: called by AppKit on the main thread with the drag.
-        let paths = unsafe { dragged_files(info) };
+        let (paths, board) = unsafe { dragged_files(info) };
         if paths.is_empty() {
             return DRAG_NONE;
         }
-        log!("file drag at the edge: {} item(s)", paths.len());
-        shared.watch().entered();
-        (shared.on_files)(paths);
+        if shared.watch().entered(board) {
+            log!("file drag at the edge: {} item(s)", paths.len());
+            (shared.on_files)(paths);
+        }
         DRAG_COPY
     }
 
@@ -2246,6 +2298,12 @@ mod imp {
     unsafe fn cursor() -> (f64, f64) {
         let p = unsafe { msg!(NSPoint; class(c"NSEvent"), c"mouseLocation") };
         (p.x, p.y)
+    }
+
+    /// Whether Escape is down, which calls off a drag.
+    fn escape_down() -> bool {
+        // SAFETY: a plain query.
+        unsafe { CGEventSourceKeyState(SESSION_STATE, KEY_ESCAPE) != 0 }
     }
 
     /// Where the cursor is, in global display coordinates; on any thread.
@@ -2593,9 +2651,10 @@ mod imp {
                     left(&self.shared);
                 }
             }
-            if pressed && !(down || held) {
+            if pressed && !(down || held) || down && escape_down() {
                 self.no_drag();
             }
+            self.find_drag(taking && down);
             self.look_again(taking && down);
             if let Some(next) = next {
                 let strips = self.clone();
@@ -2603,8 +2662,39 @@ mod imp {
             }
         }
 
-        /// No button is down: what the dragging pasteboard holds is of a drag
-        /// before; on the main thread.
+        /// Reports the files of a drag that is on a strip by what the dragging
+        /// pasteboard holds since the button went down. macOS tells the strip
+        /// itself only later, by when files thrown over the edge are let go
+        /// of. `dragging`: a button is down that may drag. On the main thread.
+        fn find_drag(&self, dragging: bool) {
+            // SAFETY: on the main thread.
+            let at = unsafe { cursor() };
+            let there = dragging && self.windows.with(|w| w.iter().any(|(r, _)| r.touches(at)));
+            let shared = &self.shared;
+            let Some(board) = there.then(|| self.files_dragged()).flatten() else {
+                if shared.watch().lost() {
+                    left(shared);
+                }
+                return;
+            };
+            if !shared.watch().find(board) {
+                return;
+            }
+            // SAFETY: on the main thread.
+            let paths = unsafe { drag_board(|pb| files_on(pb)) }.unwrap_or_default();
+            if paths.is_empty() {
+                shared.watch().over = false;
+                return;
+            }
+            log!(
+                "file drag at the edge, before macOS told of it: {} item(s)",
+                paths.len()
+            );
+            (shared.on_files)(paths);
+        }
+
+        /// No button is down, or the drag was called off: what the dragging
+        /// pasteboard holds is of a drag before; on the main thread.
         fn no_drag(&self) {
             // SAFETY: on the main thread.
             let n = unsafe { drag_board(|pb| msg!(isize; pb, c"changeCount")) };
@@ -2627,23 +2717,23 @@ mod imp {
             if !asks {
                 return;
             }
-            if self.files_dragged() {
+            if self.files_dragged().is_some() {
                 // SAFETY: on the main thread.
                 unsafe { post_still(at) };
             }
         }
 
-        /// Whether files came onto the dragging pasteboard since the button
-        /// went down; on the main thread.
-        fn files_dragged(&self) -> bool {
+        /// The change count of the dragging pasteboard, if files came onto it
+        /// since the button went down; on the main thread.
+        fn files_dragged(&self) -> Option<isize> {
             // SAFETY: on the main thread.
-            let files = unsafe {
+            let board = unsafe {
                 drag_board(|pb| {
-                    msg!(isize; pb, c"changeCount") != self.dragged.load(Ordering::Relaxed)
-                        && has_files(pb)
+                    let n = msg!(isize; pb, c"changeCount");
+                    (n != self.dragged.load(Ordering::Relaxed) && has_files(pb)).then_some(n)
                 })
             };
-            files == Some(true)
+            board.flatten()
         }
 
         /// Has the strips take the mouse or let it through; on the main
@@ -3601,7 +3691,7 @@ mod tests {
     #[test]
     fn a_drag_that_leaves_without_crossing_is_reported_gone_once() {
         let mut w = Watch::default();
-        w.entered();
+        assert!(w.entered(1));
         let g = w.left();
         assert!(w.settle(g));
         assert!(!w.settle(g));
@@ -3612,13 +3702,13 @@ mod tests {
         // The capture moves the cursor away first (the strip sees the drag
         // leave), the crossing is known a moment later.
         let mut w = Watch::default();
-        w.entered();
+        assert!(w.entered(1));
         let g = w.left();
         w.crossed();
         assert!(!w.settle(g));
         // Known before the strip saw it leave.
         let mut w = Watch::default();
-        w.entered();
+        assert!(w.entered(1));
         w.crossed();
         let g = w.left();
         assert!(!w.settle(g));
@@ -3628,7 +3718,7 @@ mod tests {
     fn only_a_drag_that_crossed_from_a_client_is_waited_for() {
         let mut w = Watch::default();
         assert!(!w.declines(true));
-        w.entered();
+        assert!(w.entered(1));
         assert!(
             !w.declines(true),
             "let go on the strip: the next click is near"
@@ -3641,18 +3731,42 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_found_on_a_strip_is_reported_once() {
+        let mut w = Watch::default();
+        assert!(w.find(1));
+        assert!(!w.find(1), "the next look");
+        assert!(w.lost(), "should the cursor leave the strip");
+        assert!(!w.entered(1), "macOS tells of it at last");
+        assert!(!w.lost(), "and will when it leaves");
+        // Crossed before macOS told of it, and let go of on the strip.
+        let mut w = Watch::default();
+        assert!(w.find(1));
+        w.crossed();
+        assert!(!w.lost());
+        assert!(!w.entered(1));
+        assert!(w.declines(true));
+        w.left();
+        assert!(!w.entered(1) && !w.find(1), "it is over there by now");
+        assert!(w.find(2), "the next one");
+        // Off the strip and on it again.
+        let g = w.left();
+        assert!(w.find(2));
+        assert!(!w.settle(g));
+    }
+
+    #[test]
     fn a_drag_back_on_the_strip_is_not_reported_gone() {
         let mut w = Watch::default();
-        w.entered();
+        assert!(w.entered(1));
         let g = w.left();
-        w.entered();
+        assert!(w.entered(1));
         assert!(!w.settle(g));
         // The next drag after a crossing starts afresh.
         let mut w = Watch::default();
-        w.entered();
+        assert!(w.entered(1));
         w.crossed();
         let _ = w.left();
-        w.entered();
+        assert!(w.entered(2));
         let g = w.left();
         assert!(w.settle(g));
     }
