@@ -11,8 +11,10 @@
 //! helper is at can be kept from going in later (`crate::stray`). So is a
 //! move it is at, which would come between the cursor's place and a button
 //! put in here, or leave the cursor where it was long ago. A wheel turn
-//! leaves nothing down to tell by: one that a helper was at as it was killed
-//! counts as in, rather than turn twice.
+//! leaves nothing down to tell by. The helper notes when the last input of
+//! the session was before it puts one in: as long as that is so, the turn is
+//! not in, and goes in here. With input since then, maybe of the computer's
+//! own mouse, it counts as in, rather than turn twice.
 //!
 //! Closing takes the word that the server gave the helper over its own
 //! connection, new each time the input comes to it. Nobody else can stop the
@@ -36,7 +38,12 @@ pub(crate) struct Board {
     /// the other and looks before each: none from before is on its way by
     /// then.
     seen: AtomicU64,
+    /// When the last input was before the helper put in what it is at, with
+    /// [`NOTED`] if it says so.
+    before: AtomicU64,
 }
+
+const NOTED: u64 = 1 << 32;
 
 /// [`Board::count`] while some go in, or when it is not told: how many go in,
 /// from [`AT_ONCE`] on, none of them when that is not told, and how many went
@@ -72,8 +79,14 @@ impl Board {
         self.closed.load(Ordering::SeqCst) == word && self.seen.load(Ordering::SeqCst) != word
     }
 
+    /// Whether what the helper is at had not gone in when the last input was
+    /// at `last`.
+    pub(crate) fn is_untouched(&self, last: u32) -> bool {
+        self.going().0 && self.before.load(Ordering::SeqCst) == NOTED | u64::from(last)
+    }
+
     /// Whether some go in, and how many.
-    fn going(&self) -> (bool, u64) {
+    pub(crate) fn going(&self) -> (bool, u64) {
         let count = self.count.load(Ordering::SeqCst);
         (count & GOING != 0, count >> AT_ONCE & MOST_AT_ONCE)
     }
@@ -142,14 +155,17 @@ pub(crate) fn ask(board: &Board, word: u64, gone: impl Fn() -> bool) -> Option<P
 
 /// Up to which of `presses`, the first one number `first`, none is to go in
 /// here, as they went in there or still do. `pressed`: whether the system has
-/// one down. `catches`: has a button the helper is still at not go in any
-/// more; whether it can.
+/// one down. `catches`: has the buttons and wheel turns the helper is still at
+/// not go in any more, when none was in yet by all one could tell; whether
+/// that is so (true: with a wheel turn). `untouched`: none of them was in
+/// ([`Board::is_untouched`]).
 pub(crate) fn went_in(
     put: Put,
     first: u64,
     presses: &[LatePress],
     pressed: impl Fn(&LatePress) -> bool,
-    catches: impl Fn(&LatePress) -> bool,
+    catches: impl Fn(bool) -> bool,
+    untouched: bool,
 ) -> Option<u64> {
     if put.doubt == 0 {
         return Some(put.went);
@@ -160,15 +176,23 @@ pub(crate) fn went_in(
         if let [p] = doubt
             && p.button.is_some()
             && pressed(p) != p.down
-            && catches(p)
+            && catches(false)
             && pressed(p) != p.down
         {
+            return Some(put.went);
+        }
+        let wheel = doubt.iter().any(|p| p.wheel.is_some());
+        let mouse = |p: &LatePress| p.wheel.is_some() || p.button.is_some();
+        if untouched && wheel && doubt.iter().all(mouse) && catches(true) {
             return Some(put.went);
         }
         // A key may be another without the one held down before it: that one
         // is known to be down, or none goes in.
         let unsure = |p: &LatePress| p.down && p.button.is_none() && !pressed(p);
         return (!doubt.iter().any(unsure)).then_some(put.went + put.doubt);
+    }
+    if untouched {
+        return Some(put.went);
     }
     if (1..doubt.len()).any(|i| doubt[..i].iter().any(|p| same(p, &doubt[i]))) {
         return None;
@@ -258,6 +282,15 @@ impl Gate {
             b.seen.store(asked, Ordering::SeqCst);
         }
         self.now.is_some_and(|(word, _)| word == asked)
+    }
+
+    /// The last input was at `last` before those that [`Gate::goes`] is asked
+    /// about next; `None` when that is not to be told of them.
+    pub(crate) fn comes_after(&self, last: Option<u32>) {
+        if let Some(b) = self.board {
+            let last = last.map_or(0, |last| NOTED | u64::from(last));
+            b.before.store(last, Ordering::SeqCst);
+        }
     }
 
     /// `n` are to go in now; false when they are not to. The count is told
@@ -554,7 +587,10 @@ mod tests {
         ];
         let put = |went, doubt, gone| Put { went, doubt, gone };
         // All that is said to be down is that.
-        let ask = |put, down: &[u32]| went_in(put, 5, &all, |p| down.contains(&p.code), |_| false);
+        let ask = |put, down: &[u32]| {
+            let pressed = |p: &LatePress| down.contains(&p.code);
+            went_in(put, 5, &all, pressed, |_| false, false)
+        };
         assert_eq!(ask(put(6, 0, false), &[]), Some(6), "none in doubt");
         // Number 6, a press of the button (code 0 here).
         assert_eq!(ask(put(5, 1, true), &[29]), Some(5), "it never does");
@@ -576,13 +612,8 @@ mod tests {
         assert_eq!(ask(put(7, 1, false), &[29, 46]), Some(8));
         // Unless it can be kept from it: then one goes in here.
         let caught = |put, down: &[u32]| {
-            went_in(
-                put,
-                5,
-                &all,
-                |p| down.contains(&p.code),
-                |p| p.button.is_some(),
-            )
+            let pressed = |p: &LatePress| down.contains(&p.code);
+            went_in(put, 5, &all, pressed, |wheel| !wheel, true)
         };
         assert_eq!(caught(put(5, 1, false), &[29]), Some(5));
         assert_eq!(caught(put(5, 1, false), &[29, 0]), Some(6), "it is down");
@@ -606,7 +637,8 @@ mod tests {
         ];
         let ask = |went, doubt, gone, down: &[u32]| {
             let put = Put { went, doubt, gone };
-            went_in(put, 1, &all, |p| down.contains(&p.code), |_| false)
+            let pressed = |p: &LatePress| down.contains(&p.code);
+            went_in(put, 1, &all, pressed, |_| false, false)
         };
         // Killed as it was at them: not twice.
         assert_eq!(ask(1, 1, true, &[29]), Some(2));
@@ -624,6 +656,42 @@ mod tests {
         assert_eq!(steps(1, &all, Some(2)), want);
         assert_eq!(steps(1, &all, Some(5)), [holds(&all[3], false)]);
         assert_eq!(Step::Goes(all[4]).msg(), Msg::Wheel { dx: 0, dy: -120 });
+    }
+
+    #[test]
+    fn a_wheel_turn_goes_in_here_when_nothing_came_since_the_helper_was_to_put_it_in() {
+        let all = [wheel(120), button(true), wheel(120), key(29, true)];
+        let ask = |went, doubt, gone, catches: bool, untouched| {
+            let put = Put { went, doubt, gone };
+            went_in(put, 1, &all, |_| false, |_| catches, untouched)
+        };
+        // Of one that is gone, whatever it was at.
+        for doubt in 1..4 {
+            assert_eq!(ask(0, doubt, true, false, true), Some(0), "{doubt}");
+        }
+        assert_eq!(ask(0, 1, true, false, false), Some(1), "it may be in");
+        // Of one that is there, if none can come later.
+        for doubt in 1..4 {
+            assert_eq!(ask(0, doubt, false, true, true), Some(0), "{doubt}");
+            assert_eq!(ask(0, doubt, false, false, true), Some(doubt));
+            assert_eq!(ask(0, doubt, false, true, false), Some(doubt));
+        }
+        assert_eq!(ask(2, 2, false, true, true), None, "a key is not caught");
+    }
+
+    #[test]
+    fn a_helper_notes_the_last_input_before_what_it_is_at() {
+        let (mut g, b) = gate();
+        g.stamp(word(7), 0);
+        g.comes_after(Some(0));
+        assert!(!b.is_untouched(0), "it is at nothing");
+        assert!(g.goes(1, true));
+        assert!(b.is_untouched(0) && !b.is_untouched(1));
+        g.went(1, true);
+        assert!(!b.is_untouched(0), "it is through");
+        g.comes_after(None);
+        assert!(g.goes(1, true));
+        assert!(!b.is_untouched(0), "it does not say");
     }
 
     #[test]

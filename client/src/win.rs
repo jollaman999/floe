@@ -185,6 +185,7 @@ pub(crate) fn start(
             paused: agent,
             agent,
             extra: if agent { proto::HELPER_INPUT } else { 0 },
+            another_time: None,
             whole: false,
             whole_until_left: false,
             taking: false,
@@ -390,6 +391,8 @@ struct Injector {
     agent: bool,
     /// See [`to_win`].
     extra: usize,
+    /// See [`winmap::another_time`]: for what goes in now.
+    another_time: Option<u32>,
     /// The server has the input helper take all of this client's input
     /// ([`Cmd::Helped`]); ended while the input is here, it goes on until
     /// that leaves (`whole_until_left`).
@@ -800,6 +803,11 @@ impl Injector {
             let goes = if n == 0 {
                 !gate.closed()
             } else {
+                // A wheel turn leaves nothing behind but that there was input.
+                let wheel = batch.iter().any(|c| matches!(c, Cmd::Wheel { .. }));
+                let last = (wheel && shown && gate.counts()).then(last_input).flatten();
+                gate.comes_after(last);
+                self.another_time = last.and_then(|last| winmap::another_time(tick(), last));
                 gate.goes(n, shown)
             };
             if gate.counts() {
@@ -814,6 +822,7 @@ impl Injector {
                 });
             }
             self.apply_all(batch, since);
+            self.another_time = None;
             let gate = self.gate.get_or_insert_default();
             if goes && n != 0 {
                 gate.went(n, shown);
@@ -946,6 +955,9 @@ impl Injector {
             return;
         }
         let mut records = self.records(&inputs);
+        if let Some(at) = self.another_time {
+            records.iter_mut().for_each(|r| made_at(r, at));
+        }
         for (some, at) in times {
             records[some].iter_mut().for_each(|r| made_at(r, at));
         }

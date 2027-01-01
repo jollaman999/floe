@@ -7,6 +7,7 @@
 //! only until the helper is through with it ([`crate::late`]).
 
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -16,8 +17,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
     SetTimer, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
-    WM_XBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use crate::board::View;
@@ -32,7 +33,7 @@ struct Stray {
     word: u64,
     /// Its moves go no further.
     moves: bool,
-    /// Nor do its buttons.
+    /// Nor do its buttons and wheel turns.
     presses: bool,
 }
 
@@ -45,6 +46,8 @@ impl Stray {
 
 /// While there is a hook for it.
 static STRAY: Mutex<Option<Stray>> = Mutex::new(None);
+/// A button or a wheel turn went no further since [`catch_moves`].
+static CAUGHT: AtomicBool = AtomicBool::new(false);
 
 fn stray() -> MutexGuard<'static, Option<Stray>> {
     STRAY.lock().unwrap_or_else(PoisonError::into_inner)
@@ -59,6 +62,7 @@ pub(crate) fn catch_moves(board: &Arc<View>, word: u64) -> bool {
         moves: true,
         presses: false,
     };
+    CAUGHT.store(false, Ordering::Release);
     if !new.stays() {
         return true;
     }
@@ -96,10 +100,15 @@ pub(crate) fn catch_moves(board: &Arc<View>, word: u64) -> bool {
     caught
 }
 
-/// After [`catch_moves`]: nor does the button the helper is at; whether that
-/// is so.
+/// After [`catch_moves`]: nor do the buttons and wheel turns the helper is
+/// at; whether that is so.
 pub(crate) fn catch_presses() -> bool {
     stray().as_mut().map(|s| s.presses = true).is_some()
+}
+
+/// Whether one of these came since and went no further.
+pub(crate) fn caught() -> bool {
+    CAUGHT.load(Ordering::Acquire)
 }
 
 /// The moves go in after all: they have the place of a button that does.
@@ -128,13 +137,19 @@ unsafe extern "system" fn on_mouse(code: i32, what: WPARAM, lparam: LPARAM) -> L
             && let Some(s) = stray().as_ref()
             && s.board.is_at_one_before(s.word)
         {
-            let caught = match what as u32 {
-                WM_MOUSEMOVE => s.moves,
+            let press = match what as u32 {
+                WM_MOUSEMOVE => false,
                 WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
-                | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => s.presses,
-                _ => false,
+                | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                    true
+                }
+                // SAFETY: passed on as it came.
+                _ => return unsafe { CallNextHookEx(null_mut(), code, what, lparam) },
             };
-            if caught {
+            if press && s.presses {
+                CAUGHT.store(true, Ordering::Release);
+            }
+            if if press { s.presses } else { s.moves } {
                 return 1;
             }
         }

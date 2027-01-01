@@ -677,6 +677,13 @@ impl Repeating {
     }
 }
 
+/// The time to give what goes in at `now`, if its own is not to be told from
+/// that of the input before it, `last`: `GetTickCount` goes on by 15 ms at
+/// once.
+pub fn another_time(now: u32, last: u32) -> Option<u32> {
+    (now == last).then(|| now.wrapping_sub(1))
+}
+
 /// The memory the service keeps from one input helper to the next: when the
 /// helper last put something in while it held anything (`GetTickCount`), then
 /// one bit for each evdev key and button it holds down.
@@ -2102,5 +2109,14 @@ mod tests {
                 .any(|o| matches!(o, Op::Key { .. } | Op::Button { .. })),
             "{ops:?}"
         );
+    }
+
+    #[test]
+    fn what_goes_in_as_the_clock_stands_has_another_time_than_the_input_before() {
+        assert_eq!(another_time(5000, 4984), None);
+        assert_eq!(another_time(5000, 5000), Some(4999));
+        // The one after it has the clock's again.
+        assert_eq!(another_time(5000, 4999), None);
+        assert_eq!(another_time(0, 0), Some(u32::MAX));
     }
 }

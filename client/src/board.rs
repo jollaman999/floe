@@ -1,5 +1,5 @@
 //! Where the input helper of a session keeps, for the user's Floe there, how
-//! many keys and buttons went in ([`crate::late::Board`]): 24 bytes of shared
+//! many keys and buttons went in ([`crate::late::Board`]): 32 bytes of shared
 //! memory. It can be read, and the helper stopped, while the helper hangs or
 //! once it is gone. Only the helper keeps its name, so that goes with it.
 //!
@@ -11,6 +11,8 @@ use std::mem::zeroed;
 use std::ops::Deref;
 use std::ptr::{NonNull, null_mut};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, GetLastError, HANDLE,
@@ -200,10 +202,18 @@ fn opened() -> Option<Arc<View>> {
     OPEN.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// The last input before the cursor moved here, as [`settle`] saw it.
+static LAST: Mutex<Option<u32>> = Mutex::new(None);
+
+/// How long after a wheel turn is to go no further it is looked whether the
+/// helper got on just before that: it would tell by then that it is in.
+const GOT_ON: Duration = Duration::from_millis(5);
+
 /// The user's Floe: see `MoveNow::helper_settles`.
 pub(crate) fn settle() {
     if let Some(board) = opened() {
         late::settle(&board, || gone(NAME, &board));
+        *LAST.lock().unwrap_or_else(PoisonError::into_inner) = crate::win::last_input();
     }
 }
 
@@ -217,8 +227,18 @@ pub(crate) fn put_in(
     let board = opened()?;
     let put = late::ask(&board, word, || gone(NAME, &board))?;
     let caught = !put.gone && crate::stray::catch_moves(&board, word);
-    let catches = |_: &LatePress| caught && crate::stray::catch_presses();
-    let went = late::went_in(put, first, presses, pressed, catches);
+    let catches = |wheel| {
+        if !caught || !crate::stray::catch_presses() {
+            return false;
+        }
+        if wheel {
+            thread::sleep(GOT_ON);
+        }
+        !wheel || board.going().0 || crate::stray::caught()
+    };
+    let last = *LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let untouched = last.is_some_and(|last| board.is_untouched(last));
+    let went = late::went_in(put, first, presses, pressed, catches, untouched);
     if caught && late::leaves_button(put, first, presses, went) {
         crate::stray::let_moves();
     }
