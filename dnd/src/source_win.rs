@@ -616,6 +616,8 @@ mod imp {
             // cover swapped buttons, since this reads the physical ones.
             let read = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) < 0 }
                 || unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
+            // After the buttons: the press of a grip is made once it waits.
+            let gripped = crate::sink_win::grip_waits();
             let near = self.hold && on_files.near();
             let at = Instant::now();
             self.near_since = near.then(|| self.near_since.unwrap_or(at));
@@ -650,12 +652,13 @@ mod imp {
             // Up only near a border: strips shown at every press change the
             // windows on top, and the program under the cursor loses the
             // cursor it set.
-            let want = want && (self.shown || self.cursor_near());
+            // Nor over a grip, whose press they would take.
+            let want = want && (self.shown || !gripped && self.cursor_near());
             if want && !self.shown {
                 self.show();
             } else if !want && self.shown {
                 self.hide();
-            } else if self.shown {
+            } else if self.shown && !gripped {
                 self.keep_on_top();
             }
             down || self.shown

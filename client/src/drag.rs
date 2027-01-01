@@ -183,6 +183,12 @@ impl Host for DragHost {
         });
     }
 
+    /// On Windows the drop goes where the button-up is put in, wherever the
+    /// cursor is by then.
+    fn leaves_after_drop(&self) -> bool {
+        cfg!(windows)
+    }
+
     fn late_over(&self) {
         if self.moved.take() {
             self.put(&mut |o, now| now.extend(o.at().map(Cmd::Motion)));

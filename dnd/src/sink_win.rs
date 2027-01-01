@@ -21,6 +21,11 @@
 //! and injects the button-up once the files are complete, which drops them
 //! where the cursor is.
 //!
+//! That button-up waits for `DoDragDrop` to run ([`WinSink::starting`]): one
+//! before it goes to the window under the cursor. Buttons after it need not
+//! wait for the drop, as Windows gives them to the windows they are made on
+//! while the drag still waits for a target that is slow or hangs.
+//!
 //! The files do not exist yet when the drag starts; programs read the paths
 //! when they are dropped on.
 //!
@@ -49,6 +54,8 @@
 //! Explorer reads after that is not found. A drop nothing took has its
 //! placeholders removed at once ([`clip::files::cloud_win::unwanted`]).
 
+#[cfg(windows)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::sink::KEPT_AFTER_DROP;
@@ -56,24 +63,61 @@ use crate::sink::KEPT_AFTER_DROP;
 const MK_LBUTTON: u32 = 0x1;
 const MK_RBUTTON: u32 = 0x2;
 const MK_MBUTTON: u32 = 0x10;
-const MK_BUTTONS: u32 = MK_LBUTTON | MK_RBUTTON | MK_MBUTTON;
 
-/// How long the drag waits for Windows to report the injected button-down
-/// before it gives up (cancels): the drop source must see a button held
-/// before a release means "drop". The grip waits as long for the press.
-const ARM_WAIT: Duration = Duration::from_secs(2);
 /// Longest `begin` waits for the grip to be under the cursor: making it asks
-/// OLE and the shell, which may hang on a program that does not answer.
+/// OLE and the shell, which may hang on a program that does not answer. With
+/// every processor taken by the program in front, a window of a program
+/// behind it was seen to take 8 s to come up. Shorter than the core waits
+/// ([`crate::sink::BEGIN_WAIT`]).
 #[cfg(windows)]
-const BEGIN_WAIT: Duration = Duration::from_secs(5);
+const BEGIN_WAIT: Duration = Duration::from_secs(20);
+/// How often `begin` looks whether its drag was called off meanwhile.
+#[cfg(windows)]
+const OFF_EVERY: Duration = Duration::from_millis(50);
+/// Longest the grip waits for its press, which goes in once `begin` is heard
+/// to be through: on a processor as busy as that, seconds later.
+#[cfg(windows)]
+const GRIP_WAIT: Duration = Duration::from_secs(10);
+/// How many grips wait for their press ([`grip_waits`]).
+#[cfg(windows)]
+static GRIPS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a grip waits for its press, which is not to land on a window put
+/// over it: Windows looks for the window under a press again as the thread
+/// of that window takes it, much later on a busy computer.
+#[cfg(windows)]
+pub(crate) fn grip_waits() -> bool {
+    GRIPS.load(Ordering::SeqCst) != 0
+}
+
+/// A grip that waits, from before it shows until it is hidden.
+#[cfg(windows)]
+struct Gripping;
+
+#[cfg(windows)]
+impl Gripping {
+    fn start() -> Gripping {
+        GRIPS.fetch_add(1, Ordering::SeqCst);
+        Gripping
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Gripping {
+    fn drop(&mut self) {
+        GRIPS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Width and height of the grip, in pixels, centred on the cursor, when the
 /// monitor the cursor is on cannot be had.
 const GRIP: i32 = 64;
 /// The count badge of the drag image, `0xRRGGBB`: Windows' own blue.
 const BADGE: u32 = 0x0078d7;
 
-/// The thread of a drag that did not start in time: while it hangs, none
-/// other is started, or they would add up with every drag tried.
+/// The thread of a drag that did not start in time, or was called off before
+/// it did: while it hangs, none other is started, or they would add up with
+/// every drag tried.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct Hung(Option<std::thread::JoinHandle<()>>);
@@ -126,33 +170,82 @@ enum Step {
     Cancel,
 }
 
-/// The buttons the drag is held with, learnt from the first answer that has
-/// one down.
-#[derive(Debug, Default)]
-struct Hold {
-    buttons: u32,
+/// Calls the button-up is kept from OLE at most while no target tells of
+/// it: many, as each comes with the next message.
+const ASKS: u32 = 20;
+
+/// Whether the target where the button went up was asked yet. OLE tells the
+/// drop source of a button-up before it asks the target there. Told to drop
+/// right then, it drops nothing where the cursor had not been heard of, as
+/// on a busy computer, which hears of the last move and the button-up at
+/// once. Places are as `GetMessagePos` packs them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Asked {
+    /// Where the cursor was as the loop called last, the button down.
+    held: Option<u32>,
+    /// Where it was when a target told last.
+    told: Option<u32>,
+    up: Option<Up>,
 }
 
-impl Hold {
-    /// The answer to `QueryContinueDrag(escape, keys)`, `waited` after the
-    /// drag started. Escape and `cancel` cancel; letting go of every button
-    /// the drag is held with drops; a drag that never saw a button down is
-    /// cancelled after [`ARM_WAIT`] rather than dropped.
-    fn step(&mut self, escape: bool, cancelled: bool, keys: u32, waited: Duration) -> Step {
-        if escape || cancelled {
-            return Step::Cancel;
-        }
-        if self.buttons == 0 {
-            self.buttons = keys & MK_BUTTONS;
-            if self.buttons == 0 {
-                return if waited >= ARM_WAIT {
-                    Step::Cancel
+#[derive(Debug, Clone, Copy)]
+struct Up {
+    at: u32,
+    calls: u32,
+    told: bool,
+}
+
+impl Asked {
+    /// What to answer for `step`, with the cursor `at`: a drop goes on until
+    /// the target tells. OLE drops where the button went up even so.
+    fn step(&mut self, step: Step, at: u32) -> Step {
+        match step {
+            Step::Cancel => Step::Cancel,
+            // Down again after it went up: the drag was let go of all the same.
+            Step::Continue if self.up.is_none() => {
+                self.held = Some(at);
+                Step::Continue
+            }
+            _ => {
+                let told = self.told == Some(at);
+                let up = self.up.get_or_insert(Up { at, calls: 0, told });
+                up.calls += 1;
+                if up.told || up.calls > ASKS {
+                    Step::Drop
                 } else {
                     Step::Continue
-                };
+                }
             }
         }
-        if keys & self.buttons == 0 {
+    }
+
+    /// The target under the cursor told whether it takes the files.
+    fn told(&mut self) {
+        match &mut self.up {
+            Some(up) => up.told = true,
+            None => self.told = self.held,
+        }
+    }
+
+    fn up_at(&self) -> Option<u32> {
+        self.up.map(|u| u.at)
+    }
+}
+
+/// The buttons (`MK_*`) the drag is held with: that of the press the grip
+/// got. On a busy computer the button may be up again before the drag loop
+/// first asks: that is the drop, though the loop never saw it down.
+#[derive(Debug)]
+struct Hold(u32);
+
+impl Hold {
+    /// The answer to `QueryContinueDrag(escape, keys)`. Escape and
+    /// `cancelled` cancel; letting go of every button the drag is held with
+    /// drops.
+    fn step(&self, escape: bool, cancelled: bool, keys: u32) -> Step {
+        if escape || cancelled {
+            Step::Cancel
+        } else if keys & self.0 == 0 {
             Step::Drop
         } else {
             Step::Continue
@@ -189,15 +282,16 @@ pub use imp::WinSink;
 
 #[cfg(windows)]
 mod imp {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::ffi::c_void;
     use std::io;
     use std::mem::{size_of, zeroed};
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
+    use std::rc::Rc;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
@@ -226,17 +320,18 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
-        DrawIconEx, GetCursorPos, GetMessageW, GetSystemMetrics, HICON, HWND_TOPMOST, IDC_ARROW,
-        KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, RegisterClassExW, SM_CXICON,
-        SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer,
-        SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN,
-        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        DrawIconEx, GetClassNameW, GetCursorPos, GetMessagePos, GetMessageW, GetSystemMetrics,
+        HICON, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG,
+        RegisterClassExW, SM_CXICON, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow, WM_LBUTTONDOWN,
+        WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{
-        ARM_WAIT, BEGIN_WAIT, GRIP, Hold, Hung, Served, Step, count_text, over, pill, served,
+        Asked, BEGIN_WAIT, GRIP, GRIP_WAIT, Gripping, Hold, Hung, MK_LBUTTON, MK_MBUTTON,
+        MK_RBUTTON, OFF_EVERY, Served, Step, count_text, over, pill, served,
     };
     use crate::Log;
     use crate::sink::{DragSink, KEPT_AFTER_DROP, Kept, Landing, Lease, Taking};
@@ -263,7 +358,6 @@ mod imp {
     }
     /// How often the drag thread looks whether the target is done reading.
     const PUMP_EVERY: u32 = 100;
-
     /// What a drag offers.
     enum Offer {
         /// Paths, as `CF_HDROP`.
@@ -289,15 +383,47 @@ mod imp {
         /// The drag going on: its cancel flag and thread.
         current: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
         hung: Hung,
+        /// The drag `hung` is of was called off before its time was over.
+        hung_off: bool,
         /// Where the thread of the drag begun last keeps its lease.
         kept: Option<Arc<Kept>>,
         /// What the target under the cursor said last of the drag begun
         /// last.
         taking: Option<Arc<Taking>>,
+        /// Hung up on once the drag loop of the drag begun last runs
+        /// ([`DragSink::starting`]).
+        follows: Option<Receiver<()>>,
+        /// The grip of the drag that begins, for [`DragSink::calling_off`]; 0
+        /// without one.
+        grip: Arc<AtomicIsize>,
         /// Set once the drag begun next is called off
         /// ([`DragSink::watch`]).
         off: Arc<AtomicBool>,
         log: Log,
+    }
+
+    /// The drop of a drag, for the log.
+    #[derive(Default)]
+    struct Dropped {
+        /// Where the button went up, as `GetMessagePos` packs it: OLE drops
+        /// there, wherever the cursor is by then.
+        up_at: Cell<u32>,
+        /// How often the targets told since, and how often that they take
+        /// the files.
+        told: Cell<u32>,
+        took: Cell<u32>,
+    }
+
+    impl Dropped {
+        /// What the targets told since the button went up.
+        fn said(&self) -> String {
+            let (told, took) = (self.told.get(), self.took.get());
+            format!("which said so {} of {told} times since", told - took)
+        }
+
+        fn at(&self) -> (i32, i32) {
+            spot(self.up_at.get())
+        }
     }
 
     impl WinSink {
@@ -305,8 +431,11 @@ mod imp {
             WinSink {
                 current: None,
                 hung: Hung::default(),
+                hung_off: false,
                 kept: None,
                 taking: None,
+                follows: None,
+                grip: Arc::default(),
                 off: Arc::default(),
                 log,
             }
@@ -315,8 +444,15 @@ mod imp {
 
     impl WinSink {
         fn start(&mut self, offer: Offer) -> Result<(), String> {
-            if self.hung.still() {
-                return Err("the drag before it still hangs as it starts".into());
+            let until = Instant::now() + BEGIN_WAIT;
+            // One called off as it began, on a busy computer, is soon gone:
+            // waited for once.
+            let soon = std::mem::take(&mut self.hung_off);
+            while self.hung.still() {
+                if !soon || self.off.load(Ordering::SeqCst) || Instant::now() >= until {
+                    return Err("the drag before it still hangs as it starts".into());
+                }
+                thread::sleep(OFF_EVERY);
             }
             if let Some((cancelled, thread)) = self.current.take() {
                 // A drag before this one may still be finishing its drop (the
@@ -332,20 +468,34 @@ mod imp {
             let done = kept.clone();
             let taking = Arc::new(Taking::default());
             let said = taking.clone();
+            let (follows_tx, follows) = mpsc::channel();
+            let told = Told {
+                follows: follows_tx,
+                grip: self.grip.clone(),
+            };
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
                 .spawn(move || {
                     // `DoDragDrop` calls the drop targets in it, and returns
                     // only once its last one was told the drag is over.
-                    drag_thread(offer, flags, said, tx, log, &done);
+                    drag_thread(offer, flags, said, told, tx, log, &done);
                     done.done();
                 })
                 .map_err(|e| format!("starting the drag thread: {e}"))?;
-            match rx.recv_timeout(BEGIN_WAIT) {
+            let began = loop {
+                let left = until.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(left.min(OFF_EVERY)) {
+                    Err(RecvTimeoutError::Timeout)
+                        if left > OFF_EVERY && !self.off.load(Ordering::SeqCst) => {}
+                    r => break r,
+                }
+            };
+            match began {
                 Ok(Ok(())) => {
                     self.current = Some((cancelled, thread));
                     self.kept = Some(kept);
                     self.taking = Some(taking);
+                    self.follows = Some(follows);
                     Ok(())
                 }
                 Ok(Err(e)) => {
@@ -356,6 +506,10 @@ mod imp {
                     // It ends alone, without the grip, once it gets on.
                     cancelled.store(true, Ordering::SeqCst);
                     self.hung = Hung(Some(thread));
+                    self.hung_off = self.off.load(Ordering::SeqCst);
+                    if self.hung_off {
+                        return Err("called off before it started".into());
+                    }
                     Err(format!(
                         "the drag did not start in {} s",
                         BEGIN_WAIT.as_secs()
@@ -426,6 +580,19 @@ mod imp {
             self.off = off;
         }
 
+        /// The drag thread may take seconds to hide its grip: it lets the
+        /// clicks through at once, which no thread of its own is asked for.
+        fn calling_off(&mut self) -> Option<Box<dyn Fn() + Send>> {
+            let grip = self.grip.clone();
+            Some(Box::new(move || {
+                let hwnd = grip.load(Ordering::SeqCst);
+                if hwnd != 0 {
+                    // SAFETY: fails harmlessly for a window that is gone.
+                    unsafe { SetLayeredWindowAttributes(hwnd as HWND, 0, 0, LWA_ALPHA) };
+                }
+            }))
+        }
+
         /// The press must land on the grip `begin` puts under the cursor.
         fn press_after_begin(&self) -> bool {
             true
@@ -433,6 +600,10 @@ mod imp {
 
         fn taking(&self) -> Option<bool> {
             self.taking.as_ref()?.get()
+        }
+
+        fn starting(&mut self) -> Option<Receiver<()>> {
+            self.follows.take()
         }
 
         fn landing(&mut self, landing: Landing) {
@@ -451,8 +622,9 @@ mod imp {
     }
 
     thread_local! {
-        /// The grip of this drag thread was pressed.
-        static PRESSED: Cell<bool> = const { Cell::new(false) };
+        /// The button (`MK_*`) the grip of this drag thread was pressed with;
+        /// 0 before.
+        static PRESSED: Cell<u32> = const { Cell::new(0) };
     }
 
     unsafe extern "system" fn grip_proc(
@@ -463,7 +635,13 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
-                PRESSED.with(|p| p.set(true));
+                PRESSED.with(|p| {
+                    p.set(match msg {
+                        WM_LBUTTONDOWN => MK_LBUTTON,
+                        WM_RBUTTONDOWN => MK_RBUTTON,
+                        _ => MK_MBUTTON,
+                    })
+                });
                 0
             }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
@@ -472,8 +650,10 @@ mod imp {
         }
     }
 
-    /// Makes the grip, shown over the monitor the cursor is on.
-    fn show_grip() -> Result<HWND, String> {
+    /// Makes the grip, shown over the monitor the cursor is on; not shown,
+    /// an error, once `called_off`: it would take the clicks that go in then.
+    /// `shown` is told of it before.
+    fn show_grip(shown: &AtomicIsize, called_off: impl Fn() -> bool) -> Result<HWND, String> {
         let class = wide("FloeDragGrip");
         // SAFETY: GetModuleHandleW(null) is this program; the class name is
         // copied by RegisterClassExW and the window is this thread's.
@@ -526,6 +706,13 @@ mod imp {
                 } else {
                     (at.x - GRIP / 2, at.y - GRIP / 2, GRIP, GRIP)
                 };
+            // Told first, then asked: one of the two threads sees the other.
+            shown.store(hwnd as isize, Ordering::SeqCst);
+            if called_off() {
+                shown.store(0, Ordering::SeqCst);
+                DestroyWindow(hwnd);
+                return Err("called off before it started".into());
+            }
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -539,27 +726,33 @@ mod imp {
         }
     }
 
-    /// Runs this thread's messages until the grip is pressed (true), or
-    /// `cancelled` or [`ARM_WAIT`] passed (false).
-    fn wait_press(cancelled: impl Fn() -> bool) -> bool {
+    /// Runs this thread's messages until the grip is pressed, and returns
+    /// with which button (`MK_*`); `None` once `cancelled`, or when
+    /// [`GRIP_WAIT`] passed with no message left.
+    fn wait_press(cancelled: impl Fn() -> bool) -> Option<u32> {
         let start = Instant::now();
         // SAFETY: a thread timer, so the loop below wakes up to look at the
         // flag and the time; killed before returning.
         let timer = unsafe { SetTimer(null_mut(), 0, 20, None) };
         let mut msg: MSG = unsafe { zeroed() };
         let pressed = loop {
-            if PRESSED.with(|p| p.get()) {
-                break !cancelled();
+            let button = PRESSED.with(|p| p.get());
+            if button != 0 {
+                break Some(button).filter(|_| !cancelled());
             }
-            if cancelled() || start.elapsed() >= ARM_WAIT {
-                break false;
+            if cancelled() {
+                break None;
             }
             // SAFETY: an ordinary message loop on this thread.
             if unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } <= 0 {
-                break false;
+                break None;
             }
             if !(msg.hwnd.is_null() && msg.message == WM_TIMER) {
                 unsafe { DispatchMessageW(&msg) };
+            } else if start.elapsed() >= GRIP_WAIT {
+                // Timers come last: the press is not in the queue, which
+                // this thread may not have got to look at for a while.
+                break None;
             }
         };
         if timer != 0 {
@@ -589,6 +782,25 @@ mod imp {
         }
     }
 
+    /// A place as `GetMessagePos` packs it.
+    fn spot(at: u32) -> (i32, i32) {
+        (
+            i32::from(at as u16 as i16),
+            i32::from((at >> 16) as u16 as i16),
+        )
+    }
+
+    /// The class of the window at `x`, `y`.
+    fn class_at(x: i32, y: i32) -> String {
+        let mut buf = [0u16; 64];
+        // SAFETY: fills the buffer, as long as it is said to be.
+        let n = unsafe {
+            let hwnd = WindowFromPoint(POINT { x, y });
+            GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32)
+        };
+        String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+
     /// A clipboard format by name; an error when it cannot be had.
     fn format(name: *const u16) -> Result<u16, String> {
         // SAFETY: a NUL-terminated name.
@@ -601,10 +813,17 @@ mod imp {
         }
     }
 
+    /// What a drag thread tells of its loop: a sender dropped tells.
+    struct Told {
+        follows: mpsc::Sender<()>,
+        grip: Arc<AtomicIsize>,
+    }
+
     fn drag_thread(
         offer: Offer,
         [cancelled, off]: [Arc<AtomicBool>; 2],
         taking: Arc<Taking>,
+        told: Told,
         ready: mpsc::SyncSender<Result<(), String>>,
         log: Log,
         landed: &Kept,
@@ -666,7 +885,8 @@ mod imp {
             unsafe { OleUninitialize() };
             return;
         }
-        let grip = match show_grip() {
+        let gripping = Gripping::start();
+        let grip = match show_grip(&told.grip, &called_off) {
             Ok(g) => g,
             Err(e) => {
                 let _ = ready.send(Err(e));
@@ -675,15 +895,19 @@ mod imp {
             }
         };
         let _ = ready.send(Ok(()));
-        PRESSED.with(|p| p.set(false));
+        PRESSED.with(|p| p.set(0));
         let pressed = wait_press(&called_off);
         // Out of the way of the targets below; the press is ours already.
         unsafe { ShowWindow(grip, SW_HIDE) };
-        if pressed {
+        drop(gripping);
+        told.grip.store(0, Ordering::SeqCst);
+        if let Some(button) = pressed {
             let feed = contents.as_ref().map(|c| c.feed().clone());
             let data = Offered::new(formats, contents, "file drag", log);
             give_image(data.as_raw(), &picture, log);
-            let source = DropSource::create(cancelled, taking);
+            let dropped = Rc::new(Dropped::default());
+            let follows = Some(told.follows);
+            let source = DropSource::create(cancelled, taking, dropped.clone(), follows, button);
             let mut effect = 0u32;
             // SAFETY: both objects are live COM objects of this thread; OLE
             // takes its own references for the length of the call.
@@ -702,7 +926,12 @@ mod imp {
                     true
                 }
                 DRAGDROP_S_DROP => {
-                    log(format_args!("file drag: let go where nothing takes files"));
+                    let (x, y) = dropped.at();
+                    log(format_args!(
+                        "file drag: let go where nothing takes files, at ({x}, {y}) over \"{}\", {}",
+                        class_at(x, y),
+                        dropped.said()
+                    ));
                     landed.landed(false);
                     false
                 }
@@ -1075,19 +1304,30 @@ mod imp {
         cancelled: Arc<AtomicBool>,
         /// Told the effect the target under the cursor gives.
         taking: Arc<Taking>,
-        hold: RefCell<Hold>,
-        started: Instant,
+        dropped: Rc<Dropped>,
+        /// Dropped at the first call: the loop has the mouse.
+        follows: Cell<Option<mpsc::Sender<()>>>,
+        asked: Cell<Asked>,
+        hold: Hold,
     }
 
     impl DropSource {
-        fn create(cancelled: Arc<AtomicBool>, taking: Arc<Taking>) -> *mut DropSource {
+        fn create(
+            cancelled: Arc<AtomicBool>,
+            taking: Arc<Taking>,
+            dropped: Rc<Dropped>,
+            follows: Option<mpsc::Sender<()>>,
+            button: u32,
+        ) -> *mut DropSource {
             Box::into_raw(Box::new(DropSource {
                 vtbl: &DROP_SOURCE_VTBL,
                 refs: AtomicU32::new(1),
                 cancelled,
                 taking,
-                hold: RefCell::new(Hold::default()),
-                started: Instant::now(),
+                dropped,
+                follows: Cell::new(follows),
+                asked: Cell::new(Asked::default()),
+                hold: Hold(button),
             }))
         }
 
@@ -1131,13 +1371,17 @@ mod imp {
         ) -> HRESULT {
             // SAFETY: see `this`.
             let me = unsafe { Self::this(this) };
+            drop(me.follows.take());
             let cancelled = me.cancelled.load(Ordering::SeqCst);
-            let waited = me.started.elapsed();
-            match me
-                .hold
-                .borrow_mut()
-                .step(escape != 0, cancelled, keys, waited)
-            {
+            // SAFETY: tells of the message this thread took last.
+            let at = unsafe { GetMessagePos() };
+            let mut asked = me.asked.get();
+            let step = asked.step(me.hold.step(escape != 0, cancelled, keys), at);
+            me.asked.set(asked);
+            if step != Step::Continue {
+                me.dropped.up_at.set(asked.up_at().unwrap_or(at));
+            }
+            match step {
                 Step::Continue => S_OK,
                 Step::Drop => DRAGDROP_S_DROP,
                 Step::Cancel => DRAGDROP_S_CANCEL,
@@ -1148,7 +1392,16 @@ mod imp {
         /// nothing takes the drop.
         unsafe extern "system" fn give_feedback(this: *mut c_void, effect: u32) -> HRESULT {
             // SAFETY: see `this`.
-            unsafe { Self::this(this) }.taking.set(Some(effect != 0));
+            let me = unsafe { Self::this(this) };
+            let mut asked = me.asked.get();
+            asked.told();
+            me.asked.set(asked);
+            if asked.up.is_some() {
+                let (told, took) = (&me.dropped.told, &me.dropped.took);
+                told.set(told.get() + 1);
+                took.set(took.get() + u32::from(effect != 0));
+            }
+            me.taking.set(Some(effect != 0));
             DRAGDROP_S_USEDEFAULTCURSORS
         }
     }
@@ -1162,38 +1415,70 @@ mod tests {
 
     #[test]
     fn letting_go_of_the_held_button_drops() {
-        let mut h = Hold::default();
-        assert_eq!(h.step(false, false, MK_LBUTTON, NOW), Step::Continue);
-        assert_eq!(h.step(false, false, MK_LBUTTON | 0x4, NOW), Step::Continue);
-        assert_eq!(h.step(false, false, 0x4, NOW), Step::Drop, "shift alone");
+        let h = Hold(MK_LBUTTON);
+        assert_eq!(h.step(false, false, MK_LBUTTON), Step::Continue);
+        assert_eq!(h.step(false, false, MK_LBUTTON | 0x4), Step::Continue);
+        assert_eq!(h.step(false, false, 0x4), Step::Drop, "shift alone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_grip_waits_until_the_last_one_is_hidden() {
+        let (one, other) = (Gripping::start(), Gripping::start());
+        drop(one);
+        assert!(grip_waits());
+        drop(other);
+        assert!(!grip_waits());
+    }
+
+    #[test]
+    fn a_drop_waits_for_the_target_where_the_button_went_up() {
+        let (here, there) = (1, 2);
+        // The target there told before the button went up.
+        let mut a = Asked::default();
+        assert_eq!(a.step(Step::Continue, there), Step::Continue);
+        a.told();
+        assert_eq!(a.step(Step::Drop, there), Step::Drop);
+        // Only the one the cursor was over before did.
+        let mut a = Asked::default();
+        assert_eq!(a.step(Step::Continue, here), Step::Continue);
+        a.told();
+        assert_eq!(a.step(Step::Drop, there), Step::Continue);
+        // The cursor goes on, called for before the target tells.
+        assert_eq!(a.step(Step::Drop, here), Step::Continue);
+        a.told();
+        assert_eq!(a.step(Step::Drop, here), Step::Drop);
+        assert_eq!(a.up_at(), Some(there));
+        // Called off meanwhile.
+        let mut a = Asked::default();
+        assert_eq!(a.step(Step::Drop, there), Step::Continue);
+        assert_eq!(a.step(Step::Cancel, there), Step::Cancel);
+        // Nothing ever tells.
+        let mut a = Asked::default();
+        let calls = (0..).find(|_| a.step(Step::Drop, there) == Step::Drop);
+        assert_eq!(calls, Some(ASKS));
     }
 
     #[test]
     fn a_right_button_drag_follows_the_right_button() {
-        let mut h = Hold::default();
-        assert_eq!(h.step(false, false, MK_RBUTTON, NOW), Step::Continue);
-        assert_eq!(h.step(false, false, MK_LBUTTON, NOW), Step::Drop);
+        let h = Hold(MK_RBUTTON);
+        assert_eq!(h.step(false, false, MK_RBUTTON), Step::Continue);
+        assert_eq!(h.step(false, false, MK_LBUTTON), Step::Drop);
     }
 
     #[test]
     fn cancel_and_escape_win_over_a_release() {
-        let mut h = Hold::default();
-        assert_eq!(h.step(false, false, MK_LBUTTON, NOW), Step::Continue);
-        assert_eq!(h.step(false, true, 0, NOW), Step::Cancel);
-        let mut h = Hold::default();
-        assert_eq!(h.step(true, false, MK_LBUTTON, NOW), Step::Cancel);
+        let h = Hold(MK_LBUTTON);
+        assert_eq!(h.step(false, true, 0), Step::Cancel);
+        assert_eq!(h.step(true, false, MK_LBUTTON), Step::Cancel);
     }
 
     #[test]
-    fn no_button_yet_waits_then_cancels_never_drops() {
-        let mut h = Hold::default();
-        assert_eq!(h.step(false, false, 0, NOW), Step::Continue);
-        assert_eq!(h.step(false, false, 0, ARM_WAIT / 2), Step::Continue);
-        assert_eq!(h.step(false, false, 0, ARM_WAIT), Step::Cancel);
-        let mut h = Hold::default();
-        assert_eq!(h.step(false, false, 0, NOW), Step::Continue);
-        assert_eq!(h.step(false, false, MK_MBUTTON, NOW), Step::Continue);
-        assert_eq!(h.step(false, false, 0, NOW), Step::Drop);
+    fn a_button_up_before_the_loop_first_asks_drops() {
+        for held in [MK_LBUTTON, MK_RBUTTON, MK_MBUTTON] {
+            assert_eq!(Hold(held).step(false, false, 0), Step::Drop);
+            assert_eq!(Hold(held).step(false, true, 0), Step::Cancel);
+        }
     }
 
     #[test]

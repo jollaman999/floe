@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -31,9 +31,10 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-    KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VK_ESCAPE,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+    SendInput, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::Input::{
     GetRawInputBuffer, GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, MOUSE_VIRTUAL_DESKTOP,
@@ -1468,6 +1469,27 @@ fn key_event_of(info: &KBDLLHOOKSTRUCT) -> helper::Event {
     }
 }
 
+/// The button of the mouse event `msg`, and whether it went down.
+fn button_of(msg: u32, info: &MSLLHOOKSTRUCT) -> Option<(u8, bool)> {
+    Some(match msg {
+        WM_LBUTTONDOWN => (BUTTON_LEFT, true),
+        WM_LBUTTONUP => (BUTTON_LEFT, false),
+        WM_RBUTTONDOWN => (BUTTON_RIGHT, true),
+        WM_RBUTTONUP => (BUTTON_RIGHT, false),
+        WM_MBUTTONDOWN => (BUTTON_MIDDLE, true),
+        WM_MBUTTONUP => (BUTTON_MIDDLE, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => {
+            let button = match info.mouseData >> 16 {
+                1 => BUTTON_BACK,
+                2 => BUTTON_FORWARD,
+                _ => return None,
+            };
+            (button, msg == WM_XBUTTONDOWN)
+        }
+        _ => return None,
+    })
+}
+
 /// The user's mouse event `msg`, from the hook or handed on by the helper:
 /// whether it is swallowed; `None` without the capture state. `hooked` from
 /// the hook: Windows moves the cursor only after it.
@@ -1479,17 +1501,40 @@ fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT, hooked: bool) -> Option<bool> {
             }
         });
     }
-    let (swallow, to) = with_ctx(|c| {
+    if msg == WM_MOUSEMOVE {
+        USER_MOVE.set((info.pt.x, info.pt.y));
+    }
+    let button = button_of(msg, info);
+    let (swallow, to, up) = with_ctx(|c| {
+        let here = !c.engine.is_remote();
         let s = c.on_mouse(msg, info, hooked);
-        if c.engine.take_waiting_click() {
+        let clicked = c.engine.take_waiting_click();
+        // One that went down here goes up here, wherever the cursor is now.
+        let held = button.is_some_and(|(button, down)| {
+            (here || !down)
+                && crate::lock(&c.sink)
+                    .as_ref()
+                    .is_some_and(|s| s.holds(button, down))
+        });
+        if held {
+            return (true, c.flush(), false);
+        }
+        if clicked {
             c.log(
                 "file drag from a client: a click while the drop waits for the files, swallowed"
                     .into(),
             );
         }
-        (s, c.flush())
+        let to = c.flush();
+        let up = c.sink_out.iter().any(|s| matches!(s, SinkCall::Up(_)));
+        (s, to, up)
     })?;
     warp(to);
+    if up {
+        // Before the next button, which is to wait for this one's drop, and
+        // with the cursor where it went up.
+        hand_on_sink_calls();
+    }
     Some(swallow)
 }
 
@@ -1725,24 +1770,144 @@ fn let_go_of_carried_drag(buttons: u32) {
 /// Puts `button` in down or up for the server sink, marked
 /// [`INJECTED_SINK`] so the hooks pass it on without the engine seeing it.
 pub(crate) fn put_sink_button(button: u8, down: bool) -> Result<(), String> {
+    send_sink(&[sink_button(button, down)?])
+}
+
+/// [`put_sink_button`] at `at`, with the cursor back where it was right
+/// after: all of it in one go, which no other input comes between.
+pub(crate) fn put_sink_button_at(button: u8, down: bool, at: (i32, i32)) -> Result<(), String> {
+    let input = sink_button(button, down)?;
+    let (mut seen, _) = USER_MOVE.get();
+    let back = cursor_pos().ok_or("no cursor position")?;
+    let _away = Away::to(seen, back);
+    send_sink(&[sink_move(at), input, sink_move(back)])?;
+    // The user moved the mouse between the two: the cursor goes where that
+    // put it.
+    for _ in 0..8 {
+        let (now, to) = USER_MOVE.get();
+        if now == seen || cursor_pos() == Some(to) {
+            break;
+        }
+        send_sink(&[sink_move(to)])?;
+        seen = now;
+    }
+    Ok(())
+}
+
+/// Where the user's last move of the mouse put the cursor, for
+/// [`put_sink_button_at`] on another thread.
+struct UserMove {
+    /// How many there were.
+    count: AtomicU32,
+    /// `x` in the upper half, `y` in the lower one.
+    at: AtomicU64,
+}
+
+static USER_MOVE: UserMove = UserMove {
+    count: AtomicU32::new(0),
+    at: AtomicU64::new(0),
+};
+
+impl UserMove {
+    fn set(&self, (x, y): (i32, i32)) {
+        let at = u64::from(x as u32) << 32 | u64::from(y as u32);
+        self.at.store(at, Ordering::Release);
+        self.count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn get(&self) -> (u32, (i32, i32)) {
+        let count = self.count.load(Ordering::Acquire);
+        let at = self.at.load(Ordering::Acquire);
+        (count, ((at >> 32) as u32 as i32, at as u32 as i32))
+    }
+}
+
+/// [`put_sink_button_at`] has the cursor away from the user's place: the
+/// moves there were, and that place.
+static AWAY: Mutex<Option<(u32, (i32, i32))>> = Mutex::new(None);
+
+/// Sets [`AWAY`] while it lives.
+struct Away;
+
+impl Away {
+    fn to(seen: u32, back: (i32, i32)) -> Away {
+        *crate::lock(&AWAY) = Some((seen, back));
+        Away
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        *crate::lock(&AWAY) = None;
+    }
+}
+
+/// Where the user has the cursor, for [`put_sink_button_at`]: not where that
+/// puts it for a moment, as a button of the user's may come right then.
+pub(crate) fn sink_spot() -> Option<proto::Spot> {
+    let away = |a: (u32, (i32, i32))| match USER_MOVE.get() {
+        (now, to) if now != a.0 => to,
+        _ => a.1,
+    };
+    let at = match *crate::lock(&AWAY) {
+        Some(a) => Some(away(a)),
+        None => cursor_pos(),
+    };
+    // It may have gone there since.
+    let since = crate::lock(&AWAY).map(away);
+    since.or(at).map(|(x, y)| proto::Spot {
+        x,
+        y,
+        ..Default::default()
+    })
+}
+
+fn sink_button(button: u8, down: bool) -> Result<INPUT, String> {
     let table = if down { &BUTTON_DOWNS } else { &BUTTON_UPS };
     let Some(&(_, flags, data)) = table.iter().find(|&&(b, ..)| b == button) else {
         return Err(format!("no such button {button}"));
     };
-    let input = INPUT {
+    Ok(sink_mouse(0, 0, data, flags))
+}
+
+/// A move of the cursor to pixel `to`.
+fn sink_move((x, y): (i32, i32)) -> INPUT {
+    let desk = virtual_screen();
+    sink_mouse(
+        normalized(x, desk.left, desk.right),
+        normalized(y, desk.top, desk.bottom),
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )
+}
+
+/// The absolute coordinate (0 to 65535 over `from..to`) Windows turns into
+/// pixel `p`: it maps `n` to `from + floor(n * size / 65536)`.
+fn normalized(p: i32, from: i32, to: i32) -> i32 {
+    let size = i64::from(to - from).max(1);
+    let off = i64::from(p - from).clamp(0, size - 1);
+    ((off * 65536 + size - 1) / size).min(65535) as i32
+}
+
+fn sink_mouse(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
+    INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
+                dx,
+                dy,
                 mouseData: data,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: INJECTED_SINK,
             },
         },
-    };
-    if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } == 1 {
+    }
+}
+
+fn send_sink(inputs: &[INPUT]) -> Result<(), String> {
+    let n = inputs.len() as u32;
+    if unsafe { SendInput(n, inputs.as_ptr(), size_of::<INPUT>() as i32) } == n {
         Ok(())
     } else {
         Err(format!("SendInput: {}", std::io::Error::last_os_error()))
@@ -2683,12 +2848,35 @@ fn capture_thread(
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
-    };
     use windows_sys::Win32::UI::WindowsAndMessaging::PM_REMOVE;
 
     use super::*;
+
+    #[test]
+    fn the_users_place_is_not_where_a_button_is_put_in() {
+        let at = || sink_spot().map(|s| (s.x, s.y));
+        USER_MOVE.set((1, 2));
+        let away = Away::to(USER_MOVE.get().0, (-70, 80));
+        assert_eq!(at(), Some((-70, 80)));
+        USER_MOVE.set((-71, 82));
+        assert_eq!(at(), Some((-71, 82)));
+        drop(away);
+        assert_eq!(at(), cursor_pos());
+    }
+
+    #[test]
+    fn an_absolute_move_lands_on_its_pixel() {
+        for (from, to) in [(0, 1920), (-1920, 1280), (0, 3840), (0, 1366), (-7, 5)] {
+            for p in from..to {
+                let n = i64::from(normalized(p, from, to));
+                assert!((0..=65535).contains(&n));
+                let size = i64::from(to - from);
+                assert_eq!(i64::from(from) + n * size / 65536, i64::from(p));
+            }
+            assert_eq!(normalized(to + 5, from, to), normalized(to - 1, from, to));
+            assert_eq!(normalized(from - 5, from, to), 0);
+        }
+    }
 
     #[test]
     fn a_cursor_away_from_the_last_move_seen_moved_unseen() {
