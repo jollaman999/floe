@@ -6018,12 +6018,13 @@ where
             }
             log!("client {name:?} connected again: closing its older input helper's connection");
             let _ = old.socket.shutdown(std::net::Shutdown::Both);
-            if !for_user {
-                self.gone(id);
-                return;
-            }
+            // Also for keys that are only held: which of them go on is told by
+            // what is in front there.
             if !self.asks_for_gone(id) {
                 self.gone(id);
+                if !self.leaves_some_of(name) {
+                    return;
+                }
             }
         } else if !self.leaves_some_of(name) {
             return;
@@ -6041,9 +6042,16 @@ where
             self.let_go_of_kept();
         }
         if let Some(i) = self.members.iter().position(|m| m.id == id) {
+            let name = self.members[i].name.clone();
             self.remove(i);
             self.relays_gone(id);
             self.settle();
+            // Nothing the user's Floe is to have before the next one joins.
+            let left = self.leaves_some_of(&name);
+            let of = |user| self.name_of(user).eq_ignore_ascii_case(&name);
+            if !left && self.comes.as_ref().is_some_and(|(user, _)| of(*user)) {
+                self.comes = None;
+            }
         }
     }
 
@@ -13854,6 +13862,61 @@ mod tests {
             assert_ne!(m, Msg::Leave);
             (m == key(17, false)).then_some(())
         });
+    }
+
+    /// As above with the cursor moved meanwhile, so that the user's Floe has the
+    /// input in between: with what is held when it says that only its user's own
+    /// windows were in front, without when it says otherwise or nothing. The next
+    /// helper waits for that no longer than [`COMES_WAIT`].
+    #[test]
+    fn what_is_held_goes_by_what_was_in_front_as_the_helper_is_back_early() {
+        for own_ms in [Some(u32::MAX), Some(0), None] {
+            let (script, addr, watch, _pins) = placed_a_keeping(&format!("early-{own_ms:?}"));
+            let id = Identity::generate().unwrap();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+            let (user, user_say) = answering(u);
+            let (h, _old_socket, _old_says) = proved_helper(addr, &id, true);
+            let (_old, old_say) = answering(h);
+            says(&old_say, note(HelperNote::Hears));
+            says(&old_say, Msg::Turn { mine: true });
+            wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            says(&user_say, front_told(0, 1));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+            script.send(Input::Key(0x57, 0x11, true)).unwrap();
+            // Just connected, the user's Floe would wait for the helper.
+            thread::sleep(LOST_HELPER_WAIT);
+
+            let (next, _socket, _says) = proved_helper(addr, &id, true);
+            let came = Instant::now();
+            let (next, say) = answering(next);
+            if let Some(own_ms) = own_ms {
+                let (_, n) = wait_got(&user, 5, |m| match m {
+                    Msg::Helper(HelperNote::AskFront(n)) if n > 0 => Some(n),
+                    _ => None,
+                });
+                says(&user_say, front_told(n, own_ms));
+            }
+            let (joined, _) = wait_got(&next, 5, |_| Some(()));
+            let waited = joined - came;
+            assert!(waited < COMES_WAIT, "{own_ms:?}: only after {waited:?}");
+            wait_moving(&script, &user, |m| matches!(m, Msg::Enter { .. }));
+            let told = all_within(&user, 100);
+            let held = told.contains(&holds(17, true));
+            assert_eq!(held, own_ms == Some(u32::MAX), "{own_ms:?}: {told:?}");
+            says(&say, note(HelperNote::Hears));
+            says(&say, Msg::Turn { mine: true });
+            wait_moving(&script, &next, |m| matches!(m, Msg::Enter { .. }));
+            let told = all_within(&next, 100);
+            assert_eq!(
+                told.contains(&holds(17, true)),
+                held,
+                "{own_ms:?}: {told:?}"
+            );
+        }
     }
 
     /// It waits to join until the user's Floe has what the one before left,
