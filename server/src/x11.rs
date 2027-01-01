@@ -48,6 +48,7 @@
 //! PNG; see `clip::x11`).
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -362,9 +363,7 @@ impl X {
 
     /// Has the raw events of all input so far here to be read.
     fn settle(&self) -> Result<(), String> {
-        let asked = self.raw.get_input_focus().map_err(|e| e.to_string())?;
-        asked.reply().map_err(|e| e.to_string())?;
-        Ok(())
+        settle_on(&self.raw)
     }
 
     /// Whether the key `keycode` is Escape in the X server's keymap, which
@@ -540,6 +539,100 @@ impl X {
         keyboard
     }
 
+    /// Watches the window at `at` for the pointer being let go of (see
+    /// [`Watch`]). Floe's strip stays on top as long as it is there: a file
+    /// manager told of the button only now looks for what it drops on.
+    fn watch_pointer(
+        &self,
+        watch: &mut Watch,
+        at: (i32, i32),
+    ) -> Result<(), x11rb::errors::ReplyOrIdError> {
+        self.unwatch_pointer(watch);
+        let (x, y) = (at.0 as i16, at.1 as i16);
+        let there = self
+            .conn
+            .translate_coordinates(self.root, self.root, x, y)?;
+        let strip = there.reply()?.child;
+        let mask = xproto::EventMask::ENTER_WINDOW | xproto::EventMask::STRUCTURE_NOTIFY;
+        let aux = xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+        // Looked at once it is watched, or its going away would be missed.
+        if strip != x11rb::NONE
+            && self
+                .conn
+                .change_window_attributes(strip, &aux)?
+                .check()
+                .is_ok()
+        {
+            (watch.under, watch.own) = (Some(strip), false);
+            let is = self.conn.get_window_attributes(strip)?.reply();
+            if is.is_ok_and(|a| {
+                a.class == xproto::WindowClass::INPUT_ONLY
+                    && a.map_state == xproto::MapState::VIEWABLE
+            }) {
+                return Ok(());
+            }
+            self.unwatch_pointer(watch);
+        }
+        let own = self.conn.generate_id()?;
+        let aux = xproto::CreateWindowAux::new()
+            .override_redirect(1)
+            .event_mask(mask);
+        let only = xproto::WindowClass::INPUT_ONLY;
+        self.conn
+            .create_window(0, own, self.root, x, y, 1, 1, 0, only, 0, &aux)?
+            .check()?;
+        (watch.under, watch.own) = (Some(own), true);
+        self.conn.map_window(own)?.check()?;
+        Ok(())
+    }
+
+    fn unwatch_pointer(&self, watch: &mut Watch) {
+        let Some(w) = watch.under.take() else {
+            return;
+        };
+        if watch.own {
+            let _ = self.conn.destroy_window(w).map(|c| c.ignore_error());
+        } else {
+            self.select(w, xproto::EventMask::NO_EVENT);
+        }
+    }
+
+    fn unwatch(&self, watch: &mut Watch) {
+        self.unwatch_pointer(watch);
+        self.unwatch_keyboard(watch);
+        let _ = self.conn.flush();
+    }
+
+    /// Watches the window with the focus for the keyboard being let go of.
+    fn watch_keyboard(&self, watch: &mut Watch) -> Result<(), String> {
+        self.unwatch_keyboard(watch);
+        let asked = self.conn.get_input_focus().map_err(|e| e.to_string())?;
+        let focus = asked.reply().map_err(|e| e.to_string())?.focus;
+        let pointer_root = u32::from(xproto::InputFocus::POINTER_ROOT);
+        let w = match focus {
+            x11rb::NONE => self.root,
+            w if w == pointer_root => self.root,
+            w => w,
+        };
+        self.select(w, xproto::EventMask::FOCUS_CHANGE);
+        watch.focus = Some(w);
+        Ok(())
+    }
+
+    fn unwatch_keyboard(&self, watch: &mut Watch) {
+        if let Some(w) = watch.focus.take() {
+            self.select(w, xproto::EventMask::NO_EVENT);
+        }
+    }
+
+    /// Asks for `events` of the window `w` of another program, which may be
+    /// gone.
+    fn select(&self, w: xproto::Window, events: xproto::EventMask) {
+        let aux = xproto::ChangeWindowAttributesAux::new().event_mask(events);
+        let asked = self.conn.change_window_attributes(w, &aux);
+        let _ = asked.map(|c| c.ignore_error());
+    }
+
     /// Lets go of the grabs, shows the cursor and puts it at `to`. Waits
     /// until the X server has done so: when the capture stops, the connection
     /// closes next, and requests still unread then are dropped.
@@ -552,6 +645,13 @@ impl X {
         self.warp(to);
         let _ = self.conn.get_input_focus().map(|c| c.reply());
     }
+}
+
+/// Has the events the X server sent on `conn` so far here to be read.
+fn settle_on(conn: &RustConnection) -> Result<(), String> {
+    let asked = conn.get_input_focus().map_err(|e| e.to_string())?;
+    asked.reply().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// A 1x1 cursor with nothing drawn.
@@ -921,12 +1021,32 @@ struct Ungrabbed {
     keyboard: bool,
     /// X buttons held (bit n for button n), from the raw events.
     buttons: u32,
-    /// The last try to grab the pointer again.
+    /// The last try to grab the pointer again, and how many there were.
     tried: Option<Instant>,
+    tries: u32,
+    /// What tells that the pointer, or the keyboard, was let go of.
+    watch: Watch,
 }
 
-/// How often the pointer grab is tried again after the file drag ended.
+/// How often a mouse that moves has the pointer grab tried again, should
+/// nothing have told that the pointer was let go of.
 const REGRAB_EVERY: Duration = Duration::from_millis(100);
+
+/// The windows whose events tell that another program let go of a grab. As
+/// one of the pointer ends, the X server has the pointer enter the window
+/// under it (`NotifyUngrab`), and while it goes on no other program is told of
+/// the pointer entering any. As one of the keyboard ends, the window with the
+/// focus is told of it again.
+#[derive(Debug, Clone, Copy, Default)]
+struct Watch {
+    /// The window under the cursor where it is kept: the strip that the drag
+    /// went over, as long as it is there, else one put there.
+    under: Option<xproto::Window>,
+    /// `under` was put there.
+    own: bool,
+    /// The window with the focus, while the keyboard is waited for.
+    focus: Option<xproto::Window>,
+}
 
 /// How long a button on one connection waits for the same one on the other.
 /// The X server writes both at once, so it is there or about to be; one whose
@@ -1012,6 +1132,33 @@ fn is_button(ev: &XEvent) -> bool {
         if !WHEEL.contains(&u32::from(e.detail)))
 }
 
+/// A button or a key going up or down: when, whether it is a key, and
+/// whether it went down. The raw event and the grab's of the same have the
+/// same time.
+fn stroke(ev: &XEvent) -> Option<(u32, bool, bool)> {
+    Some(match ev {
+        XEvent::XinputRawButtonPress(e) => (e.time, false, true),
+        XEvent::XinputRawButtonRelease(e) => (e.time, false, false),
+        XEvent::XinputRawKeyPress(e) => (e.time, true, true),
+        XEvent::XinputRawKeyRelease(e) => (e.time, true, false),
+        XEvent::ButtonPress(e) => (e.time, false, true),
+        XEvent::ButtonRelease(e) => (e.time, false, false),
+        XEvent::KeyPress(e) => (e.time, true, true),
+        XEvent::KeyRelease(e) => (e.time, true, false),
+        _ => return None,
+    })
+}
+
+/// Where the first of the `raw` events of buttons (of keys with `keys`) is
+/// that the grab has an event of too: those before it went before the grab.
+/// A button has another number in the two when the user swapped them.
+fn grabbed_from<'a>(raw: &[XEvent], grab: impl Iterator<Item = &'a XEvent>, keys: bool) -> usize {
+    let grab: Vec<_> = grab.filter_map(stroke).collect();
+    raw.iter()
+        .position(|ev| stroke(ev).is_some_and(|s| s.1 == keys && grab.contains(&s)))
+        .unwrap_or(raw.len())
+}
+
 /// The next event on `conn` and its number, waiting for it until `until`, if
 /// given.
 fn next_on(
@@ -1059,6 +1206,14 @@ struct Stats {
     errors_logged: u64,
 }
 
+/// Events read already and not taken yet, oldest first.
+#[derive(Default)]
+struct Ahead {
+    raw: VecDeque<XEvent>,
+    /// With their numbers.
+    grab: VecDeque<(XEvent, u64)>,
+}
+
 struct Ctx {
     x: X,
     roots: Vec<Root>,
@@ -1082,6 +1237,8 @@ struct Ctx {
     /// Remote without the pointer grab, while a file manager drags.
     ungrabbed: Option<Ungrabbed>,
     order: ButtonOrder,
+    /// Events of each connection read ahead (see [`Ctx::before_grab`]).
+    ahead: Ahead,
     /// The hotkey in use, and whether it is grabbed.
     hotkey: Option<(Combo, bool)>,
     x_errors: u64,
@@ -1143,6 +1300,42 @@ impl Ctx {
         self.absolute.step(e.sourceid, axes, at, raw, size)
     }
 
+    /// A key the grab does not report.
+    fn raw_key(&mut self, e: &xinput::RawKeyPressEvent) {
+        if let Some(code) = e.detail.checked_sub(u32::from(KEYCODE_OFFSET)) {
+            let down = e.event_type == xinput::RAW_KEY_PRESS_EVENT;
+            self.engine.on_evdev_key(code, down, &mut self.out);
+        }
+    }
+
+    /// A button the grab does not report.
+    fn raw_button(&mut self, e: &xinput::RawButtonPressEvent) {
+        let down = e.event_type == xinput::RAW_BUTTON_PRESS_EVENT;
+        if let Some(u) = &mut self.ungrabbed
+            && !(4..=7).contains(&e.detail)
+            && e.detail < 32
+        {
+            if down {
+                u.buttons |= 1 << e.detail;
+            } else {
+                u.buttons &= !(1 << e.detail);
+            }
+        }
+        match press_of(e.detail) {
+            Some(Press::Button(b)) => {
+                self.engine.on_button(b, down, &mut self.out);
+                // GTK and Qt end a drag here as any button goes up.
+                if !down {
+                    self.engine.rest_no_more();
+                }
+            }
+            Some(Press::Wheel(dx, dy)) if down && self.engine.is_remote() => {
+                self.engine.on_wheel(dx, dy, &mut self.out);
+            }
+            _ => {}
+        }
+    }
+
     fn on_event(&mut self, ev: XEvent) -> Result<(), String> {
         if let XEvent::XinputRawMotion(e) = &ev {
             return self.on_motion(e);
@@ -1164,41 +1357,15 @@ impl Ctx {
                 if !self.engine.is_remote()
                     || self.ungrabbed.is_some() && Some(e.sourceid) != self.x.xtest_pointer =>
             {
-                let down = e.event_type == xinput::RAW_BUTTON_PRESS_EVENT;
-                if let Some(u) = &mut self.ungrabbed
-                    && !(4..=7).contains(&e.detail)
-                    && e.detail < 32
-                {
-                    if down {
-                        u.buttons |= 1 << e.detail;
-                    } else {
-                        u.buttons &= !(1 << e.detail);
-                    }
-                }
-                match press_of(e.detail) {
-                    Some(Press::Button(b)) => {
-                        self.engine.on_button(b, down, out);
-                        // GTK and Qt end a drag here as any button goes up.
-                        if !down {
-                            self.engine.rest_no_more();
-                        }
-                    }
-                    Some(Press::Wheel(dx, dy)) if down && self.engine.is_remote() => {
-                        self.engine.on_wheel(dx, dy, out);
-                    }
-                    _ => {}
-                }
-                if !down {
-                    self.regrab();
+                self.raw_button(&e);
+                if e.event_type == xinput::RAW_BUTTON_RELEASE_EVENT {
+                    self.regrab()?;
                 }
             }
             XEvent::XinputRawKeyPress(e) | XEvent::XinputRawKeyRelease(e)
                 if self.ungrabbed.is_some_and(|u| !u.keyboard) =>
             {
-                if let Some(code) = e.detail.checked_sub(u32::from(KEYCODE_OFFSET)) {
-                    let down = e.event_type == xinput::RAW_KEY_PRESS_EVENT;
-                    self.engine.on_evdev_key(code, down, out);
-                }
+                self.raw_key(&e);
             }
             XEvent::XinputRawKeyPress(e) | XEvent::XinputRawKeyRelease(e)
                 if !self.engine.is_remote() =>
@@ -1224,6 +1391,37 @@ impl Ctx {
                 self.follow_hotkey();
                 if !self.is_grabbed_hotkey(code) {
                     self.engine.on_evdev_key(code, down, &mut self.out);
+                }
+            }
+            // Of a grab that did not last, as the keyboard was not to be had:
+            // the raw events count.
+            XEvent::ButtonPress(_) | XEvent::ButtonRelease(_) if self.ungrabbed.is_some() => {}
+            XEvent::EnterNotify(e) => {
+                // While the keyboard is waited for, of each try's own grab.
+                if let Some(Watch {
+                    under, focus: None, ..
+                }) = self.ungrabbed.map(|u| u.watch)
+                    && under == Some(e.event)
+                {
+                    self.regrab()?;
+                }
+            }
+            XEvent::FocusIn(e) | XEvent::FocusOut(e) => {
+                if let Some(u) = &self.ungrabbed
+                    && u.watch.focus == Some(e.event)
+                    && e.mode != xproto::NotifyMode::GRAB
+                {
+                    self.regrab()?;
+                }
+            }
+            // The strip went down: another window is under the cursor now.
+            XEvent::UnmapNotify(xproto::UnmapNotifyEvent { window, .. })
+            | XEvent::DestroyNotify(xproto::DestroyNotifyEvent { window, .. }) => {
+                if let Some(u) = &mut self.ungrabbed
+                    && u.watch.under == Some(window)
+                {
+                    self.x.unwatch_pointer(&mut u.watch);
+                    self.regrab()?;
                 }
             }
             XEvent::ButtonPress(e) => match press_of(u32::from(e.detail)) {
@@ -1281,7 +1479,9 @@ impl Ctx {
             if let Some(u) = self.ungrabbed {
                 self.x.warp(u.edge);
                 let _ = self.x.conn.flush();
-                self.regrab();
+                if u.tried.is_none_or(|t| t.elapsed() >= REGRAB_EVERY) {
+                    self.regrab()?;
+                }
             }
         } else {
             let lookup = match self.moved(e, &e.axisvalues) {
@@ -1297,23 +1497,86 @@ impl Ctx {
     }
 
     /// Remote without the pointer grab and the file drag over (no button
-    /// held): grabs the pointer again once the file manager let it go, and
-    /// holds the cursor as usual.
-    fn regrab(&mut self) {
+    /// held): grabs the pointer again if the file manager let it go, and
+    /// holds the cursor as usual. Else an event tells when it does (see
+    /// [`Watch`]). True if it tried: that may have brought events along.
+    fn regrab(&mut self) -> Result<bool, String> {
         let Some(u) = &mut self.ungrabbed else {
-            return;
+            return Ok(false);
         };
-        if u.buttons != 0 || u.tried.is_some_and(|t| t.elapsed() < REGRAB_EVERY) {
-            return;
+        if u.buttons != 0 {
+            return Ok(false);
         }
-        u.tried = Some(Instant::now());
-        let center = u.center;
-        if self.x.grab(center).is_ok() {
-            self.ungrabbed = None;
-            self.held = Some(center);
-            self.moves = Accum::default();
-            log!("file drag over: the pointer is grabbed again");
+        loop {
+            // First, so that what comes after the try is told of.
+            if u.watch.under.is_none()
+                && let Err(e) = self.x.watch_pointer(&mut u.watch, u.edge)
+            {
+                log!("file drag over: cannot watch for the pointer: {e}");
+            }
+            u.tried = Some(Instant::now());
+            u.tries += 1;
+            match self.x.grab(u.center) {
+                Ok(()) => break,
+                Err(GrabError::Pointer(_)) => {
+                    self.x.unwatch_keyboard(&mut u.watch);
+                    return Ok(true);
+                }
+                Err(_) if u.watch.focus.is_some() => return Ok(true),
+                Err(_) => self.x.watch_keyboard(&mut u.watch)?,
+            }
         }
+        let mut u = *u;
+        self.ungrabbed = None;
+        self.held = Some(u.center);
+        self.moves = Accum::default();
+        log!(
+            "file drag over: the pointer is grabbed again (tries: {})",
+            u.tries
+        );
+        self.x.unwatch(&mut u.watch);
+        self.before_grab(!u.keyboard)?;
+        Ok(true)
+    }
+
+    /// Takes what went before the pointer (and the keyboard, when `keys`)
+    /// was grabbed just now and is not read yet. The grab has no event of
+    /// it: a button pressed right after the move that led to the grab would
+    /// be lost.
+    fn before_grab(&mut self, keys: bool) -> Result<(), String> {
+        let gone = |e: x11rb::errors::ConnectionError| e.to_string();
+        let mut raw = Vec::new();
+        self.x.settle()?;
+        while let Some((ev, _)) = next_on(&self.x.raw, None).map_err(gone)? {
+            raw.push(ev);
+        }
+        // Later, so that it has the grab's event of each of those after it.
+        settle_on(&self.x.conn)?;
+        while let Some(got) = next_on(&self.x.conn, None).map_err(gone)? {
+            self.ahead.grab.push_back(got);
+        }
+        let grab = || self.ahead.grab.iter().map(|(ev, _)| ev);
+        let buttons = grabbed_from(&raw, grab(), false);
+        let keys = if keys {
+            grabbed_from(&raw, grab(), true)
+        } else {
+            0
+        };
+        for (i, ev) in raw.into_iter().enumerate() {
+            match ev {
+                XEvent::XinputRawMotion(e) if i < buttons => self.on_motion(&e)?,
+                XEvent::XinputRawButtonPress(e) | XEvent::XinputRawButtonRelease(e)
+                    if i < buttons && Some(e.sourceid) != self.x.xtest_pointer =>
+                {
+                    self.raw_button(&e);
+                }
+                XEvent::XinputRawKeyPress(e) | XEvent::XinputRawKeyRelease(e) if i < keys => {
+                    self.raw_key(&e);
+                }
+                ev => self.ahead.raw.push_back(ev),
+            }
+        }
+        Ok(())
     }
 
     /// Looks up the local pointer and lets the engine see whether it is on
@@ -1395,6 +1658,8 @@ impl Ctx {
                             keyboard,
                             buttons: self.x.buttons(),
                             tried: None,
+                            tries: 0,
+                            watch: Watch::default(),
                         });
                         self.moves = Accum::default();
                         self.sink_leaves();
@@ -1439,7 +1704,9 @@ impl Ctx {
                 },
                 CursorAction::Release(to) => {
                     self.held = None;
-                    self.ungrabbed = None;
+                    if let Some(mut u) = self.ungrabbed.take() {
+                        self.x.unwatch(&mut u.watch);
+                    }
                     self.x.release(to);
                 }
             }
@@ -1608,9 +1875,15 @@ impl Ctx {
             }
             let ev = self.order.next(
                 self.held.is_some(),
-                |until| next_on(&self.x.raw, until).map(|got| got.map(|(ev, _)| ev)),
+                |until| match self.ahead.raw.pop_front() {
+                    Some(ev) => Ok(Some(ev)),
+                    None => next_on(&self.x.raw, until).map(|got| got.map(|(ev, _)| ev)),
+                },
                 |until| {
-                    let got = next_on(&self.x.conn, until)?;
+                    let got = match self.ahead.grab.pop_front() {
+                        Some(got) => Some(got),
+                        None => next_on(&self.x.conn, until)?,
+                    };
                     Ok(got.map(|(ev, number)| {
                         self.x.read.set(number);
                         ev
@@ -1620,7 +1893,12 @@ impl Ctx {
             match ev {
                 Ok(Some(ev)) => self.on_event(ev)?,
                 Ok(None) => {
-                    let again = self.local_recheck();
+                    // Not tried at all yet: no button was held as it went over.
+                    let first = self.ungrabbed.is_some_and(|u| u.tried.is_none());
+                    let again = self
+                        .local_recheck()
+                        .and_then(|a| Ok(first && self.regrab()? || a));
+                    self.flush_all();
                     self.motion.flush();
                     if !again? {
                         return Ok(());
@@ -1720,6 +1998,7 @@ fn capture_thread(p: CaptureParams, stop: Arc<Stop>, ready: mpsc::SyncSender<Res
         leaving: false,
         ungrabbed: None,
         order: ButtonOrder::default(),
+        ahead: Ahead::default(),
         hotkey: None,
         x_errors: 0,
         stats: Stats::default(),
@@ -2478,6 +2757,7 @@ mod tests {
             leaving: false,
             ungrabbed: None,
             order: ButtonOrder::default(),
+            ahead: Ahead::default(),
             hotkey: None,
             x_errors: 0,
             stats: Stats::default(),
@@ -2673,6 +2953,227 @@ mod tests {
         server.end();
         assert_eq!(end, 48);
         assert_eq!(buttons, [(true, 6), (false, 26)]);
+    }
+
+    /// Starts an X server of its own, as the tests above.
+    #[test]
+    #[ignore = "needs Xvfb"]
+    fn on_a_real_x_server_what_goes_before_the_pointer_is_grabbed_again_goes_over() {
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let mut server = x_server();
+        let motion = MotionOut::start(Arc::default(), Arc::default()).unwrap();
+        let (mut c, rx) = remote_ctx(7, motion);
+        // What is put in here is as the user's.
+        c.x.xtest_pointer = None;
+        let (user, screen) = RustConnection::connect(None).unwrap();
+        let root = user.setup().roots[screen].root;
+        let done = || {
+            user.get_input_focus().unwrap().reply().unwrap();
+        };
+        let put = |ty: u8, detail: u8, x: i16| {
+            user.xtest_fake_input(ty, detail, 0, root, x, 0, 0).unwrap();
+        };
+        let told = || -> String {
+            let word = |down, a, b| if down { a } else { b };
+            rx.try_iter()
+                .filter_map(|e| match e {
+                    Event::Send(
+                        Msg::Button { button, down } | Msg::ButtonAt { button, down, .. },
+                    ) => Some(format!("{}{button} ", word(down, "+", "-"))),
+                    Event::Send(Msg::Key { down, .. }) => Some(word(down, "+k ", "-k ").into()),
+                    Event::Send(Msg::Wheel { .. }) => Some("w ".into()),
+                    _ => None,
+                })
+                .collect()
+        };
+        put(xproto::MOTION_NOTIFY_EVENT, 1, 2000);
+        done();
+        c.drain().unwrap();
+        let center = c.held.expect("not on the client");
+        put(xproto::MOTION_NOTIFY_EVENT, 1, 300);
+        done();
+        c.drain().unwrap();
+
+        // A file manager's drag over, its pointer grab let go of.
+        let edge = (1279, 360);
+        let let_go = |c: &mut Ctx, keyboard: bool| {
+            c.x.release(edge);
+            if keyboard {
+                c.x.grab_keyboard().unwrap();
+            }
+            c.held = None;
+            c.drain().unwrap();
+            let _ = told();
+            c.ungrabbed = Some(Ungrabbed {
+                edge,
+                center,
+                keyboard,
+                buttons: 0,
+                tried: None,
+                tries: 0,
+                watch: Watch::default(),
+            });
+        };
+        const MOVE: (u8, u8) = (xproto::MOTION_NOTIFY_EVENT, 1);
+        const DOWN: (u8, u8) = (xproto::BUTTON_PRESS_EVENT, 1);
+        const UP: (u8, u8) = (xproto::BUTTON_RELEASE_EVENT, 1);
+        const RIGHT: (u8, u8) = (xproto::BUTTON_PRESS_EVENT, 3);
+        const RIGHT_UP: (u8, u8) = (xproto::BUTTON_RELEASE_EVENT, 3);
+        const NOTCH_DOWN: (u8, u8) = (xproto::BUTTON_PRESS_EVENT, 5);
+        const NOTCH_UP: (u8, u8) = (xproto::BUTTON_RELEASE_EVENT, 5);
+        const KEY: (u8, u8) = (xproto::KEY_PRESS_EVENT, 38);
+        const KEY_UP: (u8, u8) = (xproto::KEY_RELEASE_EVENT, 38);
+        let mut failed = Vec::new();
+        // Before the grab all at once, then after it.
+        for (keyboard, before, after, want) in [
+            (true, &[MOVE, DOWN][..], &[UP][..], "+1 -1 "),
+            (true, &[MOVE, DOWN, UP], &[DOWN, UP], "+1 -1 +1 -1 "),
+            (
+                true,
+                &[MOVE, RIGHT, MOVE],
+                &[DOWN, RIGHT_UP, UP],
+                "+3 +1 -3 -1 ",
+            ),
+            (true, &[MOVE, NOTCH_DOWN, NOTCH_UP], &[DOWN, UP], "w +1 -1 "),
+            (true, &[MOVE, KEY, KEY_UP], &[KEY, KEY_UP], "+k -k +k -k "),
+            (false, &[MOVE, KEY], &[KEY_UP], "+k -k "),
+            (false, &[MOVE, KEY, KEY_UP, DOWN], &[UP], "+k -k +1 -1 "),
+            (true, &[MOVE, MOVE], &[MOVE], ""),
+        ] {
+            let_go(&mut c, keyboard);
+            let at = c.engine.virtual_cursor().unwrap().0;
+            let moves = before.iter().chain(after).filter(|e| **e == MOVE).count();
+            for part in [before, after] {
+                part.iter().for_each(|&(ty, detail)| {
+                    put(ty, detail, if ty == MOVE.0 { 3 } else { 0 });
+                });
+                done();
+                c.drain().unwrap();
+            }
+            let (got, went) = (told(), c.engine.virtual_cursor().unwrap().0 - at);
+            if got != want || c.ungrabbed.is_some() || went != 3 * moves as i32 {
+                failed.push(format!("{before:?} {after:?}: {got:?}, moved {went}"));
+            }
+        }
+        // A click that the grab comes anywhere in.
+        for wait in 0..400 {
+            let_go(&mut c, true);
+            let over = AtomicBool::new(false);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    for &(ty, detail) in &[MOVE, DOWN, UP] {
+                        put(ty, detail, 0);
+                        user.flush().unwrap();
+                        let until = Instant::now() + Duration::from_micros(wait);
+                        while Instant::now() < until {}
+                    }
+                    done();
+                    over.store(true, Ordering::Release);
+                });
+                while !over.load(Ordering::Acquire) {
+                    c.drain().unwrap();
+                }
+            });
+            c.drain().unwrap();
+            let got = told();
+            if got != "+1 -1 " {
+                failed.push(format!("{wait} us between: {got:?}"));
+            }
+        }
+        // With the mouse at rest as well, once the file manager lets go, and
+        // with nothing to do until then.
+        let mode = xproto::GrabMode::ASYNC;
+        let mask = xproto::EventMask::NO_EVENT;
+        let (none, now) = (x11rb::NONE, x11rb::CURRENT_TIME);
+        let window = |class, x, width| {
+            let w = user.generate_id().unwrap();
+            let aux = xproto::CreateWindowAux::new().override_redirect(1);
+            user.create_window(0, w, root, x, 0, width, 720, 0, class, 0, &aux)
+                .unwrap();
+            user.map_window(w).unwrap();
+            w
+        };
+        let files = window(xproto::WindowClass::INPUT_OUTPUT, 0, 1280);
+        let strip = window(xproto::WindowClass::INPUT_ONLY, 1264, 16);
+        user.set_input_focus(xproto::InputFocus::PARENT, files, now)
+            .unwrap();
+        // Takes events for `ms`, and returns how often there were any.
+        let serve = |c: &mut Ctx, ms: u64| {
+            let mut woken = 0;
+            let stop = Stop {
+                flag: AtomicBool::new(false),
+                wake: Wake::new().unwrap(),
+            };
+            thread::scope(|s| {
+                s.spawn(|| {
+                    thread::sleep(Duration::from_millis(ms));
+                    stop.flag.store(true, Ordering::Release);
+                    stop.wake.wake();
+                });
+                while !stop.flag.load(Ordering::Acquire) {
+                    c.wait(&stop, Instant::now()).unwrap();
+                    c.drain().unwrap();
+                    woken += 1;
+                }
+            });
+            woken - 1
+        };
+        // What stays where the cursor is kept as the button goes up, whether
+        // the file manager holds the keyboard too, and which of its windows
+        // holds them.
+        for (stays, keyboard, by) in [
+            (Some(true), false, root),
+            (Some(true), true, files),
+            (Some(false), false, files),
+            (Some(false), true, root),
+            (None, false, files),
+            (None, true, files),
+        ] {
+            match stays {
+                None => user.unmap_window(strip).unwrap(),
+                Some(_) => user.map_window(strip).unwrap(),
+            };
+            done();
+            c.x.release(edge);
+            c.drain().unwrap();
+            let got = user.grab_pointer(false, by, mask, mode, mode, none, none, now);
+            let got = got.unwrap().reply().unwrap().status;
+            assert_eq!(got, xproto::GrabStatus::SUCCESS);
+            if keyboard {
+                let got = user.grab_keyboard(false, by, now, mode, mode);
+                let got = got.unwrap().reply().unwrap().status;
+                assert_eq!(got, xproto::GrabStatus::SUCCESS);
+            }
+            let_go(&mut c, !keyboard);
+            serve(&mut c, 20);
+            if stays == Some(false) {
+                user.unmap_window(strip).unwrap();
+                done();
+                serve(&mut c, 20);
+            }
+            let idle = serve(&mut c, 100);
+            let tries = c.ungrabbed.expect("grabbed from another program").tries;
+            user.ungrab_pointer(now).unwrap();
+            done();
+            let between = serve(&mut c, 50);
+            if keyboard && c.ungrabbed.is_none() {
+                failed.push(format!("{stays:?} {keyboard}: without the keyboard"));
+            }
+            let all = c.ungrabbed.map_or(tries, |u| u.tries);
+            user.ungrab_keyboard(now).unwrap();
+            done();
+            serve(&mut c, 50);
+            println!("{stays:?} {keyboard}: {tries} then {all} tries, woken {idle}, {between}");
+            if c.ungrabbed.is_some() || idle != 0 || tries > 2 || all > tries + 2 {
+                failed.push(format!(
+                    "{stays:?} {keyboard}: grabbed {}, woken {idle} times while waiting, \
+                     tries {tries}, {all}",
+                    c.ungrabbed.is_none()
+                ));
+            }
+        }
+        server.end();
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     /// Starts an X server of its own, as the tests above.
