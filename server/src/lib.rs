@@ -4348,7 +4348,7 @@ pub(crate) fn session(
                         continue;
                     }
                     Ok(Msg::Pong { t_us }) => {
-                        lock(&answers).pong(t_us);
+                        lock(&answers).pong(t_us, Instant::now());
                         if notes.load(Ordering::Acquire) {
                             let _ = hub.send(Event::Answered(id));
                         }
@@ -4599,6 +4599,10 @@ struct Pulse {
     /// The newest one answered: when it went, and the keys and buttons
     /// before it.
     answered: Option<(Instant, u64)>,
+    /// When its last answer came.
+    heard: Option<Instant>,
+    /// When one came after it had answered nothing for [`HANG`].
+    back: Option<Instant>,
     /// When its last beat came ([`KEEPALIVE_BEAT`]).
     beat: Option<Instant>,
     /// The client said `Bye`, or its connection ended; the hub hears of it
@@ -4607,12 +4611,24 @@ struct Pulse {
     ended: bool,
 }
 
+/// What one side tells of whether the other hangs: when the ping it answered
+/// last went, its last beat, and whether it is [`Pulse::steady`].
+type Answers = (Option<Instant>, Option<Instant>, bool);
+
 impl Pulse {
     fn ping(&mut self, t_us: u64, now: Instant, presses: u64) {
         self.waiting.push_back((t_us, now, presses));
     }
 
-    fn pong(&mut self, t_us: u64) {
+    fn pong(&mut self, t_us: u64, now: Instant) {
+        let long = |since: Instant| now.saturating_duration_since(since) >= HANG;
+        let first = self.waiting.front().filter(|w| w.0 <= t_us);
+        if let Some(&(_, at, _)) = first {
+            if long(at) && self.heard.is_none_or(long) {
+                self.back = Some(now);
+            }
+            self.heard = Some(now);
+        }
         while let Some(&(t, at, presses)) = self.waiting.front()
             && t <= t_us
         {
@@ -4628,6 +4644,15 @@ impl Pulse {
         self.beat
             .zip(other)
             .is_none_or(|(at, o)| o.saturating_duration_since(at) >= QUIET)
+    }
+
+    /// Whether it has answered for [`HANG`], up to the ping it answered last,
+    /// without a pause of that long. What held it up till then may have held
+    /// the client's other connection up too, which is given as long to get on.
+    fn steady(&self) -> bool {
+        self.answered
+            .zip(self.back)
+            .is_none_or(|((at, _), back)| at.saturating_duration_since(back) >= HANG)
     }
 
     /// How long before the ping the client's other connection answered last,
@@ -6869,9 +6894,9 @@ where
         };
         let pulse = |id: u64| {
             let m = self.members.iter().find(|m| m.id == id);
-            m.map_or((None, None), |m| {
+            m.map_or((None, None, true), |m| {
                 let p = lock(&m.pulse);
-                (p.answered.map(|(at, _)| at), p.beat)
+                (p.answered.map(|(at, _)| at), p.beat, p.steady())
             })
         };
         let (this, that) = (pulse(id), pulse(other));
@@ -6884,7 +6909,7 @@ where
         let asks = self.asks_front([(id, that), (other, this)]);
         let mut seat = false;
         let mut back = None;
-        for (id, (answered, beat)) in [(id, that), (other, this)] {
+        for (id, (answered, beat, steady)) in [(id, that), (other, this)] {
             let Some(m) = self.members.iter_mut().find(|m| m.id == id) else {
                 continue;
             };
@@ -6897,7 +6922,7 @@ where
                 seat = true;
             }
             // One that hung gets on again once it answers.
-            let hangs = behind >= HANG && (m.hangs || quiet) && asks != Some(id);
+            let hangs = behind >= HANG && (m.hangs || quiet && steady) && asks != Some(id);
             m.behind = behind >= BEHIND && !hangs;
             if hangs != m.hangs {
                 m.hangs = hangs;
@@ -6936,7 +6961,7 @@ where
     /// The input helper of `sides` (each with what the other answered) that
     /// is found to hang, while its client's user's Floe has yet to answer
     /// what is in front there ([`Front`]).
-    fn asks_front(&mut self, sides: [(u64, (Option<Instant>, Option<Instant>)); 2]) -> Option<u64> {
+    fn asks_front(&mut self, sides: [(u64, Answers); 2]) -> Option<u64> {
         let side = |helper: bool| {
             let of = |&(id, that): &(u64, _)| {
                 let m = self.members.iter().find(|m| m.id == id)?;
@@ -6947,10 +6972,10 @@ where
         if let Some(f) = self.front.as_ref().filter(|f| f.gone) {
             return Some(f.helper);
         }
-        let ((h, (answered, beat)), (u, _)) = (side(true)?, side(false)?);
+        let ((h, (answered, beat, steady)), (u, _)) = (side(true)?, side(false)?);
         let hangs = {
             let pulse = lock(&h.pulse);
-            pulse.behind(answered) >= HANG && pulse.quiet(beat)
+            steady && pulse.behind(answered) >= HANG && pulse.quiet(beat)
         };
         if h.hangs || !hangs {
             if !h.hangs {
@@ -12033,12 +12058,45 @@ mod tests {
         assert_eq!(behind(&p, None), 0);
         assert_eq!(behind(&p, Some(ms(499))), 499);
         // An answer counts for those before it.
-        p.pong(1);
+        p.pong(1, ms(210));
         assert_eq!(p.answered, Some((ms(200), 1)));
         assert_eq!(behind(&p, Some(ms(300))), 0);
         assert_eq!(behind(&p, Some(ms(900))), 500);
-        p.pong(3);
+        p.pong(3, ms(610));
         assert_eq!(behind(&p, Some(ms(5000))), 0, "nothing unanswered");
+    }
+
+    #[test]
+    fn a_side_that_gets_on_tells_nothing_of_the_other_for_a_while() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        // A slow network: each answer takes long, and they keep coming.
+        let mut p = Pulse::default();
+        assert!(p.steady());
+        for i in 0..8 {
+            p.ping(i, ms(200 * i), 0);
+        }
+        p.pong(0, ms(300));
+        for i in 1..4 {
+            p.pong(i, ms(500 + 200 * i));
+            assert!(p.steady(), "{i}");
+        }
+        // Held up, then all at once.
+        for i in 4..8 {
+            p.pong(i, ms(2000));
+            assert!(!p.steady(), "{i}");
+        }
+        for (i, steady) in [(2400, false), (2500, true), (2700, true)] {
+            p.ping(i, ms(i), 0);
+            p.pong(i, ms(i + 10));
+            assert_eq!(p.steady(), steady, "{i}");
+        }
+        // Seldom pinged, it answers at once.
+        for i in [9000, 15000] {
+            p.ping(i, ms(i), 0);
+            p.pong(i, ms(i + 10));
+            assert!(p.steady(), "{i}");
+        }
     }
 
     #[test]
@@ -12771,6 +12829,74 @@ mod tests {
         wait_moving(&script, &helper, enters);
         ended.store(true, Ordering::Release);
         beating.join().unwrap();
+    }
+
+    #[test]
+    fn a_users_floe_held_up_with_its_helper_is_waited_for_once_the_helper_gets_on() {
+        for gets_on in [true, false] {
+            let (script, addr, watch) = placed_a();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+            let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+            let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+            // Held up as it puts in what the helper left.
+            let puts_in = Arc::new(AtomicBool::new(false));
+            let (user, user_say) = {
+                let puts_in = puts_in.clone();
+                let (mut reader, writer) = u.split();
+                let recv = move || {
+                    while puts_in.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    let m = reader.recv();
+                    if matches!(m, Ok(Msg::Late { .. })) {
+                        puts_in.store(true, Ordering::Release);
+                    }
+                    m
+                };
+                answering_with(recv, writer)
+            };
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let hung = answering_until(h, stopped.clone());
+            assert_eq!(next_got(&user), note(HelperNote::On));
+            let tells = |n| front_told(n, 5000);
+            assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
+            says(&user_say, tells(0));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            assert_eq!(next_got(&user), note(HelperNote::Here));
+            thread::sleep(PING_QUICK * 3);
+            stopped.store(true, Ordering::Release);
+            let h = hung.join().unwrap();
+            h.set_read_timeout(None).unwrap();
+            for down in [true, false] {
+                script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+            }
+            wait_moving(&script, &user, |m| {
+                if let Msg::Helper(HelperNote::AskFront(n)) = m {
+                    lock(&user_say).send(&tells(*n)).unwrap();
+                }
+                matches!(m, Msg::Late { .. })
+            });
+            // Neither answers for longer than one that hangs is waited for.
+            thread::sleep(HANG + PING_QUICK * 2);
+            let (helper, _helper_say) = answering(h);
+            let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
+            wait_got(&helper, 5, |m| (m == note(HelperNote::Kept)).then_some(m));
+            for _ in 0..25 {
+                script.send(Input::Raw(1, 0)).unwrap();
+                none_within(&helper, 10, enters);
+            }
+            // One that hangs all the same is not waited for for ever.
+            puts_in.store(!gets_on, Ordering::Release);
+            let since = Instant::now();
+            let at = wait_moving(&script, &helper, enters);
+            let took = at.duration_since(since);
+            assert!(took < HANG * 3, "{gets_on}: {took:?}");
+        }
     }
 
     #[test]
