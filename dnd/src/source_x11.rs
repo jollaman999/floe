@@ -1561,6 +1561,11 @@ impl Xdnd {
                                 on_files(Vec::new());
                             }
                         }
+                        // Let go of on the strip that declined it: the next
+                        // drag is another.
+                        if self.wayland.is_none() && held == 0 {
+                            declining = false;
+                        }
                         // The cover lies over everything: a drag leaves it
                         // when it ends there declined.
                         if self.cover() == Some(strip) {
@@ -2955,6 +2960,56 @@ mod tests {
             d.button(false);
             source.stop();
         }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`).
+    #[test]
+    #[ignore]
+    fn a_drag_that_ends_on_the_strip_that_declined_it_lets_the_next_one_go() {
+        let (tx, reports) = mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let mut source = X11Source::holding(|a| eprintln!("{a}"));
+        let edge = Edge {
+            side: Side::Right,
+            server_monitor: None,
+        };
+        let report = Box::new(move |paths| {
+            let _ = tx.lock().unwrap().send(paths);
+        });
+        let on_files = OnFiles::new(report, Arc::new(Here));
+        source.start(vec![edge], on_files).unwrap();
+        let d = Dragger::open();
+        let a = &d.atoms;
+        // The server carries a drag in: the cursor enters with the button down.
+        d.button(true);
+        thread::sleep(Duration::from_millis(50));
+        source.end_drag();
+        thread::sleep(END_SETTLE + Duration::from_millis(100));
+        d.c.set_selection_owner(d.win, a.selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        d.c.flush().unwrap();
+        let wait = Duration::from_secs(3);
+        let strip = d.strip(wait).expect("no strip came");
+        d.tell(
+            strip,
+            a.enter,
+            [d.win, XDND_VERSION << 24, a.uri_list, 0, 0],
+        );
+        let at = (d.at.0 as u32) << 16 | d.at.1 as u32;
+        d.tell(strip, a.position, [d.win, 0, at, 0, a.copy]);
+        thread::sleep(Duration::from_millis(50));
+        // Let go of there, where it may not drop: its program sends a leave.
+        d.button(false);
+        thread::sleep(Duration::from_millis(50));
+        d.tell(strip, a.leave, [d.win, 0, 0, 0, 0]);
+        thread::sleep(LINGER + Duration::from_millis(200));
+        assert!(d.strip(Duration::ZERO).is_none(), "the strip stays up");
+        let (_, req) = d.drag();
+        d.put(&req, b"file:///tmp/a\r\n");
+        d.notify(&req);
+        assert_eq!(reports.recv_timeout(wait), Ok(vec!["/tmp/a".into()]));
+        d.button(false);
+        source.stop();
     }
 
     /// Needs an X server of its own (`DISPLAY`), as Xwayland is under GNOME.
