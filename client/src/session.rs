@@ -2064,13 +2064,13 @@ fn control_loop(
                 }
                 continue;
             }
-            let goes = steps.iter().filter(|s| matches!(s, Step::Goes(_)));
+            let goes = presses.len() - late::there(*first, presses.len(), went);
             log(format!(
                 "the input helper had yet to answer for {} key(s), button(s) and wheel turn(s): \
                  {}",
                 presses.len(),
                 match went {
-                    Some(_) => format!("{} of them go in here", goes.count()),
+                    Some(_) => format!("{goes} of them go in here"),
                     None => "none go in here, as it does not say which went in, or another \
                              window is in front"
                         .into(),

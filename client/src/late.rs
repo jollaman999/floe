@@ -369,13 +369,36 @@ fn same(a: &LatePress, b: &LatePress) -> bool {
     a.wheel.is_none() && b.wheel.is_none() && what(a) == what(b)
 }
 
+/// How many of `len`, the first one number `first`, are up to number `went`;
+/// all of them when that is not known.
+pub(crate) fn there(first: u64, len: usize, went: Option<u64>) -> usize {
+    let there = went.map_or(u64::MAX, |n| (n + 1).saturating_sub(first));
+    usize::try_from(there).map_or(len, |n| n.min(len))
+}
+
+/// The turn of two right after each other at one place, if both are the same
+/// way. They would go in with nothing between them, and Windows makes one
+/// message of those a window has yet to read: as it reads the first just
+/// then, the second is lost or the first counts twice. It is as old as the
+/// first, which was made for what was there then.
+fn one_turn(a: &LatePress, b: &LatePress) -> Option<LatePress> {
+    let (v, w) = (a.wheel?, b.wheel?);
+    let same_way = |v: i32, w: i32| v.signum() == w.signum();
+    (v.at == w.at && same_way(v.dx, w.dx) && same_way(v.dy, w.dy)).then_some(LatePress {
+        wheel: Some(LateWheel {
+            dx: v.dx.checked_add(w.dx)?,
+            dy: v.dy.checked_add(w.dy)?,
+            at: w.at,
+        }),
+        ..*a
+    })
+}
+
 /// What to do about `presses`, oldest first and the first one number `first`,
 /// of which those up to number `went` went in at the helper, or are left to
 /// it ([`went_in`]); `None` when that is not known.
 pub(crate) fn steps(first: u64, presses: &[LatePress], went: Option<u64>) -> Vec<Step> {
-    let there = went.map_or(u64::MAX, |n| (n + 1).saturating_sub(first));
-    let there = usize::try_from(there).map_or(presses.len(), |n| n.min(presses.len()));
-    let (there, here) = presses.split_at(there);
+    let (there, here) = presses.split_at(there(first, presses.len(), went));
     let mut steps = Vec::new();
     for (i, p) in there.iter().enumerate() {
         if p.wheel.is_none() && !there[i + 1..].iter().any(|q| same(p, q)) {
@@ -389,7 +412,15 @@ pub(crate) fn steps(first: u64, presses: &[LatePress], went: Option<u64>) -> Vec
             steps.push(holds(p, true));
         }
     }
-    steps.extend(here.iter().map(|&p| Step::Goes(p)));
+    for &p in here {
+        if let Some(Step::Goes(last)) = steps.last_mut()
+            && let Some(both) = one_turn(last, &p)
+        {
+            *last = both;
+        } else {
+            steps.push(Step::Goes(p));
+        }
+    }
     steps
 }
 
@@ -650,7 +681,8 @@ mod tests {
         assert_eq!(ask(1, 2, false, &[29]), Some(3));
         assert_eq!(ask(0, 2, false, &[]), None, "the wheel without Ctrl");
         let goes = |p: &[LatePress]| p.iter().map(|&p| Step::Goes(p)).collect::<Vec<_>>();
-        assert_eq!(steps(1, &all, Some(0)), goes(&all));
+        let both = [all[0], wheel(240), all[3], all[4]];
+        assert_eq!(steps(1, &all, Some(0)), goes(&both));
         let mut want = vec![holds(&all[0], true)];
         want.extend(goes(&all[2..]));
         assert_eq!(steps(1, &all, Some(2)), want);
@@ -677,6 +709,45 @@ mod tests {
             assert_eq!(ask(0, doubt, false, true, false), Some(doubt));
         }
         assert_eq!(ask(2, 2, false, true, true), None, "a key is not caught");
+    }
+
+    #[test]
+    fn turns_with_nothing_between_them_go_in_as_one() {
+        let at = |dx, dy, x, ago_ms| LatePress {
+            wheel: Some(LateWheel {
+                dx,
+                dy,
+                at: Some((x, 20)),
+            }),
+            ago_ms,
+            ..key(0, false)
+        };
+        let all = [
+            at(0, 120, 10, 90),
+            at(0, 1, 10, 80),
+            at(0, 7, 10, 70),
+            // The other way, across, and elsewhere.
+            at(0, -120, 10, 60),
+            at(120, 0, 10, 50),
+            at(120, 0, 11, 40),
+            at(1, 0, 11, 30),
+            key(30, true),
+            at(1, 0, 11, 20),
+            at(i32::MAX, 0, 11, 10),
+        ];
+        let want = [
+            at(0, 128, 10, 90),
+            at(0, -120, 10, 60),
+            at(120, 0, 10, 50),
+            at(121, 0, 11, 40),
+            key(30, true),
+            at(1, 0, 11, 20),
+            at(i32::MAX, 0, 11, 10),
+        ];
+        assert_eq!(steps(1, &all, Some(0)), want.map(Step::Goes));
+        assert_eq!(there(1, 10, Some(0)), 0);
+        assert_eq!((there(5, 3, Some(5)), there(5, 3, Some(90))), (1, 3));
+        assert_eq!((there(5, 3, None), there(5, 3, Some(1))), (3, 0));
     }
 
     #[test]
