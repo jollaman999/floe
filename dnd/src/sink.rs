@@ -1761,10 +1761,16 @@ impl Drag {
     }
 
     /// How long a drag that a button-up could still drop may take to refuse
-    /// it; `None` when there is none.
+    /// it; `None` when there is none, or when that is not to be waited for: on a
+    /// Mac one that crossed may be long in coming ([`DECLINE_WAIT`]), and the
+    /// cursor that comes back is not to wait for it, nor is its button to stay
+    /// down with the connection gone.
     fn refusing(&self, now: Instant) -> Option<Duration> {
-        let refuses =
-            |e: &&Ending| !matches!(e.why, Held::Dropped | Held::Beginning | Held::Thrown);
+        let refuses = |e: &&Ending| match e.why {
+            Held::Dropped | Held::Beginning | Held::Thrown => false,
+            Held::Crossed => !cfg!(target_os = "macos"),
+            _ => true,
+        };
         let e = self.ending.as_ref().filter(refuses)?;
         Some(e.until.saturating_duration_since(now))
     }

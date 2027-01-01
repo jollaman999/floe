@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 use crate::{Rect, Side};
 
 /// Longest the button-up of a drag that crossed waits for the drag to be
-/// declined ([`DragSource::crossing`]).
-pub const DECLINE_WAIT: Duration = Duration::from_millis(200);
+/// declined ([`DragSource::crossing`]). Longer on a Mac, which tells of the
+/// drag there only once it took the moves that bring it there: on a very busy
+/// one that took 1.4 s.
+pub const DECLINE_WAIT: Duration =
+    Duration::from_millis(if cfg!(target_os = "macos") { 2000 } else { 200 });
 
 /// Told that a drag may begin: see [`CursorState::on_stir`]. It returns at
 /// once, on any thread.

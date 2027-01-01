@@ -2076,20 +2076,33 @@ mod tests {
 
     #[test]
     fn a_drag_that_is_not_declined_is_waited_for_only_so_long() {
-        for back in [false, true] {
+        // On a Mac nothing that comes next waits for it: the button is let go
+        // of before that.
+        let waits = !cfg!(target_os = "macos");
+        let back = Cmd::Enter { x: 9, y: 9 };
+        for next in [None, Some(back), Some(Cmd::Disconnected)] {
             let (mut w, decline) = Way::dragging();
             let started = Instant::now();
             w.cross();
             assert_eq!(w.next(1), [command_of(&KEY_UP)]);
-            if back {
+            match &next {
                 // The cursor comes back: after what waits.
-                w.msg(Msg::Enter { x: 9, y: 9 });
+                Some(Cmd::Enter { x, y }) => w.msg(Msg::Enter { x: *x, y: *y }),
+                Some(c) => w.cmds.send(w.ctl.cmd(*c).unwrap()).unwrap(),
+                None => {}
             }
             assert_eq!(w.next(2), [command_of(&LEFT_UP), Some(Cmd::Leave)]);
             let took = started.elapsed();
-            assert!(took >= DECLINE_WAIT, "{took:?}");
-            if back {
-                assert_eq!(w.next(1), [Some(Cmd::Enter { x: 9, y: 9 })]);
+            match next.is_none() || waits {
+                true => assert!(took >= DECLINE_WAIT, "{next:?}: {took:?}"),
+                false => assert!(took < DECLINE_WAIT / 4, "{next:?}: {took:?}"),
+            }
+            if next.is_some() {
+                assert_eq!(w.next(1), [next]);
+                // A button pressed then is not let go of by the one that waited.
+                let _ = decline.send(());
+                thread::sleep(Duration::from_millis(50));
+                assert_eq!(w.got.try_recv().ok(), None, "{next:?}");
             }
             drop(decline);
         }

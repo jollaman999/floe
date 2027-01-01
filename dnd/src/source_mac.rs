@@ -31,7 +31,9 @@
 //!
 //! On a client ([`MacDragSource::holding`]) the server puts the button-up in
 //! right after the crossing, while the cursor is still on the strip: the
-//! strip declines the drop and the drag ends there by itself. Nothing is
+//! strip declines the drop and the drag ends there by itself. Not before
+//! macOS told the strip of the drag ([`DragSource::crossing`]): it may have the
+//! cursor still on its way there, over another window. Nothing is
 //! posted when it is over: a button still held then is the one of a drag the
 //! server carries in.
 //!
@@ -44,6 +46,7 @@
 //! on every platform.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -292,6 +295,9 @@ struct Watch {
     board: isize,
     /// It was found there, and macOS has yet to tell a strip of it.
     found: bool,
+    /// Hung up on once macOS told a strip of the drag that crossed, or that is
+    /// over ([`Watch::crossing`]).
+    untold: Option<Sender<()>>,
 }
 
 impl Watch {
@@ -299,7 +305,7 @@ impl Watch {
     /// dragging pasteboard: whether it is to be reported. Not the one that is
     /// known to be there, or that crossed, from [`Watch::find`].
     fn entered(&mut self, board: isize) -> bool {
-        self.found = false;
+        self.told();
         let known = self.board == board && (self.over || self.crossed);
         if !known {
             self.reported(board);
@@ -319,7 +325,14 @@ impl Watch {
         new
     }
 
+    /// macOS told a strip of the drag, or that is over.
+    fn told(&mut self) {
+        self.found = false;
+        self.untold = None;
+    }
+
     fn reported(&mut self, board: isize) {
+        self.untold = None;
         self.over = true;
         self.crossed = false;
         self.generation += 1;
@@ -337,6 +350,18 @@ impl Watch {
         self.crossed = true;
     }
 
+    /// The cursor crossed from a client with the drag: what its button-up waits
+    /// for, `None` when it need not. Before macOS told a strip of the drag, it
+    /// would drop the files on the window they were over last.
+    fn crossing(&mut self) -> Option<Receiver<()>> {
+        self.crossed();
+        (self.found && self.over).then(|| {
+            let (tell, told) = mpsc::channel();
+            self.untold = Some(tell);
+            told
+        })
+    }
+
     /// Whether the button-up of the drag is still to come to a strip after
     /// it was seen: on a client (`hold`) that of one that crossed is put in
     /// there. After any other the next click is the user's, and macOS may
@@ -350,7 +375,7 @@ impl Watch {
     /// moved the cursor away on crossing comes before the crossing is known.
     fn left(&mut self) -> u64 {
         self.over = false;
-        self.found = false;
+        self.told();
         self.generation
     }
 
@@ -1081,7 +1106,7 @@ mod imp {
     use std::path::PathBuf;
     use std::ptr::null_mut;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use std::sync::mpsc;
+    use std::sync::mpsc::{self, Receiver};
     use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock, Weak};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -2522,6 +2547,9 @@ mod imp {
             p.strips.iter().filter_map(Weak::upgrade).collect()
         });
         for strips in told {
+            // Pressed here: the button-up of a drag that crossed is not to come
+            // any later after that than it has to.
+            strips.shared.watch().untold = None;
             if !strips.windows.stopped() && !strips.shared.on_files.away() {
                 strips.stir_from(at);
             }
@@ -2662,14 +2690,22 @@ mod imp {
             }
         }
 
+        /// Whether the cursor, which macOS has `at` there, came to a strip. On a
+        /// client also once the server has it at the border
+        /// ([`OnFiles::at_border`]): macOS may take the moves that bring it there
+        /// only after the button-up was waited for.
+        fn reached(&self, at: (f64, f64)) -> bool {
+            self.windows.with(|w| w.iter().any(|(r, _)| r.touches(at)))
+                || self.hold && self.shared.on_files.at_border().is_some()
+        }
+
         /// Reports the files of a drag that is on a strip by what the dragging
         /// pasteboard holds since the button went down. macOS tells the strip
         /// itself only later, by when files thrown over the edge are let go
         /// of. `dragging`: a button is down that may drag. On the main thread.
         fn find_drag(&self, dragging: bool) {
             // SAFETY: on the main thread.
-            let at = unsafe { cursor() };
-            let there = dragging && self.windows.with(|w| w.iter().any(|(r, _)| r.touches(at)));
+            let there = dragging && self.reached(unsafe { cursor() });
             let shared = &self.shared;
             let Some(board) = there.then(|| self.files_dragged()).flatten() else {
                 if shared.watch().lost() {
@@ -2699,6 +2735,7 @@ mod imp {
             // SAFETY: on the main thread.
             let n = unsafe { drag_board(|pb| msg!(isize; pb, c"changeCount")) };
             self.dragged.store(n.unwrap_or(0), Ordering::Relaxed);
+            self.shared.watch().untold = None;
         }
 
         /// Has macOS look again what is below a file drag that is at rest on a
@@ -2707,9 +2744,12 @@ mod imp {
         fn look_again(&self, dragging: bool) {
             // SAFETY: on the main thread.
             let at = unsafe { cursor() };
-            let unseen = dragging
-                && !self.shared.watch().over
-                && self.windows.with(|w| w.iter().any(|(r, _)| r.touches(at)));
+            let told = {
+                let watch = self.shared.watch();
+                watch.over && !watch.found
+            };
+            let unseen =
+                dragging && !told && self.windows.with(|w| w.iter().any(|(r, _)| r.touches(at)));
             let asks = {
                 let mut rest = self.rest.lock().unwrap_or_else(|e| e.into_inner());
                 rest.asks(unseen.then_some(at), Instant::now())
@@ -2898,6 +2938,14 @@ mod imp {
             }
         }
 
+        fn crossing(&mut self) -> Option<Receiver<()>> {
+            if !self.hold {
+                self.crossed();
+                return None;
+            }
+            self.strips.as_ref()?.shared.watch().crossing()
+        }
+
         fn end_drag(&mut self) {
             if self.hold {
                 return;
@@ -2963,6 +3011,53 @@ mod imp {
                     let yes = msg!(u8; cls, c"instancesRespondToSelector:", sel(name) => Sel);
                     assert_ne!(yes, 0, "{name:?}");
                 }
+            }
+        }
+
+        #[test]
+        fn a_client_is_at_the_border_once_the_server_has_the_cursor_there() {
+            struct At(AtomicBool);
+            impl crate::source::CursorState for At {
+                fn away(&self) -> bool {
+                    false
+                }
+                fn crossings(&self) -> u64 {
+                    0
+                }
+                fn at_border(&self) -> Option<(i32, i32)> {
+                    self.0.load(Ordering::Relaxed).then_some((0, 7))
+                }
+            }
+            for hold in [true, false] {
+                let at = Arc::new(At(AtomicBool::new(false)));
+                let strips = Strips {
+                    edges: Vec::new(),
+                    shared: Arc::new(Shared {
+                        on_files: OnFiles::new(Box::new(|_| {}), at.clone()),
+                        watch: Mutex::default(),
+                        strips: OnceLock::new(),
+                    }),
+                    windows: Windows::default(),
+                    look: Mutex::default(),
+                    rest: Mutex::default(),
+                    dragged: AtomicIsize::new(0),
+                    hold,
+                    hears: AtomicBool::new(true),
+                };
+                let strip = CocoaRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 1.0,
+                    h: 1080.0,
+                };
+                strips.windows.add((strip, Window(null_mut())));
+                assert!(strips.reached((0.0, 680.0)), "on the strip");
+                assert!(!strips.reached((320.0, 680.0)));
+                // The moves there are not taken yet.
+                at.0.store(true, Ordering::Relaxed);
+                assert_eq!(strips.reached((320.0, 680.0)), hold);
+                at.0.store(false, Ordering::Relaxed);
+                assert!(!strips.reached((320.0, 680.0)), "it went away again");
             }
         }
 
@@ -3752,6 +3847,36 @@ mod tests {
         let g = w.left();
         assert!(w.find(2));
         assert!(!w.settle(g));
+    }
+
+    #[test]
+    fn the_button_up_of_a_drag_that_crossed_waits_until_a_strip_is_told_of_it() {
+        let over = |told: &Receiver<()>| told.try_recv() == Err(mpsc::TryRecvError::Disconnected);
+        let mut w = Watch::default();
+        assert!(w.entered(1));
+        assert!(w.crossing().is_none(), "told before it crossed");
+        assert!(w.crossed);
+        // What ends the wait: the strip is told, the drag is over, or the next
+        // one is there.
+        let ends: [fn(&mut Watch); 3] = [
+            |w| assert!(!w.entered(2)),
+            |w| {
+                w.left();
+            },
+            |w| {
+                w.over = false;
+                assert!(w.find(3));
+            },
+        ];
+        for end in ends {
+            let mut w = Watch::default();
+            assert!(w.find(2));
+            let told = w.crossing().expect("macOS has yet to tell of it");
+            assert!(w.crossed && !over(&told));
+            end(&mut w);
+            assert!(over(&told));
+        }
+        assert!(Watch::default().crossing().is_none(), "no drag is there");
     }
 
     #[test]
