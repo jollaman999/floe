@@ -36,6 +36,14 @@
 //! cursor, the button goes in down again on it, and the drag starts with
 //! that press and lets go of it over its target ([`Grip`]).
 //!
+//! A target may decline a drag only because it has not read the list yet
+//! (Files of GNOME, with GTK 4 as with GTK 3), and looks again at the next
+//! motion. None comes while the cursor rests, as after a throw at a client:
+//! the sink has the cursor moved to where it is then ([`Stir`]), while the
+//! target has yet to take the drag it just got, or the list ([`Settles`]).
+//! The buttons wait until it does when they come right after the drag's
+//! press ([`DragSink::starting`]).
+//!
 //! On a server ([`WaylandSink::held`]) the drag's button is down already
 //! when the drag begins: the input capture swallowed its press while the
 //! cursor was on a client, and the compositor gets the real button-up. The
@@ -69,7 +77,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -113,6 +121,9 @@ const CLICK_SOON: Duration = Duration::from_millis(100);
 /// How long the window under the cursor may take to say it takes a drag
 /// whose button the user let go of before it began.
 const TAKES_WAIT: Duration = Duration::from_millis(500);
+/// How long the target of a drag that just began may take to ask for the
+/// list, for the button-up to wait for it.
+const ASKS_WAIT: Duration = Duration::from_millis(150);
 /// Longest a drag may last before it is given up, not dropped by then.
 const DRAG_MAX: Duration = Duration::from_secs(600);
 /// How long a target the drag just entered may take to say it takes the
@@ -197,6 +208,9 @@ pub struct WaylandSink {
     mount: Option<CalledOff>,
     /// What the target under the cursor said of the drag begun last.
     taking: Option<Arc<Taking>>,
+    /// Hung up on once a button-up may go in for the drag begun last
+    /// ([`Settles`]); on a client.
+    settled: Option<Receiver<()>>,
     /// Set once the drag begun next is called off ([`DragSink::watch`]).
     off: Arc<AtomicBool>,
 }
@@ -213,6 +227,7 @@ impl WaylandSink {
             stir: None,
             mount: None,
             taking: None,
+            settled: None,
             off: Arc::default(),
         }
     }
@@ -255,6 +270,8 @@ impl WaylandSink {
         let taking = Arc::new(Taking::default());
         let said = taking.clone();
         let off = self.off.clone();
+        let (settling, settled) = mpsc::channel();
+        self.settled = Some(settled).filter(|_| self.stir.is_some());
         thread::Builder::new()
             .name("drag-wayland".into())
             .spawn(move || {
@@ -266,6 +283,7 @@ impl WaylandSink {
                         st.stir = stir;
                         st.taking = said;
                         st.off = off;
+                        st.settling = Some(settling);
                         // A drag that never began is not told: `begin`
                         // failed, and the core may try again.
                         if run(conn, queue, st, &ready_tx, (&rx, &wake), &mut told, &done) {
@@ -326,6 +344,10 @@ impl DragSink for WaylandSink {
         if let Some(tx) = &self.cmds {
             tx.send(Cmd::Pressed(button));
         }
+    }
+
+    fn starting(&mut self) -> Option<Receiver<()>> {
+        self.settled.take()
     }
 
     fn dropped(&mut self) {
@@ -429,6 +451,12 @@ struct St {
     /// Asks for a click when the press does not come (see [`Held::click`]).
     click: Option<Click>,
     grip: Grip,
+    /// When the list was handed out, if not right after the time before.
+    listed: Option<Instant>,
+    /// When the cursor was moved to where it is for the target last.
+    stirred: Option<Instant>,
+    /// Hung up on once a button-up may go in ([`Settles`]).
+    settling: Option<Sender<()>>,
     /// How many times a drag was started, to tell the answers apart.
     starts: u32,
     /// When the compositor had the drag that goes on.
@@ -485,6 +513,9 @@ impl St {
             held: click.is_some(),
             click,
             grip: Grip::default(),
+            listed: None,
+            stirred: None,
+            settling: None,
             starts: 0,
             begun: None,
             again: None,
@@ -708,7 +739,14 @@ impl St {
     /// A request for the list: answered now or once the files are in.
     fn asked(&mut self, fd: OwnedFd) {
         match self.asks.ask(fd) {
-            Some(fd) => self.send(fd),
+            Some(fd) => {
+                // One that asks at every motion is not stirred forever.
+                let old = self.listed.is_none_or(|t| t.elapsed() >= 2 * TAKES_WAIT);
+                if old {
+                    self.listed = Some(Instant::now());
+                }
+                self.send(fd);
+            }
             None => (self.log)(format_args!(
                 "drag: the list is asked for before the files are in; it waits"
             )),
@@ -888,6 +926,33 @@ impl Said {
     }
 }
 
+/// Whether the target under the cursor may yet take a drag it did not take
+/// so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Settles {
+    /// Nothing waits for it: it takes the drag, or had its time.
+    Done,
+    /// It may, once it is told of a motion.
+    Stir,
+    /// The same, with no list asked for so long that a button-up does not
+    /// wait for it.
+    StirOnly,
+}
+
+/// See [`Settles`]: the drag goes on since `begun` ago, its list was handed
+/// out `listed` ago.
+fn settles(taking: Option<bool>, begun: Duration, listed: Option<Duration>) -> Settles {
+    if taking == Some(true) {
+        return Settles::Done;
+    }
+    match listed {
+        Some(t) if t < TAKES_WAIT => Settles::Stir,
+        None if begun < ASKS_WAIT => Settles::Stir,
+        None if begun < TAKES_WAIT => Settles::StirOnly,
+        _ => Settles::Done,
+    }
+}
+
 /// Why `begin` gives up on the surface coming under the cursor, if it
 /// does: `since_start` after the drag thread started, its surface shown
 /// `since_shown` ago (`None`: not yet).
@@ -973,6 +1038,24 @@ fn run(
                 // KWin takes the surface that is gone for the one under the
                 // cursor until the cursor moves.
                 stir();
+            }
+        }
+        if st.phase == Phase::Dragging
+            && !st.dropped
+            && let (Some(begun), Some(stir)) = (st.begun, &st.stir)
+        {
+            let listed = st.listed.map(|t| t.elapsed());
+            let settles = settles(st.taking.get(), begun.elapsed(), listed);
+            // The button put in here has its own wait above.
+            if settles != Settles::Done
+                && st.down.is_none()
+                && st.stirred.is_none_or(|t| t.elapsed() >= POLL)
+            {
+                stir();
+                st.stirred = Some(Instant::now());
+            }
+            if settles != Settles::Stir {
+                st.settling = None;
             }
         }
         if st.phase == Phase::Armed
@@ -1387,6 +1470,24 @@ mod tests {
         assert!(lost(DRAG_MAX, false), "its button-up got lost");
         assert!(!lost(DRAG_MAX, true), "the target is at it");
         assert!(!lost(DRAG_MAX * 100, true));
+    }
+
+    #[test]
+    fn a_target_has_its_time_to_take_a_drag() {
+        let ms = Duration::from_millis;
+        let none = Some(false);
+        // It did not ask for the list: a button-up waits a little for it.
+        assert_eq!(settles(None, ms(0), None), Settles::Stir);
+        assert_eq!(settles(none, ASKS_WAIT - ms(1), None), Settles::Stir);
+        assert_eq!(settles(none, ASKS_WAIT, None), Settles::StirOnly);
+        assert_eq!(settles(none, TAKES_WAIT, None), Settles::Done);
+        // It has the list, and may take the drag at the next motion, one it
+        // came over long after it began too.
+        for begun in [ms(100), ms(9000)] {
+            assert_eq!(settles(none, begun, Some(ms(0))), Settles::Stir);
+            assert_eq!(settles(none, begun, Some(TAKES_WAIT)), Settles::Done);
+            assert_eq!(settles(Some(true), begun, Some(ms(0))), Settles::Done);
+        }
     }
 
     #[test]

@@ -15,6 +15,14 @@
 //! the drag, and then waits for its `XdndFinished`; a cancelled drag sends
 //! `XdndLeave` and lets the button-up through without a drop.
 //!
+//! A target may decline the first position only because it has not read the
+//! list yet: it asks for it then (GTK 3, as Files of GNOME 40 does), and
+//! would take the next one. None comes while the cursor rests, so the drag
+//! asks it once more where it is after handing it the list, and again at the
+//! button-up when its last answer was no ([`Drag::ask_again`]). A button-up
+//! waits for the answer, for up to [`STATUS_WAIT`]; the clicks after it wait
+//! with it ([`DragSink::ending`]).
+//!
 //! A copy still coming in drops at once (`begin_streamed`): the drag
 //! carries its files as mounted by [`crate::stream_linux`], which the target
 //! reads as they come.
@@ -175,6 +183,8 @@ pub struct X11Sink {
     taking: Option<Arc<Taking>>,
     /// Set once the drag begun next is called off ([`DragSink::watch`]).
     off: Arc<AtomicBool>,
+    /// Hung up on once the drag begun last dropped or is not to.
+    decided: Option<Receiver<()>>,
     held: PointerHeld,
 }
 
@@ -214,6 +224,7 @@ impl X11Sink {
             mount: None,
             taking: None,
             off: Arc::default(),
+            decided: None,
             held: PointerHeld::default(),
         }
     }
@@ -300,6 +311,9 @@ impl X11Sink {
         let said = taking.clone();
         let off = self.off.clone();
         let held = self.held.clone();
+        let (deciding, decided) = mpsc::channel();
+        // A server's own clicks do not go through the core.
+        self.decided = Some(decided).filter(|_| !grab);
         thread::Builder::new()
             .name("drag-x11".into())
             .spawn(move || {
@@ -309,6 +323,7 @@ impl X11Sink {
                         d.ready = ready;
                         d.off = off;
                         d.held = held;
+                        d.deciding = Some(deciding);
                         d.run(started, &ready_tx, &rx, &wake);
                     }
                     Err(e) => {
@@ -378,6 +393,10 @@ impl DragSink for X11Sink {
         if let Some(tx) = self.cmds.take() {
             tx.send(Cmd::Ready);
         }
+    }
+
+    fn ending(&mut self) -> Option<Receiver<()>> {
+        self.decided.take()
     }
 
     fn streams(&self) -> bool {
@@ -531,8 +550,18 @@ struct Drag {
     unanswered: u32,
     /// The newest position not sent yet: root x, y and time.
     pending: Option<(i16, i16, u32)>,
-    /// The button went up while a status was awaited: decide on it then.
-    release: Option<u32>,
+    /// The position sent last.
+    last: Option<(i16, i16, u32)>,
+    /// The target was handed the list since it was asked last: it may take
+    /// now what it declined.
+    listed: bool,
+    /// It was asked again at the position sent last.
+    again_there: bool,
+    /// The button went up while a status was awaited, at this time of the X
+    /// server and of here: decide on it then.
+    release: Option<(u32, Instant)>,
+    /// Hung up on once the button-up dropped, or is not to.
+    deciding: Option<Sender<()>>,
     /// The button went up at this time while the drag's own grab holds the
     /// pointer (see [`Drag::let_go`]).
     up: Option<Instant>,
@@ -598,7 +627,11 @@ impl Drag {
             awaiting: None,
             unanswered: 0,
             pending: None,
+            last: None,
+            listed: false,
+            again_there: false,
             release: None,
+            deciding: None,
             up: None,
             again: false,
             ready: true,
@@ -825,11 +858,12 @@ impl Drag {
                 _ => {}
             }
             if let Some(t) = self.awaiting
-                && t.elapsed() >= STATUS_WAIT
+                && (t.elapsed() >= STATUS_WAIT
+                    || self.release.is_some_and(|r| r.1.elapsed() >= STATUS_WAIT))
             {
                 self.awaiting = None;
                 self.unanswered = 0;
-                if let Some(time) = self.release.take() {
+                if let Some((time, _)) = self.release.take() {
                     self.drop_or_leave(time, &mut since);
                 } else {
                     self.send_pending();
@@ -870,7 +904,10 @@ impl Drag {
                         self.press(e.detail, e.time);
                     }
                 }
-                XEvent::MotionNotify(e) if self.phase == Phase::Dragging => {
+                // Not once the button is up: it drops where that was.
+                XEvent::MotionNotify(e)
+                    if self.phase == Phase::Dragging && self.release.is_none() =>
+                {
                     self.pending = Some((e.root_x, e.root_y, e.time));
                 }
                 XEvent::ButtonRelease(e)
@@ -880,13 +917,15 @@ impl Drag {
                         self.up.get_or_insert_with(Instant::now);
                     }
                     match self.phase {
+                        Phase::Dragging if self.release.is_some() => {}
                         Phase::Dragging => {
-                            if let Some((x, y, t)) = self.pending.take() {
-                                self.pending = Some((x, y, t));
+                            if self.pending.is_some() {
                                 self.send_pending();
+                            } else if self.awaiting.is_none() && !self.accepted {
+                                self.ask();
                             }
                             if self.awaiting.is_some() {
-                                self.release = Some(e.time);
+                                self.release = Some((e.time, Instant::now()));
                             } else {
                                 self.drop_or_leave(e.time, &mut since);
                             }
@@ -906,7 +945,10 @@ impl Drag {
                             continue;
                         }
                         self.awaiting = None;
-                        if let Some(time) = self.release.take() {
+                        if self.ask_again() {
+                            continue;
+                        }
+                        if let Some((time, _)) = self.release.take() {
                             self.drop_or_leave(time, &mut since);
                         }
                     } else if e.type_ == self.atoms.finished && self.phase == Phase::Dropped {
@@ -920,7 +962,13 @@ impl Drag {
                         return;
                     }
                 }
-                XEvent::SelectionRequest(e) => self.answer(&e),
+                XEvent::SelectionRequest(e) => {
+                    self.answer(&e);
+                    if e.target == self.atoms.uri_list && self.phase == Phase::Dragging {
+                        self.listed = true;
+                        self.ask_again();
+                    }
+                }
                 // Another drag began.
                 XEvent::SelectionClear(_) if self.phase == Phase::Dropped => return,
                 XEvent::DestroyNotify(e)
@@ -1014,6 +1062,7 @@ impl Drag {
         if self.phase != Phase::Dropped {
             self.took(false);
         }
+        self.deciding = None;
         match self.phase {
             // The button-down is on its way: its button-up is not to drop.
             Phase::Armed if self.pressed.is_some() => self.phase = Phase::Cancelled,
@@ -1108,6 +1157,7 @@ impl Drag {
         self.accepted = false;
         self.awaiting = None;
         self.unanswered = 0;
+        self.listed = false;
         let _ = self.conn.flush();
     }
 
@@ -1133,7 +1183,29 @@ impl Drag {
         if self.target.is_none() {
             self.taking.set(Some(false));
         }
-        if let Some(t) = self.target {
+        self.last = Some((x, y, time));
+        self.again_there = false;
+        self.ask();
+    }
+
+    /// Asks the target again at the position sent last, when it declined
+    /// that one before it had the list; once there, as a target may ask for
+    /// the list at each position. Whether it did.
+    fn ask_again(&mut self) -> bool {
+        if !self.listed || self.again_there || self.accepted || self.awaiting.is_some() {
+            return false;
+        }
+        self.again_there = true;
+        // Not known until it answers: not a no to a button-up meanwhile.
+        self.taking.set(None);
+        self.ask();
+        self.awaiting.is_some()
+    }
+
+    /// Sends the target the position sent last, as the newest.
+    fn ask(&mut self) {
+        self.listed = false;
+        if let (Some(t), Some((x, y, time))) = (self.target, self.last) {
             let at = ((x as u16 as u32) << 16) | (y as u16 as u32);
             self.message(
                 t,
@@ -1181,6 +1253,7 @@ impl Drag {
                 self.phase = Phase::Cancelled;
             }
         }
+        self.deciding = None;
         *since = Instant::now();
     }
 
@@ -1786,5 +1859,195 @@ mod tests {
         to.button(true);
         to.button(false);
         assert_eq!(to.heard().0, 2, "the next click");
+    }
+
+    /// A target that, as GTK 3 does, asks for the list at the first position
+    /// and declines every one that came before it has it.
+    struct Reader {
+        to: Slow,
+        /// Whether it takes files at all.
+        takes: bool,
+        /// How long it takes for each thing it is told.
+        slow: Duration,
+        asked: bool,
+        has: bool,
+        /// Where it was asked, in order.
+        at: Vec<(u32, u32)>,
+        left: bool,
+        dropped: Option<Instant>,
+    }
+
+    impl Reader {
+        fn open(takes: bool, slow: Duration) -> Reader {
+            Reader {
+                to: Slow::open(),
+                takes,
+                slow,
+                asked: false,
+                has: false,
+                at: Vec::new(),
+                left: false,
+                dropped: None,
+            }
+        }
+
+        /// Answers for `ms`, or until it is dropped on or left.
+        fn run(&mut self, ms: u64) {
+            let (c, atoms) = (&self.to.c, &self.to.atoms);
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until && self.dropped.is_none() && !self.left {
+                let Some(e) = c.poll_for_event().unwrap() else {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                };
+                match e {
+                    XEvent::ClientMessage(m) if m.type_ == atoms.position => {
+                        thread::sleep(self.slow);
+                        let d = m.data.as_data32();
+                        self.at.push((d[2] >> 16, d[2] & 0xffff));
+                        if !self.asked {
+                            self.asked = true;
+                            let (sel, list) = (atoms.selection, atoms.uri_list);
+                            c.convert_selection(self.to.win, sel, list, list, d[3])
+                                .unwrap();
+                        }
+                        let yes = u32::from(self.takes && self.has);
+                        let data = [self.to.win, yes, 0, 0, yes * atoms.copy];
+                        let ev = xproto::ClientMessageEvent::new(32, d[0], atoms.status, data);
+                        c.send_event(false, d[0], xproto::EventMask::NO_EVENT, ev)
+                            .unwrap();
+                        c.flush().unwrap();
+                    }
+                    XEvent::SelectionNotify(n) => self.has = n.property != x11rb::NONE,
+                    XEvent::ClientMessage(m) if m.type_ == atoms.leave => self.left = true,
+                    XEvent::ClientMessage(m) if m.type_ == atoms.drop => {
+                        self.dropped = Some(Instant::now());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_target_that_declines_until_it_has_the_list_gets_the_drop() {
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        let ms = Duration::from_millis;
+        // Let go as it was asked first, before it answered; and once the
+        // cursor was at rest for a while.
+        for (rest, slow) in [(0, 0), (0, 60), (0, 250), (300, 0), (300, 60)] {
+            let how = format!("at rest {rest} ms, {slow} ms slow");
+            let mut r = Reader::open(true, ms(slow));
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            sink.pressed(1);
+            sink.files_in();
+            r.run(rest);
+            if rest > 0 {
+                assert_eq!(sink.taking(), Some(true), "{how}");
+            }
+            r.to.button(false);
+            // The cursor goes on: the drop is where the button went up.
+            thread::sleep(ms(2));
+            let root = r.to.root;
+            r.to.c
+                .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 0, 0, root, 300, 300, 0)
+                .unwrap();
+            r.to.c.flush().unwrap();
+            r.run(1500);
+            assert!(r.dropped.is_some(), "{how}: no drop");
+            assert!(r.at.iter().all(|a| *a == (100, 100)), "{how}: {:?}", r.at);
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_target_that_takes_no_files_ends_the_drag_at_once() {
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        for rest in [0, 300] {
+            let mut r = Reader::open(false, Duration::ZERO);
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            sink.pressed(1);
+            sink.files_in();
+            r.run(rest);
+            if rest > 0 {
+                assert_eq!(sink.taking(), Some(false));
+            }
+            r.to.button(false);
+            let up = Instant::now();
+            r.run(1500);
+            assert!(r.left && r.dropped.is_none(), "at rest {rest} ms");
+            let took = up.elapsed();
+            assert!(took < Duration::from_millis(100), "{took:?}");
+            assert!(r.at.len() <= 3, "asked {} times", r.at.len());
+            // For the grab to be let go of before the next press.
+            thread::sleep(2 * PRESS_LANDS);
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn a_drag_called_off_is_not_asked_again_into_a_drop() {
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        for let_go in [false, true] {
+            let mut r = Reader::open(true, Duration::from_millis(60));
+            let mut sink = X11Sink::grabbing(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            sink.pressed(1);
+            sink.files_in();
+            r.run(30);
+            if let_go {
+                r.to.button(false);
+                thread::sleep(Duration::from_millis(5));
+            }
+            sink.cancel();
+            thread::sleep(Duration::from_millis(5));
+            r.to.button(false);
+            r.run(500);
+            assert!(r.left && r.dropped.is_none(), "let go {let_go}");
+            thread::sleep(2 * PRESS_LANDS);
+        }
+    }
+
+    /// Needs an X server of its own (`DISPLAY`), whose pointer it moves and
+    /// clicks with.
+    #[test]
+    #[ignore]
+    fn the_clicks_after_a_clients_drop_wait_until_it_is_decided() {
+        // An X server with no program left starts anew.
+        let _stay = RustConnection::connect(None).unwrap();
+        for takes in [false, true] {
+            let mut r = Reader::open(takes, Duration::from_millis(60));
+            r.to.button(false);
+            let mut sink = X11Sink::new(|a| eprintln!("{a}"));
+            sink.begin(vec!["/tmp/x".into()]).unwrap();
+            r.to.button(true);
+            sink.pressed(1);
+            thread::sleep(Duration::from_millis(20));
+            r.to.button(false);
+            sink.dropped();
+            let over = sink.ending().expect("a client's drag tells");
+            let heard = thread::spawn(move || {
+                let _ = over.recv_timeout(Duration::from_secs(3));
+                Instant::now()
+            });
+            r.run(1500);
+            let heard = heard.join().unwrap();
+            assert_eq!(r.dropped.is_some(), takes);
+            let off = heard.max(Instant::now()) - heard;
+            assert!(off < Duration::from_millis(50), "{off:?} apart");
+            assert!(r.at.len() >= 2, "told before the last answer");
+        }
     }
 }
