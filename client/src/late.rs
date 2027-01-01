@@ -276,6 +276,12 @@ impl Gate {
         Some(of(PAGE_WORD)? << 32 | of(PAGE_COUNT)?)
     }
 
+    /// [`Gate::kept`], if it is of `word`.
+    fn kept_of(&self, word: u64) -> Option<u64> {
+        self.kept()
+            .filter(|kept| kept >> 32 == word & u64::from(u32::MAX))
+    }
+
     fn keeps(&self, count: u64) {
         if let Some(p) = self.page {
             p[PAGE_COUNT].store(count as u32, Ordering::SeqCst);
@@ -293,33 +299,45 @@ impl Gate {
         presses: &[LatePress],
         pressed: impl Fn(&LatePress) -> bool,
     ) -> Option<u64> {
-        let kept = self.kept()?;
-        if kept >> 32 != word & u64::from(u32::MAX) {
-            return None;
-        }
+        let mut put = put(self.kept_of(word)?, true)?;
+        // The server tells of many in several lots: those in doubt may be of
+        // the next ones too.
+        let end = first.saturating_add(presses.len() as u64);
+        put.doubt = put.doubt.min(end.saturating_sub(put.went + 1));
         // Nobody noted for it when the last input was: a wheel turn in doubt
         // counts as in, rather than turn twice.
-        went_in(put(kept, true)?, first, presses, pressed, |_| false, false)
+        went_in(put, first, presses, pressed, |_| false, false)
     }
 
     /// The server gave `word` after it sent `sent` of them.
     pub(crate) fn stamp(&mut self, word: u64, sent: u64) {
-        self.counts_from(word, sent, false);
+        self.counts_from(word, sent, Some(0), false);
     }
 
     /// The helper goes on with the `word` of the one before it, or its own of
     /// a connection before, `sent` of them being in. That count is of what
     /// was typed where the user's Floe could not put it in: it is not told.
+    ///
+    /// The server tells of many in several lots, and `sent` is no more than
+    /// the last of one: what the page says of those after it stays for the
+    /// next lot, or they would go in twice. Of a word the page does not have
+    /// (the helper before kept its count on another) nothing is known of any
+    /// of them.
     pub(crate) fn goes_on(&mut self, word: u64, sent: u64) {
-        self.counts_from(word, sent, true);
+        let (sent, going) = match self.kept_of(word).and_then(|kept| put(kept, true)) {
+            None => (sent, None),
+            Some(Put { went, doubt, .. }) => {
+                let from = sent.max(went);
+                (from, Some((went + doubt).saturating_sub(from)))
+            }
+        };
+        self.counts_from(word, sent, going, true);
     }
 
-    fn counts_from(&mut self, word: u64, sent: u64, hidden: bool) {
+    /// `sent` of them are in, and `going` more may be, as for [`told`].
+    fn counts_from(&mut self, word: u64, sent: u64, going: Option<u64>, hidden: bool) {
         if let Some(p) = self.page {
-            if self
-                .kept()
-                .is_none_or(|kept| kept >> 32 != u64::from(word as u32))
-            {
+            if self.kept_of(word).is_none() {
                 // Ended amid these, the count is not known.
                 self.keeps(GOING);
                 p[PAGE_WORD].store(word as u32, Ordering::SeqCst);
@@ -330,7 +348,7 @@ impl Gate {
         self.last = Some(word);
         self.hidden = hidden;
         self.asked = false;
-        self.went(0, !hidden);
+        self.tells(going, (!hidden).then_some(0));
     }
 
     /// The input came or went, or the connection ended: the word is for what
@@ -393,13 +411,7 @@ impl Gate {
     pub(crate) fn goes(&mut self, n: u64, shown: bool) -> bool {
         let was_told = !self.hidden;
         self.hidden |= !shown;
-        if let Some((word, went)) = self.now {
-            self.keeps(told(word, went, Some(n)));
-        }
-        if let Some((b, (word, went))) = self.board.zip(self.now) {
-            let count = told(word, went, (!self.hidden).then_some(n));
-            b.count.store(count, Ordering::SeqCst);
-        }
+        self.tells(Some(n), (!self.hidden).then_some(n));
         // After that, as it reads the count after it asks.
         self.asked |= was_told && self.is_asked();
         let goes = !self.closed();
@@ -411,16 +423,23 @@ impl Gate {
 
     /// `n` of them went in.
     pub(crate) fn went(&mut self, n: u64, shown: bool) {
-        let Some((word, went)) = &mut self.now else {
+        let Some((_, went)) = &mut self.now else {
             return;
         };
         *went += n;
-        let (word, went) = (*word, *went);
         self.hidden |= !shown;
-        self.keeps(told(word, went, Some(0)));
+        self.tells(Some(0), (!self.hidden).then_some(0));
+    }
+
+    /// Writes the count, with `kept` more on their way for the next helper
+    /// and `shown` for the user's Floe, as for [`told`].
+    fn tells(&self, kept: Option<u64>, shown: Option<u64>) {
+        let Some((word, went)) = self.now else {
+            return;
+        };
+        self.keeps(told(word, went, kept));
         if let Some(b) = self.board {
-            let count = told(word, went, (!self.hidden).then_some(0));
-            b.count.store(count, Ordering::SeqCst);
+            b.count.store(told(word, went, shown), Ordering::SeqCst);
         }
     }
 }
@@ -1066,6 +1085,130 @@ mod tests {
         g.stamp(5 << 32, 3);
         assert_eq!(next(5 << 32, &[]), Some(3));
         assert!(has_input(page));
+    }
+
+    /// The server tells the next helper of many in several lots, each
+    /// looked at once the one before is in.
+    #[test]
+    fn what_comes_in_several_lots_goes_in_once_however_far_the_helper_before_got() {
+        const ALL: u32 = 78;
+        let all: Vec<_> = (1..=ALL).map(|n| key(n, true)).collect();
+        /// Takes those of `lot`, the first one number `first`, as the session
+        /// does: the numbers of those that go in. `down`: what is down.
+        fn takes(g: &mut Gate, first: u64, lot: &[LatePress], down: &[u32]) -> Vec<u32> {
+            let went = g.last_put_in(word(7), first, lot, |p| down.contains(&p.code));
+            let last = first + lot.len() as u64 - 1;
+            let counted = went.map_or(last, |w| w.clamp(first - 1, last));
+            g.goes_on(word(7), counted);
+            let rest = &lot[there(first, lot.len(), Some(counted))..];
+            if !rest.is_empty() {
+                assert!(g.goes(rest.len() as u64, true));
+                g.went(rest.len() as u64, true);
+            }
+            rest.iter().map(|p| p.code).collect()
+        }
+        // How many the helper before put in, how many more it was at as it
+        // ended, and how many of these went in.
+        for (before, at, of_these) in [
+            (78, 0, 0),
+            (70, 0, 0),
+            (64, 0, 0),
+            (50, 0, 0),
+            (0, 0, 0),
+            (70, 8, 0),
+            (70, 8, 5),
+            (70, 8, 8),
+            (64, 14, 3),
+            (60, 10, 0),
+            (60, 10, 2),
+            (60, 10, 4),
+            (60, 10, 7),
+            (60, 10, 10),
+            (50, 10, 6),
+        ] {
+            // Whether the next one ends too, and the one after it is told of
+            // all of them again: after the first lot, as it took the word and
+            // put none in yet, or after both.
+            for ends in ["no", "one lot", "the word", "both"] {
+                let what = format!("{before} {at} {of_these} {ends}");
+                let page: &'static HeldPage = Box::leak(Box::default());
+                let gate = || Gate::new(None).passed_on(Some(page));
+                let mut g = gate();
+                g.stamp(word(7), 0);
+                for _ in 0..before {
+                    assert!(g.goes(1, true));
+                    g.went(1, true);
+                }
+                if at != 0 {
+                    assert!(g.goes(at, true));
+                }
+                let mut put_in: Vec<u32> = (1..=before + of_these).collect();
+                let mut n = gate();
+                if ends == "the word" {
+                    let lot = &all[..64];
+                    let went = n.last_put_in(word(7), 1, lot, |p| put_in.contains(&p.code));
+                    n.goes_on(word(7), went.map_or(64, |w| w.min(64)));
+                    n = gate();
+                } else if ends != "no" {
+                    let more = takes(&mut n, 1, &all[..64], &put_in);
+                    put_in.extend(more);
+                    if ends == "both" {
+                        let more = takes(&mut n, 65, &all[64..], &put_in);
+                        put_in.extend(more);
+                    }
+                    n = gate();
+                }
+                for (first, lot) in [(1, &all[..64]), (65, &all[64..])] {
+                    let more = takes(&mut n, first, lot, &put_in);
+                    put_in.extend(more);
+                }
+                assert!(put_in.iter().copied().eq(1..=ALL), "{what}: {put_in:?}");
+                // What is typed next is counted on from there.
+                assert!(n.goes(1, true));
+                n.went(1, true);
+                let next = [key(ALL + 1, true)];
+                let last = n.last_put_in(word(7), u64::from(ALL) + 1, &next, |_| false);
+                assert_eq!(last, Some(u64::from(ALL) + 1), "{what}");
+            }
+        }
+        // Nothing is known of them when the helper before was at more than are
+        // told, or the next one has a page of its own or none (another
+        // service started it): as none of the first lot goes in, none of the
+        // next does, nor at the one after it.
+        for (many, own) in [(true, false), (false, true), (false, false)] {
+            let page = || -> &'static HeldPage { Box::leak(Box::default()) };
+            let (first, mut next) = (page(), Some(page()));
+            let mut g = Gate::new(None).passed_on(Some(first));
+            g.stamp(word(7), 0);
+            if many {
+                next = Some(first);
+                assert!(g.goes(MOST_AT_ONCE + 1, true));
+            } else {
+                assert!(g.goes(78, true));
+                g.went(78, true);
+                next = next.filter(|_| own);
+            }
+            for _ in 0..2 {
+                let board: &'static Board = Box::leak(Box::default());
+                let mut n = Gate::new(Some(board)).passed_on(next);
+                assert_eq!(takes(&mut n, 1, &all[..64], &[]), [], "{many} {own}");
+                assert_eq!(went(board, word(7)), None, "nor is the user's Floe told");
+                assert_eq!(takes(&mut n, 65, &all[64..], &[]), [], "{many} {own}");
+            }
+        }
+        // One that hung as it was at some puts them in late, with the next one
+        // there already: it is the page of the two that says so.
+        let page: &'static HeldPage = Box::leak(Box::default());
+        let gate = || Gate::new(None).passed_on(Some(page));
+        let mut g = gate();
+        g.stamp(word(7), 0);
+        assert!(g.goes(70, true));
+        g.went(70, true);
+        let mut n = gate();
+        assert_eq!(takes(&mut n, 1, &all[..64], &[]), []);
+        assert!(g.goes(8, true));
+        g.went(8, true);
+        assert_eq!(takes(&mut n, 65, &all[64..], &[]), []);
     }
 
     #[test]
