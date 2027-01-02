@@ -9019,22 +9019,27 @@ where
         self.tell_user_left();
     }
 
-    /// Ctrl, Alt, Shift and the Windows key that an input helper had down and
-    /// that are up here by now, while no helper is there to let go of them: the
-    /// client's user's Floe does, or all that is typed there goes in with them.
-    /// It hears of nothing else that was held, and of these only once they are
-    /// up: that they are down there is there for any program to see.
+    /// Ctrl, Alt, Shift, the Windows key and the buttons that an input helper
+    /// had down and that are up here by now, while no helper is there to let go
+    /// of them: the client's user's Floe does, or all that is typed there goes
+    /// in with them, and the mouse drags. It hears of no other key that was
+    /// held, and of these only once they are up: that they are down there is
+    /// there for any program to see.
     fn tell_user_left(&mut self) {
         let mut desk = lock(&self.motions.desk);
         let cursor = self.watch.get().cursor;
         for l in &mut self.left_down {
-            let Press::Key(code) = l.press else {
-                continue;
+            let up = match l.press {
+                Press::Key(code) if HELD_WITH.contains(&code) || SHIFTS.contains(&code) => {
+                    Msg::Key { code, down: false }
+                }
+                Press::Key(_) => continue,
+                Press::Button(button) => Msg::Button {
+                    button,
+                    down: false,
+                },
             };
-            if !l.withheld
-                || l.told.is_some()
-                || !(HELD_WITH.contains(&code) || SHIFTS.contains(&code))
-            {
+            if !l.withheld || l.told.is_some() {
                 continue;
             }
             let its = |name: &str| name.eq_ignore_ascii_case(&l.name);
@@ -9050,13 +9055,16 @@ where
             else {
                 continue;
             };
+            // The button of a drag of files is that one's.
+            if m.dragging.is_some() && matches!(l.press, Press::Button(_)) {
+                continue;
+            }
             let here =
                 self.target == Some(m.id) && cursor == layout::Cursor::Client(m.name.clone());
             // Its own to let go of, right away, before what is typed next, and
             // not the next helper's. With the cursor elsewhere it only looks.
             m.out.send(l.press.note(here));
             if here {
-                let up = Msg::Key { code, down: false };
                 desk.of(m.id, &m.name).takes_of(&up, None, Instant::now());
                 m.out.send(up);
             }
@@ -20645,8 +20653,12 @@ mod tests {
             held || Press::of(m).is_some()
         };
         let keys: Vec<_> = got.iter().filter(of_key).collect();
-        assert_eq!(keys.len(), 2, "{keys:?}");
+        // The button, but not the key, goes up once it is up here.
+        let left = Press::Button(BUTTON_LEFT);
+        assert_eq!(keys.len(), 4, "{keys:?}");
         assert_eq!(*keys[0], key(48, true));
+        assert_eq!(*keys[1], left.note(true));
+        assert_eq!(Press::of(keys[2]), Some((left, false)));
         // The next helper lets go of what that one left down.
         script.send(Input::Key(0x42, 0x30, false)).unwrap();
         wait_got(&user, 5, |m| (m == key(48, false)).then_some(()));
@@ -20895,6 +20907,43 @@ mod tests {
             (ups.len() == 2).then_some(())
         });
         assert_eq!(ups, [(29, true, true), (29, false, false)]);
+    }
+
+    /// A button held on an administrator's window as the input helper there is
+    /// killed, and no other one comes: as with Ctrl, only its release goes to
+    /// the user's Floe, once, and the next click goes there whole.
+    #[test]
+    fn a_button_that_a_killed_helper_left_down_is_let_go_of_by_the_users_floe_once_it_is_up() {
+        let mut r = raised(false);
+        // With a key held that is not for the user's Floe. A button alone is
+        // told of as it is held.
+        let left = |r: &Raised, down| {
+            (r.script.send(Input::Button(BUTTON_LEFT, down))).unwrap();
+        };
+        let of_button = |m: &Msg| match *m {
+            Msg::Helper(HelperNote::HoldsButton { down, .. }) => Some((true, down)),
+            _ => match Press::of(m) {
+                Some((Press::Button(_), down)) => Some((false, down)),
+                _ => None,
+            },
+        };
+        left(&r, true);
+        thread::sleep(PING_QUICK * 3);
+        drop(r.stops());
+        wait_moving(&r.script, &r.user, |m| {
+            assert_eq!(of_button(m), None);
+            matches!(m, Msg::Enter { .. })
+        });
+        none_within(&r.user, 300, |m| of_button(m).is_some());
+        left(&r, false);
+        thread::sleep(Duration::from_millis(200));
+        for down in [true, false] {
+            left(&r, down);
+        }
+        let all = all_within(&r.user, 1000);
+        let got: Vec<_> = all.iter().filter_map(of_button).collect();
+        let click = [(false, true), (false, false)];
+        assert_eq!(got, [&[(true, true), (false, false)][..], &click].concat());
     }
 
     /// As above, and Ctrl is pressed again before the next helper comes: that
