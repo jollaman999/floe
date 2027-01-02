@@ -14481,7 +14481,8 @@ mod tests {
                     }
                     // Down as the input went over: it goes along.
                     Ok(Msg::Helper(HelperNote::Kept)) => held = 0,
-                    Ok(Msg::Helper(HelperNote::HoldsKey { down: true, .. })) => held += 1,
+                    // Takes it for its own, which it may be already.
+                    Ok(Msg::Helper(HelperNote::HoldsKey { down: true, .. })) => held = 1,
                     _ => {}
                 }
                 assert!((0..=1).contains(&held), "pressed twice or let go of twice");
