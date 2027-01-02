@@ -1506,6 +1506,8 @@ struct Sessions {
     /// Where the cursor is at the client it is on while a button is held
     /// there, else where the last one went up.
     at: Mutex<(i32, i32)>,
+    /// Where it is there now, x in the upper half ([`Targets::stands`]).
+    now: AtomicU64,
 }
 
 /// How often [`Sessions::send_now`] found another thread at what it takes, in
@@ -1985,6 +1987,19 @@ impl Sessions {
                 };
             }
         }
+    }
+
+    /// The cursor is at (x, y) of the client it is on.
+    fn stands(&self, x: i32, y: i32) {
+        let now = u64::from(x.cast_unsigned()) << 32 | u64::from(y.cast_unsigned());
+        self.now.store(now, Ordering::Relaxed);
+    }
+
+    /// Where [`Targets::stands`] said last.
+    fn stood(&self) -> (i32, i32) {
+        let now = self.now.load(Ordering::Relaxed);
+        let half = |v: u64| (v as u32).cast_signed();
+        (half(now >> 32), half(now))
     }
 
     /// Sends session `id` a motion with [`proto::MOTION_PROBE`].
@@ -2503,6 +2518,7 @@ impl MotionOut {
         match msg {
             Msg::Enter { x, y } => {
                 self.spot = Some(Spot { x, y, frac: (0, 0) });
+                self.targets.stands(x, y);
                 msg
             }
             Msg::Button { button, down } => {
@@ -2561,6 +2577,7 @@ impl MotionOut {
             return;
         }
         self.spot = Some(Spot { x, y, frac });
+        self.targets.stands(x, y);
         if lock(&self.shared.pending).buttons != 0 {
             *lock(&self.targets.at) = (x, y);
         }
@@ -7512,18 +7529,40 @@ where
         let its = |press: &Press| kept.iter().any(|k| Press::of(&k.1) == Some((*press, true)));
         (lock(&self.motions.desk).dead)
             .retain(|(n, press)| !(n.eq_ignore_ascii_case(&name) && its(press)));
-        let mut placed = false;
+        let (mut placed, mut stands) = (false, None);
         for (_, msg, made) in kept {
             self.made = Some(made);
+            let at = match &msg {
+                Msg::ButtonAt { at, .. } => Some((at.x, at.y)),
+                _ => None,
+            };
             let msg = self.placed_anew(msg, Some(id));
+            // It is yet to say that it takes a button with its place, or never
+            // does: the cursor goes there before.
+            if matches!(msg, Msg::Button { .. }) && at.is_some() && stands != at {
+                self.cursor_stands(id, at);
+                stands = at;
+            }
             placed |= matches!(msg, Msg::ButtonAt { .. });
             self.to_target(msg);
         }
-        if placed {
+        if stands.is_some() {
+            self.cursor_stands(id, None);
+        }
+        if placed || stands.is_some() {
             // The cursor may be elsewhere by now, and at rest.
             self.shared.live.moves_again();
         }
         self.made = None;
+    }
+
+    /// Puts the cursor of session `id`, which has the input, at `at`, or back where
+    /// it is by now, in turn with the keys and the buttons.
+    fn cursor_stands(&self, id: u64, at: Option<(i32, i32)>) {
+        let (x, y) = at.unwrap_or_else(|| self.motions.stood());
+        if let Some(m) = self.members.iter().find(|m| m.id == id) {
+            m.out.send(Msg::Enter { x, y });
+        }
     }
 
     /// Now, for how old what was copied is.
@@ -18588,8 +18627,10 @@ mod tests {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum AfterLetGo {
         /// It lets go of the turn by what was in front before, and the next helper
-        /// comes: with the turn back at the user's Floe by then, or not.
-        Next { back: bool },
+        /// comes: with the turn back at the user's Floe by then, or not. That one
+        /// has the input before it was heard of that it takes a button with its
+        /// place (`unplaced`), or not.
+        Next { back: bool, unplaced: bool },
         /// It has the turn again, as another window went (`told`) or with no word
         /// of that, and no helper comes.
         Back { told: bool },
@@ -18620,16 +18661,23 @@ mod tests {
         let _user_socket = punch_with(&u, addr, takes);
         let (user, user_say) = answering_own(u);
         thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
-        let joins = || {
+        let joins = |unplaced: bool| {
             let mut h = proves_at(addr, name, &held);
             assert!(told_proven(&mut h).unwrap());
             h.send(&note(HelperNote::Own(true))).unwrap();
-            let socket = punch_saying(&h, addr, takes, Says::new(KEEPALIVE_OWN));
+            let says = Says::new(if unplaced { -1 } else { KEEPALIVE_OWN });
+            let socket = punch_saying(&h, addr, takes, says.clone());
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
-            (answering_own(h), socket)
+            let got = answering_own(h);
+            if unplaced {
+                // It has the input by then.
+                thread::sleep(Duration::from_millis(300));
+                says.store(KEEPALIVE_OWN, Ordering::Release);
+            }
+            (got, socket)
         };
-        let ((helper, helper_say), _socket) = joins();
+        let ((helper, helper_say), _socket) = joins(false);
         wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
         says(&user_say, front_told(0, 1));
         script.send(Input::Local(1919, 300)).unwrap();
@@ -18677,14 +18725,15 @@ mod tests {
         }
         if matches!(
             after,
-            AfterLetGo::Back { .. } | AfterLetGo::Next { back: true }
+            AfterLetGo::Back { .. } | AfterLetGo::Next { back: true, .. }
         ) {
             to_user.extend(tells(Msg::Turn { mine: true }));
         }
         types(48, true);
         types(48, false);
         let comes = matches!(after, AfterLetGo::Next { .. } | AfterLetGo::Home);
-        let next = comes.then(joins);
+        let unplaced = matches!(after, AfterLetGo::Next { unplaced: true, .. });
+        let next = comes.then(|| joins(unplaced));
         let mut stayed = None;
         while ended.elapsed() < most + Duration::from_millis(1500) {
             if home() && after != AfterLetGo::Home {
@@ -18707,9 +18756,10 @@ mod tests {
     /// helper, in order, a click where it was made. Shift is up there then.
     #[test]
     fn a_users_floe_that_lets_go_of_the_turn_after_the_helpers_end_keeps_the_cursor_there() {
-        for back in [false, true] {
-            let (user, next, stayed) = lets_go_after_the_end(AfterLetGo::Next { back });
-            let what = format!("back {back}: the user's Floe {user:?}, the next one {next:?}");
+        for (back, unplaced) in [(false, false), (true, false), (false, true)] {
+            let after = AfterLetGo::Next { back, unplaced };
+            let (user, next, stayed) = lets_go_after_the_end(after);
+            let what = format!("{after:?}: the user's Floe {user:?}, the next one {next:?}");
             assert_eq!(stayed, None, "{what}");
             assert!(!typed_in(&user).iter().any(|k| k.0 != 42), "{what}");
             let keys: Vec<_> = typed_in(&next).into_iter().filter(|k| k.0 != 42).collect();
@@ -18720,13 +18770,19 @@ mod tests {
             );
             let held = next.iter().filter_map(|m| of_keys(m)).filter(|k| k.0 == 42);
             assert!(held.last().is_none_or(|k| !k.2), "{what}");
+            let mut stands = -1;
             let clicks: Vec<_> = (next.iter())
                 .filter_map(|m| match m {
+                    Msg::Enter { x, .. } => {
+                        stands = *x;
+                        None
+                    }
                     Msg::ButtonAt { down, at, .. } => Some((*down, at.x)),
-                    Msg::Button { down, .. } => Some((*down, -1)),
+                    Msg::Button { down, .. } => Some((*down, stands)),
                     _ => None,
                 })
                 .collect();
+            assert!(stands >= 800, "back where the cursor is: {what}");
             assert!(
                 matches!(clicks[..], [(true, x), (false, y)] if x == y && (400..800).contains(&x)),
                 "{clicks:?}, {what}"
