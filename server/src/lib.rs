@@ -5889,11 +5889,12 @@ impl Pressed {
             (down || at > n) && !self.is_users(&press, front)
         };
         let gapless = (self.waiting.front()).is_some_and(|w| w.n <= self.known.max(self.aged) + 1);
-        if n == self.sent
-            || !(self.keeps || self.for_next)
+        // None of them goes there, and what comes from now on is judged by itself.
+        let none = n == self.sent;
+        if !(self.keeps || self.for_next)
             || self.word.is_none()
             || self.worded.is_some()
-            || !gapless
+            || !(none || gapless)
             || self.presses.iter().any(held)
         {
             self.waiting.clear();
@@ -6514,14 +6515,16 @@ static VOUCHED_LAST: Mutex<BTreeMap<SocketAddr, Instant>> = Mutex::new(BTreeMap:
 /// Where a test stops a hub: as a keepalive vouches again
 /// ([`Event::VouchesAgain`]), or before it hears that a helper said that another
 /// window is in front ([`Hub::own_from`]), or as it waited long enough for a
-/// helper to say that it has the turn ([`Hub::turn_over`]); or a session as it is
-/// to note a helper's key ([`takes_key`]).
+/// helper to say that it has the turn ([`Hub::turn_over`]), or for the one after a
+/// helper that is gone ([`Hub::seat_held_over`]); or a session as it is to note a
+/// helper's key ([`takes_key`]).
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum StopsAt {
     Vouches,
     Other,
     Turn,
+    Over,
     ToNote,
     Notes,
 }
@@ -10900,6 +10903,8 @@ where
             h.over = true;
         }
         self.leaves_to_user(helper, user);
+        #[cfg(test)]
+        self.stops(StopsAt::Over);
         self.motions.waits_for_next(helper, false);
         self.seat(slot);
         self.home_if_gone(slot);
@@ -19115,6 +19120,137 @@ mod tests {
         }
         drop(stopped);
         assert_eq!(keys, [(18, true), (18, false)]);
+    }
+
+    /// What is in front at the client as its input helper is killed and no other
+    /// one comes, with a key typed for the user's own window that it did not answer
+    /// for.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Before {
+        /// The user's own window.
+        Own,
+        /// The same, after another one came and went once the helper was gone.
+        OwnAgain,
+        /// The same, and a key was typed for that one.
+        OwnAgainTyped,
+        /// Another one, which came once the helper was gone.
+        Other,
+        /// The user's own by what the user's Floe says alone.
+        UserSaysSo,
+        /// The same, as the helper did not say so for a while before it was
+        /// killed.
+        Lapsed,
+        /// The user's own, with a key held since an administrator's.
+        Held,
+    }
+
+    /// The keys that the user's Floe is told of, with key 18 typed right as the hub
+    /// has the input go to it.
+    fn typed_as_the_input_goes_on(before: Before) -> Vec<(u32, bool)> {
+        let (script, addr, watch, pins) = placed_a_keeping(&format!("as-it-goes-on-{before:?}"));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let (mut h, _socket, vouches) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (helper, helper_say) = answering_held(h, &gate, false);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        let types = |scan, code| {
+            for down in [true, false] {
+                script.send(Input::Key(scan, code, down)).unwrap();
+            }
+        };
+        // For an administrator's window.
+        script.send(Input::Key(0x41, 30, true)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        says(&user_say, front_told(0, 1));
+        if before != Before::UserSaysSo {
+            says(&helper_say, note(HelperNote::Own(true)));
+            vouches.goes_on(KEEPALIVE_OWN);
+        }
+        thread::sleep(PING_QUICK * 2);
+        if before == Before::Lapsed {
+            vouches.store(-1, Ordering::Release);
+            thread::sleep(VOUCH_IDLE + PING_QUICK);
+        }
+        hub_catches_up(&script);
+        // It answers for none of these.
+        let stopped = lock(&gate);
+        if before != Before::Held {
+            script.send(Input::Key(0x41, 30, false)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(30));
+        types(0x42, 48);
+        thread::sleep(Duration::from_millis(30));
+        hub_catches_up(&script);
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel();
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Over, there, goes_on));
+        ends(&helper_say);
+        thread::sleep(Duration::from_millis(50));
+        let again = matches!(before, Before::OwnAgain | Before::OwnAgainTyped);
+        if again || before == Before::Other {
+            says(&user_say, front_told(0, 0));
+        }
+        let mut got = taken(&script, &user, &user_say);
+        if before == Before::OwnAgainTyped {
+            types(0x44, 32);
+            thread::sleep(Duration::from_millis(50));
+        }
+        if again {
+            says(&user_say, front_told(0, 1));
+            got.extend(taken(&script, &user, &user_say));
+        }
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+        types(0x45, 18);
+        got.extend(all_within(&user, 100));
+        drop(go_on);
+        for _ in 0..50 {
+            script.send(Input::Raw(1, 0)).unwrap();
+            got.extend(all_within(&user, 10));
+        }
+        drop(stopped);
+        let entered = |m: &Msg| matches!(m, Msg::Enter { .. });
+        assert!(got.iter().any(entered), "{before:?}: {got:?}");
+        let held = got.iter().filter_map(holds_of);
+        got.iter().flat_map(keys_in).chain(held).collect()
+    }
+
+    /// An input helper is killed and no other one comes: what is typed right as
+    /// the input goes on to the user's Floe goes there, also where nothing does
+    /// that was typed before.
+    #[test]
+    fn a_key_typed_as_the_input_goes_on_without_a_helper_is_not_lost() {
+        let own = [(48, true), (48, false), (18, true), (18, false)];
+        for (before, want) in [
+            (Before::Own, &own[..]),
+            (Before::OwnAgain, &own[2..]),
+            (Before::OwnAgainTyped, &own[2..]),
+        ] {
+            assert_eq!(typed_as_the_input_goes_on(before), want, "{before:?}");
+        }
+    }
+
+    /// The same where it is not known to be for the user's own window, or with a
+    /// key down that the user's Floe is not to be told of: it is told nothing.
+    #[test]
+    fn a_key_typed_as_the_input_goes_on_is_not_for_the_users_floe_by_that_alone() {
+        for before in [
+            Before::Other,
+            Before::UserSaysSo,
+            Before::Lapsed,
+            Before::Held,
+        ] {
+            assert_eq!(typed_as_the_input_goes_on(before), [], "{before:?}");
+        }
     }
 
     /// A key is pressed on an input helper that hangs, and let go of on the
