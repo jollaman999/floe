@@ -328,6 +328,14 @@ pub fn run_with(cfg: ClientConfig, status: Arc<Status>) -> Result<(), ClientErro
     }
 }
 
+/// Lets go of what `held` says the input helper that is gone left down
+/// in this session, on the desktop that gets the input now, for a service that
+/// starts the next helper only later. Connects to nothing.
+#[cfg(windows)]
+pub fn let_go_of_held(held: &HeldPage) {
+    win::let_go_of_held(held);
+}
+
 /// The input helper of a Windows client (`floe agent`, run as SYSTEM
 /// in the session at the console by the `Floe` service): connected under
 /// the client's name next to the user's client while its service runs,

@@ -783,6 +783,58 @@ pub fn has_input(page: &HeldPage) -> bool {
     page[PAGE_INPUT].load(Ordering::Acquire) != 0
 }
 
+/// Lets go of what the helper that is gone left down, with no next one there to
+/// do it: `put` lets go of what it is given and says whether that went in, and
+/// `wait` waits between the two parts of [`in_turn`]. Nothing after other input
+/// since (see [`HeldNote::let_go`]). `now` is the time and `last_input` that of
+/// the last input, as there.
+pub fn let_go_of_held(
+    page: &HeldPage,
+    last_input: Option<u32>,
+    now: impl Fn() -> u32,
+    mut put: impl FnMut(&[(u32, bool)]) -> bool,
+    wait: impl FnOnce(),
+) {
+    let down =
+        |code: &u32| page[1 + *code as usize / 32].load(Ordering::Acquire) & 1 << (code % 32) != 0;
+    let held: Vec<_> = (0..HELD_CODES).filter(down).map(|c| (c, false)).collect();
+    if held.is_empty() || !not_after(last_input, page[0].load(Ordering::Acquire)) {
+        return;
+    }
+    let mut lets_go = |part: Vec<(u32, bool)>| {
+        // What goes in now is this side's too, for the next helper.
+        page[0].store(now(), Ordering::Release);
+        let went_in = part.is_empty() || put(&part);
+        page[0].store(now(), Ordering::Release);
+        if went_in {
+            for (code, _) in part {
+                page[1 + code as usize / 32].fetch_and(!(1 << (code % 32)), Ordering::AcqRel);
+            }
+        }
+        went_in
+    };
+    let (buttons, keys) = in_turn(held);
+    let waits = !buttons.is_empty() && !keys.is_empty();
+    if lets_go(buttons) {
+        if waits {
+            wait();
+        }
+        lets_go(keys);
+    }
+}
+
+/// How long a program has to take a drop before the keys go up that say what
+/// becomes of it: Explorer moves a file dragged with Ctrl down if that goes up
+/// right after the button.
+pub const DROP_TAKES: Duration = Duration::from_millis(200);
+
+/// What is down of what a helper that is gone held, in the order it is to go up:
+/// the buttons and, [`DROP_TAKES`] after them, the keys.
+#[allow(clippy::type_complexity)]
+pub fn in_turn(held: Vec<(u32, bool)>) -> (Vec<(u32, bool)>, Vec<(u32, bool)>) {
+    held.into_iter().partition(|&(code, _)| is_button(code))
+}
+
 fn held_bits(page: &HeldPage) -> impl Iterator<Item = &AtomicU32> {
     page[1..HELD_WORDS].iter()
 }
@@ -1792,6 +1844,57 @@ mod tests {
         note.holds([].into_iter());
         assert_eq!(left_of(page, Some(301)), []);
         assert!(!holds_any(page));
+    }
+
+    #[test]
+    fn what_a_helper_held_goes_up_with_no_next_one_and_the_button_first() {
+        // Ctrl, A, Pause and the left button.
+        let held = [29, 30, 119, BTN_LEFT];
+        let ended = || {
+            let page = page();
+            let mut note = HeldNote::new(Some(page));
+            note.puts(held.into_iter(), 100, || Some(50));
+            note.went_in(held.into_iter(), 101);
+            assert!(holds_any(page));
+            page
+        };
+        let up = [(BTN_LEFT, false), (29, false), (30, false), (119, false)];
+        let page = ended();
+        let put = std::cell::RefCell::new(Vec::new());
+        let puts = |held: &[(u32, bool)]| {
+            put.borrow_mut().extend_from_slice(held);
+            true
+        };
+        // Ended while it waits, the keys are there for the next helper.
+        let waits = || {
+            assert_eq!(*put.borrow(), up[..1]);
+            assert_eq!(left_of(page, Some(200)), held[..3]);
+        };
+        let_go_of_held(page, Some(101), || 200, puts, waits);
+        assert_eq!(*put.borrow(), up);
+        assert!(!holds_any(page));
+        assert!(left_of(page, Some(200)).is_empty());
+        // Once: nothing is left to let go of.
+        let_go_of_held(page, Some(200), || 300, |_| panic!("again"), || {});
+
+        // It did not go in: all is there for the next helper.
+        let page = ended();
+        let_go_of_held(page, Some(101), || 200, |_| false, || panic!("no drop"));
+        assert_eq!(left_of(page, Some(200)), held);
+        // Without a button or without a key there is nothing to wait for.
+        for alone in [29, BTN_LEFT] {
+            let page = self::page();
+            let mut note = HeldNote::new(Some(page));
+            note.puts([alone].into_iter(), 100, || Some(50));
+            let_go_of_held(page, Some(100), || 200, |_| true, || panic!("{alone}"));
+            assert!(!holds_any(page));
+        }
+        // Other input since: they may be held at this computer.
+        for last in [Some(102), None] {
+            let page = ended();
+            let_go_of_held(page, last, || 200, |_| panic!("{last:?}"), || {});
+            assert_eq!(left_of(page, Some(101)), held);
+        }
     }
 
     #[test]

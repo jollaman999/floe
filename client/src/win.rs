@@ -1251,6 +1251,24 @@ fn tick() -> u32 {
     unsafe { GetTickCount() }
 }
 
+/// See [`crate::let_go_of_held`]. Writes no log: what it lets go of may have been
+/// typed as a password.
+pub(crate) fn let_go_of_held(page: &HeldPage) {
+    // Before this thread asks for anything of a desktop.
+    if !crate::windesk::to_input_desktop() {
+        return;
+    }
+    let wait = || thread::sleep(winmap::DROP_TAKES);
+    let put = |held: &[(u32, bool)]| {
+        let inputs = winmap::leftovers(held, &Default::default(), vk_of, vk_down);
+        let records: Vec<_> = (inputs.iter())
+            .map(|i| to_win(i, proto::HELPER_INPUT))
+            .collect();
+        records.is_empty() || send_input(&records) == records.len()
+    };
+    winmap::let_go_of_held(page, last_input(), tick, put, wait);
+}
+
 /// When the last input of this session came, whoever put it in.
 pub(crate) fn last_input() -> Option<u32> {
     let mut last = km::LASTINPUTINFO {

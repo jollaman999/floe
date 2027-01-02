@@ -1016,6 +1016,8 @@ mod win {
     /// How long the helper is given to end once asked, before its process is
     /// ended; well below [`STOP_WAIT`].
     const LET_GO_WAIT: Duration = Duration::from_secs(1);
+    /// See [`let_go_of_held`].
+    const LET_GO: &str = "let-go";
     /// The longest the elevated process is waited for.
     const ELEVATED_WAIT: Duration = Duration::from_secs(300);
     /// How long the helper is given to start as the program put in place.
@@ -2332,6 +2334,13 @@ mod win {
                     let used = holds || its.is_some_and(|(_, h)| h.used());
                     let now = Instant::now();
                     next_start = now + starts.after(ran, used, now);
+                    // The next one comes too late for what is down.
+                    if next_start > now
+                        && a.session == console
+                        && let Some((_, h)) = its.filter(|(_, h)| h.holds())
+                    {
+                        let_go_of_held(console, h);
+                    }
                     a.stop();
                 } else if a.session != console {
                     log(format!(
@@ -2387,8 +2396,29 @@ mod win {
         }
     }
 
-    /// Starts `floe agent` as SYSTEM in `session`: this process's token,
-    /// moved to that session.
+    /// Has a process of its own let go of what the helper that ended held down
+    /// in `session`, as it is in that session that they are down; it gets
+    /// [`LET_GO_WAIT`] for it. Whatever it did not do is left to the next helper.
+    fn let_go_of_held(session: u32, held: &HeldMemory) {
+        let started = proto::exe::current_exe().and_then(|exe| {
+            let cmd = format!("\"{}\" agent {LET_GO} {}", exe.display(), held.name);
+            start_in(session, &exe, cmd, None)
+        });
+        match started {
+            Ok(a) => {
+                // SAFETY: the handle is open until `stop`, which ends it if it
+                // still runs.
+                unsafe { WaitForSingleObject(a.process, LET_GO_WAIT.as_millis() as u32) };
+                a.stop();
+                if !held.holds() {
+                    log("what it held is let go of already: the next one comes later");
+                }
+            }
+            Err(e) => log(format!("cannot let go of what the helper held: {e}")),
+        }
+    }
+
+    /// Starts `floe agent` in `session`.
     fn start_agent(session: u32, held: Option<&HeldMemory>) -> io::Result<Agent> {
         let exe = proto::exe::current_exe()?;
         let stop = StopEvent::new()
@@ -2401,8 +2431,19 @@ mod win {
                 cmd = format!("{cmd} {}", h.name);
             }
         }
+        start_in(session, &exe, cmd, stop)
+    }
+
+    /// Starts `exe` with the command line `cmd` as SYSTEM in `session`: this
+    /// process's token, moved to that session.
+    fn start_in(
+        session: u32,
+        exe: &Path,
+        cmd: String,
+        stop: Option<StopEvent>,
+    ) -> io::Result<Agent> {
         let mut cmd = wide(cmd);
-        let app = wide(&exe);
+        let app = wide(exe);
         let mut desktop = wide(r"winsta0\default");
         // SAFETY: the handles are closed before returning, the process's
         // when the helper is stopped; the strings live through the calls.
@@ -2490,8 +2531,18 @@ mod win {
 
     /// `floe agent [event [memory]]`: the helper, as the service starts it,
     /// the event the service asks it to end with (see [`StopEvent`]) and
-    /// where it notes what it holds down (see [`HeldMemory`]).
+    /// where it notes what it holds down (see [`HeldMemory`]). Or `floe agent
+    /// let-go memory`, which lets go of what a helper that is gone noted there,
+    /// and ends; it does nothing without that memory, which only the service makes
+    /// and only SYSTEM opens.
     pub fn agent() -> ExitCode {
+        let mut args = std::env::args().skip(2);
+        if args.next().as_deref() == Some(LET_GO) {
+            if let Some(held) = args.next().and_then(|name| held_memory(&name).ok()) {
+                client::let_go_of_held(held);
+            }
+            return ExitCode::SUCCESS;
+        }
         log_to_file(false);
         proto::log::start();
         let code = run_agent();
