@@ -6440,6 +6440,8 @@ struct Member {
     /// It was asked what is in front (`HelperNote::AskFront(0)`) and did not
     /// answer yet: what it says next is no news of another window.
     asked_front: bool,
+    /// What it said last of what is in front, asked or not.
+    said_own: bool,
     /// When it was sent `Msg::Late` and has yet to answer that all went in,
     /// with the keys and buttons that came behind it meanwhile: the helper
     /// gets the input back after that, as two that put some in at once keep
@@ -7447,8 +7449,13 @@ where
                     // what goes in nowhere. Its answer once the next helper is
                     // there is no such news.
                     let of = |m: &&mut Member| m.id == id;
-                    let answers = (self.members.iter_mut().find(of))
-                        .is_some_and(|m| std::mem::take(&mut m.asked_front));
+                    let now = !own[0].is_zero();
+                    let (answers, was) = (self.members.iter_mut().find(of))
+                        .map(|m| {
+                            let was = std::mem::replace(&mut m.said_own, now);
+                            (std::mem::take(&mut m.asked_front), was)
+                        })
+                        .unwrap_or_default();
                     if let Some(h) =
                         (self.seats_held.iter()).find(|h| h.gone == Some(id) && !answers)
                     {
@@ -7459,7 +7466,11 @@ where
                         m.own = !own[0].is_zero();
                         let (name, keeps) = (m.name.clone(), m.keeps());
                         let keeps = keeps && self.proven_helper(&name).is_none_or(|h| h.vouch_own);
-                        self.motions.keeps(&name, keeps);
+                        // The user's own window as before: what was typed since the helper
+                        // before this one is gone is for the next one still.
+                        let same = answers && was && keeps;
+                        let there = |id| !same || self.members.iter().any(|m| m.id == id);
+                        self.motions.keeps_of(&name, keeps, there);
                         self.seat_of(id);
                     }
                     self.owed_goes(id, own[0]);
@@ -8728,6 +8739,7 @@ where
             own: false,
             passing: None,
             asked_front: false,
+            said_own: false,
             catches_up: None,
             marks: 0,
             helped: false,
@@ -19967,6 +19979,87 @@ mod tests {
         assert!(leaked.is_empty(), "{leaked:?} of {after:?}");
         assert!(got.contains(&(29, false)), "{got:?}");
         !after.is_empty() && got.contains(&(31, true))
+    }
+
+    /// What comes to the front after an input helper is gone that said last that
+    /// another window is.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AfterTheEnd {
+        /// The user's own window, for good.
+        Own,
+        /// That, and a UAC prompt then, which stays.
+        Prompt,
+        /// That prompt stays, and is gone as the next helper comes.
+        PromptGoes,
+    }
+
+    /// Has an input helper end, key 18 typed then, and 19 after what comes to the
+    /// front, and the next helper come: the keys the user's Floe and that one got.
+    fn typed_after_a_helper(after: AfterTheEnd) -> (Vec<u32>, Vec<u32>) {
+        let (script, addr, watch, _pins) = placed_a_keeping(&format!("after-the-end-{after:?}"));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let (mut h, _socket, _vouches) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (helper, helper_say) = answering_held(h, &Arc::default(), false);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        says(&user_say, front_told(0, 0));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        thread::sleep(PING_QUICK * 2);
+        ends(&helper_say);
+        thread::sleep(Duration::from_millis(100));
+        let fronts = match after {
+            AfterTheEnd::Own => [true, true],
+            AfterTheEnd::Prompt => [true, false],
+            AfterTheEnd::PromptGoes => [false, false],
+        };
+        let mut was = false;
+        for (own, code) in fronts.into_iter().zip([18, 19]) {
+            if own != was {
+                says(&user_say, front_told(0, u32::from(own)));
+                was = own;
+            }
+            hub_catches_up(&script);
+            for down in [true, false] {
+                script.send(Input::Key(code + 0x100, code, down)).unwrap();
+            }
+            hub_catches_up(&script);
+        }
+        let own = after != AfterTheEnd::Prompt;
+        let (mut h, _socket, _vouches) = proved_helper(addr, &held, own);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (next, _next_say) = answering_held(h, &Arc::default(), own);
+        thread::sleep(LATE_MOST + Duration::from_millis(500));
+        let downs = |got: &Got| {
+            let keys = all_within(got, 0)
+                .iter()
+                .flat_map(keys_in)
+                .collect::<Vec<_>>();
+            keys.into_iter().filter(|k| k.1).map(|k| k.0).collect()
+        };
+        (downs(&user), downs(&next))
+    }
+
+    #[test]
+    fn what_is_typed_after_a_helper_is_gone_goes_to_the_next_one_alone() {
+        let (user, next) = typed_after_a_helper(AfterTheEnd::Own);
+        assert_eq!((user, next), (vec![], vec![18, 19]));
+    }
+
+    #[test]
+    fn what_is_typed_for_another_window_after_a_helper_is_gone_stays_with_that_window() {
+        let (user, next) = typed_after_a_helper(AfterTheEnd::Prompt);
+        assert_eq!((user, next), (vec![], vec![19]));
+        let (user, next) = typed_after_a_helper(AfterTheEnd::PromptGoes);
+        assert_eq!((user, next), (vec![], vec![]));
     }
 
     /// What puts the input in hangs in the helper, and more came meanwhile than
