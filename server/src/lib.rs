@@ -1543,6 +1543,8 @@ struct Desk {
 /// either, until it is let go of. Not Shift: a letter for a capital is the
 /// lesser loss than none.
 const HELD_WITH: [u32; 6] = [29, 97, 56, 100, 125, 126];
+/// Shift, left and right.
+const SHIFTS: [u32; 2] = [42, 54];
 
 /// An input helper looks at what it is told is up this long after it heard,
 /// and somewhat more (`client::winmap::Taken`).
@@ -1653,6 +1655,17 @@ impl Desk {
         let down = |&(p, down, _): &(Press, bool, u64)| p == press && down;
         let its = |p: &&Pressed| p.session == id;
         (self.pressed.iter().filter(its)).any(|p| p.presses.iter().any(down))
+    }
+
+    /// Whether `press` is in [`Desk::dead`] for client `name`.
+    fn is_dead(&self, name: &str, press: Press) -> bool {
+        (self.dead.iter()).any(|(n, p)| *p == press && n.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether `msg`, for client `name`, lets go of what went nowhere: the hub
+    /// may have the client let go of it ([`Hub::tell_user_left`]).
+    fn ends_dead(&self, name: &str, msg: &Msg) -> bool {
+        Press::of(msg).is_some_and(|(press, down)| !down && self.is_dead(name, press))
     }
 
     /// Whether `msg`, for session `id` of client `name`, does not go there
@@ -1793,6 +1806,7 @@ impl Sessions {
             desk.presses_anew(id, &o.name, &msg).is_some()
                 || desk.waits_until(id, &o.name).is_some()
                 || desk.helped_drag == Some(id) && !matches!(msg, Msg::Key { .. })
+                || desk.ends_dead(&o.name, &msg)
                 || matches!(msg, Msg::Key { .. })
                     && (desk.mute.contains(&id) || desk.says_other(id, &o.name))
         }) {
@@ -5999,6 +6013,9 @@ struct LeftDown {
     /// it took the input, and when: until it answers after that it may not
     /// have heard, and [`LOOKS_BY`] after that it may not have looked.
     told: Option<(u64, Instant)>,
+    /// An input helper had it, and the user's Floe was not told of it
+    /// ([`Desk::withholds`], [`Hub::tell_user_left`]).
+    withheld: bool,
 }
 
 /// What an input helper held as the input went to its client's user's Floe,
@@ -8703,7 +8720,7 @@ where
         let (left, told) =
             desk.withholds(&name, front.as_ref(), of, |id| self.vouched_till_now(id));
         drop(desk);
-        self.leaves_down(&name, left);
+        leaves_down(&mut self.left_down, &name, left, None, true);
         lets_go(&mut self.left_down, &name, told);
     }
 
@@ -8747,7 +8764,7 @@ where
         for p in &mut desk.pressed {
             if p.session != id && !p.user && p.name.eq_ignore_ascii_case(&name) && gone(p) {
                 let left = p.drops_old(p.old_at());
-                leaves_down(&mut self.left_down, &name, left, None);
+                leaves_down(&mut self.left_down, &name, left, None, true);
             }
         }
         let left = |p: &Pressed| {
@@ -8776,7 +8793,7 @@ where
             let of = |id| members.iter().find(|m| m.id == id);
             let said = |id| self.vouched_till_now(id);
             let (left, told) = desk.withholds(&m.name, front.as_ref(), of, said);
-            leaves_down(&mut self.left_down, &m.name, left, None);
+            leaves_down(&mut self.left_down, &m.name, left, None, true);
             lets_go(&mut self.left_down, &m.name, told);
         }
         if let Some(p) = desk.pressed.iter_mut().find(|p| p.session == id)
@@ -8887,7 +8904,7 @@ where
         let told = Some((id, Instant::now()));
         let up: Vec<Press> = passed.iter().filter(|p| !p.1).map(|p| p.0).collect();
         desk.told_up(m, &up);
-        leaves_down(&mut self.left_down, &name, up, told);
+        leaves_down(&mut self.left_down, &name, up, told, false);
         // By then it has what is held there.
         if let Some(none_late) = none_late {
             m.out.send(none_late);
@@ -8911,7 +8928,7 @@ where
         if !helper {
             // None of them goes in where it does not know which did: the next
             // helper looks.
-            leaves_down(&mut self.left_down, &name, up, None);
+            leaves_down(&mut self.left_down, &name, up, None, false);
         }
         let down = down.into_iter().map(|p| (p, true, 0));
         let p = desk.of(id, &m.name);
@@ -8960,7 +8977,7 @@ where
 
     /// See [`Hub::tell_left`].
     fn leaves_down(&mut self, name: &str, presses: Vec<Press>) {
-        leaves_down(&mut self.left_down, name, presses, None);
+        leaves_down(&mut self.left_down, name, presses, None, false);
     }
 
     /// [`Hub::tell_left`] for each input helper that is there and answers:
@@ -8998,6 +9015,55 @@ where
         let ids = members.iter().filter(to).filter(|m| !user(m)).map(|m| m.id);
         for id in ids.collect::<Vec<u64>>() {
             self.tell_left(id);
+        }
+        self.tell_user_left();
+    }
+
+    /// Ctrl, Alt, Shift and the Windows key that an input helper had down and
+    /// that are up here by now, while no helper is there to let go of them: the
+    /// client's user's Floe does, or all that is typed there goes in with them.
+    /// It hears of nothing else that was held, and of these only once they are
+    /// up: that they are down there is there for any program to see.
+    fn tell_user_left(&mut self) {
+        let mut desk = lock(&self.motions.desk);
+        let cursor = self.watch.get().cursor;
+        for l in &mut self.left_down {
+            let Press::Key(code) = l.press else {
+                continue;
+            };
+            if !l.withheld
+                || l.told.is_some()
+                || !(HELD_WITH.contains(&code) || SHIFTS.contains(&code))
+            {
+                continue;
+            }
+            let its = |name: &str| name.eq_ignore_ascii_case(&l.name);
+            let down = |p: &Pressed| p.presses.iter().any(|q| q.0 == l.press && q.1);
+            if self.members.iter().any(|m| m.helper && its(&m.name))
+                || desk.is_dead(&l.name, l.press)
+                || desk.pressed.iter().any(|p| its(&p.name) && down(p))
+            {
+                continue;
+            }
+            let Some(m) = (self.members.iter())
+                .find(|m| its(&m.name) && m.can_take() && m.notes.load(Ordering::Acquire))
+            else {
+                continue;
+            };
+            let here =
+                self.target == Some(m.id) && cursor == layout::Cursor::Client(m.name.clone());
+            // Its own to let go of, right away, before what is typed next, and
+            // not the next helper's. With the cursor elsewhere it only looks.
+            m.out.send(l.press.note(here));
+            if here {
+                let up = Msg::Key { code, down: false };
+                desk.of(m.id, &m.name).takes_of(&up, None, Instant::now());
+                m.out.send(up);
+            }
+            // An administrator's window may be in front then, with which it
+            // can let go of nothing: the next helper looks too.
+            l.withheld = false;
+            l.told = here.then(|| (m.id, Instant::now()));
         }
     }
 
@@ -9102,7 +9168,7 @@ where
         let name = m.name.clone();
         drop(desk);
         let told = Some((id, Instant::now()));
-        leaves_down(&mut self.left_down, &name, late, told);
+        leaves_down(&mut self.left_down, &name, late, told, false);
     }
 
     /// Session `back` hung and gets on again, or put in all it was sent before
@@ -11548,6 +11614,7 @@ fn leaves_down(
     name: &str,
     presses: Vec<Press>,
     told: Option<(u64, Instant)>,
+    withheld: bool,
 ) {
     for press in presses {
         left.retain(|l| l.press != press || !l.name.eq_ignore_ascii_case(name));
@@ -11555,6 +11622,7 @@ fn leaves_down(
             name: name.to_owned(),
             press,
             told,
+            withheld,
         });
     }
 }
@@ -11563,7 +11631,7 @@ fn leaves_down(
 /// of.
 fn lets_go(left: &mut Vec<LeftDown>, name: &str, told: Vec<(u64, Press)>) {
     for (id, press) in told {
-        leaves_down(left, name, vec![press], Some((id, Instant::now())));
+        leaves_down(left, name, vec![press], Some((id, Instant::now())), true);
     }
 }
 
@@ -16283,34 +16351,19 @@ mod tests {
     #[test]
     fn the_next_helper_hears_of_what_one_that_was_killed_was_to_let_go_of() {
         let mut r = raised(false);
+        (r.script.send(Input::Key(0x41, 30, true))).unwrap();
+        thread::sleep(PING_QUICK * 3);
         let (helper, _) = r.stops();
         thread::sleep(HANG * 3);
-        // The user's window comes to the front: the user's Floe has the input.
-        lock(&r.user_say).send(&front_told(0, 1)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            r.script.send(Input::Raw(1, 0)).unwrap();
-            thread::sleep(Duration::from_millis(20));
-            let got: Vec<Msg> = r.user.try_iter().filter_map(|(_, m)| m.ok()).collect();
-            for m in &got {
-                if let Msg::Helper(HelperNote::AskFront(n)) = m {
-                    lock(&r.user_say).send(&front_told(*n, 1)).unwrap();
-                }
-            }
-            assert!(!got.iter().any(|m| holds_of(m).is_some()), "{got:?}");
-            if got.iter().any(|m| matches!(m, Msg::Enter { .. })) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "the user's Floe was not entered");
-        }
+        r.comes_to_front();
         drop(helper);
         thread::sleep(Duration::from_millis(100));
-        r.script.send(Input::Key(0x10, 42, false)).unwrap();
+        r.script.send(Input::Key(0x41, 30, false)).unwrap();
         r.script.send(Input::Raw(-3000, 0)).unwrap();
         wait_for("the cursor back", || !r.on_client());
         let (next, _say, _socket) = r.next_helper();
         wait_got(&next, 5, |m| {
-            (holds_of(&m) == Some((42, false))).then_some(())
+            (holds_of(&m) == Some((30, false))).then_some(())
         });
     }
 
@@ -20716,6 +20769,28 @@ mod tests {
             });
         }
 
+        /// The user's window comes to the front: the user's Floe has the input,
+        /// and hears of nothing that is held.
+        fn comes_to_front(&self) {
+            lock(&self.user_say).send(&front_told(0, 1)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                self.script.send(Input::Raw(1, 0)).unwrap();
+                thread::sleep(Duration::from_millis(20));
+                let got: Vec<Msg> = self.user.try_iter().filter_map(|(_, m)| m.ok()).collect();
+                for m in &got {
+                    if let Msg::Helper(HelperNote::AskFront(n)) = m {
+                        lock(&self.user_say).send(&front_told(*n, 1)).unwrap();
+                    }
+                }
+                assert!(!got.iter().any(|m| holds_of(m).is_some()), "{got:?}");
+                if got.iter().any(|m| matches!(m, Msg::Enter { .. })) {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the user's Floe was not entered");
+            }
+        }
+
         /// The next helper the service starts.
         fn next_helper(&self) -> (Got, Arc<Mutex<ConnWriter>>, UdpSocket) {
             let h = hello_as(self.addr, "a", 1920, 1080, true).0;
@@ -20732,6 +20807,122 @@ mod tests {
             Msg::Helper(HelperNote::HoldsKey { code, down }) => Some((code, down)),
             _ => None,
         }
+    }
+
+    /// What `m` says of Ctrl, Shift or what is typed: a key, whether it is
+    /// said to be held, and whether it is down.
+    fn of_keys(m: &Msg) -> Option<(u32, bool, bool)> {
+        let held = holds_of(m).map(|(code, down)| (code, true, down));
+        held.or(match *m {
+            Msg::Key { code, down } => Some((code, false, down)),
+            _ => None,
+        })
+    }
+
+    /// Ctrl, Shift and B are held on an administrator's window as the input
+    /// helper there is killed, and no other one comes. The user's Floe, which
+    /// has the input then, hears of none of them while they are held, nor ever
+    /// of B, but lets go of Ctrl and Shift once they are up: before what is
+    /// typed next, and once. They are up too as the cursor leaves, or as the
+    /// server's own input goes to another desktop (Ctrl+Alt+Del, a UAC prompt,
+    /// the lock screen), which does not see them go up.
+    #[test]
+    fn ctrl_that_a_killed_helper_left_down_is_let_go_of_by_the_users_floe_once_it_is_up() {
+        for end in ["up", "left", "another desktop"] {
+            let mut r = raised(false);
+            let key = |r: &Raised, code: u32, down| {
+                (r.script.send(Input::Key(code + 0x100, code, down))).unwrap();
+            };
+            key(&r, 29, true);
+            key(&r, 48, true);
+            thread::sleep(PING_QUICK * 3);
+            drop(r.stops());
+            wait_moving(&r.script, &r.user, |m| {
+                assert_eq!(of_keys(&m), None, "{end}");
+                matches!(m, Msg::Enter { .. })
+            });
+            r.types(&[46]);
+            let keys = |r: &Raised, ms| -> Vec<_> {
+                all_within(&r.user, ms).iter().filter_map(of_keys).collect()
+            };
+            assert_eq!(keys(&r, 300), [], "{end}");
+            match end {
+                "up" => {
+                    key(&r, 48, false);
+                    key(&r, 29, false);
+                    r.script.send(Input::Key(0x10, 42, false)).unwrap();
+                }
+                "left" => {
+                    r.script.send(Input::Raw(-3000, 0)).unwrap();
+                    wait_for("the cursor back", || !r.on_client());
+                    r.script.send(Input::Local(1919, 300)).unwrap();
+                    wait_for("the cursor there", || r.on_client());
+                }
+                _ => r.script.send(Input::Away).unwrap(),
+            }
+            r.types(&[30]);
+            let mut got = keys(&r, 800);
+            let typed = got.split_off(got.len().saturating_sub(2));
+            assert_eq!(typed, [(30, false, true), (30, false, false)], "{got:?}");
+            let of = |code| -> Vec<_> { got.iter().filter(|k| k.0 == code).copied().collect() };
+            for code in [29, 42] {
+                let up = of(code);
+                let here = [(code, true, true), (code, false, false)];
+                let there = [(code, true, false)];
+                assert!(up == here || end == "left" && up == there, "{end}: {got:?}");
+            }
+            assert_eq!(got.len(), of(29).len() + of(42).len(), "{end}: {got:?}");
+        }
+    }
+
+    /// As above, but the helper only hangs as Ctrl goes up: it is the one to
+    /// let go of it, until it is gone.
+    #[test]
+    fn ctrl_that_a_helper_was_to_let_go_of_as_it_was_killed_is_let_go_of_by_the_users_floe() {
+        let mut r = raised(false);
+        (r.script.send(Input::Key(0x11, 29, true))).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        let hung = r.stops();
+        thread::sleep(HANG * 3);
+        r.comes_to_front();
+        (r.script.send(Input::Key(0x11, 29, false))).unwrap();
+        let none = |m: &Msg| of_keys(m).is_some_and(|k| k.0 == 29);
+        none_within(&r.user, 300, none);
+        drop(hung);
+        let mut ups = Vec::new();
+        wait_got(&r.user, 5, |m| {
+            ups.extend(of_keys(&m).filter(|k| k.0 == 29));
+            (ups.len() == 2).then_some(())
+        });
+        assert_eq!(ups, [(29, true, true), (29, false, false)]);
+    }
+
+    /// As above, and Ctrl is pressed again before the next helper comes: that
+    /// one has it held, and does not hear that it is up until it is.
+    #[test]
+    fn ctrl_pressed_again_after_the_users_floe_let_go_of_it_stays_down_as_the_next_helper_comes() {
+        let mut r = raised(false);
+        let ctrl = |r: &Raised, down| (r.script.send(Input::Key(0x11, 29, down))).unwrap();
+        ctrl(&r, true);
+        thread::sleep(PING_QUICK * 3);
+        drop(r.stops());
+        wait_moving(&r.script, &r.user, |m| matches!(m, Msg::Enter { .. }));
+        ctrl(&r, false);
+        ctrl(&r, true);
+        wait_got(&r.user, 5, |m| (m == key(29, true)).then_some(()));
+        let (next, _say, _socket) = r.next_helper();
+        let mut said = Vec::new();
+        wait_moving(&r.script, &next, |m| {
+            said.extend(of_keys(&m).filter(|k| k.0 == 29));
+            !said.is_empty()
+        });
+        let more = all_within(&next, 1000);
+        said.extend(more.iter().filter_map(of_keys).filter(|k| k.0 == 29));
+        assert_eq!(said, [(29, true, true)]);
+        ctrl(&r, false);
+        wait_got(&next, 5, |m| (m == key(29, false)).then_some(()));
+        let of_ctrl = |m: &Msg| of_keys(m).is_some_and(|k| k.0 == 29);
+        none_within(&next, 1000, of_ctrl);
     }
 
     #[test]

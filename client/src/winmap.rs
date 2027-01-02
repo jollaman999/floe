@@ -1685,6 +1685,32 @@ mod tests {
         }
     }
 
+    /// The server has the user's Floe let go of a key that an input helper left
+    /// down and that no other helper is there for.
+    #[test]
+    fn a_key_that_the_other_side_pressed_goes_up_right_away_once_told_of_it_and_its_release() {
+        let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
+        let (mut go, mut ops) = (LetGo::default(), Vec::new());
+        go.handles(&mut r, Cmd::Enter { x: 1, y: 1 }, false, |_| true, &mut ops);
+        ops.clear();
+        let key = |down| Cmd::Key { code: 29, down };
+        let op = |down| Op::Key { code: 29, down };
+        go.handles(&mut r, key(false), false, |_| true, &mut ops);
+        assert_eq!(ops, [], "not its own");
+        let holds = Cmd::HoldsKey {
+            code: 29,
+            down: true,
+        };
+        for c in [holds, key(false)] {
+            go.handles(&mut r, c, false, |_| true, &mut ops);
+        }
+        assert_eq!(ops, [op(false)]);
+        for c in [key(true), key(false)] {
+            go.handles(&mut r, c, false, |_| false, &mut ops);
+        }
+        assert_eq!(ops, [op(false), op(true), op(false)], "pressed again");
+    }
+
     #[test]
     fn what_was_let_go_of_for_the_helper_before_goes_down_the_next_time() {
         let mut r = Repeating::new(State::new(Screen::new(vec![desk()]).unwrap()));
