@@ -57,7 +57,7 @@ command.
 
 | | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy | Logitech Flow |
 |---|---|---|---|---|---|---|---|
-| How it works | The mouse stays on one computer, which sends its input over the network | Same | Same | Same | Same | Same | The mouse is paired with each computer and changes its wireless connection as the cursor crosses |
+| How it works | The mouse stays on one computer, which sends its input over the network | Same | Same | Same | Same | Same | The mouse is paired with each computer and changes its wireless connection as the cursor crosses: 300 ms to over 2 seconds, by Logitech's figures |
 | Windows | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | macOS | Yes | Yes | Yes | Yes | No | Yes | Yes |
 | Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes | No |
@@ -88,8 +88,10 @@ command.
   the latency measured here, that of sending each move over the network, does
   not apply to it. It waits as the cursor crosses instead: the mouse leaves one
   computer and connects to the other, and the cursor stands still until it has.
-  How long that takes was not measured. It works with up to three computers,
-  and not on the sign-in screen.
+  Logitech puts reconnecting at
+  [over 2 seconds with Bluetooth and 300 ms with a Logi Bolt receiver](https://www.logitech.com/content/dam/logitech/en/business/pdf/logi-bolt-usb-c-receiver-whitepaper.pdf);
+  it was not measured here. Flow works with up to three computers, and not on
+  the sign-in screen.
 - Deskflow, Input Leap and Synergy leave the choice of cipher to OpenSSL, which
   picks AES-256-GCM when both computers have TLS 1.3.
 - Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
