@@ -501,6 +501,23 @@ impl Landing {
         self
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn of_no_copy(told: impl FnOnce() + Send + 'static) -> Landing {
+        Landing {
+            id: 0,
+            copies: None,
+            told: Some(Box::new(told)),
+        }
+    }
+
+    /// The drag ended, and whether its target took it is told later.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ended(&mut self) {
+        if let Some(f) = self.told.take() {
+            f();
+        }
+    }
+
     /// The drag dropped and its target took it (`took`), or it ended with
     /// nothing taking it: let go where nothing takes files, a drop the
     /// target declined, or called off.

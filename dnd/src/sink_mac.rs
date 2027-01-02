@@ -34,6 +34,10 @@
 //! (`stop_copies_with`). A copy with a folder in it is not promised: it
 //! drops the old way, once all of it is in.
 //!
+//! A program that hangs as files are let go over it gets them once it goes
+//! on, also when macOS ended the drag before, as one nothing took ([`HUNG`]):
+//! what was promised is kept for it, and offered by its path once it is in.
+//!
 //! AppKit windows and drags live on the main thread and its event loop: the
 //! work is sent there through the main dispatch queue, and the main thread
 //! has to run `source_mac::pump_main` (or another AppKit event loop).
@@ -238,6 +242,8 @@ struct Seen {
     /// The wait for its button-up to go in is over ([`imp::see_move`]), and it
     /// was for a program slow to answer.
     let_go: Option<bool>,
+    /// When that was.
+    let_go_at: Option<Instant>,
     /// How many moves the loop had seen by then.
     by_then: u64,
 }
@@ -254,6 +260,14 @@ const LATE: Duration = Duration::from_millis(200);
 /// waiting for it no more.
 #[cfg(any(target_os = "macos", test))]
 const REST: Duration = Duration::from_millis(300);
+
+/// From the button-up to the drag's end, when macOS waited for a program that
+/// hangs: until it gave up (11 to 16 s on macOS 26), or the program went on
+/// with the mouse elsewhere by then. It says both times that nothing took the
+/// drop, and hands it to the program all the same once that goes on. A drop
+/// that is refused ends the drag in less.
+#[cfg(any(target_os = "macos", test))]
+const HUNG: Duration = Duration::from_secs(1);
 
 /// Whether the mouse, last seen at `p`, is at `at`.
 #[cfg(any(target_os = "macos", test))]
@@ -279,6 +293,7 @@ impl Moves {
                 late: None,
                 over_own: false,
                 let_go: None,
+                let_go_at: None,
                 by_then: 0,
             }),
             told: Condvar::new(),
@@ -294,6 +309,7 @@ impl Moves {
         let mut seen = self.lock();
         (seen.began, seen.went_in, seen.saw) = (false, None, None);
         (seen.late, seen.over_own, seen.let_go) = (None, false, None);
+        seen.let_go_at = None;
     }
 
     fn began(&self) {
@@ -364,6 +380,14 @@ impl Moves {
     fn lets_go(&self, slow: bool) {
         let mut seen = self.lock();
         (seen.let_go, seen.by_then) = (Some(slow), seen.moves);
+        seen.let_go_at = Some(Instant::now());
+    }
+
+    /// The drag ends `now` with nothing that took its drop: whether that may
+    /// still come, from a program that hangs ([`HUNG`]).
+    fn taken_later(&self, now: Instant) -> bool {
+        let at = self.lock().let_go_at;
+        at.is_some_and(|t| now.saturating_duration_since(t) >= HUNG)
     }
 
     /// The loop saw no move since its button-up, which is one as well, though
@@ -568,7 +592,7 @@ mod imp {
         start_area,
     };
     use crate::Log;
-    use crate::sink::{CANCEL_WAIT, DragSink, Landing};
+    use crate::sink::{CANCEL_WAIT, DragSink, KEPT_AFTER_DROP, Landing};
     use crate::stream::{Feed, State};
 
     type Id = *mut c_void;
@@ -643,6 +667,7 @@ mod imp {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         static NSPasteboardTypeFileURL: Id;
+        static NSPasteboardNameDrag: Id;
     }
 
     #[link(name = "Foundation", kind = "framework")]
@@ -820,6 +845,12 @@ mod imp {
     /// under the cursor, before it lets the press go anyway; within
     /// [`BEGIN_WAIT`].
     const SHOW_WAIT: Duration = Duration::from_millis(300);
+    /// How long after macOS ended the drag of a program that hangs its files
+    /// are offered by their paths ([`offer_paths`]), for one that went on just
+    /// then to ask for what was promised first; and how long until it is looked
+    /// again whether all of them are in.
+    const OFFER_AFTER: Duration = Duration::from_millis(250);
+    const OFFER_AGAIN: Duration = Duration::from_secs(1);
     /// How often it looks meanwhile.
     const SHOW_POLL: Duration = Duration::from_millis(2);
     /// How long the window the drag starts from waits for the press after
@@ -1071,6 +1102,11 @@ mod imp {
         generation: u64,
         delegate: usize,
         promised: Arc<Promised>,
+        /// The changes of the pasteboard of drags as this one began.
+        change: isize,
+        /// Where to tell whether the drop was taken, when the drag ended
+        /// before that was known ([`keep_on`]).
+        landing: Option<Landing>,
     }
 
     /// The drags whose promised files can be asked for, oldest first.
@@ -1204,20 +1240,27 @@ mod imp {
         });
         if let Some(cur) = current {
             let dropped = !cur.cancelled && operation != 0;
+            let later = !cur.cancelled && !dropped && MOVES.taken_later(Instant::now());
             // Before its window is closed, which can take a busy Mac long.
             drop(cur.refusals);
             if cur.cancelled {
                 log("file drag cancelled");
+            } else if later {
+                log("file drag: what it was let go over hangs; it gets the files once it goes on");
             } else if operation == 0 {
                 log("file drag ended without a drop");
             } else {
                 log("file drag dropped");
             }
-            if cur.promised {
-                forget_later(cur.generation, dropped);
-            }
-            if let Some(l) = cur.landing {
-                l.landed(dropped);
+            if later {
+                keep_on(cur.generation, cur.landing);
+            } else {
+                if cur.promised {
+                    forget_later(cur.generation, dropped);
+                }
+                if let Some(l) = cur.landing {
+                    l.landed(dropped);
+                }
             }
             // SAFETY: on the main thread; the window of the drag that ended.
             unsafe { close(cur.window) };
@@ -1266,6 +1309,79 @@ mod imp {
         }
     }
 
+    /// Drag `generation` ended, and a program that hangs may still take its
+    /// drop: keeps the files it promised for [`KEPT_AFTER_DROP`], and tells
+    /// `landing` once they are asked for, or let go of. Those of a drop of
+    /// paths stay as if it was taken.
+    fn keep_on(generation: u64, landing: Option<Landing>) {
+        let mut landing = landing;
+        if let Some(l) = &mut landing {
+            l.ended();
+        }
+        if let Some(k) = (lock(&PROMISED).iter_mut()).find(|k| k.generation == generation) {
+            k.landing = landing.take();
+        }
+        on_main_after(OFFER_AFTER, move || offer_paths(generation));
+        on_main_after(KEPT_AFTER_DROP, move || forget(generation));
+    }
+
+    /// Has the pasteboard of drags hold the paths of the files drag
+    /// `generation` promised, once they are all in: macOS asks for nothing
+    /// promised after the drag ended, and a program that goes on later reads
+    /// there what was let go over it. Not when another drag began, of any
+    /// program, nor when they are not [`to_offer`].
+    fn offer_paths(generation: u64) {
+        let _pool = Pool::new();
+        let Some((p, change)) = to_offer(generation) else {
+            return;
+        };
+        // SAFETY: on the main thread, with a pool.
+        unsafe {
+            let board = msg!(Id; class(c"NSPasteboard"), c"pasteboardWithName:",
+                NSPasteboardNameDrag => Id);
+            if msg!(isize; board, c"changeCount") != change {
+                return;
+            }
+            match p.feed.state() {
+                State::Coming => on_main_after(OFFER_AGAIN, move || offer_paths(generation)),
+                State::Failed(_) => {}
+                State::Done => {
+                    let urls = msg!(Id; class(c"NSMutableArray"), c"array");
+                    for e in p.files.iter().filter_map(|f| p.feed.entries().get(f.index)) {
+                        let s = path_string(&p.feed.path(e));
+                        if !s.is_null() {
+                            let url = msg!(Id; class(c"NSURL"), c"fileURLWithPath:", s => Id);
+                            msg!((); urls, c"addObject:", url => Id);
+                        }
+                    }
+                    msg!(isize; board, c"clearContents");
+                    msg!(u8; board, c"writeObjects:", urls => Id);
+                }
+            }
+        }
+    }
+
+    /// What drag `generation` promised, and the changes of the pasteboard as
+    /// it began, unless it was asked for by now. Nor when an earlier drop may
+    /// still be taken: its program would read the later one's files there.
+    fn to_offer(generation: u64) -> Option<(Arc<Promised>, isize)> {
+        let kept = lock(&PROMISED);
+        let first = (kept.iter().filter(|k| k.landing.is_some())).min_by_key(|k| k.generation)?;
+        (first.generation == generation).then(|| (first.promised.clone(), first.change))
+    }
+
+    /// The files promised through `delegate` are asked for: a drop that
+    /// [`keep_on`] waited for is taken.
+    fn taken_late(delegate: Id) {
+        let late = (lock(&PROMISED).iter_mut())
+            .find(|k| k.delegate == delegate as usize)
+            .and_then(|k| Some((k.generation, k.landing.take()?)));
+        if let Some((generation, landing)) = late {
+            landing.landed(true);
+            forget_later(generation, true);
+        }
+    }
+
     /// Lets go of the files drag `generation` promised, and of their
     /// delegate: asking for them fails from now on. Files being written go
     /// on.
@@ -1277,7 +1393,7 @@ mod imp {
                 .map(|i| kept.remove(i))
         };
         if let Some(k) = gone {
-            release(k.delegate);
+            release(k);
         }
     }
 
@@ -1290,15 +1406,18 @@ mod imp {
             (kept.len() > PROMISED_MAX).then(|| kept.remove(0))
         };
         if let Some(k) = old {
-            release(k.delegate);
+            release(k);
         }
     }
 
-    fn release(delegate: usize) {
+    fn release(k: Kept) {
+        if let Some(l) = k.landing {
+            l.landed(false);
+        }
         let _pool = Pool::new();
         // SAFETY: retained by `start_session` and let go once, as it left
         // `PROMISED`.
-        unsafe { msg!((); delegate as Id, c"release") };
+        unsafe { msg!((); k.delegate as Id, c"release") };
     }
 
     /// The files promised through `delegate`.
@@ -1608,6 +1727,7 @@ mod imp {
                 done.call(Err(e));
             }
             Ok((p, i, dir, name)) => {
+                taken_late(this);
                 if !lock(&p.queue).add(i, Asked { dir, name, done }) {
                     return;
                 }
@@ -2212,6 +2332,8 @@ mod imp {
                             fills: Mutex::new(vec![Fill::Waiting; files.len()]),
                             queue: Mutex::default(),
                         }),
+                        change: 0,
+                        landing: None,
                     });
                     promised = true;
                 }
@@ -2234,6 +2356,14 @@ mod imp {
                 });
             }
             RUNNING.set(true);
+            if promised {
+                let board = msg!(Id; session, c"draggingPasteboard");
+                let change = msg!(isize; board, c"changeCount");
+                let mut kept = lock(&PROMISED);
+                if let Some(k) = kept.iter_mut().find(|k| k.generation == generation) {
+                    k.change = change;
+                }
+            }
             msg!((); session, c"setAnimatesToStartingPositionsOnCancelOrFail:", 0u8 => u8);
             // The drop goes to the window under the cursor, not this one.
             msg!((); window, c"setIgnoresMouseEvents:", 1u8 => u8);
@@ -2756,6 +2886,56 @@ mod imp {
             }
         }
 
+        /// A program that goes on after macOS ended the drag asks for its
+        /// files then, and the drag is told as over before.
+        #[test]
+        fn what_a_hanging_program_may_still_ask_for_is_kept() {
+            let feed = || Feed::new(7, std::env::temp_dir(), Arc::from(vec![file("a", false)]));
+            let promised = |generation| {
+                // SAFETY: an object of its own, let go of with the drag.
+                let delegate = unsafe { msg!(Id; delegate_class(), c"new") };
+                remember(Kept {
+                    generation,
+                    delegate: delegate as usize,
+                    promised: Arc::new(Promised {
+                        feed: feed(),
+                        files: Vec::new(),
+                        fills: Mutex::default(),
+                        queue: Mutex::default(),
+                    }),
+                    change: 0,
+                    landing: None,
+                });
+                delegate
+            };
+            let told = Arc::new(AtomicBool::new(false));
+            let over = told.clone();
+            let landing = Landing::of_no_copy(move || over.store(true, Ordering::Release));
+            let (hangs, refuses) = (promised(u64::MAX), promised(u64::MAX - 1));
+            keep_on(u64::MAX, Some(landing));
+            forget_later(u64::MAX - 1, false);
+            assert!(told.load(Ordering::Acquire), "the drag is over");
+            assert!(promised_by(refuses).is_none());
+            assert!(promised_by(hangs).is_some());
+            let waits = || {
+                let kept = lock(&PROMISED);
+                kept.iter()
+                    .any(|k| k.generation == u64::MAX && k.landing.is_some())
+            };
+            assert!(waits(), "not known yet whether it was taken");
+            let earlier = promised(u64::MAX - 2);
+            keep_on(u64::MAX - 2, Some(Landing::of_no_copy(|| {})));
+            assert!(to_offer(u64::MAX - 2).is_some());
+            assert!(to_offer(u64::MAX).is_none(), "the earlier would read it");
+            taken_late(earlier);
+            assert!(to_offer(u64::MAX).is_some());
+            taken_late(hangs);
+            assert!(!waits() && promised_by(hangs).is_some());
+            assert!(to_offer(u64::MAX).is_none(), "asked for");
+            forget(u64::MAX);
+            forget(u64::MAX - 2);
+        }
+
         /// The UTF-8 of an `NSString`.
         unsafe fn text(s: Id) -> String {
             unsafe {
@@ -3152,6 +3332,19 @@ mod tests {
         moves.saw(at, || 1);
         thread::sleep(REST);
         moves
+    }
+
+    #[test]
+    fn a_drag_that_ends_long_after_its_button_went_up_may_still_be_taken() {
+        let moves = Moves::new();
+        moves.next();
+        let now = Instant::now();
+        assert!(!moves.taken_later(now + HUNG * 9), "its button is not up");
+        moves.lets_go(false);
+        assert!(!moves.taken_later(Instant::now()), "refused at once");
+        assert!(moves.taken_later(Instant::now() + HUNG));
+        moves.next();
+        assert!(!moves.taken_later(now + HUNG * 9), "another drag");
     }
 
     /// Where the mouse goes before a slow program took the files, they go.
