@@ -1537,6 +1537,13 @@ struct Desk {
     unheard: Vec<Unheard>,
 }
 
+/// The keys held for what is typed with them to be another thing than typed
+/// alone: Ctrl, Alt and the Windows key, left and right. While one of them
+/// that went nowhere is down still ([`Desk::dead`]), what is typed goes nowhere
+/// either, until it is let go of. Not Shift: a letter for a capital is the
+/// lesser loss than none.
+const HELD_WITH: [u32; 6] = [29, 97, 56, 100, 125, 126];
+
 /// An input helper looks at what it is told is up this long after it heard,
 /// and somewhat more (`client::winmap::Taken`).
 const LOOKED: Duration = Duration::from_millis(400);
@@ -1660,16 +1667,20 @@ impl Desk {
         let same = |(n, p): &(String, Press)| *p == press && n.eq_ignore_ascii_case(name);
         let Some(i) = self.dead.iter().position(same) else {
             // Escape calls the drag off, and tells of nothing that is typed.
-            let mutes = down
-                && matches!(press, Press::Key(code) if code != KEY_ESC)
-                && id.is_some_and(|id| {
-                    (self.mute.contains(&id) || self.says_other(id, name))
-                        && !self.has_down(id, press)
+            let typed = down && matches!(press, Press::Key(code) if code != KEY_ESC);
+            let new = typed && !id.is_some_and(|id| self.has_down(id, press));
+            let mutes =
+                new && id.is_some_and(|id| self.mute.contains(&id) || self.says_other(id, name));
+            // Ctrl+C without its Ctrl would go in as a letter.
+            let alone = new
+                && self.dead.iter().any(|(n, p)| {
+                    n.eq_ignore_ascii_case(name)
+                        && matches!(p, Press::Key(c) if HELD_WITH.contains(c))
                 });
-            if mutes {
+            if mutes || alone {
                 self.dead.push((name.to_owned(), press));
             }
-            return mutes;
+            return mutes || alone;
         };
         if !down {
             self.dead.swap_remove(i);
@@ -20161,6 +20172,45 @@ mod tests {
             assert_eq!(all, [(30, true), (30, false)]);
             assert!(presses.iter().all(|p| p.ago_ms <= 1000), "{presses:?}");
         }
+    }
+
+    #[test]
+    fn what_is_typed_with_a_key_that_went_nowhere_goes_nowhere_until_that_is_let_go_of() {
+        for held in HELD_WITH {
+            let other = if held == 56 { 29 } else { 56 };
+            let mut desk = Desk::default();
+            desk.dead.push(("a".into(), Press::Key(held)));
+            let mut drops = |name: &str, code: u32, down: bool| {
+                let dropped = desk.drops(Some(7), name, &key(code, down));
+                let left: Vec<Press> = desk.dead.iter().map(|d| d.1).collect();
+                (dropped, left.len())
+            };
+            assert_eq!(drops("b", 46, true), (false, 1), "another client");
+            assert_eq!(drops("A", 46, true), (true, 2), "with {held}");
+            assert_eq!(drops("a", 46, false), (true, 1), "its end");
+            // Another of them pressed with it holds as long as it is down.
+            assert_eq!(drops("a", other, true), (true, 2));
+            assert_eq!(drops("a", held, false), (true, 1));
+            assert_eq!(drops("a", 46, true), (true, 2), "with {other}");
+            assert_eq!(drops("a", other, false), (true, 1));
+            assert_eq!(drops("a", 47, true), (false, 1), "after {held}");
+            assert_eq!(drops("a", 46, false), (true, 0));
+        }
+        let mut desk = Desk::default();
+        desk.dead.push(("a".into(), Press::Key(29)));
+        // Escape calls a drag off all the same, and a click is a click.
+        assert!(!desk.drops(Some(7), "a", &key(KEY_ESC, true)));
+        let click = Msg::Button {
+            button: BUTTON_LEFT,
+            down: true,
+        };
+        assert!(!desk.drops(Some(7), "a", &click));
+        // The cursor leaves: nothing of it is left.
+        assert!(!desk.drops(Some(7), "a", &Msg::Leave));
+        assert!(!desk.drops(Some(7), "a", &key(46, true)));
+        // Shift that went nowhere leaves a letter for a capital.
+        desk.dead.push(("a".into(), Press::Key(42)));
+        assert!(!desk.drops(Some(7), "a", &key(30, true)));
     }
 
     #[test]
