@@ -19130,8 +19130,10 @@ mod tests {
         types(0x45, 18);
         let mut keys = Vec::new();
         let typed = Instant::now();
+        // A busy machine may send it on late, or hold up who reads it here.
         while killed.elapsed() < most + Duration::from_millis(1500)
             || typed.elapsed() < Duration::from_millis(1500)
+            || !keys.contains(&(18, false)) && typed.elapsed() < Duration::from_secs(20)
         {
             script.send(Input::Raw(1, 0)).unwrap();
             for m in all_within(&user, 10) {
@@ -21939,20 +21941,30 @@ mod tests {
             r.script.send(Input::Key(0x10, 42, false)).unwrap();
             none_within(&r.user, 500, |m| of_keys(m).is_some());
             says(&r.user_say, Msg::Turn { mine: true });
-            let keys = |r: &Raised| -> Vec<_> {
-                let all = all_within(&r.user, 1000);
-                all.iter().filter_map(of_keys).collect()
+            // A busy machine may hold up the thread that reads what it hears: no
+            // less than that comes, if late.
+            let keys = |r: &Raised, least: &[(u32, bool, bool)]| -> Vec<_> {
+                let (since, mut got) = (Instant::now(), Vec::new());
+                loop {
+                    let all = all_within(&r.user, 1000);
+                    got.extend(all.iter().filter_map(of_keys));
+                    let came = least.iter().all(|k| got.contains(k));
+                    if came || since.elapsed() > Duration::from_secs(10) {
+                        return got;
+                    }
+                }
             };
-            let mut ups = keys(&r);
+            let up = [(29, true, false), (42, true, false)];
+            let mut ups = keys(&r, &up);
             ups.sort_unstable();
             r.script.send(Input::Local(1919, 300)).unwrap();
             wait_for("the cursor there", || r.on_client());
             r.types(&[30]);
-            let mut typed = keys(&r);
+            let typed_there = [(30, false, true), (30, false, false)];
+            let mut typed = keys(&r, &typed_there);
             let letter = typed.split_off(typed.len().saturating_sub(2));
-            let up = [(29, true, false), (42, true, false)];
             assert_eq!(ups, up, "before {before}");
-            assert_eq!(letter, [(30, false, true), (30, false, false)], "{typed:?}");
+            assert_eq!(letter, typed_there, "{typed:?}");
             // That they are up may come again.
             let held = |k: &(u32, bool, bool)| ![29, 42].contains(&k.0) || !k.1 && k.2;
             assert!(!typed.iter().any(held), "before {before}: {typed:?}");
