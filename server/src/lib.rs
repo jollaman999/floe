@@ -8058,6 +8058,9 @@ where
         };
         if self.target.is_some_and(stays) {
             self.leaving = false;
+            if self.waits_for_other(id) {
+                self.owed = Some(id);
+            }
             return;
         }
         if std::mem::take(&mut self.leaving) {
@@ -8076,6 +8079,14 @@ where
         if let Some(m) = self.members.iter().find(|m| m.id == id) {
             self.target_name = m.name.clone();
         }
+    }
+
+    /// Whether the input waits for the next input helper in place of `helper`,
+    /// which is gone and said last that another window is in front.
+    fn waits_for_other(&self, helper: u64) -> bool {
+        let its = |h: &SeatHeld| h.helper == helper && h.gone.is_some() && !h.over;
+        self.seat_held.as_ref().is_some_and(its)
+            && (self.vouched(helper)).is_some_and(|v| v.since.is_none() && !v.last)
     }
 
     /// The cursor comes to the client of session `id` with nothing held, and
@@ -19347,6 +19358,121 @@ mod tests {
                     "{known}-{word:?}: the word came too late each time"
                 );
             }
+        }
+    }
+
+    /// The user's Floe said that its own window is in front, the helper that
+    /// another is, and is gone before the capture, with nothing to send, went
+    /// there; what the user's Floe is asked then, it does not answer. What is
+    /// typed meanwhile is the next helper's, or nobody's once none came.
+    #[test]
+    fn what_is_typed_as_a_helper_that_said_so_is_gone_is_not_the_users() {
+        for (next, held) in [(false, false), (false, true), (true, false), (true, true)] {
+            typed_as_it_is_gone(next, held);
+        }
+    }
+
+    fn typed_as_it_is_gone(next: bool, held: bool) {
+        let case = (next, held);
+        let name = format!("gone-typed-{next}-{held}");
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        let key = Identity::generate().unwrap();
+        let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let u = hello(addr, &name, 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, bits);
+        let (mut reader, writer) = u.split();
+        let user_say = Arc::new(Mutex::new(writer));
+        let (got, user) = mpsc::channel();
+        let say = user_say.clone();
+        thread::spawn(move || {
+            while let Ok(m) = reader.recv() {
+                let answer = match m {
+                    Msg::Ping { t_us } => Msg::Pong { t_us },
+                    Msg::Helper(HelperNote::AskFront(0)) => front_told(0, u32::MAX),
+                    m => {
+                        let _ = got.send((Instant::now(), Ok(m)));
+                        continue;
+                    }
+                };
+                let _ = lock(&say).send(&answer);
+            }
+        });
+        says(&user_say, Msg::Turn { mine: true });
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        if held {
+            script.send(Input::Key(0x132, 50, true)).unwrap();
+            let down = |m| (Press::of(&m) == Some((Press::Key(50), true))).then_some(());
+            wait_got(&user, 5, down);
+        }
+
+        let joins = || {
+            let mut h = hello_as(addr, &name, 1920, 1080, true).0;
+            h.send(&h.helper_proof(&key, &name)).unwrap();
+            assert!(told_proven(&mut h).unwrap());
+            let socket = punch_with(&h, addr, bits);
+            for m in [
+                note(HelperNote::Own(false)),
+                note(HelperNote::Hears),
+                Msg::Turn { mine: true },
+            ] {
+                h.send(&m).unwrap();
+            }
+            let (got, say) = answering(h);
+            (got, say, socket)
+        };
+        let (_first, first_say, _first_socket) = joins();
+        thread::sleep(Duration::from_millis(100));
+        ends(&first_say);
+        let gone = Instant::now();
+        // The user's Floe had its time to answer.
+        thread::sleep(FRONT_WAIT * 2);
+        let typed = [30, 31, 32];
+        for code in typed {
+            for down in [true, false] {
+                script.send(Input::Key(0x100 + code, code, down)).unwrap();
+            }
+        }
+        if held {
+            script.send(Input::Key(0x132, 50, false)).unwrap();
+        }
+        let second = next.then(joins);
+        if !next {
+            let back = || watch.get().cursor == layout::Cursor::Server;
+            wait_for("the cursor back", back);
+            let took = gone.elapsed();
+            let most = LATE_MOST + Duration::from_secs(1);
+            assert!(took < most, "{case:?}: {took:?}");
+        }
+        let of = |got: &Got| -> Vec<(Press, bool)> {
+            (all_within(got, 500).iter().filter_map(Press::of)).collect()
+        };
+        let (users, helpers) = (of(&user), second.as_ref().map(|s| of(&s.0)));
+        let after = (!next).then(|| {
+            // Its own window is in front there by now: nothing is kept any more.
+            says(&user_say, front_told(0, u32::MAX));
+            script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+            script.send(Input::Key(0x121, 33, true)).unwrap();
+            script.send(Input::Key(0x121, 33, false)).unwrap();
+            of(&user)
+        });
+        let stroke = |k| [true, false].map(|down| (Press::Key(k), down));
+        assert!(after.is_none_or(|a| a == stroke(33)), "{case:?}: kept on");
+        let up = (Press::Key(50), false);
+        let mut all = users.iter().chain(helpers.iter().flatten());
+        assert_eq!(all.any(|&p| p == up), held, "{case:?}: still down");
+        let others: Vec<_> = users.into_iter().filter(|&p| p != up).collect();
+        assert_eq!(others, [], "{case:?}: to the user's Floe");
+        if let Some(helpers) = helpers {
+            let helpers: Vec<_> = helpers.into_iter().filter(|&p| p != up).collect();
+            assert_eq!(
+                helpers,
+                typed.map(stroke).concat(),
+                "{case:?}: to the next helper"
+            );
         }
     }
 
