@@ -319,7 +319,9 @@ second: with a 1000 Hz mouse its cursor moved every 8 ms.
      and the desktop, though not on that window. This needs 0.5.0 on both
      computers, and Floe's program under the name it was downloaded or
      installed with. If the helper stops or hangs, Floe takes the input over,
-     with the keys and clicks the helper left out just before.
+     with the keys and clicks the helper left out just before. What you typed
+     in a window run as administrator waits about a second for the next helper
+     instead.
    - After you sign in, it takes the input on your desktop until Floe in your
      account has started, which Windows does some seconds later, for a minute at
      the most. Only where Floe is set to start at login.
@@ -662,15 +664,17 @@ in the process list, where other users of the computer may see it.
   or button down, and only for whether it is one of those, until they are let
   go of; it keeps and sends none of it. To lose none when that helper stops or
   hangs, the server keeps the keys and clicks the helper has yet to confirm, in
-  memory only, and hands over none older than a second. Told that a window run as
-  administrator, a UAC prompt or the lock screen is in front, it throws away what
-  it keeps, and keeps none while one is. Before it hands any over it asks Floe in
-  your account, and does not if one came to the front since. The helper tells
-  that Floe only how many went in, not which. If it hangs in the middle of a
-  mouse button, that Floe watches the mouse input of the computer until the
-  helper gets on or is gone, to stop that button from coming late; it keeps and
-  sends none of it. A released Floe installs or updates the helper only from a
-  file that carries Floe's release signature.
+  memory only. Floe in your account gets none older than a second. Before it
+  gets any, the server asks it what is in front, and hands over none if a window
+  run as administrator, a UAC prompt or the lock screen came to the front since.
+  What was typed there goes only to the next helper, if that comes within about
+  a second, or a little later where it is connecting by then. Else it goes
+  nowhere. The helper tells Floe in your account only how many went in, not
+  which. If it hangs in the middle of a mouse button, that Floe watches the
+  mouse input of the computer until the helper gets on or is gone, to stop that
+  button from coming late; it keeps and sends none of it. A released Floe
+  installs or updates the helper only from a file that carries Floe's release
+  signature.
 - **Locked server.** On Windows the cursor comes back as the server locks; on
   Linux (GNOME and KDE Plasma, which tell logind) and macOS at the next move
   or key there.
