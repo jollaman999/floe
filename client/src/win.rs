@@ -867,17 +867,24 @@ impl Injector {
         let left = self.note.let_go(last);
         self.others = None;
         self.let_go = LetGo::new(left.iter().map(|&(code, _)| code).filter(|&c| code_down(c)));
-        let inputs = self.leftovers(&left);
+        let (buttons, keys) = winmap::in_turn(left);
+        let (buttons, keys) = (self.leftovers(&buttons), self.leftovers(&keys));
         log(format!(
             "the helper before this one was ended as it held something: letting go of {}",
-            inputs.len()
+            buttons.len() + keys.len()
         ));
-        if inputs.is_empty() {
+        if buttons.is_empty() && keys.is_empty() {
             self.note.holds(self.state.state.pressed());
             return;
         }
-        let records = self.records(&inputs);
-        self.send(&records);
+        let mut waits = !buttons.is_empty() && !keys.is_empty();
+        for inputs in [buttons, keys].iter().filter(|i| !i.is_empty()) {
+            let records = self.records(inputs);
+            self.send(&records);
+            if std::mem::take(&mut waits) {
+                thread::sleep(winmap::DROP_TAKES);
+            }
+        }
     }
 
     fn check_layout(&mut self, layout: Layout) {
