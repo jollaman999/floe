@@ -1801,16 +1801,6 @@ impl Sessions {
         sent
     }
 
-    /// What session `id` was sent and is not known to have put in goes in
-    /// nowhere any more.
-    fn spoils(&self, id: u64) {
-        for p in &mut lock(&self.desk).pressed {
-            if p.session == id {
-                p.waiting.clear();
-            }
-        }
-    }
-
     /// What session `id`, which is gone, had yet to put in, and what comes
     /// until the next input helper is there, is that one's alone
     /// ([`Pressed::for_next`]).
@@ -5657,11 +5647,57 @@ impl Pressed {
         if (self.waiting.front()).is_some_and(|w| w.n > self.known.max(self.aged) + 1) {
             return Vec::new();
         }
+        self.leaves_out(n)
+    }
+
+    /// What was sent up to number `n` goes in nowhere any more. The keys and
+    /// buttons that were let go of there, which may be down.
+    fn leaves_out(&mut self, n: u64) -> Vec<Press> {
         let known = self.known;
         let out = |&&(_, down, at): &&(Press, bool, u64)| !down && at > known && at <= n;
         let left = self.presses.iter().filter(out).map(|p| p.0).collect();
         self.went_in(n);
         left
+    }
+
+    /// The input helper is gone and the input goes on without the next one: of
+    /// those not known to have gone in, what came after the last one that is not
+    /// for the user's Floe ([`Pressed::goes_to_user`]) goes there by itself. Not
+    /// with anything down that is not to be told there. All of it goes in nowhere
+    /// else. What [`Pressed::drops_old`] returns.
+    fn leaves_to_user(&mut self, front: Option<&Front>, said: Option<Vouched>) -> Vec<Press> {
+        let own = |w: &Waits| {
+            let press = match w.press {
+                LatePress { wheel: Some(_), .. } => None,
+                LatePress {
+                    button: None, code, ..
+                } => Some(Press::Key(code)),
+                _ => None,
+            };
+            front.is_some_and(|f| f.helper == self.session && f.was_own(w.at))
+                && said.is_none_or(|v| v.covers(w.at))
+                && press.is_none_or(|p| self.is_users(&p, front))
+        };
+        let last = self.waiting.iter().rfind(|w| !own(w));
+        let n = last.map_or(self.known, |w| w.n);
+        let held = |&(press, down, at): &(Press, bool, u64)| {
+            (down || at > n) && !self.is_users(&press, front)
+        };
+        let gapless = (self.waiting.front()).is_some_and(|w| w.n <= self.known.max(self.aged) + 1);
+        if n == self.sent
+            || !(self.keeps || self.for_next)
+            || self.word.is_none()
+            || self.worded.is_some()
+            || !gapless
+            || self.presses.iter().any(held)
+        {
+            self.waiting.clear();
+            return Vec::new();
+        }
+        (self.keeps, self.for_next) = (true, false);
+        // That wait is over, and does not make them too old.
+        self.waited += self.held.take().map_or(Duration::ZERO, |h| h.elapsed());
+        self.leaves_out(n)
     }
 
     /// [`Pressed::late`] for the next input helper, which is to go on with
@@ -5908,6 +5944,9 @@ struct SeatHeld {
     until: Option<Instant>,
     /// The input goes on without that helper.
     over: bool,
+    /// That one was lost soon after the user's Floe connected, which may be
+    /// any program of the user ([`LostHelper`]): it gets none of what waits.
+    lost: bool,
 }
 
 /// How long the next input helper is waited for once it joined, until it
@@ -6983,7 +7022,8 @@ where
                     if let Some(h) =
                         (self.seat_held.as_ref()).filter(|h| h.gone == Some(id) && !answers)
                     {
-                        self.motions.spoils(h.helper);
+                        let helper = h.helper;
+                        self.spoils(helper);
                     }
                     if let Some(m) = self.members.iter_mut().find(|m| m.id == id && m.helped) {
                         m.own = !own[0].is_zero();
@@ -10252,6 +10292,7 @@ where
             gone: Some(user),
             until: Some(Instant::now() + LATE_MOST),
             over: false,
+            lost: waits,
         });
     }
 
@@ -10291,6 +10332,7 @@ where
                     gone: None,
                     until,
                     over: false,
+                    lost: false,
                 });
                 return true;
             }
@@ -10354,6 +10396,36 @@ where
         m.is_some_and(|m| self.keeps_seat(m, slot) || self.left_to_helper(m))
     }
 
+    /// What session `id`, which is gone, was sent and is not known to have put
+    /// in goes in nowhere any more. What comes after it still may.
+    fn spoils(&mut self, id: u64) {
+        let mut desk = lock(&self.motions.desk);
+        let Some(p) = desk.pressed.iter_mut().find(|p| p.session == id) else {
+            return;
+        };
+        let (name, left) = (p.name.clone(), p.leaves_out(p.sent));
+        drop(desk);
+        self.leaves_down(&name, left);
+    }
+
+    /// [`Pressed::leaves_to_user`] of session `helper`, which is gone, with the
+    /// client's user's Floe `user`.
+    fn leaves_to_user(&mut self, helper: u64, user: Option<u64>) {
+        let said = self.vouched(helper);
+        let its = |f: &&Front| f.helper == helper && Some(f.user) == user;
+        let mut front = self.front.as_ref().filter(its).cloned();
+        if let (Some(f), Some(v)) = (&mut front, &said) {
+            v.holds(f);
+        }
+        let mut desk = lock(&self.motions.desk);
+        let Some(p) = desk.pressed.iter_mut().find(|p| p.session == helper) else {
+            return;
+        };
+        let (name, left) = (p.name.clone(), p.leaves_to_user(front.as_ref(), said));
+        drop(desk);
+        self.leaves_down(&name, left);
+    }
+
     /// The input waited long enough for an input helper: it goes on without.
     /// Looks again whether it may from one that hangs.
     fn seat_held_over(&mut self) {
@@ -10374,11 +10446,11 @@ where
         {
             return;
         }
-        let (slot, helper) = (h.slot, h.helper);
+        let (slot, helper, user) = (h.slot, h.helper, h.gone.filter(|_| !h.lost));
         if let Some(h) = &mut self.seat_held {
             h.over = true;
         }
-        self.motions.spoils(helper);
+        self.leaves_to_user(helper, user);
         self.motions.waits_for_next(helper, false);
         self.seat(slot);
         self.home_if_gone(slot);
@@ -17697,6 +17769,74 @@ mod tests {
         assert!(keys.is_empty(), "{keys:?}");
     }
 
+    /// An input helper that proved itself is killed before it answered for the
+    /// release of a key pressed for an administrator's window, with the user's
+    /// own in front since, and no other one comes: what was typed after that
+    /// goes to the user's Floe then, and it is told nothing of that key. All of
+    /// it goes nowhere where the user's Floe connected so late that it may be
+    /// any program of the user.
+    #[test]
+    fn what_was_typed_for_the_users_own_window_goes_there_once_no_next_helper_came() {
+        for known in [true, false] {
+            let (script, addr, watch, _pins) = placed_a_keeping(&format!("own-since-{known}"));
+            let held = Identity::generate().unwrap();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+            let (user, user_say) = answering_own(u);
+            if known {
+                thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+            }
+            let (mut h, _socket, vouches) = proved_helper(addr, &held, false);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            let gate = Arc::default();
+            let (helper, helper_say) = answering_held(h, &gate, false);
+            wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+            script.send(Input::Key(0x41, 30, true)).unwrap();
+            thread::sleep(PING_QUICK * 3);
+            says(&user_say, front_told(0, 1));
+            says(&helper_say, note(HelperNote::Own(true)));
+            vouches.store(KEEPALIVE_OWN, Ordering::Release);
+            thread::sleep(Duration::from_millis(200));
+            // It answers for none of these.
+            let stopped = lock(&gate);
+            let types = |scan, code| {
+                script.send(Input::Key(scan, code, true)).unwrap();
+                script.send(Input::Key(scan, code, false)).unwrap();
+            };
+            script.send(Input::Key(0x41, 30, false)).unwrap();
+            thread::sleep(Duration::from_millis(30));
+            types(0x42, 48);
+            thread::sleep(Duration::from_millis(30));
+            ends(&helper_say);
+            let killed = Instant::now();
+            thread::sleep(Duration::from_millis(50));
+            types(0x44, 32);
+            let (mut codes, mut told) = (Vec::new(), Vec::new());
+            while killed.elapsed() < Duration::from_millis(2500) {
+                script.send(Input::Raw(1, 0)).unwrap();
+                for m in all_within(&user, 10) {
+                    if let Msg::Late { presses, .. } = &m {
+                        let waited = killed.elapsed();
+                        assert!(waited > Duration::from_millis(600), "{waited:?}");
+                        codes.extend(presses.iter().map(|p| (p.code, p.down)));
+                    } else if Press::of(&m).is_some() || holds_of(&m).is_some() {
+                        told.push(m);
+                    }
+                }
+            }
+            let own = [(48, true), (48, false), (32, true), (32, false)];
+            let want: &[_] = if known { &own } else { &[] };
+            assert_eq!(codes, want, "connected long before: {known}");
+            drop(stopped);
+            assert!(told.is_empty(), "connected long before: {known}: {told:?}");
+        }
+    }
+
     #[test]
     fn a_helper_that_proved_itself_and_is_kept_from_running_keeps_the_input() {
         /// What the helper says as it stops answering.
@@ -19641,13 +19781,16 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         // Another administrator's window, the user's Floe says.
         says(&r.user_say, front_told(0, 0));
+        thread::sleep(Duration::from_millis(50));
         r.types(&[48]);
         let (next, _say, _socket) = r.next_helper();
-        // It counts anew.
-        wait_got(&next, 5, |m| {
-            assert!(!matches!(m, Msg::Late { .. }), "{m:?}");
-            matches!(m, Msg::Helper(HelperNote::Word { .. })).then_some(())
+        // What was typed since is.
+        let late = wait_got(&next, 5, |m| match m {
+            Msg::Late { presses, .. } => Some(presses),
+            _ => None,
         });
+        let codes: Vec<u32> = late.1.iter().map(|p| p.code).collect();
+        assert_eq!(codes, [48, 48]);
         none_within(&next, 300, |m| {
             matches!(m, Msg::Late { .. } | Msg::Key { down: true, .. })
         });
