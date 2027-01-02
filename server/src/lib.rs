@@ -1898,8 +1898,11 @@ impl Sessions {
     /// ([`Pressed::for_next`]).
     fn for_next(&self, id: u64) {
         for p in &mut lock(&self.desk).pressed {
-            if p.session == id && p.keeps {
-                (p.keeps, p.for_next) = (false, true);
+            if p.session == id {
+                p.ended = Some(p.sent);
+                if p.keeps {
+                    (p.keeps, p.for_next) = (false, true);
+                }
             }
         }
     }
@@ -5471,6 +5474,9 @@ struct Pulse {
 /// last went, its last beat, and whether it is [`Pulse::steady`].
 type Answers = (Option<Instant>, Option<Instant>, bool);
 
+/// What was typed, each with when.
+type Typed = Vec<(Msg, Instant)>;
+
 impl Pulse {
     /// Until when what is typed is the user's Floe's, which is to have the
     /// input of an input helper that hangs since its last keepalive that
@@ -5664,6 +5670,9 @@ struct Pressed {
     /// This one is gone, and what waits is the next input helper's alone: its
     /// user's Floe may not have it ([`Hub::left_to_helper`]).
     for_next: bool,
+    /// How many it was sent by the time it was known to be gone: none of what
+    /// came after that can have gone in there.
+    ended: Option<u64>,
     /// This one is gone, and what waits is for the first of the two that gets
     /// the input, the user's Floe or the next input helper ([`Hub::comes_late`]).
     for_either: bool,
@@ -5890,6 +5899,34 @@ impl Pressed {
         (all && !self.too_old(first)).then_some(first.at)
     }
 
+    /// The keys and wheel turns [`Pressed::leaves_to_user`] left: the user's Floe
+    /// cannot ask how many of those went in, and need not. None of them if one is
+    /// a button, which is for where the cursor was, or if a key held since before may
+    /// not be down.
+    fn since_the_end(&mut self) -> Typed {
+        let Some(ended) = self.ended.filter(|_| self.worded.is_some()) else {
+            return Vec::new();
+        };
+        let waiting = std::mem::take(&mut self.waiting);
+        // A letter typed with a Ctrl that may not be down there is another key.
+        let doubt = |&(_, down, at): &(Press, bool, u64)| down && at > self.said_in && at <= ended;
+        if waiting.is_empty()
+            || waiting.iter().any(|w| w.press.button.is_some())
+            || self.presses.iter().any(doubt)
+        {
+            return Vec::new();
+        }
+        self.presses.retain(|&(.., at)| at < waiting[0].n);
+        let msg = |w: &Waits| match w.press {
+            LatePress {
+                wheel: Some(LateWheel { dx, dy, .. }),
+                ..
+            } => Msg::Wheel { dx, dy },
+            LatePress { code, down, .. } => Msg::Key { code, down },
+        };
+        waiting.iter().map(|w| (msg(w), w.at)).collect()
+    }
+
     /// The input helper is gone, or hangs: of those not known to have gone in,
     /// the first were made longer than `most` ago or there was no room for
     /// them, and the rest goes on without them. What is held since is told as
@@ -5931,7 +5968,9 @@ impl Pressed {
     /// those not known to have gone in, what came after the last one that is not
     /// for the user's Floe ([`Pressed::goes_to_user`]) goes there by itself. Not
     /// with anything down that is not to be told there. All of it goes in nowhere
-    /// else. What [`Pressed::drops_old`] returns.
+    /// else. What [`Pressed::drops_old`] returns. Where it is not known to have had
+    /// its word ([`Pressed::worded`]), what was typed since it is gone waits still,
+    /// for [`Pressed::since_the_end`].
     fn leaves_to_user(&mut self, front: Option<&Front>, said: Option<Vouched>) -> Vec<Press> {
         let own = |w: &Waits| {
             let press = match w.press {
@@ -5954,13 +5993,18 @@ impl Pressed {
         let gapless = (self.waiting.front()).is_some_and(|w| w.n <= self.known.max(self.aged) + 1);
         // None of them goes there, and what comes from now on is judged by itself.
         let none = n == self.sent;
+        let held = self.presses.iter().any(held);
         if !(self.keeps || self.for_next)
             || self.word.is_none()
             || self.worded.is_some()
             || !(none || gapless)
-            || self.presses.iter().any(held)
+            || held
         {
-            self.waiting.clear();
+            let after = self
+                .ended
+                .filter(|_| self.for_next && self.worded.is_some() && !held);
+            self.waiting
+                .retain(|w| after.is_some_and(|ended| w.n > ended.max(n)));
             return Vec::new();
         }
         (self.keeps, self.for_next) = (true, false);
@@ -6814,6 +6858,10 @@ struct Hub<F, C> {
     /// the input helper said, and when: that one's, once it has the input,
     /// which it is about to.
     for_helper: Vec<(u64, Msg, Instant)>,
+    /// What was typed since an input helper is gone, for the client's user's Floe
+    /// alone as the input enters there ([`Pressed::since_the_end`]), and since when
+    /// that is on its way.
+    since_end: Option<(u64, Typed, Instant)>,
     tx: mpsc::Sender<Event>,
     watch: Arc<layout::Watch>,
     status: Arc<Status>,
@@ -6925,6 +6973,7 @@ where
             made: None,
             waited: false,
             for_helper: Vec::new(),
+            since_end: None,
             tx,
             watch,
             status,
@@ -7469,6 +7518,7 @@ where
                     }
                 }
                 Event::FrontFrom(id, 0, own) => {
+                    self.since_end.take_if(|s| s.0 == id);
                     for f in self.asked.iter_mut().filter(|f| f.user == id) {
                         f.changes(!own[0].is_zero(), Instant::now());
                     }
@@ -8478,10 +8528,15 @@ where
         m.out.send(msg);
         let id = m.id;
         if entered {
+            let since = self.typed_since(id);
             self.pass_pressed(id);
             self.presses_dead(id);
             self.comes.take_if(|(user, _)| *user == id);
             self.tell_left(id);
+            if !since.is_empty() {
+                let since = since.into_iter().map(|(msg, at)| (id, msg, at));
+                self.sends_kept(since.collect(), id);
+            }
             self.tell_kept_for_helper(id);
         }
         if let Some(c) = cursor {
@@ -8955,6 +9010,32 @@ where
         drop(desk);
         gone_leaves_down(&mut self.left_down, &name, left, &users);
         lets_go(&mut self.left_down, &name, told);
+    }
+
+    /// The cursor enters session `id`: what was typed since an input helper is gone
+    /// that it is to get by itself. The next helper, which has all that the one
+    /// before it did not put in, gets that too ([`Pressed::since_the_end`]).
+    fn typed_since(&mut self, id: u64) -> Typed {
+        let since = self.since_end.take();
+        let Some(m) = self.members.iter().find(|m| m.id == id) else {
+            return Vec::new();
+        };
+        if !m.helper {
+            return since
+                .filter(|(user, _, goes)| *user == id && goes.elapsed() <= LATE_MOST)
+                .map_or(Vec::new(), |s| s.1);
+        }
+        let there = |id| self.members.iter().any(|m| m.id == id);
+        let mut desk = lock(&self.motions.desk);
+        let gone =
+            |p: &&mut Pressed| !p.user && p.name.eq_ignore_ascii_case(&m.name) && !there(p.session);
+        let since = desk.pressed.iter_mut().find(gone).map(|p| {
+            let old = p.waiting.iter().rfind(|w| p.too_old(w)).map_or(0, |w| w.n);
+            let from = p.ended.map_or(old, |ended| ended.max(old));
+            p.waiting.retain(|w| p.worded.is_none() || w.n > from);
+            p.since_the_end()
+        });
+        since.unwrap_or_default()
     }
 
     /// The cursor entered session `id`: what the server had the client's
@@ -10298,6 +10379,9 @@ where
             return;
         };
         m.turn_due = None;
+        if !mine {
+            self.since_end.take_if(|s| s.0 == id);
+        }
         if mine {
             self.turns += 1;
             m.claimed = Some(self.turns);
@@ -11114,8 +11198,10 @@ where
         };
         let (name, users) = (p.name.clone(), p.users_up(front.as_ref()));
         let left = p.leaves_to_user(front.as_ref(), said);
+        let since = p.since_the_end();
         drop(desk);
         gone_leaves_down(&mut self.left_down, &name, left, &users);
+        self.since_end = (user.filter(|_| !since.is_empty())).map(|u| (u, since, Instant::now()));
     }
 
     /// The input of the client in `slot` is not held any more: how it was.
@@ -20298,6 +20384,94 @@ mod tests {
         assert_eq!((user, next), (vec![], vec![19]));
         let (user, next) = typed_after_a_helper(AfterTheEnd::PromptGoes);
         assert_eq!((user, next), (vec![], vec![]));
+    }
+
+    /// Has an input helper end that hangs and was given a new word just before, as
+    /// the user's own window came to the front: key 48 typed by then, 18 and 19
+    /// after, with a UAC prompt in front for 19 or not, and the next helper there or
+    /// not. With `held_key` a Ctrl is down from before the end on. Which of them the
+    /// user's Floe and the next helper got.
+    fn typed_after_a_new_word(held_key: bool, prompt: bool, comes: bool) -> (Vec<u32>, Vec<u32>) {
+        let (script, addr, watch, _pins) =
+            placed_a_keeping(&format!("after-a-new-word-{held_key}-{prompt}-{comes}"));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let (mut h, _socket, vouches) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (helper, helper_say) = answering_held(h, &gate, false);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        says(&user_say, front_told(0, 0));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        let types = |code| {
+            hub_catches_up(&script);
+            for down in [true, false] {
+                script.send(Input::Key(code + 0x100, code, down)).unwrap();
+            }
+            hub_catches_up(&script);
+        };
+        types(30);
+        thread::sleep(PING_QUICK * 3);
+        let stopped = lock(&gate);
+        says(&user_say, front_told(0, 1));
+        says(&helper_say, note(HelperNote::Own(true)));
+        vouches.goes_on(KEEPALIVE_OWN);
+        types(48);
+        if held_key {
+            script.send(Input::Key(0x1D, 29, true)).unwrap();
+            hub_catches_up(&script);
+        }
+        // Until it is found to hang.
+        thread::sleep(HANG);
+        ends(&helper_say);
+        thread::sleep(Duration::from_millis(100));
+        types(18);
+        if prompt {
+            says(&user_say, front_told(0, 0));
+        }
+        types(19);
+        let next = comes.then(|| {
+            let (mut h, socket, vouches) = proved_helper(addr, &held, !prompt);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            let (next, say) = answering_held(h, &Arc::default(), !prompt);
+            (next, say, socket, vouches)
+        });
+        thread::sleep(LATE_MOST + Duration::from_millis(700));
+        drop(stopped);
+        let downs = |got: &Got| {
+            let keys = all_within(got, 0)
+                .iter()
+                .flat_map(keys_in)
+                .collect::<Vec<_>>();
+            let typed = |k: &(u32, bool)| k.1 && [18, 19].contains(&k.0);
+            keys.into_iter().filter(typed).map(|k| k.0).collect()
+        };
+        (downs(&user), next.map_or(Vec::new(), |n| downs(&n.0)))
+    }
+
+    #[test]
+    fn what_is_typed_after_a_helper_is_gone_that_had_yet_to_take_its_word_is_not_lost() {
+        let (user, _) = typed_after_a_new_word(false, false, false);
+        assert_eq!(user, [18, 19]);
+        let (user, next) = typed_after_a_new_word(false, false, true);
+        assert_eq!([user, next].concat(), [18, 19]);
+        // Not what may be for the prompt, and not for the user's Floe.
+        let (user, _) = typed_after_a_new_word(false, true, false);
+        assert!(!user.contains(&19), "{user:?}");
+        let (user, next) = typed_after_a_new_word(false, true, true);
+        assert!(!user.contains(&19), "{user:?}");
+        assert_eq!(next, [19]);
+        // Nor letters whose Ctrl may not have gone in.
+        let (user, _) = typed_after_a_new_word(true, false, false);
+        assert_eq!(user, []);
     }
 
     /// What puts the input in hangs in the helper, and more came meanwhile than
