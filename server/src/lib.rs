@@ -14079,6 +14079,48 @@ mod tests {
         assert_eq!(there, Err(RecvTimeoutError::Disconnected));
     }
 
+    /// Waits until the hub got to all that `say` said, and returns what came to
+    /// `got` meanwhile.
+    fn taken(script: &mpsc::Sender<Input>, got: &Got, say: &Mutex<ConnWriter>) -> Vec<Msg> {
+        lock(say).send(&Msg::Ping { t_us: 9 }).unwrap();
+        let mut came = Vec::new();
+        wait_got(got, 10, |m| {
+            let answered = m == Msg::Pong { t_us: 9 };
+            came.push(m);
+            answered.then_some(())
+        });
+        came.pop();
+        hub_catches_up(script);
+        came
+    }
+
+    /// Whether the input, `all` of it, went from the user's Floe to the helper
+    /// at one point, nothing twice or out of order: the user's Floe has what came
+    /// before, and is let go of what is down there then, as `held` was before.
+    fn went_over_once(all: &[Msg], held: u32, user: &[Msg], helper: &[Msg]) -> bool {
+        (0..=all.len()).any(|n| {
+            let Some(ups) = user.strip_prefix(&all[..n]) else {
+                return false;
+            };
+            let mut down = BTreeSet::from([held]);
+            for m in &all[..n] {
+                match *m {
+                    Msg::Key { code, down: true } => _ = down.insert(code),
+                    Msg::Key { code, .. } => _ = down.remove(&code),
+                    _ => {}
+                }
+            }
+            let mut rest = all[n..].to_vec();
+            let let_go = ups.iter().all(|up| {
+                if let Some(i) = rest.iter().position(|m| m == up) {
+                    rest.remove(i);
+                }
+                matches!(*up, Msg::Key { code, down: false } if down.remove(&code))
+            });
+            let_go && helper == rest
+        })
+    }
+
     /// Waits until the hub got to what the client behind `got` and `say` says
     /// of all it was sent before, which is not looked at.
     fn is_settled(script: &mpsc::Sender<Input>, got: &Got, say: &Mutex<ConnWriter>) {
@@ -15596,15 +15638,27 @@ mod tests {
         h.send(&note(HelperNote::Own(false))).unwrap();
         let (helper, say) = answering_own(h);
         says(&user_say, Msg::Turn { mine: false });
-        says(&say, Msg::Turn { mine: true });
-        if proves.elapsed() < FIRST_WORD {
+        lock(&say).send(&Msg::Turn { mine: true }).unwrap();
+        // By when the server has the word, not when it was sent.
+        let mut by_helper = taken(&script, &helper, &say);
+        let late = proves.elapsed() >= FIRST_WORD;
+        if late {
+            by_helper.extend(all_within(&helper, 500));
+        } else if !by_helper.contains(&key(30, false)) {
             wait_got(&helper, 5, |m| (m == key(30, false)).then_some(()));
-        } else if !all_within(&helper, 500).contains(&key(30, false)) {
+        }
+        let mut by_user = all_within(&user, 300);
+        by_user.retain(|m| Press::of(m).is_some());
+        by_helper.retain(|m| Press::of(m).is_some());
+        let all = [key(30, true), key(30, false)];
+        if late && (by_user != [key(32, false)] || by_helper != all) {
+            assert!(
+                went_over_once(&all, 32, &by_user, &by_helper),
+                "{by_user:?} {by_helper:?}"
+            );
             return false;
         }
-        let got = all_within(&user, 300);
-        let keys: Vec<_> = got.iter().filter(|m| Press::of(m).is_some()).collect();
-        assert_eq!(keys, [&key(32, false)]);
+        assert_eq!(by_user, [key(32, false)]);
         true
     }
 
@@ -19256,7 +19310,8 @@ mod tests {
     }
 
     /// False when not all moves were there, and the word said, by the time the
-    /// helper gets the input without one. The click waits until then as well,
+    /// helper gets the input without one, or the server did not hear by then that
+    /// the helper is to be told where a click is. The click waits until then as well,
     /// but where nothing is said, which is for how long it waits otherwise.
     fn clicked_before_the_first_word(word: Option<bool>, stroke: bool, n: u32) -> bool {
         let what = format!("{word:?}-{stroke}");
@@ -19295,6 +19350,8 @@ mod tests {
             script.send(Input::Button(BUTTON_LEFT, true)).unwrap();
         }
         script.send(Input::Raw(100, 0)).unwrap();
+        // Before the helper is there.
+        hub_catches_up(&script);
 
         let mut h = hello_as(addr, &name, 1920, 1080, true).0;
         // It is taken to have said that another's window is in front after this.
@@ -19318,17 +19375,24 @@ mod tests {
         if !moves.any(|m| m.1 == (200, 300)) {
             return false;
         }
+        hub_catches_up(&script);
         if let Some(own) = word {
             h.send(&note(HelperNote::Own(own))).unwrap();
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
-            if Instant::now() >= over {
-                return false;
-            }
         }
-        let (helper, _say) = answering_own(h);
-        let clicks = |got: &Got| -> Vec<(bool, i32, i32)> {
-            (all_within(got, 600).into_iter())
+        let (helper, say) = answering_own(h);
+        // By when the server has the word, not when it was sent.
+        let before = taken(&script, &helper, &say);
+        if word.is_some() && Instant::now() >= over {
+            return false;
+        }
+        let to_it = [before, all_within(&helper, 600)].concat();
+        if to_it.iter().any(|m| matches!(m, Msg::Button { .. })) {
+            return false;
+        }
+        let clicks = |got: Vec<Msg>| -> Vec<(bool, i32, i32)> {
+            (got.into_iter())
                 .filter_map(|m| match m {
                     Msg::ButtonAt { down, at, .. } => Some((down, at.x, at.y)),
                     Msg::Button { .. } => panic!("with no place"),
@@ -19336,7 +19400,8 @@ mod tests {
                 })
                 .collect()
         };
-        let (at_user, at_helper) = (clicks(&user), clicks(&helper));
+        let at_user = clicks(all_within(&user, 600));
+        let at_helper = clicks(to_it);
         let click = [(true, 100, 300), (false, 100, 300)];
         if stroke {
             let ends = [(true, 0, 300), (false, 100, 300)];
@@ -19380,8 +19445,9 @@ mod tests {
         h.send(&h.helper_proof(&held, "a")).unwrap();
         assert!(told_proven(&mut h).unwrap());
         h.send(&note(HelperNote::Own(false))).unwrap();
-        let (_helper, _say) = answering_own(h);
-        thread::sleep(Duration::from_millis(50));
+        let (helper, say) = answering_own(h);
+        // The server has the word by then.
+        taken(&script, &helper, &say);
         for (code, down) in [(30, true), (32, false), (30, false)] {
             script.send(Input::Key(0x100 + code, code, down)).unwrap();
         }
@@ -19431,13 +19497,17 @@ mod tests {
         }
         // As long as the way there and back may be.
         thread::sleep(Duration::from_millis(30));
+        // All of it is there before the word, however late the capture is.
+        hub_catches_up(&script);
         if let Some(own) = word {
             h.send(&note(HelperNote::Own(own))).unwrap();
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
         }
+        let (helper, say) = answering_own(h);
+        // By when the server has the word, not when it was sent.
+        let mut by_helper = taken(&script, &helper, &say);
         let late = proves.elapsed() >= FIRST_WORD;
-        let (helper, _say) = answering_own(h);
         let counts = |m: &Msg| Press::of(m).is_some() || matches!(m, Msg::Wheel { .. });
         let all = [
             key(30, true),
@@ -19449,17 +19519,20 @@ mod tests {
             key(32, true),
             key(32, false),
         ];
-        let input = |got: &Got| -> Vec<Msg> {
-            all_within(got, 600)
-                .into_iter()
-                .filter(|m| counts(m))
-                .collect()
-        };
-        let (by_user, by_helper) = (input(&user), input(&helper));
-        // The one that is down already is let go of in its turn.
-        if word == Some(false) && late && by_user == all {
+        let mut by_user = all_within(&user, 600);
+        by_helper.extend(all_within(&helper, 600));
+        by_user.retain(counts);
+        by_helper.retain(counts);
+        if word == Some(false) && late && !by_user.is_empty() && by_user != [key(32, false)] {
+            // Some of it waited no longer, and the rest is the helper's.
+            assert!(
+                went_over_once(&all, 32, &by_user, &by_helper),
+                "{what}: {by_user:?} {by_helper:?}"
+            );
             return false;
-        } else if word == Some(false) {
+        }
+        // The one that is down already is let go of in its turn.
+        if word == Some(false) {
             // At once, where the input went on before the two were known to
             // share it: the helper would not let go of what is down there.
             let mut all = all.to_vec();
