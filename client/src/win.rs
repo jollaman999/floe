@@ -652,12 +652,14 @@ impl Injector {
     /// was looked long ago with the cursor here. It counts as looked all the
     /// same, for how long this helper was held up.
     fn look_front_again(&mut self) {
+        let tick = tick();
         let (scene, now) = (crate::windesk::scene(), Instant::now());
         let here = self.state.state.entered();
         let same = self.scene.is_some_and(|(s, at)| {
             scene == Some(s) && (!here || now.saturating_duration_since(at) < SCENE_SURE)
         });
         if same && self.front.looked(front_time()) {
+            self.front.ticked(tick);
             return;
         }
         self.scene = scene.map(|s| (s, now));
@@ -668,6 +670,7 @@ impl Injector {
     /// desktop, the one that gets the input, and with `under` what is under
     /// the cursor there, which is else taken to be as it was.
     fn look_front(&mut self, under: bool) {
+        let tick = tick();
         let under = match under {
             true => crate::windesk::helper_under(),
             false => self.front.last(winmap::UNDER),
@@ -676,6 +679,7 @@ impl Injector {
         let held = self.front.held_up(now);
         self.front
             .look([crate::windesk::helper_front(), under], now);
+        self.front.ticked(tick);
         // Only then is it asked for, as that waits for another thread.
         if held.is_some_and(|(at, was)| crate::windesk::other_came(at, was)) {
             self.front.other_came();

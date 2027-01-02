@@ -850,10 +850,6 @@ const CATCHES_UP: u32 = 500;
 const TYPES_ON: u32 = 1000;
 const ALL_OF_IT: u32 = 5000;
 
-/// How much earlier than it did a window may have come to the front by what
-/// Windows tells: `GetTickCount` goes on by that at once.
-const TOLD_EARLY: u32 = 16;
-
 /// The time [`InFront`] goes by, of an interrupt time of Windows (100 ns): that
 /// `GetTickCount` has, to the ms.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -886,6 +882,8 @@ pub struct InFront {
     seen: [Seen; 2],
     /// When it was looked last.
     at: Option<u32>,
+    /// `GetTickCount` right before that ([`InFront::ticked`]).
+    tick: u32,
     /// What was there before this helper was held up, and when it got on.
     before: Option<([Seen; 2], u32)>,
     /// Another came to the front and maybe went while it was held up
@@ -996,12 +994,18 @@ impl InFront {
         true
     }
 
-    /// When this helper was held up until `now`: when it looked last, as what
-    /// came right after that may be told of, and what was in front then, for
-    /// [`Came::other_since`].
+    /// `GetTickCount` was `tick` right before what counted as a look last. Windows
+    /// tells by that clock what came since, and it goes on by 15 ms or more at
+    /// once: the time of the look would seem to be after that.
+    pub fn ticked(&mut self, tick: u32) {
+        self.tick = tick;
+    }
+
+    /// When this helper was held up until `now`: when it looked last, by
+    /// `GetTickCount`, and what was in front then, for [`Came::other_since`].
     pub fn held_up(&self, now: u32) -> Option<(u32, (u32, bool))> {
-        let at = self.at.filter(|at| now.wrapping_sub(*at) >= HELD_UP)?;
-        Some((at.wrapping_sub(TOLD_EARLY), self.last(FRONT)))
+        self.at.filter(|at| now.wrapping_sub(*at) >= HELD_UP)?;
+        Some((self.tick, self.last(FRONT)))
     }
 
     /// Another window was in front while it was held up, as found out right
@@ -1654,11 +1658,14 @@ mod tests {
             button: proto::BUTTON_LEFT,
             down: true,
         };
+        // The clock Windows tells by is behind as it is looked.
+        const TICK: u32 = 1000 - 40;
         let goes = |came: &[(u32, u32, bool)], own: bool, batch: &[Cmd]| {
             let mut all = Came::new();
             came.iter().for_each(|&(at, w, own)| all.came(at, w, own));
             let mut front = InFront::default();
             front.look([(1, own), (1, own)], 1000);
+            front.ticked(TICK);
             let now = 1000 + HELD_UP;
             let held = front.held_up(now);
             front.look([(1, own), (1, own)], now);
@@ -1693,9 +1700,10 @@ mod tests {
             "the user's own"
         );
         assert_eq!(goes(&[(1100, 0, true)], true, &typed), [key(false)]);
-        // Told of as of before the look, by a clock that goes on by 15 ms.
-        let early = [(1000 - 15, 2, false), (1400, 1, false)];
-        assert_eq!(goes(&early, false, &typed), [key(false)]);
+        let early = [(TICK, 2, false), (1400, 1, false)];
+        assert_eq!(goes(&early, false, &typed), [key(false)], "after the look");
+        let before = [(TICK - 1, 2, false)];
+        assert_eq!(goes(&before, false, &typed), typed, "before it");
         // A click first: the keys are for what it brought to the front.
         let clicked = [click, key(true)];
         assert_eq!(goes(&other, false, &clicked), clicked);

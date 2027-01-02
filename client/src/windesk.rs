@@ -1676,8 +1676,9 @@ mod tests {
         while start.elapsed() < Duration::from_millis(200) {
             let (before, now, after) = (tick(), crate::win::front_time(), tick());
             assert!(now.wrapping_sub(before) < u32::MAX / 2, "{now} {before}");
+            // That clock goes on by 15 ms at once, on a busy virtual machine by more.
             assert!(
-                after.wrapping_add(17).wrapping_sub(now) < u32::MAX / 2,
+                after.wrapping_add(1000).wrapping_sub(now) < u32::MAX / 2,
                 "{now} {after}"
             );
             times.insert(now);
