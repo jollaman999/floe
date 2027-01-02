@@ -6612,6 +6612,7 @@ enum StopsAt {
     Goes,
     ToNote,
     Notes,
+    Opened,
 }
 
 /// Hubs to stop once, by the file each keeps the input helpers' keys in: it
@@ -7328,7 +7329,15 @@ where
         self.open_clip();
         let mut passed_on = false;
         loop {
+            // Before the capture sends by itself what is typed next.
+            self.tell_left_now();
+            #[cfg(test)]
+            let passes = passed_on;
             self.open_desk(std::mem::take(&mut passed_on));
+            #[cfg(test)]
+            if passes {
+                self.stops(StopsAt::Opened);
+            }
             self.gone_unanswered();
             self.comes_over();
             self.seats_held_over();
@@ -22048,20 +22057,26 @@ mod tests {
     const TAKES: i32 = KEEPALIVE_HELPER | KEEPALIVE_LATE;
 
     fn raised(secure: bool) -> Raised {
+        raised_keeping(secure, None)
+    }
+
+    /// [`raised`] at a server that keeps the input helpers' keys in `helpers`.
+    fn raised_keeping(secure: bool, helpers: Option<&PathBuf>) -> Raised {
         (0..5)
-            .find_map(|_| raised_once(secure))
+            .find_map(|_| raised_once(secure, helpers))
             .expect("the cursor came too soon each time")
     }
 
     /// None if the cursor came before the hub had it that the input is the
     /// helper's.
-    fn raised_once(secure: bool) -> Option<Raised> {
+    fn raised_once(secure: bool, helpers: Option<&PathBuf>) -> Option<Raised> {
         let (script, inputs) = mpsc::channel();
         let named = |name: &str, side| Placement {
             name: Some(name.into()),
             ..Placement::unnamed(side)
         };
-        let cfg = config(vec![named("a", Side::Right), named("b", Side::Left)]);
+        let mut cfg = config(vec![named("a", Side::Right), named("b", Side::Left)]);
+        cfg.helpers = helpers.cloned();
         let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
@@ -22274,6 +22289,31 @@ mod tests {
             }
             assert_eq!(got.len(), of(29).len() + of(42).len(), "{end}: {got:?}");
         }
+    }
+
+    /// As above, and A is typed as soon as the capture sends by itself again after
+    /// Shift went up: the user's Floe lets go of Shift before it.
+    #[test]
+    fn what_is_typed_right_after_shift_went_up_is_typed_without_it() {
+        let dir = std::env::temp_dir().join(format!("floe-helpers-up-{}", std::process::id()));
+        let pins = HelperPins(dir.join("known_helpers"));
+        let mut r = raised_keeping(false, Some(&pins.0));
+        drop(r.stops());
+        wait_moving(&r.script, &r.user, |m| matches!(m, Msg::Enter { .. }));
+        none_within(&r.user, 300, |m| of_keys(m).is_some());
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel();
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Opened, there, goes_on));
+        r.script.send(Input::Key(0x10, 42, false)).unwrap();
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+        r.types(&[30]);
+        let mut got = all_within(&r.user, 300);
+        drop(go_on);
+        got.extend(all_within(&r.user, 500));
+        let got: Vec<_> = got.iter().filter_map(of_keys).collect();
+        let up = [(42, true, true), (42, false, false)];
+        let typed = [(30, false, true), (30, false, false)];
+        assert_eq!(got, [up, typed].concat());
     }
 
     /// As above, but the helper only hangs as Ctrl goes up: it is the one to
