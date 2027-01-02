@@ -24284,12 +24284,8 @@ mod tests {
                 thread::sleep(Duration::from_millis(90));
             }
             socket.shutdown(std::net::Shutdown::Both).unwrap();
-            // A server kept from running did not find that it hung: the input goes on
-            // at once then, and what is typed after that is the user's Floe's.
-            let early = all_within(&user, 50);
-            if early.iter().any(|m| matches!(m, Msg::Enter { .. })) {
-                return false;
-            }
+            let ended = Instant::now();
+            thread::sleep(Duration::from_millis(50));
             let of_window = |m: &Msg| match m {
                 Msg::Key { code, .. } | Msg::Helper(HelperNote::HoldsKey { code, .. }) => {
                     *code == 50
@@ -24306,7 +24302,19 @@ mod tests {
                 thread::sleep(Duration::from_millis(50));
                 tap(50);
             }
-            let all = all_within(&user, 1_800);
+            let until = Instant::now() + Duration::from_millis(1_800);
+            let (mut all, mut early) = (Vec::new(), false);
+            while let Ok((at, Ok(m))) =
+                user.recv_timeout(until.saturating_duration_since(Instant::now()))
+            {
+                early |= matches!(m, Msg::Enter { .. }) && at < ended + HANG;
+                all.push(m);
+            }
+            // A server kept from running did not find that it hung: the input went
+            // on at once then, and what is typed after that is the user's Floe's.
+            if early {
+                return false;
+            }
             assert!(
                 all.iter().any(|m| matches!(m, Msg::Enter { .. })),
                 "the input did not go on: {all:?}"
