@@ -2540,6 +2540,9 @@ mod tests {
                 });
                 let taken = matches!(&r, Err(ServerError::Port { source, .. })
                     if source.kind() == std::io::ErrorKind::AddrInUse);
+                // Something else listened there for a moment: with the ports of
+                // the server held, each of them would take the client.
+                let taken = taken || matches!(&r, Ok(Some(Ok(()))));
                 (!taken).then_some((addr, r))
             })
             .expect("a port nothing else has");
