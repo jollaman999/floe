@@ -6418,6 +6418,18 @@ struct LostHelper {
     at: Instant,
 }
 
+/// The user's Floe `user` let go of the turn soon after its client's input helper
+/// was lost: the input waits there `until` as long after that as it does for one
+/// that is gone with it ([`SeatHeld`]), and what is typed is the next helper's
+/// ([`Hub::keeps_for_helper`]). Since when the user's own window is in front, as
+/// the user's Floe said after that: what was typed since is its own again.
+struct LetGo {
+    slot: usize,
+    user: u64,
+    until: Instant,
+    own: Option<Instant>,
+}
+
 /// The evdev code of Escape.
 const KEY_ESC: u32 = 1;
 
@@ -6903,6 +6915,7 @@ struct Hub<F, C> {
     /// else in front than the user's own: what the capture sends it is the next
     /// one's.
     owed: Option<u64>,
+    let_go: Option<LetGo>,
     /// When the capture sent what is passed on now, if that waited: what was
     /// in front then counts.
     made: Option<Instant>,
@@ -7025,6 +7038,7 @@ where
             over_since: None,
             capture_at: None,
             owed: None,
+            let_go: None,
             made: None,
             waited: false,
             for_helper: Vec::new(),
@@ -7250,7 +7264,75 @@ where
     /// Whether what the capture sends, which `user` gets now, is for the input
     /// helper that is to come ([`Hub::owed`]).
     fn owes(&self, user: u64) -> bool {
-        self.owed.is_some() && self.owed == self.capture_at && self.target == Some(user)
+        let owed = self.owed.is_some() && self.owed == self.capture_at;
+        let let_go = self.let_go.as_ref().is_some_and(|l| l.user == user);
+        (owed || let_go) && self.target == Some(user)
+    }
+
+    /// Whether the input stays with the user's Floe `user`, which let go of the
+    /// turn with no other there to take it ([`LetGo`]).
+    fn lets_go_for_next(&mut self, slot: usize, user: u64) -> bool {
+        if let Some(l) = self.let_go.as_ref().filter(|l| l.user == user) {
+            return Instant::now() < l.until;
+        }
+        let its = |u: &&Member| u.id == user && !u.helper && !u.claims && !u.drags_here();
+        let on = |u: &&Member| self.target.is_some() && self.target_name == u.name;
+        let lost = self.lost_helpers.iter().find(|l| l.slot == slot);
+        let Some((u, lost)) = self.members.iter().find(its).filter(on).zip(lost) else {
+            return false;
+        };
+        let until = lost.at + late_most(&u.name);
+        let waits = Instant::now() < until;
+        if waits {
+            let own = None;
+            self.let_go = Some(LetGo {
+                slot,
+                user,
+                until,
+                own,
+            });
+        }
+        waits
+    }
+
+    /// The user's Floe that let go of the turn has it again: it gets what was typed
+    /// meanwhile if all of that was for the user's own window, and once the next
+    /// helper was waited for long enough what came after the last that was not.
+    fn let_go_over(&mut self) {
+        let Some(l) = &self.let_go else {
+            return;
+        };
+        let (slot, user, own) = (l.slot, l.user, l.own);
+        let over = l.until <= Instant::now();
+        let has = |m: &Member| m.id == user && m.claims;
+        let own = own.filter(|_| self.members.iter().any(has));
+        let here = self.target == Some(user);
+        if over && here {
+            self.drops_kept_before(own);
+        }
+        if own.is_some_and(|own| self.for_helper.iter().all(|k| k.2 >= own)) || over {
+            self.let_go = None;
+            if here {
+                self.mutes();
+                let kept = std::mem::take(&mut self.for_helper);
+                self.sends_kept(kept, user);
+            }
+        }
+        if over {
+            self.seat(slot);
+            self.home_if_gone(slot);
+            self.settle();
+        }
+    }
+
+    /// What was kept for the next helper before `own`, or all of it, was typed for
+    /// another window than the one in front now.
+    fn drops_kept_before(&mut self, own: Option<Instant>) {
+        let kept = std::mem::take(&mut self.for_helper);
+        let (before, since) = (kept.into_iter()).partition(|k| own.is_none_or(|own| k.2 < own));
+        self.for_helper = before;
+        self.drops_for_helper();
+        self.for_helper = since;
     }
 
     /// `msg` for session `id`, which is not the one it was numbered for, or has
@@ -7470,6 +7552,7 @@ where
             self.gone_unanswered();
             self.comes_over();
             self.seats_held_over();
+            self.let_go_over();
             self.hold_proven();
             self.vouch_over();
             self.mutes();
@@ -7606,6 +7689,12 @@ where
                         let there = |id| !same || self.members.iter().any(|m| m.id == id);
                         self.motions.keeps_of(&name, keeps, there);
                         self.seat_of(id);
+                    }
+                    let its = |l: &&mut LetGo| l.user == id && !answers;
+                    if let Some(l) = self.let_go.as_mut().filter(its) {
+                        l.own = now.then(|| Instant::now().checked_sub(own[0])).flatten();
+                        let own = l.own;
+                        self.drops_kept_before(own);
                     }
                     self.owed_goes(id, own[0]);
                     #[cfg(test)]
@@ -8328,7 +8417,8 @@ where
     /// messages go to now by itself; with `passed_on`, one more of those it
     /// left to the hub is on its way.
     fn open_desk(&self, passed_on: bool) {
-        let placed = |m: &&Member| Some(m.id) == self.target && m.slot.is_some();
+        let placed =
+            |m: &&Member| Some(m.id) == self.target && m.slot.is_some() && !self.owes(m.id);
         let to = self.members.iter().find(placed);
         let mut desk = lock(&self.motions.desk);
         if desk.open.as_ref().map(|o| o.id) != to.map(|m| m.id) {
@@ -8394,6 +8484,7 @@ where
             self.nothing_held(id);
         }
         self.target = Some(id);
+        self.let_go.take_if(|l| l.user != id);
         if let Some(m) = self.members.iter().find(|m| m.id == id) {
             self.target_name = m.name.clone();
         }
@@ -10478,6 +10569,10 @@ where
             );
         }
         m.claims = mine;
+        if let Some(l) = self.let_go.as_mut().filter(|l| l.user == id) {
+            let own = || (m.said_own != Some(false)).then(Instant::now);
+            l.own = l.own.filter(|_| mine).or_else(|| own().filter(|_| mine));
+        }
         // The user's desktop is another: what was typed before is not for it.
         if !m.helper {
             self.motions.keeps(&m.name, m.keeps());
@@ -11430,6 +11525,11 @@ where
                 return false;
             }
         }
+        if let (Some(p), None) = (now, want)
+            && self.lets_go_for_next(slot, p.id)
+        {
+            return false;
+        }
         let want = self.members.iter().find(|m| Some(m.id) == want);
         match (now, want) {
             (Some(p), Some(m)) if p.id == m.id => false,
@@ -11551,6 +11651,7 @@ where
             self.awaits_word().filter(|_| !self.waiting.is_empty()),
             self.over_since.map(|at| at + HANG),
             self.kept_until(),
+            self.let_go.as_ref().map(|l| l.until),
         ];
         let next = until.into_iter().flatten().min()?;
         Some(next.saturating_duration_since(Instant::now()))
@@ -18480,6 +18581,205 @@ mod tests {
     /// [`proved_helper`] of client a of `two`, with a UAC prompt in front.
     fn proved_helper_at(two: &Two, key: &Identity) -> (Conn, UdpSocket, Arc<Says>) {
         proved_helper(two.addr, key, false)
+    }
+
+    /// What the client's user's Floe does and who comes after its input helper was
+    /// killed and that one had the input.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum AfterLetGo {
+        /// It lets go of the turn by what was in front before, and the next helper
+        /// comes: with the turn back at the user's Floe by then, or not.
+        Next { back: bool },
+        /// It has the turn again, as another window went (`told`) or with no word
+        /// of that, and no helper comes.
+        Back { told: bool },
+        /// Nobody comes.
+        Nobody,
+        /// The helper was turned off.
+        Off,
+        /// The cursor is moved back to the server, and the next helper comes.
+        Home,
+    }
+
+    /// Shift goes down with the helper there. Once the user's Floe let go of the
+    /// turn, 30 is typed, Shift goes up and there is a click at x 400, from where the
+    /// cursor goes on, and after all the rest 48. What the user's Floe got since, and
+    /// the next helper, and how long the cursor stayed there.
+    fn lets_go_after_the_end(after: AfterLetGo) -> (Vec<Msg>, Vec<Msg>, Option<Duration>) {
+        let name = &format!("lets-go-{after:?}").replace([' ', ':', '{', '}'], "");
+        let (script, addr, watch, _pins) = placed_keeping(name, Some(name.into()));
+        let most = match after {
+            AfterLetGo::Nobody => LATE_MOST,
+            _ => Duration::from_secs(4),
+        };
+        lock(&LATE_MOSTS).push((name.into(), most));
+        let held = Identity::generate().unwrap();
+        let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE | KEEPALIVE_STROKES;
+        let u = hello(addr, name, 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, takes);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let joins = || {
+            let mut h = proves_at(addr, name, &held);
+            assert!(told_proven(&mut h).unwrap());
+            h.send(&note(HelperNote::Own(true))).unwrap();
+            let socket = punch_saying(&h, addr, takes, Says::new(KEEPALIVE_OWN));
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            (answering_own(h), socket)
+        };
+        let ((helper, helper_say), _socket) = joins();
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&user_say, front_told(0, 1));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        let types = |code, down| script.send(Input::Key(code + 0x100, code, down)).unwrap();
+        // The capture may be over by then, and the hub cannot be asked through it.
+        let settles = || all_within(&user, 100);
+        let tells = |m| {
+            lock(&user_say).send(&m).unwrap();
+            settles()
+        };
+        let moves = |by| script.send(Input::Raw(by, 0)).unwrap();
+        types(42, true);
+        wait_got(&helper, 5, |m| (m == key(42, true)).then_some(()));
+        thread::sleep(PING_QUICK * 2);
+        if after == AfterLetGo::Off {
+            says(&helper_say, note(HelperNote::Leaves { forget: false }));
+        }
+        ends(&helper_say);
+        let ended = Instant::now();
+        wait_for("the input to go to the user's Floe", || {
+            moves(1);
+            let all = all_within(&user, 10);
+            all.iter().any(|m| matches!(m, Msg::Enter { .. }))
+        });
+        let mut to_user = tells(Msg::Turn { mine: false });
+        let button = |down| script.send(Input::Button(BUTTON_LEFT, down)).unwrap();
+        types(30, true);
+        types(30, false);
+        types(42, false);
+        moves(400);
+        button(true);
+        button(false);
+        moves(500);
+        to_user.extend(settles());
+        let home = || watch.get().cursor == layout::Cursor::Server;
+        if after == AfterLetGo::Home {
+            assert!(!home());
+            moves(-3000);
+            wait_for("the cursor home", home);
+            to_user.extend(tells(Msg::Turn { mine: true }));
+        }
+        if matches!(after, AfterLetGo::Back { told: true }) {
+            to_user.extend(tells(front_told(0, 1)));
+        }
+        if matches!(
+            after,
+            AfterLetGo::Back { .. } | AfterLetGo::Next { back: true }
+        ) {
+            to_user.extend(tells(Msg::Turn { mine: true }));
+        }
+        types(48, true);
+        types(48, false);
+        let comes = matches!(after, AfterLetGo::Next { .. } | AfterLetGo::Home);
+        let next = comes.then(joins);
+        let mut stayed = None;
+        while ended.elapsed() < most + Duration::from_millis(1500) {
+            if home() && after != AfterLetGo::Home {
+                stayed = stayed.or(Some(ended.elapsed()));
+            }
+            to_user.extend(all_within(&user, 20));
+        }
+        let to_next = next.map_or(Vec::new(), |((got, _say), _socket)| all_within(&got, 0));
+        (to_user, to_next, stayed)
+    }
+
+    /// The keys in there, and whether each is down.
+    fn typed_in(all: &[Msg]) -> Vec<(u32, bool)> {
+        all.iter().flat_map(keys_in).collect()
+    }
+
+    /// An input helper is killed right after an administrator's window went, and the
+    /// user's Floe, which has the input then, lets go of the turn by what it saw
+    /// before: the cursor stays, and all that is typed and clicked goes to the next
+    /// helper, in order, a click where it was made. Shift is up there then.
+    #[test]
+    fn a_users_floe_that_lets_go_of_the_turn_after_the_helpers_end_keeps_the_cursor_there() {
+        for back in [false, true] {
+            let (user, next, stayed) = lets_go_after_the_end(AfterLetGo::Next { back });
+            let what = format!("back {back}: the user's Floe {user:?}, the next one {next:?}");
+            assert_eq!(stayed, None, "{what}");
+            assert!(!typed_in(&user).iter().any(|k| k.0 != 42), "{what}");
+            let keys: Vec<_> = typed_in(&next).into_iter().filter(|k| k.0 != 42).collect();
+            assert_eq!(
+                keys,
+                [(30, true), (30, false), (48, true), (48, false)],
+                "{what}"
+            );
+            let held = next.iter().filter_map(|m| of_keys(m)).filter(|k| k.0 == 42);
+            assert!(held.last().is_none_or(|k| !k.2), "{what}");
+            let clicks: Vec<_> = (next.iter())
+                .filter_map(|m| match m {
+                    Msg::ButtonAt { down, at, .. } => Some((*down, at.x)),
+                    Msg::Button { down, .. } => Some((*down, -1)),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                matches!(clicks[..], [(true, x), (false, y)] if x == y && (400..800).contains(&x)),
+                "{clicks:?}, {what}"
+            );
+        }
+    }
+
+    /// It has the turn again and no helper comes: what was typed since is the user's
+    /// Floe's, and nothing of what was typed before, which was for another window.
+    #[test]
+    fn a_users_floe_with_the_turn_again_gets_what_was_typed_since() {
+        for told in [true, false] {
+            let (user, _, stayed) = lets_go_after_the_end(AfterLetGo::Back { told });
+            let what = format!("told {told}: {user:?}");
+            assert_eq!(stayed, None, "{what}");
+            let keys: Vec<_> = typed_in(&user).into_iter().filter(|k| k.0 != 42).collect();
+            assert_eq!(keys, [(48, true), (48, false)], "{what}");
+            let clicks = |m: &Msg| matches!(m, Msg::ButtonAt { .. } | Msg::Button { .. });
+            assert!(!user.iter().any(clicks), "{what}");
+            let held = user.iter().filter_map(of_keys).filter(|k| k.0 == 42);
+            assert!(held.last().is_none_or(|k| !k.2), "{what}");
+        }
+    }
+
+    /// Nobody takes the turn: the cursor is back on the server as long after the
+    /// helper's end as the next one is waited for, at once where that was turned off,
+    /// or as the cursor is moved there. Nothing of what was typed goes anywhere.
+    #[test]
+    fn the_cursor_stays_no_longer_than_the_next_helper_is_waited_for() {
+        let nothing = |user: &[Msg], next: &[Msg]| {
+            let all = [user, next].concat();
+            let typed = typed_in(&all).iter().any(|k| k.0 != 42);
+            let clicks = |m: &Msg| matches!(m, Msg::ButtonAt { .. } | Msg::Button { .. });
+            assert!(!typed && !all.iter().any(clicks), "{user:?}, {next:?}");
+            for got in [user, next] {
+                let held = got.iter().filter_map(of_keys).filter(|k| k.0 == 42);
+                assert!(held.last().is_none_or(|k| !k.2), "{got:?}");
+            }
+        };
+        let (user, next, stayed) = lets_go_after_the_end(AfterLetGo::Nobody);
+        nothing(&user, &next);
+        assert!(user.contains(&Msg::Leave), "{user:?}");
+        let stayed = stayed.unwrap();
+        let waits = LATE_MOST - Duration::from_millis(50)..LATE_MOST + Duration::from_millis(400);
+        assert!(waits.contains(&stayed), "{stayed:?}");
+        let (user, next, stayed) = lets_go_after_the_end(AfterLetGo::Off);
+        nothing(&user, &next);
+        assert!(
+            stayed.is_some_and(|s| s < Duration::from_secs(3)),
+            "{stayed:?}"
+        );
+        let (user, next, _) = lets_go_after_the_end(AfterLetGo::Home);
+        nothing(&user, &next);
     }
 
     /// All that comes to `got` within `ms` milliseconds.
