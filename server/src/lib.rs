@@ -6372,6 +6372,9 @@ struct SeatHeld {
     /// have it, which is looked at again then ([`Hub::drops_hung`]): what it is
     /// sent meanwhile it puts in as it gets on.
     until: Option<Instant>,
+    /// By the last word of that one, as it was gone, or of the user's Floe or the
+    /// next helper since, another window than the user's own is in front there.
+    other: bool,
     /// The input goes on without that helper.
     over: bool,
     /// That one was lost soon after the user's Floe connected, which may be
@@ -6585,6 +6588,9 @@ struct Member {
     /// asked or not: it says so as long as it was asked once, with an input helper
     /// there or not.
     said_own: Option<bool>,
+    /// When it said last that it is another, unless an input helper that is gone
+    /// knew the user's own one to be there after that.
+    said_other: Option<Instant>,
     /// When it was sent `Msg::Late` and has yet to answer that all went in,
     /// with the keys and buttons that came behind it meanwhile: the helper
     /// gets the input back after that, as two that put some in at once keep
@@ -7708,13 +7714,19 @@ where
                     let now = !own[0].is_zero();
                     let (answers, was) = (self.members.iter_mut().find(of))
                         .map(|m| {
-                            let was = m.said_own.replace(now) == Some(true);
+                            let was = match m.said_own.replace(now) {
+                                Some(own) => own || m.said_other.is_none(),
+                                None => false,
+                            };
+                            if !now {
+                                m.said_other = Some(Instant::now());
+                            }
                             (std::mem::take(&mut m.asked_front), was)
                         })
                         .unwrap_or_default();
-                    if let Some(h) =
-                        (self.seats_held.iter()).find(|h| h.gone == Some(id) && !answers)
-                    {
+                    let held = self.seats_held.iter_mut().find(|h| h.gone == Some(id));
+                    if let Some(h) = held.filter(|_| !answers) {
+                        h.other = !now;
                         let helper = h.helper;
                         self.spoils(helper);
                     }
@@ -9008,6 +9020,7 @@ where
             passing: None,
             asked_front: false,
             said_own: None,
+            said_other: None,
             catches_up: None,
             marks: 0,
             helped: false,
@@ -10972,6 +10985,12 @@ where
         if !m.proven {
             return;
         }
+        if !own {
+            let (held, slot) = (self.seats_held.iter_mut(), m.slot);
+            for h in held.filter(|h| h.gone.is_some() && Some(h.slot) == slot) {
+                h.other = true;
+            }
+        }
         if m.vouch_own == own && m.vouch_due.is_none() {
             return;
         }
@@ -10986,17 +11005,21 @@ where
         let name = m.name.clone();
         let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&name);
         let keeps = own && self.members.iter().find(user).is_some_and(Member::keeps);
-        // Another window was in front as the helper before this one was gone, and
-        // after that by the last word of the user's Floe, whose answer may come only
-        // once the input went on to this one: what was typed there is not for the
-        // user's own window.
-        let other = |u: &&Member| own && user(u) && u.said_own == Some(false);
-        let other = self.members.iter().find(other).map(|u| u.id);
-        let held = |h: &&SeatHeld| h.gone.is_some() && h.gone == other && h.helper != id;
-        let held = self.seats_held.iter().find(held).map(|h| h.helper);
-        let before = held.filter(|&h| self.vouched(h).is_some_and(|v| v.since.is_none()));
-        if let Some(before) = before {
-            self.spoils(before);
+        // Another window was in front since the helper before this one was gone
+        // ([`SeatHeld::other`]), and the answer of the user's Floe may come only once
+        // the input went on to this one: what was typed there is not for the user's
+        // own window.
+        let other = |u: &&mut Member| own && user(&&**u) && u.said_own == Some(false);
+        if let Some(u) = self.members.iter_mut().find(other)
+            && let Some(h) = self.seats_held.iter().find(|h| h.gone == Some(u.id))
+        {
+            let before = h.helper;
+            if h.other {
+                self.spoils(before);
+            } else {
+                // Its answer is no news of another window then.
+                u.said_other = None;
+            }
         }
         // What it says is in front now tells nothing of what was before it came.
         let there = |id| !own || self.members.iter().any(|m| m.id == id);
@@ -11266,6 +11289,11 @@ where
             m.name
         );
         let name = m.name.clone();
+        // What the user's Floe said after that one is the newer of the two.
+        let since = self.vouched(m.id).and_then(|v| v.since);
+        let u = self.members.iter().find(|u| u.id == user);
+        let said_other = u.and_then(|u| u.said_other.filter(|_| u.said_own == Some(false)));
+        let other = since.is_none_or(|own| said_other.is_some_and(|other| other >= own));
         self.motions.for_next(m.id);
         self.motions.waits_for_next(m.id, true);
         let helper = m.id;
@@ -11275,6 +11303,7 @@ where
             helper,
             gone: Some(user),
             until: Some(Instant::now() + late_most(&name)),
+            other,
             over: false,
             lost: waits,
         });
@@ -11315,6 +11344,7 @@ where
                     helper: now,
                     gone: None,
                     until,
+                    other: false,
                     over: false,
                     lost: false,
                 });
@@ -20885,6 +20915,14 @@ mod tests {
         /// The user's own window was there by the last word of that helper, and the
         /// user's Floe had yet to say so.
         Before,
+        /// The same, and a prompt then, which is gone as the next helper comes.
+        BeforeAndPrompt,
+        /// The prompt came by the word of the user's Floe alone, and is gone as the
+        /// next helper comes.
+        PromptCame,
+        /// As with [`AfterTheEnd::Before`], and the prompt is there by the first word
+        /// of the next helper, and is gone by the one after that.
+        PromptByNext,
     }
 
     /// Has an input helper end, key 18 typed then, and 19 after what comes to the
@@ -20899,6 +20937,7 @@ mod tests {
         round: u32,
     ) -> Option<(Vec<u32>, Vec<u32>)> {
         let name = format!("after-the-end-{after:?}-{answers}-{round}");
+        let own = |own| note(HelperNote::Own(own));
         let (script, addr, watch, _pins) = placed_a_keeping(&name);
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
@@ -20917,8 +20956,20 @@ mod tests {
         says(&user_say, front_told(0, 0));
         script.send(Input::Local(1919, 300)).unwrap();
         wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
-        if after == AfterTheEnd::Before {
-            says(&helper_say, note(HelperNote::Own(true)));
+        let last = match after {
+            AfterTheEnd::Before | AfterTheEnd::BeforeAndPrompt | AfterTheEnd::PromptByNext => {
+                vec![(&helper_say, own(true))]
+            }
+            AfterTheEnd::PromptCame => vec![
+                (&user_say, front_told(0, 1)),
+                (&helper_say, own(true)),
+                (&user_say, front_told(0, 0)),
+            ],
+            _ => vec![],
+        };
+        for (say, msg) in last {
+            says(say, msg);
+            thread::sleep(Duration::from_millis(100));
         }
         let shift = |down| script.send(Input::Key(0x12A, 42, down)).unwrap();
         shift(true);
@@ -20927,8 +20978,11 @@ mod tests {
         let mut to_user = until_it_is_gone(&user);
         let fronts = match after {
             AfterTheEnd::Own => [true, true],
-            AfterTheEnd::Prompt => [true, false],
-            AfterTheEnd::PromptGoes | AfterTheEnd::Before => [false, false],
+            AfterTheEnd::Prompt | AfterTheEnd::BeforeAndPrompt => [true, false],
+            AfterTheEnd::PromptGoes
+            | AfterTheEnd::Before
+            | AfterTheEnd::PromptCame
+            | AfterTheEnd::PromptByNext => [false, false],
         };
         let mut was = false;
         for (own, code) in fronts.into_iter().zip([18, 19]) {
@@ -20945,7 +20999,11 @@ mod tests {
         shift(false);
         hub_catches_up(&script);
         let own = after != AfterTheEnd::Prompt;
-        let (mut h, _socket, _vouches) = proved_helper(addr, &held, own);
+        let first = own && after != AfterTheEnd::PromptByNext;
+        let (mut h, _socket, _vouches) = proved_helper(addr, &held, first);
+        if own != first {
+            h.send(&note(HelperNote::Own(own))).unwrap();
+        }
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
         let (next, _next_say) = answering_held(h, &Arc::default(), own);
@@ -20995,6 +21053,7 @@ mod tests {
         for (after, answers) in [
             (AfterTheEnd::Own, true),
             (AfterTheEnd::Own, false),
+            (AfterTheEnd::Before, true),
             (AfterTheEnd::Before, false),
         ] {
             if let Some(got) = in_time(|round| typed_after_a_helper(after, answers, round)) {
@@ -21013,6 +21072,9 @@ mod tests {
             for (after, next) in [
                 (AfterTheEnd::Prompt, vec![19]),
                 (AfterTheEnd::PromptGoes, vec![]),
+                (AfterTheEnd::BeforeAndPrompt, vec![]),
+                (AfterTheEnd::PromptCame, vec![]),
+                (AfterTheEnd::PromptByNext, vec![]),
             ] {
                 if let Some(got) = in_time(|round| typed_after_a_helper(after, answers, round)) {
                     assert_eq!(got, (vec![], next), "{after:?}, answered: {answers}");
