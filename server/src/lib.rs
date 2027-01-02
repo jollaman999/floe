@@ -10156,10 +10156,13 @@ where
         if !m.helper {
             self.motions.keeps(&m.name, m.keeps());
         }
-        if let Some(s) = m.slot
-            && self.seat(s)
-        {
-            self.settle();
+        if let Some(s) = m.slot {
+            let changed = self.seat(s);
+            // The input may still have been with a helper that is gone.
+            self.home_if_gone(s);
+            if changed {
+                self.settle();
+            }
         }
     }
 
@@ -22027,6 +22030,42 @@ mod tests {
             assert!(late.iter().all(looks), "{way}: {late:?}");
             assert!(late.len() <= 2, "{way}: {late:?}");
         }
+    }
+
+    /// The helper is gone, the input is the user's Floe's with the mouse at rest, and
+    /// that one lets go of the turn too: the cursor is home for the hub as well, and
+    /// the next helper looks at what was down.
+    #[test]
+    fn the_cursor_is_home_as_both_are_gone_from_the_turn_with_the_mouse_at_rest() {
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, TAKES));
+        let (user, user_say) = answering_own(u);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (_helper, say) = answering(h);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        script.send(Input::Key(0x10, 42, true)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        ends(&say);
+        thread::sleep(Duration::from_millis(100));
+        says(&user_say, Msg::Turn { mine: false });
+        wait_for("the cursor home", || {
+            watch.get().cursor == layout::Cursor::Server
+        });
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        let _socket = punch_with(&h, addr, TAKES);
+        let (next, say) = answering(h);
+        says(&say, note(HelperNote::Hears));
+        says(&say, Msg::Turn { mine: true });
+        wait_got(&next, 5, |m| {
+            (holds_of(&m) == Some((42, false))).then_some(())
+        });
     }
 
     /// The same with the cursor still on the client, where the user's Floe has
