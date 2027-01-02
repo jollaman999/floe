@@ -16467,7 +16467,7 @@ mod tests {
     fn the_next_helper_hears_of_what_one_that_was_killed_was_to_let_go_of() {
         let mut r = raised(false);
         (r.script.send(Input::Key(0x41, 30, true))).unwrap();
-        thread::sleep(PING_QUICK * 3);
+        r.known_in();
         let (helper, _) = r.stops();
         thread::sleep(HANG * 3);
         r.comes_to_front();
@@ -20969,7 +20969,10 @@ mod tests {
             ends(&helper_say);
             let (mut told, mut asks) = (false, false);
             let since = Instant::now();
-            while since.elapsed() < Duration::from_millis(500) {
+            // However late the server gets to what is to come.
+            while since.elapsed() < Duration::from_millis(500)
+                || held && !asks && since.elapsed() < HANDS_ON
+            {
                 script.send(Input::Raw(1, 0)).unwrap();
                 match user.recv_timeout(Duration::from_millis(5)) {
                     Ok((_, Ok(m))) if m == holds(48, true) => told = true,
@@ -21297,6 +21300,8 @@ mod tests {
         user_say: Arc<Mutex<ConnWriter>>,
         stopped: Arc<AtomicBool>,
         hung: Option<thread::JoinHandle<(Conn, u64)>>,
+        /// How many pings it answered since it last got anything else.
+        answered: Arc<AtomicU32>,
         _sockets: [UdpSocket; 2],
     }
 
@@ -21320,8 +21325,9 @@ mod tests {
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
         let stopped = Arc::new(AtomicBool::new(false));
+        let answered = Arc::new(AtomicU32::new(0));
         let hung = {
-            let stopped = stopped.clone();
+            let (stopped, answers) = (stopped.clone(), answered.clone());
             thread::spawn(move || {
                 // As in [`answering_until`].
                 h.set_read_timeout(None).unwrap();
@@ -21331,8 +21337,14 @@ mod tests {
                     if stopped.load(Ordering::Acquire) {
                         return (h, given.expect("a word as the cursor enters"));
                     }
+                    if !matches!(m, Msg::Ping { .. }) {
+                        answers.store(0, Ordering::Release);
+                    }
                     match m {
-                        Msg::Ping { t_us } => h.send(&Msg::Pong { t_us }).unwrap(),
+                        Msg::Ping { t_us } => {
+                            h.send(&Msg::Pong { t_us }).unwrap();
+                            answers.fetch_add(1, Ordering::AcqRel);
+                        }
                         Msg::Helper(HelperNote::Word { word, .. }) => given = Some(word),
                         _ => {}
                     }
@@ -21351,8 +21363,7 @@ mod tests {
             m => assert_eq!(m, note(HelperNote::Here)),
         }
         script.send(Input::Key(0x10, 42, true)).unwrap();
-        thread::sleep(PING_QUICK * 3);
-        Some(Raised {
+        let r = Raised {
             script,
             addr,
             watch,
@@ -21360,11 +21371,33 @@ mod tests {
             user_say,
             stopped,
             hung: Some(hung),
+            answered,
             _sockets,
-        })
+        };
+        r.known_in();
+        Some(r)
     }
 
     impl Raised {
+        /// Waits until the server knows that what it got went in: it is pinged often
+        /// no more then. That goes by how often this looked, not by the time, which
+        /// goes on without a machine that is held up.
+        fn known_in(&self) {
+            // What was typed may be on its way yet.
+            self.answered.store(0, Ordering::Release);
+            let (mut last, mut quiet) = (0, 0);
+            for _ in 0..500 {
+                thread::sleep(Duration::from_millis(10));
+                let n = self.answered.load(Ordering::Acquire);
+                quiet = if n == last { quiet + 1 } else { 0 };
+                last = n;
+                if n >= 3 || n > 0 && quiet >= 45 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
         /// It answers no more.
         fn stops(&mut self) -> (Conn, u64) {
             self.stopped.store(true, Ordering::Release);
@@ -21457,7 +21490,7 @@ mod tests {
             };
             key(&r, 29, true);
             key(&r, 48, true);
-            thread::sleep(PING_QUICK * 3);
+            r.known_in();
             drop(r.stops());
             wait_moving(&r.script, &r.user, |m| {
                 assert_eq!(of_keys(&m), None, "{end}");
@@ -21503,7 +21536,7 @@ mod tests {
     fn ctrl_that_a_helper_was_to_let_go_of_as_it_was_killed_is_let_go_of_by_the_users_floe() {
         let mut r = raised(false);
         (r.script.send(Input::Key(0x11, 29, true))).unwrap();
-        thread::sleep(PING_QUICK * 3);
+        r.known_in();
         let hung = r.stops();
         thread::sleep(HANG * 3);
         r.comes_to_front();
@@ -21538,7 +21571,7 @@ mod tests {
             },
         };
         left(&r, true);
-        thread::sleep(PING_QUICK * 3);
+        r.known_in();
         drop(r.stops());
         wait_moving(&r.script, &r.user, |m| {
             assert_eq!(of_button(m), None);
@@ -21771,7 +21804,7 @@ mod tests {
         let mut r = raised(false);
         let ctrl = |r: &Raised, down| (r.script.send(Input::Key(0x11, 29, down))).unwrap();
         ctrl(&r, true);
-        thread::sleep(PING_QUICK * 3);
+        r.known_in();
         drop(r.stops());
         wait_moving(&r.script, &r.user, |m| matches!(m, Msg::Enter { .. }));
         ctrl(&r, false);
@@ -22036,11 +22069,12 @@ mod tests {
         // A key held down repeats: more than one message takes.
         let held = [30; 100];
         r.types(&held);
-        thread::sleep(Duration::from_millis(500));
-        // It connects, and is slow over its handshake.
+        thread::sleep(Duration::from_millis(50));
+        // It connects, and is slow over its handshake: for longer than one that is
+        // not seen to come is waited for.
         let from = IpAddr::from([127, 0, 0, 1]);
         r.script.send(Input::Hub(Event::Coming(from))).unwrap();
-        thread::sleep(Duration::from_millis(1000));
+        thread::sleep(LATE_MOST + Duration::from_millis(400));
         assert!(r.on_client(), "the cursor stays while one is coming");
         let (mut next, _socket) = silent_helper(&r);
         let all = carried_to(&r, &mut next);
@@ -22340,7 +22374,12 @@ mod tests {
             drop(h);
             let killed = Instant::now();
             let (mut late, mut asked, mut entered) = (None, 0, false);
-            while killed.elapsed() < Duration::from_millis(400) && late.is_none() {
+            // However late the server gets to what is to come.
+            let goes_on = !raised && own_ms == Some(u32::MAX);
+            let all = |asked, late| asked == u32::from(!raised) && late == goes_on;
+            while late.is_none() && killed.elapsed() < Duration::from_millis(400)
+                || !all(asked, late.is_some()) && killed.elapsed() < HANDS_ON
+            {
                 let Ok((_, Ok(m))) = user.recv_timeout(Duration::from_millis(50)) else {
                     continue;
                 };
@@ -26719,8 +26758,10 @@ mod tests {
 
     /// An administrator's window comes to the front while the user types, and
     /// the helper ends `ms` milliseconds later, without a word of it. With
-    /// `lies` the user's Floe says that its own windows are in front.
-    fn secret_scene(name: &str, ends: Ends, lies: bool, ms: u64) -> Leaked {
+    /// `lies` the user's Floe says that its own windows are in front. None where
+    /// the server may have got to the last of it only after it had waited for the
+    /// next helper for as long as it does ([`LATE_MOST`]).
+    fn secret_scene(name: &str, ends: Ends, lies: bool, ms: u64) -> Option<Leaked> {
         let (script, mut h, u) = scene_start(name);
         let admin = Arc::new(AtomicBool::new(false));
         let stuck = Arc::new(AtomicBool::new(false));
@@ -26857,6 +26898,11 @@ mod tests {
             tap(true);
         }
         let mut ended = ended.unwrap();
+        hub_catches_up(&script);
+        let waits = matches!(ends, Ends::Killed | Ends::Reset);
+        if waits && ended.elapsed() >= LATE_MOST - Duration::from_millis(50) {
+            return None;
+        }
         thread::sleep(Duration::from_millis(300));
         if ends == Ends::Hangs {
             // Its word is, or that of the user's Floe, once the server heard it.
@@ -26891,7 +26937,7 @@ mod tests {
             }
         }
         stuck.store(false, Ordering::Release);
-        leaked
+        Some(leaked)
     }
 
     /// Has the connection of `s` end with an RST.
@@ -27036,8 +27082,10 @@ mod tests {
                     } else {
                         1 + 23 * turn
                     };
-                    let name = format!("secret-{ends:?}-{lies}-{ms}");
-                    let run = move || secret_scene(&name, ends, lies, ms);
+                    let run = move || {
+                        let name = |n| format!("secret-{ends:?}-{lies}-{ms}-{n}");
+                        (0..5).find_map(|n| secret_scene(&name(n), ends, lies, ms))
+                    };
                     all.push((ends, lies, ms, thread::spawn(run)));
                 }
             }
@@ -27045,6 +27093,7 @@ mod tests {
         for (ends, lies, ms, t) in all {
             let l = t.join().unwrap();
             let what = format!("{ends:?}, lies: {lies}, {ms} ms: {l:?}");
+            let l = l.unwrap_or_else(|| panic!("{what}: too late each time"));
             match (ends, lies) {
                 (Ends::Frozen, _) | (Ends::Killed | Ends::Reset, false) => {
                     assert_eq!(l, Leaked::default(), "{what}");
