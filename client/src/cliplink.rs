@@ -1147,6 +1147,15 @@ pub(crate) mod tests {
         })
     }
 
+    /// Waits for `done`, for 10 s at most: what another thread does may come
+    /// late on a busy computer.
+    fn until(done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn what_was_copied_while_the_connection_was_lost_goes_once_it_is_back() {
         let server = || proto::Identity::generate().unwrap().fingerprint();
@@ -1205,7 +1214,15 @@ pub(crate) mod tests {
                 clip::age::add(&mut offered, clip::age::OF_SERVER, Duration::from_secs(age));
             }
             link.offer(seq, offered);
+            let (went, holds) = if goes {
+                (vec![text("new")], text("new"))
+            } else if case == "emptied" {
+                (Vec::new(), Formats::new())
+            } else {
+                (Vec::new(), there)
+            };
             thread::sleep(mine::SETTLES + Duration::from_millis(500));
+            until(|| lock(&got).len() >= went.len() && *lock(&fake.now) == holds);
             let got: Vec<Formats> = lock(&got)
                 .iter()
                 .map(|m| match m {
@@ -1218,13 +1235,6 @@ pub(crate) mod tests {
                     m => panic!("{m:?}"),
                 })
                 .collect();
-            let (went, holds) = if goes {
-                (vec![text("new")], text("new"))
-            } else if case == "emptied" {
-                (Vec::new(), Formats::new())
-            } else {
-                (Vec::new(), there)
-            };
             assert_eq!(got, went, "{case}");
             assert_eq!(*lock(&fake.now), holds, "{case}");
         }
@@ -1248,6 +1258,7 @@ pub(crate) mod tests {
         link.connect(send);
         link.offer(7, text("a password"));
         thread::sleep(mine::SETTLES + Duration::from_millis(500));
+        until(|| !lock(&got).is_empty());
         assert_eq!(*lock(&got), [Msg::ClipClear { seq }]);
         assert!(lock(&fake.now).is_empty(), "it came back");
     }
@@ -1296,7 +1307,7 @@ pub(crate) mod tests {
     /// A clipboard whose changes go through a [`clip::Gate`], as those of
     /// a backend do.
     #[derive(Clone, Default)]
-    struct Gated(Arc<clip::Gate>);
+    struct Gated(Arc<clip::Gate>, Arc<AtomicU32>);
 
     impl Gated {
         /// Another program changed the clipboard.
@@ -1317,6 +1328,7 @@ pub(crate) mod tests {
             fp: Option<u64>,
             wanted: &dyn Fn() -> bool,
         ) -> Result<bool, ClipError> {
+            self.1.fetch_add(1, Ordering::AcqRel);
             Ok(self.0.peer_put(fp, wanted))
         }
 
@@ -1760,10 +1772,17 @@ pub(crate) mod tests {
             assert_eq!(gated.change(text("held")), clip::Delivery::Sent);
             let g = gated.0.begin_read();
             link.offer(7, text("offer"));
+            until(|| gated.1.load(Ordering::Acquire) > 0);
             thread::sleep(Duration::from_millis(100));
             gated.0.deliver(g, text(copied));
-            thread::sleep(Duration::from_millis(200));
-            assert_eq!(gated.0.peer_clear(fp("offer")), goes, "{copied}");
+            // There once the peer can clear it.
+            let wait = Duration::from_millis(if goes { 10_000 } else { 200 });
+            let (start, mut went) = (Instant::now(), false);
+            while !went && start.elapsed() < wait {
+                went = gated.0.peer_clear(fp("offer"));
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(went, goes, "{copied}");
         }
     }
 

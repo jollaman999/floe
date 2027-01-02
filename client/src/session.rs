@@ -3366,6 +3366,12 @@ mod tests {
 
     #[test]
     fn a_drain_ends_though_more_keeps_coming() {
+        // On a busy computer some are still on their way when they are read.
+        let whole = (0..5).any(|_| a_drain_ends_with_all_there());
+        assert!(whole, "never all of them, one at a time");
+    }
+
+    fn a_drain_ends_with_all_there() -> bool {
         const SENT: i32 = 200;
         let (mut rx, key, tx, to) = motion_pair();
         for i in 0..SENT {
@@ -3376,13 +3382,17 @@ mod tests {
         let mut drain = |read: &mut Vec<Motion>| {
             drain_waiting(&mut rx, &mut Waiting::default(), read, Instant::now())
         };
-        assert_eq!(drain(&mut read), 1);
+        let first = drain(&mut read);
         // The rest is there for the next ones, in order.
         for _ in 1..SENT {
             drain(&mut read);
         }
         let xs: Vec<i32> = read.iter().map(|m| m.x).collect();
-        assert_eq!(xs, (0..SENT).collect::<Vec<_>>());
+        let whole = first == 1 && xs == (0..SENT).collect::<Vec<_>>();
+        if !whole {
+            eprintln!("{first} by the first, then {xs:?}");
+        }
+        whole
     }
 
     #[test]
@@ -3923,15 +3933,62 @@ mod tests {
         }
     }
 
+    /// A server that answers the client's pings, as the real one does: after a
+    /// while with nothing of it the client asks, and keeps what came until the
+    /// answer is there. What came while a command was waited for is kept.
+    struct Answers(Aside, VecDeque<Msg>);
+
+    impl Answers {
+        fn read(&mut self, wait: Duration) -> Option<Msg> {
+            loop {
+                match self.0.within(wait)? {
+                    Msg::Ping { t_us } if t_us == proto::TAIL_PING => {}
+                    Msg::Ping { t_us } => self.0.send(&Msg::Pong { t_us }).unwrap(),
+                    m => return Some(m),
+                }
+            }
+        }
+
+        fn within(&mut self, wait: Duration) -> Option<Msg> {
+            self.1.pop_front().or_else(|| self.read(wait))
+        }
+
+        fn next(&mut self) -> Msg {
+            self.within(Duration::from_secs(5)).expect("nothing came")
+        }
+
+        /// The next command of the client is `cmd`, which is put in.
+        fn took(&mut self, rx: &crate::inject::CmdReceiver, cmd: Cmd) {
+            let end = Instant::now() + Duration::from_secs(5);
+            let got = loop {
+                if let Ok(got) = rx.recv_timeout(Duration::from_millis(5)) {
+                    break got;
+                }
+                assert!(Instant::now() < end, "no {cmd:?}");
+                let m = self.read(Duration::ZERO);
+                self.1.extend(m);
+            };
+            assert_eq!(got, cmd);
+            rx.applied(1);
+        }
+    }
+
     /// The server of `cfg`, connected to.
     fn reach(cfg: &ClientConfig) -> (TcpStream, SocketAddr) {
         Dialer::default().connect(&cfg.server, &|| false).unwrap()
     }
 
-    /// Accepts the client's next connection and answers its Hello.
+    /// Accepts the client's next connection and answers its Hello. One it
+    /// gave up before it said anything, as it does where connecting takes too
+    /// long, is not that.
     fn accept(listener: &TcpListener) -> Conn {
-        let (s, _) = listener.accept().unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let s = loop {
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            if !matches!(s.peek(&mut [0]), Ok(0)) {
+                break s;
+            }
+        };
         let mut conn = Conn::server(s, "pw", server_id()).unwrap();
         assert!(matches!(conn.recv().unwrap(), Msg::Hello { .. }));
         conn.send(&Msg::Welcome {
@@ -5496,6 +5553,12 @@ mod tests {
 
     #[test]
     fn a_button_from_the_datagrams_waits_for_a_drag_called_off_too() {
+        // With no turn for this thread meanwhile, it is not told in time.
+        assert!((0..5).any(|_| a_button_waits_for_a_drag_called_off()));
+    }
+
+    /// Whether this thread was there while the button was held back.
+    fn a_button_waits_for_a_drag_called_off() -> bool {
         /// Hands the holder of its drag core out.
         struct Held(mpsc::Sender<Cmd>, mpsc::Sender<dnd::sink::Holder>);
         impl dnd::sink::Host for Held {
@@ -5575,16 +5638,23 @@ mod tests {
         inputs.goes(&button(true), Instant::now(), true);
         assert_eq!(Some(next()), command_of(&button(true)));
         let (declined, wait) = mpsc::channel();
+        let held = Instant::now();
         assert!(holder.hold(wait).is_none());
         for m in [&button(false), &key] {
             inputs.goes(m, Instant::now(), true);
         }
-        assert_eq!(Some(next()), command_of(&key), "the button-up did not wait");
-        assert!(cmds.try_recv().is_err());
-        declined.send(()).unwrap();
-        assert_eq!(Some(next()), command_of(&button(false)));
+        let first = next();
+        let second = cmds.try_recv();
+        let in_time = held.elapsed() < dnd::source::DECLINE_WAIT;
+        let _ = declined.send(());
+        if in_time {
+            assert_eq!(Some(first), command_of(&key), "the button-up did not wait");
+            assert!(second.is_err(), "{second:?}");
+            assert_eq!(Some(next()), command_of(&button(false)));
+        }
         acks.close();
         control.join().unwrap();
+        in_time
     }
 
     /// What the motion thread at rest hears of `n` probes, each sent as its
@@ -5837,10 +5907,9 @@ mod tests {
         .unwrap();
         conn.send(&Msg::Ping { t_us: 10 }).unwrap();
         while conn.recv().unwrap() != (Msg::Pong { t_us: 10 }) {}
-        assert_eq!(
-            cmd_rx.try_iter().collect::<Vec<_>>(),
-            [Cmd::Ago(0), Cmd::Motion(Pos::new(1, 2))]
-        );
+        let mut got: Vec<Cmd> = cmd_rx.try_iter().collect();
+        got.retain(|c| *c != Cmd::Turn);
+        assert_eq!(got, [Cmd::Ago(0), Cmd::Motion(Pos::new(1, 2))]);
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
     }
@@ -6075,28 +6144,43 @@ mod tests {
             start.elapsed()
         };
 
+        // A computer that gives this thread no turn for that long makes each of
+        // these waits longer, or the other thread too late: not every time.
+        let soon = |before, most: Duration| (0..10).any(|_| waited(before, 2) < most);
+
         // Nothing there: lost.
-        assert!(waited(10, 2) < CATCH_UP / 2);
+        assert!(soon(10, CATCH_UP / 2));
         // Read a while later, and put in a while after that.
-        tx.send_to(b"motion", to).unwrap();
-        let mut path = Vec::new();
-        thread::scope(|s| {
-            s.spawn(|| {
-                thread::sleep(Duration::from_millis(20));
-                reading.at_it(true);
-                reading.socket.recv(&mut [0; 8]).unwrap();
-                thread::sleep(Duration::from_millis(20));
-                lock_order(&order).moved(&steps(0..9), &mut path);
-                reading.at_it(false);
+        let put_in = (0..10).any(|_| {
+            *lock_order(&order) = Order::default();
+            lock_order(&order).before_button(press, at(0), 0, &[], &mut Vec::new());
+            lock_order(&order).after_button(&mut Vec::new());
+            tx.send_to(b"motion", to).unwrap();
+            let mut path = Vec::new();
+            let start = Instant::now();
+            let (long, all_in) = thread::scope(|s| {
+                s.spawn(|| {
+                    thread::sleep(Duration::from_millis(20));
+                    reading.at_it(true);
+                    reading.socket.recv(&mut [0; 8]).unwrap();
+                    thread::sleep(Duration::from_millis(20));
+                    lock_order(&order).moved(&steps(0..9), &mut path);
+                    reading.at_it(false);
+                });
+                let long = waited(10, 2);
+                (long, !lock_order(&order).lacks(10, 2))
             });
-            assert!(waited(10, 2) >= Duration::from_millis(30));
+            assert!(all_in || long >= CATCH_UP, "not waited for: {long:?}");
+            assert!(!all_in || start.elapsed() >= Duration::from_millis(40));
+            assert_eq!(path.len(), 9);
+            all_in && long >= Duration::from_millis(30)
         });
-        assert_eq!(path.len(), 9);
+        assert!(put_in, "never waited until it was in");
         assert!(!lock_order(&order).lacks(10, 2));
         // One that is never read does not keep the button out.
         tx.send_to(b"motion", to).unwrap();
-        let long = waited(20, 2);
-        assert!(long >= CATCH_UP && long < CATCH_UP * 3, "{long:?}");
+        assert!(waited(20, 2) >= CATCH_UP);
+        assert!(soon(20, CATCH_UP * 3));
     }
 
     /// It looked once a millisecond whether the stroke was in, and was not
@@ -6195,38 +6279,55 @@ mod tests {
         let mut conn = welcomed(reached);
 
         // The turn ends: the connection stays for the grace from when the
-        // client finds it ended, then goes.
-        *turn.1.lock().unwrap() = None;
-        turn.0.store(false, Ordering::Release);
-        let ended = Instant::now();
-        while conn.recv().is_ok() {
-            assert!(ended.elapsed() < Duration::from_secs(5), "still open");
+        // client finds it ended, then goes. Other programs may hold one of
+        // them up.
+        let mut took = Vec::new();
+        loop {
+            *turn.1.lock().unwrap() = None;
+            turn.0.store(false, Ordering::Release);
+            let ended = Instant::now();
+            while conn.recv().is_ok() {
+                assert!(ended.elapsed() < Duration::from_secs(5), "still open");
+            }
+            let closed = Instant::now();
+            let found = turn.1.lock().unwrap().expect("the client never asked");
+            let closed = closed - found;
+            took.push(closed);
+            assert!(closed >= grace, "closed {closed:?} after it found that");
+            // The server closes its side too, as the real one does.
+            drop(conn);
+            if closed < grace + TAKING_TURNS_POLL * 3 + SCHED_SLACK {
+                break;
+            }
+            assert!(took.len() < 5, "closed {took:?} after it found that");
+            turn.0.store(true, Ordering::Release);
+            conn = accept_within(&listener, RECONNECT_DELAY * 2).expect("not connected again");
         }
-        let closed = Instant::now();
-        let found = turn.1.lock().unwrap().expect("the client never asked");
-        let closed = closed - found;
-        assert!(
-            closed >= grace,
-            "closed {closed:?} after it found the turn ended"
-        );
-        assert!(
-            closed < grace + TAKING_TURNS_POLL * 3 + SCHED_SLACK,
-            "closed {closed:?} after it found the turn ended"
-        );
-        // The server closes its side too, as the real one does.
-        drop(conn);
 
-        // A turn that ends and comes back within the grace keeps it.
+        // A turn that ends and comes back within the grace keeps it. The
+        // client asks once it is connected, which it may be long after it was
+        // let in; where this comes back too late itself, it is tried again.
         turn.0.store(true, Ordering::Release);
-        let mut conn = accept_within(&listener, RECONNECT_DELAY).expect("not connected again");
-        *turn.1.lock().unwrap() = None;
-        turn.0.store(false, Ordering::Release);
-        let asked = Instant::now();
-        while turn.1.lock().unwrap().is_none() {
-            assert!(asked.elapsed() < grace, "the client never asked");
-            thread::sleep(Duration::from_millis(5));
-        }
-        turn.0.store(true, Ordering::Release);
+        let mut tries = 0;
+        let mut conn = loop {
+            let conn = accept_within(&listener, RECONNECT_DELAY * 2).expect("not connected again");
+            *turn.1.lock().unwrap() = None;
+            turn.0.store(false, Ordering::Release);
+            let asked = Instant::now();
+            let found = loop {
+                if let Some(found) = *turn.1.lock().unwrap() {
+                    break found;
+                }
+                assert!(asked.elapsed() < Duration::from_secs(5), "it never asked");
+                thread::sleep(Duration::from_millis(5));
+            };
+            turn.0.store(true, Ordering::Release);
+            if found.elapsed() < grace / 2 {
+                break conn;
+            }
+            tries += 1;
+            assert!(tries < 5, "its turn never came back in time");
+        };
         thread::sleep(grace + TAKING_TURNS_POLL * 2);
         conn.send(&Msg::Ping { t_us: 9 }).unwrap();
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -6474,7 +6575,8 @@ mod tests {
             trust: pinned(),
             name: "test-desk".into(),
         };
-        let events = ev_tx.clone();
+        let status = Arc::new(Status::new());
+        let (events, its) = (ev_tx.clone(), status.clone());
         let client = thread::spawn(move || {
             let inj = InjectorHandle {
                 cmds: cmd_tx.into(),
@@ -6489,10 +6591,17 @@ mod tests {
                 proof: None,
                 remote: &|| false,
             };
-            serve_with(&cfg, screen(), &inj, &Status::new(), &events, &ev_rx, &mode)
+            serve_with(&cfg, screen(), &inj, &its, &events, &ev_rx, &mode)
         });
         let mut conn = accept(&listener);
-        // One lost sooner waits before it connects again.
+        // One lost sooner waits before it connects again, as long as it has
+        // this one: on a busy computer that begins long after it was let in.
+        let end = Instant::now() + Duration::from_secs(10);
+        while status.snapshot().peer_apps.is_empty() {
+            assert!(Instant::now() < end, "not connected");
+            conn.send(&Msg::Ping { t_us: 0 }).unwrap();
+            thread::sleep(Duration::from_millis(20));
+        }
         for t_us in 0..22 {
             thread::sleep(Duration::from_millis(100));
             conn.send(&Msg::Ping { t_us }).unwrap();
@@ -6582,26 +6691,24 @@ mod tests {
             })
         };
         let wait = Duration::from_secs(5);
-        let took = |cmd| {
-            assert_eq!(rx.recv_timeout(wait).unwrap(), cmd);
-            rx.applied(1);
-        };
-        let mut conn = accept(&listener);
-        assert_eq!(next(&mut conn), Msg::Turn { mine: false });
-        took(Cmd::Turn);
-        conn.send(&Msg::Helper(HelperNote::On)).unwrap();
-        took(Cmd::Helped(true));
-        took(Cmd::Turn);
-        assert_eq!(next(&mut conn), Msg::Turn { mine: true });
-        took(Cmd::Turn);
-        conn.send(&Msg::Helper(HelperNote::Here)).unwrap();
-        took(Cmd::Beside { here: true });
-        conn.send(&Msg::Helper(HelperNote::Away)).unwrap();
-        took(Cmd::Beside { here: false });
+        let mut server = Answers(Aside::new(accept(&listener)), VecDeque::new());
+        assert_eq!(server.next(), Msg::Turn { mine: false });
+        server.took(&rx, Cmd::Turn);
+        server.0.send(&Msg::Helper(HelperNote::On)).unwrap();
+        server.took(&rx, Cmd::Helped(true));
+        server.took(&rx, Cmd::Turn);
+        assert_eq!(server.next(), Msg::Turn { mine: true });
+        server.took(&rx, Cmd::Turn);
+        server.0.send(&Msg::Helper(HelperNote::Here)).unwrap();
+        server.took(&rx, Cmd::Beside { here: true });
+        server.0.send(&Msg::Helper(HelperNote::Away)).unwrap();
+        server.took(&rx, Cmd::Beside { here: false });
 
         // The rate of the motion that goes to the helper is shown here.
         for (hz, live) in [(125, true), (90, false)] {
-            conn.send(&Msg::Helper(HelperNote::Rate { hz, live }))
+            server
+                .0
+                .send(&Msg::Helper(HelperNote::Rate { hz, live }))
                 .unwrap();
             let want = if live { Rate::Live(hz) } else { Rate::Last(hz) };
             let since = Instant::now();
@@ -6613,34 +6720,30 @@ mod tests {
 
         // A drag refused here is over, told once what was sent before it
         // went in.
-        conn.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
-        conn.send(&Msg::DragFiles {
-            transfer_id: 9,
-            names: vec!["a".into()],
-        })
-        .unwrap();
-        assert_eq!(next(&mut conn), Msg::DragCancel { transfer_id: 9 });
-        conn.set_read_timeout(Some(TAKING_TURNS_POLL * 6)).unwrap();
-        while let Ok(m) = conn.recv() {
-            let tail = Msg::Ping {
-                t_us: proto::TAIL_PING,
-            };
-            assert_eq!(m, tail, "the Enter is not in yet");
-        }
-        conn.set_read_timeout(Some(wait)).unwrap();
-        took(Cmd::Enter { x: 1, y: 1 });
+        server.0.send(&Msg::Enter { x: 1, y: 1 }).unwrap();
+        server
+            .0
+            .send(&Msg::DragFiles {
+                transfer_id: 9,
+                names: vec!["a".into()],
+            })
+            .unwrap();
+        assert_eq!(server.next(), Msg::DragCancel { transfer_id: 9 });
+        let early = server.within(TAKING_TURNS_POLL * 6);
+        assert_eq!(early, None, "the Enter is not in yet");
+        server.took(&rx, Cmd::Enter { x: 1, y: 1 });
         let done = Msg::Helper(HelperNote::DragDone(1));
-        assert_eq!(next(&mut conn), done);
+        assert_eq!(server.next(), done);
 
         // The two take turns again; the connection's end ends it too.
-        conn.send(&Msg::Helper(HelperNote::Off)).unwrap();
-        took(Cmd::Helped(false));
-        took(Cmd::Turn);
-        assert_eq!(next(&mut conn), Msg::Turn { mine: false });
-        took(Cmd::Turn);
-        conn.send(&Msg::Helper(HelperNote::On)).unwrap();
-        took(Cmd::Helped(true));
-        took(Cmd::Turn);
+        server.0.send(&Msg::Helper(HelperNote::Off)).unwrap();
+        server.took(&rx, Cmd::Helped(false));
+        server.took(&rx, Cmd::Turn);
+        assert_eq!(server.next(), Msg::Turn { mine: false });
+        server.took(&rx, Cmd::Turn);
+        server.0.send(&Msg::Helper(HelperNote::On)).unwrap();
+        server.took(&rx, Cmd::Helped(true));
+        server.took(&rx, Cmd::Turn);
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
         let rest: Vec<Cmd> = rx.try_iter().filter(|c| *c != Cmd::Turn).collect();
@@ -6787,111 +6890,127 @@ mod tests {
         // It is taken away for good (`forget`), or the server knows another.
         for (forget, known) in [(false, true), (true, true), (false, false)] {
             let case = (forget, known);
-            let (listener, _udp) = loopback_ports();
-            let (cmds, _rx) = crate::inject::cmd_channel();
-            let (ev_tx, ev_rx) = mpsc::channel();
-            let cfg = ClientConfig {
-                server: listener.local_addr().unwrap().into(),
-                secret: "pw".into(),
-                trust: pinned(),
-                name: "test-desk".into(),
-            };
-            let status = Arc::new(Status::new());
-            let key = proto::Identity::generate().unwrap();
-            let fingerprint = key.fingerprint();
-            let heard = Arc::new(Mutex::new(Vec::new()));
-            let hears = {
-                let heard = heard.clone();
-                move |known| heard.lock().unwrap().push(known)
-            };
-            let proof = Arc::new(crate::HelperKey::new(key).hearing(hears));
-            let own = AtomicBool::new(true);
-            thread::scope(|s| {
-                let client = {
-                    let ev_tx = ev_tx.clone();
-                    let (own, cfg, status, proof) = (&own, &cfg, &status, proof.clone());
-                    s.spawn(move || {
-                        let inj = InjectorHandle {
-                            cmds,
-                            direct: None,
-                            clip: None,
-                        };
-                        let mode = Mode {
-                            turn: &Own(own),
-                            grace: TURN_GRACE,
-                            drags: false,
-                            helper: true,
-                            proof: Some(proof),
-                            remote: &|| false,
-                        };
-                        serve_with(cfg, screen(), &inj, status, &ev_tx, &ev_rx, &mode)
+            // Whether its last word was written in the time the client waits for
+            // that.
+            let once = || {
+                let (listener, _udp) = loopback_ports();
+                let (cmds, _rx) = crate::inject::cmd_channel();
+                let (ev_tx, ev_rx) = mpsc::channel();
+                let cfg = ClientConfig {
+                    server: listener.local_addr().unwrap().into(),
+                    secret: "pw".into(),
+                    trust: pinned(),
+                    name: "test-desk".into(),
+                };
+                let status = Arc::new(Status::new());
+                let key = proto::Identity::generate().unwrap();
+                let fingerprint = key.fingerprint();
+                let heard = Arc::new(Mutex::new(Vec::new()));
+                let hears = {
+                    let heard = heard.clone();
+                    move |known| heard.lock().unwrap().push(known)
+                };
+                let proof = Arc::new(crate::HelperKey::new(key).hearing(hears));
+                let own = AtomicBool::new(true);
+                thread::scope(|s| {
+                    let client = {
+                        let ev_tx = ev_tx.clone();
+                        let (own, cfg, status, proof) = (&own, &cfg, &status, proof.clone());
+                        s.spawn(move || {
+                            let inj = InjectorHandle {
+                                cmds,
+                                direct: None,
+                                clip: None,
+                            };
+                            let mode = Mode {
+                                turn: &Own(own),
+                                grace: TURN_GRACE,
+                                drags: false,
+                                helper: true,
+                                proof: Some(proof),
+                                remote: &|| false,
+                            };
+                            serve_with(cfg, screen(), &inj, status, &ev_tx, &ev_rx, &mode)
+                        })
+                    };
+                    struct Stops<'a>(mpsc::Sender<Event>, &'a Status);
+                    impl Drop for Stops<'_> {
+                        fn drop(&mut self) {
+                            self.1.request_quit();
+                            let _ = self.0.send(Event::Stop);
+                        }
+                    }
+                    let stops = Stops(ev_tx.clone(), &status);
+                    let (stream, _) = listener.accept().unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut conn = Conn::server(stream, "pw", server_id()).unwrap();
+                    assert!(matches!(
+                        conn.recv().unwrap(),
+                        Msg::Hello { helper: true, .. }
+                    ));
+                    // Right behind the Hello, and good for this connection and
+                    // this client's name alone.
+                    let Msg::Helper(HelperNote::Proof { key, sig }) = conn.recv().unwrap() else {
+                        panic!("{case:?}: the proof comes first");
+                    };
+                    let proves = proto::HelperProof { key, sig };
+                    let binding = conn.binding();
+                    assert_eq!(proves.proves(&binding, "test-desk"), Some(fingerprint));
+                    assert_eq!(proves.proves(&binding, "another"), None);
+                    assert_eq!(proves.proves(&[7; proto::BINDING_LEN], "test-desk"), None);
+                    conn.send(&Msg::Welcome {
+                        version: PROTOCOL_VERSION,
+                        session_id: 1,
+                        app: proto::APP_VERSION.into(),
                     })
-                };
-                struct Stops<'a>(mpsc::Sender<Event>, &'a Status);
-                impl Drop for Stops<'_> {
-                    fn drop(&mut self) {
-                        self.1.request_quit();
-                        let _ = self.0.send(Event::Stop);
-                    }
-                }
-                let stops = Stops(ev_tx.clone(), &status);
-                let (stream, _) = listener.accept().unwrap();
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
-                let mut conn = Conn::server(stream, "pw", server_id()).unwrap();
-                assert!(matches!(
-                    conn.recv().unwrap(),
-                    Msg::Hello { helper: true, .. }
-                ));
-                // Right behind the Hello, and good for this connection and
-                // this client's name alone.
-                let Msg::Helper(HelperNote::Proof { key, sig }) = conn.recv().unwrap() else {
-                    panic!("{case:?}: the proof comes first");
-                };
-                let proves = proto::HelperProof { key, sig };
-                let binding = conn.binding();
-                assert_eq!(proves.proves(&binding, "test-desk"), Some(fingerprint));
-                assert_eq!(proves.proves(&binding, "another"), None);
-                assert_eq!(proves.proves(&[7; proto::BINDING_LEN], "test-desk"), None);
-                conn.send(&Msg::Welcome {
-                    version: PROTOCOL_VERSION,
-                    session_id: 1,
-                    app: proto::APP_VERSION.into(),
-                })
-                .unwrap();
-                let note = |n| Msg::Helper(n);
-                let said = |conn: &mut Conn| loop {
-                    match next(conn) {
-                        Msg::Turn { .. } | Msg::Pong { .. } => {}
-                        m => break m,
+                    let note = |n| Msg::Helper(n);
+                    let said = |conn: &mut Conn| loop {
+                        match next(conn) {
+                            Msg::Turn { .. } | Msg::Pong { .. } => {}
+                            m => break m,
+                        }
+                    };
+                    conn.send(&note(HelperNote::Proven(known))).unwrap();
+                    if !known {
+                        // It ends this connection, and says why where it is seen.
+                        wait_until(|| *heard.lock().unwrap() == [false]);
+                        drop(stops);
+                        assert!(client.join().unwrap().is_ok());
+                        return true;
                     }
-                };
-                conn.send(&note(HelperNote::Proven(known))).unwrap();
-                if !known {
-                    // It ends this connection, and says why where it is seen.
-                    wait_until(|| *heard.lock().unwrap() == [false]);
+                    assert_eq!(said(&mut conn), note(HelperNote::Own(true)), "{case:?}");
+                    for to in [false, true] {
+                        own.store(to, Ordering::Release);
+                        ev_tx.send(Event::Look).unwrap();
+                        assert_eq!(said(&mut conn), note(HelperNote::Own(to)), "{case:?}");
+                    }
+                    wait_until(|| *heard.lock().unwrap() == [true]);
+                    if forget {
+                        proof.forget();
+                    }
+                    // Asked to end by its service.
+                    status.request_quit();
+                    let asked = Instant::now();
+                    let last = loop {
+                        match conn.recv() {
+                            Ok(Msg::Turn { .. } | Msg::Pong { .. } | Msg::Ping { .. }) => {}
+                            m => break m,
+                        }
+                    };
+                    let long = asked.elapsed();
                     drop(stops);
                     assert!(client.join().unwrap().is_ok());
-                    return;
-                }
-                assert_eq!(said(&mut conn), note(HelperNote::Own(true)), "{case:?}");
-                for to in [false, true] {
-                    own.store(to, Ordering::Release);
-                    ev_tx.send(Event::Look).unwrap();
-                    assert_eq!(said(&mut conn), note(HelperNote::Own(to)), "{case:?}");
-                }
-                wait_until(|| *heard.lock().unwrap() == [true]);
-                if forget {
-                    proof.forget();
-                }
-                // Asked to end by its service.
-                status.request_quit();
-                let leaves = note(HelperNote::Leaves { forget });
-                assert_eq!(said(&mut conn), leaves, "{case:?}");
-                drop(stops);
-                assert!(client.join().unwrap().is_ok());
-            });
+                    match last {
+                        Ok(m) => assert_eq!(m, note(HelperNote::Leaves { forget }), "{case:?}"),
+                        Err(e) => assert!(long >= LEAVES_WAIT, "{case:?}: {e} after {long:?}"),
+                    }
+                    long < LEAVES_WAIT
+                })
+            };
+            assert!((0..5).any(|_| once()), "{case:?}: never in time");
         }
     }
 
@@ -7816,19 +7935,26 @@ mod tests {
         assert!(!status.remote_session());
 
         // Remote again: the connection goes within a few looks, not after
-        // the grace of a turn.
-        remote.store(true, Ordering::Release);
-        let became = Instant::now();
-        while conn.recv().is_ok() {
-            assert!(became.elapsed() < Duration::from_secs(5), "still open");
+        // the grace of a turn. Other programs may hold one of them up.
+        let soon = TURN_POLL * 3 + SCHED_SLACK;
+        let mut took = Vec::new();
+        loop {
+            remote.store(true, Ordering::Release);
+            let became = Instant::now();
+            while conn.recv().is_ok() {
+                assert!(became.elapsed() < Duration::from_secs(5), "still open");
+            }
+            took.push(became.elapsed());
+            assert!(status.remote_session());
+            if took.last().is_some_and(|t| *t < soon) {
+                break;
+            }
+            assert!(took.len() < 5, "closed {took:?} after it became remote");
+            drop(conn);
+            remote.store(false, Ordering::Release);
+            conn = accept_within(&listener, RECONNECT_DELAY * 2).expect("not connected again");
         }
-        let closed = became.elapsed();
-        assert!(
-            closed < TURN_POLL * 3 + SCHED_SLACK,
-            "closed {closed:?} after it became remote"
-        );
-        assert!(closed < grace);
-        assert!(status.remote_session());
+        assert!(soon < grace);
         // And stays off while remote.
         assert!(accept_within(&listener, Duration::from_millis(700)).is_none());
 

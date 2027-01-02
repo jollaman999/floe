@@ -2038,15 +2038,22 @@ xkb_symbols \"pc_de_inet(evdev)\" {
         cmds.send(Cmd::Enter { x: 5, y: 5 }).unwrap();
         read_until(&mut comp, |c| c.got.last() == Some(&Got::Move(5, 5)));
         let done = AtomicBool::new(false);
-        let drawn = thread::scope(|s| {
-            s.spawn(|| {
+        let enough = AtomicBool::new(false);
+        let (drawn, end) = thread::scope(|s| {
+            let sending = s.spawn(|| {
                 let start = Instant::now();
-                for i in 1..=2000 {
+                let most = Duration::from_secs(20);
+                let mut i = 0;
+                // Where either side gets no turn for a while, 2 s of them are
+                // not enough to see it: they go on until it drew.
+                while i < 2000 || (!enough.load(Ordering::Acquire) && start.elapsed() < most) {
+                    i += 1;
                     put(&direct, &cmds, i % 1900, 100 + i / 1900);
                     let next = Duration::from_millis(i as u64);
                     thread::sleep(next.saturating_sub(start.elapsed()));
                 }
                 done.store(true, Ordering::Release);
+                Got::Move((i % 1900) as u32, (100 + i / 1900) as u32)
             });
             let (mut drawn, mut last) = (0, Instant::now());
             while !done.load(Ordering::Acquire) {
@@ -2055,13 +2062,14 @@ xkb_symbols \"pc_de_inet(evdev)\" {
                     thread::sleep(Duration::from_millis(2) * (comp.got.len() - had) as u32);
                 } else if last.elapsed() >= Duration::from_millis(16) {
                     drawn += 1;
+                    enough.store(drawn >= 5, Ordering::Release);
                     last = Instant::now();
                 }
             }
-            drawn
+            (drawn, sending.join().unwrap())
         });
-        read_until(&mut comp, |c| c.got.last() == Some(&Got::Move(100, 101)));
-        assert!(drawn >= 5, "drew {drawn} times in 2 s");
+        read_until(&mut comp, |c| c.got.last() == Some(&end));
+        assert!(drawn >= 5, "drew {drawn} times");
         still_running(&events);
         drop(cmds);
         thread.join().unwrap();

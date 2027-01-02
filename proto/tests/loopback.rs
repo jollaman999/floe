@@ -267,28 +267,25 @@ fn ten_thousand_motions_with_reorder_duplicates_and_tampering() {
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
     let total = wire.len() as u64;
-    let recv_thread = thread::spawn(move || {
-        let mut got: Vec<Motion> = Vec::new();
-        let mut came: Vec<Vec<u8>> = Vec::new();
-        let mut buf = [0u8; MOTION_PACKET_LEN + 1];
-        while let Ok(n) = receiver.socket().recv(&mut buf) {
+    let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut got: Vec<Motion> = Vec::new();
+    let mut came: Vec<Vec<u8>> = Vec::new();
+    let mut buf = [0u8; MOTION_PACKET_LEN + 1];
+    // Read by turns with the sending, a few at a time: on a busy computer a
+    // thread of its own fell behind, and the socket had no room for the rest.
+    for some in wire.chunks(64) {
+        for (p, _) in some {
+            tx_sock.send_to(p, rx_addr).unwrap();
+        }
+        for _ in some {
+            let Ok(n) = receiver.socket().recv(&mut buf) else {
+                break;
+            };
             came.push(buf[..n].to_vec());
             got.extend(receiver.accept(&buf[..n]));
-            if got.len() as u64 + receiver.dropped_stale() + receiver.dropped_bad() == total {
-                break;
-            }
-        }
-        (got, came, receiver.dropped_stale(), receiver.dropped_bad())
-    });
-
-    let tx_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for (i, (p, _)) in wire.iter().enumerate() {
-        tx_sock.send_to(p, rx_addr).unwrap();
-        if i % 128 == 127 || i + 8 >= wire.len() {
-            thread::sleep(Duration::from_millis(1));
         }
     }
-    let (got, came, stale, bad) = recv_thread.join().unwrap();
+    let (stale, bad) = (receiver.dropped_stale(), receiver.dropped_bad());
 
     let lost = total - (got.len() as u64 + stale + bad);
     // Some systems (WSL 2) now and then turn two around even on loopback.

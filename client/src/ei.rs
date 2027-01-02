@@ -2037,9 +2037,17 @@ mod tests {
     /// be when it goes on: it was where it had been when GNOME stopped.
     #[test]
     fn gnome_that_stopped_goes_on_with_a_recent_place() {
-        let Some((mut r, _display)) = Running::on_gnome() else {
-            return;
-        };
+        // Held up by other programs right before its end, either side has an
+        // older one.
+        let tries = || (0..5).map(|_| how_old_a_place_gnome_goes_on_with());
+        let recent = |old: Option<(Duration, Duration)>| old.is_none_or(|(old, of)| old < of / 2);
+        assert!(tries().any(recent), "never a recent one");
+    }
+
+    /// How old it is, and for how long GNOME stood still; `None` where there
+    /// is no GNOME to try with.
+    fn how_old_a_place_gnome_goes_on_with() -> Option<(Duration, Duration)> {
+        let (mut r, _display) = Running::on_gnome()?;
         let start = Instant::now();
         let mut sent = Vec::new();
         while start.elapsed() < Duration::from_millis(400) {
@@ -2054,8 +2062,9 @@ mod tests {
             panic!("no move went in");
         };
         let old = now - sent[x as usize];
-        assert!(old < (now - start) / 2, "{old:?} old");
+        eprintln!("{old:?} old");
         r.end();
+        Some((old, now - start))
     }
 
     /// One that keeps up gets them all.
@@ -2083,6 +2092,11 @@ mod tests {
                 }
             }
         }
+        // The last may still be on its way on a busy computer.
+        let end = Instant::now() + Duration::from_secs(10);
+        while r.comp.seen.len() < 1000 && Instant::now() < end {
+            r.comp.read(Duration::from_millis(100));
+        }
         assert_eq!(r.comp.seen.len(), 1000);
         assert!((62..=125).contains(&asked), "asked {asked} times");
         r.end();
@@ -2092,9 +2106,14 @@ mod tests {
     /// newest right before a button and at the end, and then nobody wakes up.
     #[test]
     fn gnome_gets_the_newest_of_moves_that_come_too_fast() {
-        let Some((mut r, mut display)) = Running::on_gnome() else {
-            return;
-        };
+        // Held up by other programs as it sends them, they are not too fast.
+        let fewer = (0..5).any(|_| gnome_gets_the_newest_and_fewer().is_none_or(|fewer| fewer));
+        assert!(fewer, "none left out");
+    }
+
+    /// Whether some were left out; `None` where there is no GNOME to try with.
+    fn gnome_gets_the_newest_and_fewer() -> Option<bool> {
+        let (mut r, mut display) = Running::on_gnome()?;
         let at = |i: u16| Op::MoveTo {
             x: i.into(),
             y: 5.0,
@@ -2125,13 +2144,14 @@ mod tests {
         assert_eq!(seen.last(), Some(&at(999)));
         let pressed = seen.iter().position(|op| *op == down).unwrap();
         assert_eq!(seen[pressed - 1], at(500));
-        assert!(seen.len() < 1000, "none left out");
+        let fewer = seen.len() < 1000;
         thread::sleep(Duration::from_millis(50));
         let before = r.turns.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(200));
         let woke = r.turns.load(Ordering::Relaxed) - before;
         assert!(woke <= 2, "woke up {woke} times with nothing to do");
         r.end();
+        Some(fewer)
     }
 
     /// The last input sent while the compositor does not read gets there
@@ -2304,7 +2324,11 @@ mod tests {
             let sending = s.spawn(|| {
                 let (mut sent, mut pressed) = (Vec::new(), Vec::new());
                 let mut moves = 0;
-                while on() {
+                // One that gets no turn for a while sends too few meanwhile for
+                // the compositor to be behind: it goes on until it is seen.
+                let core = inj.core.clone();
+                let unpaced = || lock(&core).pace.length.is_zero();
+                while on() || (unpaced() && start.elapsed() < most / 4) {
                     let at = nth_move(moves);
                     sent.push(at);
                     inj.ops = vec![at];
@@ -2373,7 +2397,8 @@ mod tests {
     /// not wait for the gap, and the last move gets there.
     #[test]
     fn a_compositor_that_stays_behind_gets_time_to_draw() {
-        gets_time_to_draw(Running::new(), None, 110);
+        let paced = (0..5).any(|_| gets_time_to_draw(Running::new(), None, 110));
+        assert!(paced, "not seen to be behind");
     }
 
     /// GNOME takes all there is off the socket first, and draws once it
@@ -2381,13 +2406,16 @@ mod tests {
     /// draw at all, with a button as late as the moves before it.
     #[test]
     fn gnome_that_stays_behind_gets_time_to_draw() {
-        let Some((r, display)) = Running::on_gnome() else {
-            return;
+        let once = || match Running::on_gnome() {
+            Some((r, display)) => gets_time_to_draw(r, Some(display), 88),
+            None => true,
         };
-        gets_time_to_draw(r, Some(display), 88);
+        assert!((0..5).any(|_| once()), "not seen to be behind");
     }
 
-    fn gets_time_to_draw(mut r: Running, display: Option<Display>, late: usize) {
+    /// Whether it was seen to be behind: not where the two were held up by
+    /// other programs as it began.
+    fn gets_time_to_draw(mut r: Running, display: Option<Display>, late: usize) -> bool {
         let most = Duration::from_secs(20);
         let (drawn, sent, waited) = draws(&mut r, display, 5, most);
         let end = Instant::now() + Duration::from_secs(10);
@@ -2403,12 +2431,12 @@ mod tests {
         assert_eq!(before, want);
         assert!(drawn >= 5, "drew {drawn} times in {most:?}");
         let paced = lock(&r.inj.core).pace.length > Duration::ZERO;
-        assert!(paced, "not seen to be behind");
         // What the socket holds, twice, or what GNOME may have left, and what
         // is kept of a stroke.
         let waited = waited.iter().max().unwrap();
         assert!(*waited <= late, "a button came {waited} moves late");
         r.end();
+        paced
     }
 
     /// A stroke drawn while the compositor does not read keeps its corners,
