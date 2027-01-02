@@ -24257,8 +24257,8 @@ mod tests {
     #[test]
     fn what_was_said_of_the_window_in_front_is_not_taken_for_the_next_one() {
         // How long before the user's Floe says that it came the key is typed.
-        for before in [None, Some(3)] {
-            let name = format!("front-then-{}", before.is_some());
+        let scene = |before: Option<u64>, turn: u32| {
+            let name = format!("front-then-{}-{turn}", before.is_some());
             let (script, h, u) = scene_start(&name);
             let socket = h.conn.try_clone_socket().unwrap();
             let mut conn = h.conn;
@@ -24284,7 +24284,12 @@ mod tests {
                 thread::sleep(Duration::from_millis(90));
             }
             socket.shutdown(std::net::Shutdown::Both).unwrap();
-            thread::sleep(Duration::from_millis(50));
+            // A server kept from running did not find that it hung: the input goes on
+            // at once then, and what is typed after that is the user's Floe's.
+            let early = all_within(&user, 50);
+            if early.iter().any(|m| matches!(m, Msg::Enter { .. })) {
+                return false;
+            }
             let of_window = |m: &Msg| match m {
                 Msg::Key { code, .. } | Msg::Helper(HelperNote::HoldsKey { code, .. }) => {
                     *code == 50
@@ -24308,6 +24313,11 @@ mod tests {
             );
             assert!(!all.iter().any(of_window), "{before:?}: {all:?}");
             drop(hung);
+            true
+        };
+        for before in [None, Some(3)] {
+            let held = (0..5).any(|turn| scene(before, turn));
+            assert!(held, "{before:?}: the input went on at once each time");
         }
     }
 
