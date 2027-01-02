@@ -255,6 +255,11 @@ pub struct Engine {
     /// Those of `down` whose press was swallowed: the system does not know
     /// of them (see [`Engine::ask_keys`]).
     kept: u128,
+    /// The keys whose press the server's own system saw: it sees their
+    /// release too, wherever the cursor is by then, or it has them down for
+    /// good. The client has one of them as well once its auto repeat went
+    /// there.
+    local_down: u128,
     /// Asks the system whether a key is down while the cursor is on the
     /// server, where it can tell (see [`Engine::with_key_state`]).
     key_state: Option<fn(u32) -> Option<bool>>,
@@ -564,6 +569,7 @@ impl Engine {
             muted: 0,
             hot: None,
             kept: 0,
+            local_down: 0,
             key_state: None,
             monitors: Vec::new(),
             lone_modifier: false,
@@ -2024,11 +2030,20 @@ impl Engine {
             Some(swallow) => swallow,
             None => self.on_plain_key(vk, scan, extended, down, out),
         };
-        self.kept &= !key_bit(code);
+        let bit = key_bit(code);
+        self.kept &= !bit;
         if down && swallow {
-            self.kept |= key_bit(code);
+            self.kept |= bit;
         }
-        swallow
+        if down {
+            if !swallow {
+                self.local_down |= bit;
+            }
+            return swallow;
+        }
+        let local = self.local_down & bit != 0;
+        self.local_down &= !bit;
+        swallow && !local
     }
 
     /// [`Engine::on_key`] for a key that is not one of the hotkey or held
@@ -4726,6 +4741,36 @@ pub(crate) mod tests {
         out.clear();
         e.release(&mut out);
         assert!(!out.contains(&key(30, false)));
+    }
+
+    /// A key held on the server as the cursor goes over repeats on the client,
+    /// which has it from then on: as it goes up, both hear of it. The same
+    /// where it was pressed on the client, and repeated on the server between.
+    #[test]
+    fn a_key_the_server_saw_go_down_goes_up_there_too_though_it_repeats_on_the_client() {
+        let key = |code, down| Out::Send(Msg::Key { code, down });
+        for (vk, scan, code) in [(VK_LCONTROL, 0x1D, 29), (VK_A, 0x1E, 30)] {
+            for on_client_first in [false, true] {
+                let mut e = single(RIGHT, CLIENT);
+                let mut out = Vec::new();
+                if on_client_first {
+                    assert!(e.on_local_move(&hit(1919, 540), &mut out));
+                    assert!(e.on_key(vk, scan, false, true, &mut out));
+                    e.leave_to(LeaveReason::Edge, (1900, 540), &mut out);
+                    assert!(!e.is_remote());
+                }
+                assert!(!e.on_key(vk, scan, false, true, &mut out));
+                assert!(e.on_local_move(&hit(1919, 540), &mut out));
+                out.clear();
+                assert!(e.on_key(vk, scan, false, true, &mut out));
+                assert!(e.on_key(vk, scan, false, true, &mut out));
+                assert!(!e.on_key(vk, scan, false, false, &mut out), "{code}");
+                assert_eq!(out, [key(code, true), key(code, true), key(code, false)]);
+                // Pressed anew it is the client's alone.
+                assert!(e.on_key(vk, scan, false, true, &mut out));
+                assert!(e.on_key(vk, scan, false, false, &mut out));
+            }
+        }
     }
 
     #[test]
