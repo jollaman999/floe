@@ -1552,7 +1552,24 @@ struct Desk {
     /// The buttons an input helper was told of as let go of
     /// ([`HelperNote::HoldsButton`]) and did not answer for yet.
     unheard: Vec<Unheard>,
+    /// The clients where a button went in nowhere, as the input helper hung or
+    /// was gone: what is typed on after it ([`Desk::is_away`]).
+    away: Vec<Away>,
 }
+
+/// See [`Desk::away`].
+struct Away {
+    name: String,
+    /// When a key or a button was pressed last.
+    last: Instant,
+    /// When the first key was left out.
+    since: Option<Instant>,
+}
+
+/// How long after the last key another one is typed on with it, for [`Away`],
+/// and how long that is waited for at most.
+const TYPES_ON: Duration = Duration::from_secs(1);
+const ALL_OF_IT: Duration = Duration::from_secs(5);
 
 /// Until when what is typed is for the user's Floe `user` by the last word of its
 /// client's input helper ([`Hub::vouches`]).
@@ -1734,6 +1751,35 @@ impl Desk {
         (self.dead.iter()).any(|(n, p)| *p == press && n.eq_ignore_ascii_case(name))
     }
 
+    /// Whether the key `code`, pressed now for session `id` of client `name`, is
+    /// typed on after a button that went in nowhere: that was to say which window
+    /// it is for. Not one that is for no window, as with Win or Alt and Tab, nor
+    /// Shift and the like, which may be held for the next button.
+    fn is_away(&mut self, id: Option<u64>, name: &str, code: u32) -> bool {
+        if self.away.is_empty() {
+            return false;
+        }
+        let past = |a: &Away| {
+            a.last.elapsed() >= TYPES_ON || a.since.is_some_and(|s| s.elapsed() >= ALL_OF_IT)
+        };
+        self.away.retain(|a| !past(a));
+        let down = |codes: [u32; 2]| {
+            let its = |code| id.is_some_and(|id| self.has_down(id, Press::Key(code)));
+            codes.into_iter().any(its)
+        };
+        let switches = down([125, 126]) || down([56, 100]) && code == 15;
+        let goes = switches || HELD_WITH.contains(&code) || SHIFTS.contains(&code);
+        let of = |a: &&mut Away| a.name.eq_ignore_ascii_case(name);
+        let Some(a) = self.away.iter_mut().find(of) else {
+            return false;
+        };
+        a.last = Instant::now();
+        if !goes {
+            a.since.get_or_insert(a.last);
+        }
+        !goes
+    }
+
     /// Whether `msg`, for client `name`, lets go of what went nowhere: the hub
     /// may have the client let go of it ([`Hub::tell_user_left`]).
     fn ends_dead(&self, name: &str, msg: &Msg) -> bool {
@@ -1749,6 +1795,9 @@ impl Desk {
         let Some((press, down)) = Press::of(msg) else {
             return false;
         };
+        if down && matches!(press, Press::Button(_)) {
+            self.away.retain(|a| !a.name.eq_ignore_ascii_case(name));
+        }
         let same = |(n, p): &(String, Press)| *p == press && n.eq_ignore_ascii_case(name);
         let Some(i) = self.dead.iter().position(same) else {
             // Escape calls the drag off, and tells of nothing that is typed.
@@ -1761,10 +1810,11 @@ impl Desk {
                     n.eq_ignore_ascii_case(name)
                         && matches!(p, Press::Key(c) if HELD_WITH.contains(c))
                 });
-            if mutes || alone {
+            let away = matches!(press, Press::Key(code) if new && self.is_away(id, name, code));
+            if mutes || alone || away {
                 self.dead.push((name.to_owned(), press));
             }
-            return mutes || alone;
+            return mutes || alone || away;
         };
         if !down {
             self.dead.swap_remove(i);
@@ -5719,6 +5769,10 @@ struct Pressed {
     left: Option<Instant>,
     /// When each of `presses` was pressed.
     began: BTreeMap<Press, Instant>,
+    /// The last button pressed is that many of them, 0 for none, and when a key
+    /// or a button was pressed last.
+    clicked: u64,
+    pressed: Option<Instant>,
     /// Those of them that an earlier session was sent, which the user's Floe may
     /// be told of: it had them itself, or the helper that did vouched for what
     /// was in front then ([`Hub::vouched`]). That one's word is gone with it.
@@ -5861,6 +5915,12 @@ impl Pressed {
         let Some((press, down)) = press else {
             return;
         };
+        if down {
+            self.pressed = Some(made);
+            if matches!(press, Press::Button(_)) {
+                self.clicked = self.sent;
+            }
+        }
         let was = self.presses.iter().position(|p| p.0 == press);
         if down && !was.is_some_and(|i| self.presses[i].1) {
             self.began.insert(press, made);
@@ -5978,6 +6038,7 @@ impl Pressed {
         let doubt = |&(_, down, at): &(Press, bool, u64)| down && at > self.said_in && at <= ended;
         if waiting.is_empty()
             || waiting.iter().any(|w| w.press.button.is_some())
+            || self.clicked > self.said_in
             || self.presses.iter().any(doubt)
         {
             return Vec::new();
@@ -6111,6 +6172,12 @@ impl Pressed {
         self.waiting.clear();
         for w in c.waiting {
             self.sent += 1;
+            if w.press.down {
+                self.pressed = Some(w.at);
+                if w.press.button.is_some() {
+                    self.clicked = self.sent;
+                }
+            }
             self.waiting.push_back(Waits { n: self.sent, ..w });
         }
         self.goes_on = Some(self.sent);
@@ -9318,6 +9385,7 @@ where
             passed.extend(p.presses.extract_if(.., |p| p.1));
         }
         let (mut began, mut users) = (BTreeMap::new(), BTreeSet::new());
+        let mut away = None;
         for p in &mut desk.pressed {
             if p.session != id
                 && p.name.eq_ignore_ascii_case(&m.name)
@@ -9339,16 +9407,28 @@ where
                 // another window than the one in front, or an administrator's.
                 // What was not for the user's Floe is for the next helper, which
                 // looks itself at what is in front.
-                let next = carries && carried.is_none() && left(p);
+                // Nor what is typed after a button that does not: that was to
+                // say which window it is for.
+                let lost = !p.user && other.is_none_or(|o| o.hangs) && p.clicked > p.said_in;
+                let first = p.waiting.front().map(|w| w.n);
+                let typed = lost && first.is_none_or(|first| first > p.clicked);
+                let next = carries && carried.is_none() && left(p) && !typed;
                 // Nor what came after a helper that proved itself last said
                 // that the user's own windows are in front.
                 let said = self.vouched_till_now(p.session);
                 let user = !helper
+                    && !typed
                     && m.dragging.is_none()
                     && other.is_none_or(|o| o.hangs)
                     && p.goes_to_user(front.as_ref(), said);
-                if takes_late && (next || user) {
-                    let first = p.waiting.front().map(|w| w.n);
+                let handed = takes_late && (next || user);
+                if lost
+                    && !handed
+                    && let Some(last) = p.pressed.filter(|at| at.elapsed() < TYPES_ON)
+                {
+                    away = Some(last);
+                }
+                if handed {
                     if next {
                         carried = p.carried();
                     } else {
@@ -9400,6 +9480,14 @@ where
                 p.waiting.clear();
                 p.held = None;
             }
+        }
+        if let Some(last) = away {
+            desk.away.retain(|a| !a.name.eq_ignore_ascii_case(&name));
+            desk.away.push(Away {
+                name: name.clone(),
+                last,
+                since: None,
+            });
         }
         let goes_on = carried.is_some();
         let mut lates = match carried {
@@ -21209,6 +21297,101 @@ mod tests {
     /// Whether the user's Floe heard first that Ctrl is up, the keys it got, and the
     /// wheel turns.
     type LeftByOne = (bool, Vec<(u32, bool)>, usize);
+
+    /// An input helper is killed with an administrator's window in front, a button
+    /// pressed then and keys typed on after it, until well after the next helper is
+    /// there. That one comes once the button is too old to go in. Then key 37, after
+    /// another click or a while: the presses the user's Floe and that helper got.
+    fn typed_on_after_a_click(again: bool, round: u32) -> Option<(Vec<Press>, Vec<Press>)> {
+        let name = format!("after-a-click-{again}-{round}");
+        let (script, addr, watch, _pins) = placed_a_keeping(&name);
+        let held = Identity::generate().unwrap();
+        let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE | KEEPALIVE_STROKES;
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, bits);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let comes = || {
+            let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+            h.send(&h.helper_proof(&held, "a")).unwrap();
+            assert!(told_proven(&mut h).unwrap(), "its proof was not taken");
+            h.send(&note(HelperNote::Own(false))).unwrap();
+            let vouches = Says::new(0);
+            let socket = punch_saying(&h, addr, bits, vouches.clone());
+            thread::sleep(Duration::from_millis(20));
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            (answering_held(h, &Arc::default(), false), socket, vouches)
+        };
+        let ((helper, helper_say), _socket, _vouches) = comes();
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        says(&user_say, front_told(0, 0));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        thread::sleep(PING_QUICK * 2);
+        ends(&helper_say);
+        let mut to_user = until_it_is_gone(&user);
+        let click = || {
+            for down in [true, false] {
+                script.send(Input::Button(BUTTON_LEFT, down)).unwrap();
+            }
+        };
+        let types = |code: u32| {
+            for down in [true, false] {
+                script.send(Input::Key(code + 0x100, code, down)).unwrap();
+            }
+        };
+        click();
+        let (mut next, mut last, mut longest) = (None, Instant::now(), Duration::ZERO);
+        for i in 0..40 {
+            types(30 + i % 6);
+            thread::sleep(Duration::from_millis(50));
+            if i == 28 {
+                next = Some(comes());
+            }
+            longest = longest.max(last.elapsed());
+            last = Instant::now();
+        }
+        let next = next.unwrap();
+        if again {
+            click();
+        } else {
+            thread::sleep(TYPES_ON + Duration::from_millis(100));
+        }
+        types(37);
+        let mut to_next = Vec::new();
+        wait_got(&next.0.0, 5, |m| {
+            to_next.push(m);
+            downs_of(&to_next).contains(&Press::Key(37)).then_some(())
+        });
+        to_user.extend(all_within(&user, 0));
+        (longest < TYPES_ON / 2).then(|| (downs_of(&to_user), downs_of(&to_next)))
+    }
+
+    fn downs_of(all: &[Msg]) -> Vec<Press> {
+        let late = |m: &Msg| match m {
+            Msg::Late { presses, .. } => presses
+                .iter()
+                .filter(|p| p.down)
+                .map(|p| p.button.map_or(Press::Key(p.code), |b| Press::Button(b.0)))
+                .collect(),
+            m => Vec::from_iter(Press::of(m).filter(|p| p.1).map(|p| p.0)),
+        };
+        all.iter().flat_map(late).collect()
+    }
+
+    /// That button was to say which window it is for, and that never heard of it.
+    #[test]
+    fn what_is_typed_on_after_a_click_that_is_too_old_goes_in_nowhere() {
+        let (click, key) = (Press::Button(BUTTON_LEFT), Press::Key(37));
+        for (again, goes) in [(true, vec![click, key]), (false, vec![key])] {
+            if let Some(got) = in_time(|round| typed_on_after_a_click(again, round)) {
+                assert_eq!(got, (vec![], goes), "clicked again: {again}");
+            }
+        }
+    }
 
     /// An input helper goes on with the numbers of the one before it and puts in what
     /// was typed since that one was gone. Then it hangs, and is gone with `dies`, with
