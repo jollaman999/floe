@@ -1504,8 +1504,13 @@ pub(crate) mod tests {
             offer(&link, 7, text("offer"));
             thread::sleep(Duration::from_millis(100));
             gated.0.deliver(g, text(copied));
-            thread::sleep(Duration::from_millis(100));
-            assert_eq!(gated.0.peer_clear(fp("offer")), goes, "{copied}");
+            let until = Instant::now() + Duration::from_millis(if goes { 5000 } else { 100 });
+            let mut went = false;
+            while !went && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+                went = gated.0.peer_clear(fp("offer"));
+            }
+            assert_eq!(went, goes, "{copied}");
         }
     }
 
