@@ -1840,6 +1840,7 @@ impl Sessions {
         };
         p.map_or(0, |p| {
             p.dragging = on.is_some();
+            p.helper_lost &= !p.dragging;
             // The button went there before the drag was known to.
             if p.dragging && p.button() {
                 p.doubted = p.sent;
@@ -5494,6 +5495,10 @@ struct Pressed {
     kept: bool,
     /// A drag of files is on there.
     dragging: bool,
+    /// The input helper that helped with that drag ([`Hub::helps_drag`]) is
+    /// gone: Windows drops what lets go of what is held still, too, and the next
+    /// one is to hear of it with the mouse at rest as well.
+    helper_lost: bool,
     /// The last of them sent during a drag of files: Windows may not have
     /// heard of those, though they went in (see [`Pressed::went_in`]). 0 for
     /// none.
@@ -5558,7 +5563,7 @@ impl Pressed {
         }
         self.sent += 1;
         self.left = None;
-        if self.dragging {
+        if self.dragging || self.helper_lost && self.presses.iter().any(|p| p.1) {
             self.doubted = self.sent;
         }
         let mut late = LatePress {
@@ -5649,6 +5654,7 @@ impl Pressed {
         for p in &mut self.presses {
             p.1 = false;
         }
+        self.helper_lost = false;
         self.left = Some(Instant::now());
     }
 
@@ -9309,6 +9315,14 @@ where
             .any(|p| p.session == id && p.late_since().is_some())
     }
 
+    /// Whether the user's Floe `id` let go of some in a drag that the next input
+    /// helper is to hear of ([`Pressed::helper_lost`]).
+    fn leaves_drag(&self, id: u64) -> bool {
+        let desk = lock(&self.motions.desk);
+        let mut of = desk.pressed.iter().filter(|p| p.session == id);
+        of.any(|p| p.helper_lost && p.presses.iter().any(|p| !p.1))
+    }
+
     /// Whether a key or a button is down by session `id`.
     fn holds_some(&self, id: u64) -> bool {
         lock(&self.motions.desk)
@@ -10016,7 +10030,13 @@ where
                 && was.told
             {
                 let (user, helper) = was.pair;
-                if !self.members.iter().any(|m| m.id == helper) && !was.down.is_empty() {
+                let gone = !self.members.iter().any(|m| m.id == helper);
+                if gone {
+                    let mut desk = lock(&self.motions.desk);
+                    let its = desk.pressed.iter_mut().find(|p| p.session == user);
+                    its.into_iter().for_each(|p| p.helper_lost = true);
+                }
+                if gone && !was.down.is_empty() {
                     // The next one lets go of what this one held down there,
                     // wherever the cursor is: nothing is to drop then.
                     log!(
@@ -10737,7 +10757,8 @@ where
                 for h in self.members.iter_mut().filter(|h| h.slot == Some(slot)) {
                     h.handed = to_user && h.id == p.id && h.proven && h.hangs && vouched;
                 }
-                if waited || self.leaves_some(p.id) || !self.for_helper.is_empty() {
+                let left = !to_user && self.leaves_drag(p.id);
+                if waited || left || self.leaves_some(p.id) || !self.for_helper.is_empty() {
                     self.shared.live.goes_now();
                 }
                 if to_user {
@@ -15116,6 +15137,73 @@ mod tests {
         wait_got(&helper, 2, |m| (m == key(48, true)).then_some(()));
         let to_user = all_within(&two.a, 300);
         assert!(!to_user.iter().any(|m| matches!(m, Msg::Key { .. })));
+    }
+
+    /// The input helper stops in front of a UAC prompt in the middle of a drag of
+    /// files, and Windows drops what the user's Floe lets go of there. The next
+    /// helper, there by then or not yet, is told of that with the mouse still:
+    /// once, and not while the user holds it.
+    #[test]
+    fn what_a_drag_left_down_is_let_go_of_by_the_next_helper_with_the_mouse_still() {
+        let drags = |relayed: bool, before: bool| {
+            let case = format!("relayed {relayed}, let go of before the next one {before}");
+            let two = two_clients(&format!("drag-helper-{relayed}-{before}"), false, true);
+            match relayed {
+                true => two.relayed_from_b(),
+                false => two.drag_onto_a("one.txt"),
+            };
+            let ctrl = |down| two.script.send(Input::Key(0xA2, 0x1D, down)).unwrap();
+            ctrl(true);
+            let at_user = |down| {
+                let ctrl = Msg::Key { code: 29, down };
+                wait_got(&two.a, 5, |m| (m == ctrl).then_some(()));
+            };
+            at_user(true);
+            let held = Identity::generate().unwrap();
+            let hears = || {
+                let (h, socket, says_own) = proved_helper_at(&two, &held);
+                let (helper, say) = answering(h);
+                lock(&say).send(&note(HelperNote::Hears)).unwrap();
+                wait_got(&helper, 5, |m| (m == note(HelperNote::On)).then_some(()));
+                says(&say, Msg::Turn { mine: true });
+                (helper, say, socket, says_own)
+            };
+            let first = hears();
+            wait_got(&first.0, 5, |m| (m == holds_left(true)).then_some(()));
+            ends(&first.1);
+            let let_go = || {
+                let up = Input::Button(BUTTON_LEFT, false);
+                two.script.send(up).unwrap();
+                ctrl(false);
+                at_user(false);
+            };
+            thread::sleep(Duration::from_millis(300));
+            if before {
+                let_go();
+            }
+            let next = hears();
+            let holds_ctrl = note(HelperNote::HoldsKey {
+                code: 29,
+                down: false,
+            });
+            let ups = [holds_left(false), holds_ctrl];
+            if !before {
+                let all = all_within(&next.0, 700);
+                assert!(!all.iter().any(|m| ups.contains(m)), "{case}: {all:?}");
+                let_go();
+            }
+            let all = all_within(&next.0, 2500);
+            for up in &ups {
+                let told = all.iter().filter(|m| *m == up).count();
+                assert_eq!(told, 1, "{case}: {up:?} in {all:?}");
+            }
+        };
+        let drags = &drags;
+        thread::scope(|s| {
+            for (relayed, before) in [(false, false), (false, true), (true, false), (true, true)] {
+                s.spawn(move || drags(relayed, before));
+            }
+        });
     }
 
     /// The two sides take turns: the user's Floe has the turn and gets the
