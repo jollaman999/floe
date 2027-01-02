@@ -17649,6 +17649,9 @@ mod tests {
             thread::sleep(Duration::from_millis(20) + Duration::from_micros(round * 130));
             ends(&helper_say);
             typer.join().unwrap();
+            let by_helper = all_within(&helper, 0);
+            let by_helper = by_helper.iter().filter(|m| matches!(m, Msg::Key { .. }));
+            let by_helper = by_helper.count() as u64;
             let (mut first, mut in_late, mut direct) = (None, 0, 0);
             for m in all_within(&user, 400) {
                 match m {
@@ -17662,10 +17665,11 @@ mod tests {
                     _ => {}
                 }
             }
-            // The helper answered for those before the first of them.
-            let all = first.map_or(0, |f| f - 1) + in_late + direct;
+            // The helper answered for those before the first of them; for all it
+            // got where there are none.
+            let all = first.map_or(by_helper, |f| f - 1) + in_late + direct;
             if all != typed {
-                bad.push((round, first, in_late, direct));
+                bad.push((round, by_helper, first, in_late, direct));
             }
         }
         assert!(bad.is_empty(), "{bad:?}");
