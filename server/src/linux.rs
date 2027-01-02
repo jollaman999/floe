@@ -691,6 +691,8 @@ struct Active {
     /// The keys (evdev codes) that went down since then and are no one's so
     /// far ([`typed_to_no_one`]), in order.
     typed: Vec<u32>,
+    /// See [`WentUp`].
+    went_up: WentUp,
 }
 
 /// A capture that was let go of with the cursor put `at` there. Until the
@@ -883,6 +885,41 @@ struct Kept {
 /// capture goes on, and acts on: the modifiers and the locks, and Escape,
 /// whose going up ends a drag.
 const KEPT_BY_DESKTOP: [u32; 12] = [1, 29, 42, 54, 56, 58, 69, 70, 97, 100, 125, 126];
+
+/// The keys (evdev codes) that were down as a capture began and went up while
+/// it went on: the capture got that, and KWin tells the window they went down
+/// in nothing of it, which has them down until they are pressed again. Once
+/// the capture is over they are pressed and let go of there through the
+/// RemoteDesktop session, where there is one: KWin tells no window of a key
+/// going down that it has down already, and tells it of the key going up.
+/// Its own device may not let go of a key it did not press.
+#[derive(Default)]
+struct WentUp(Vec<u32>);
+
+/// Ctrl, Shift and Alt, left and right: the keys held while the cursor goes
+/// over. Pressed once more where the desktop did have them up, they do
+/// nothing; a letter would be typed, and the Windows key opens the launcher.
+const GIVEN_BACK: [u32; 6] = [29, 97, 42, 54, 56, 100];
+
+impl WentUp {
+    /// The key `code` went `down` or up while the cursor was on a client, and
+    /// the engine `took` it for that one or did not: one that it did not take
+    /// going up was pressed here before.
+    fn key(&mut self, code: u32, down: bool, took: bool) {
+        self.0.retain(|&c| c != code);
+        if !down && !took && GIVEN_BACK.contains(&code) {
+            self.0.push(code);
+        }
+    }
+
+    /// The capture is over: the desktop hears of them, and none is left.
+    fn give_back(&mut self) {
+        let now = Instant::now();
+        for code in self.0.drain(..) {
+            remote_desktop::tap(code, now);
+        }
+    }
+}
 
 /// Whether the key with evdev `code`, which the capture got while the cursor
 /// was back on the server already, is lost: it went down, the engine did not
@@ -1107,6 +1144,7 @@ impl Capturer {
             slid: (0.0, 0.0),
             late: None,
             typed: Vec::new(),
+            went_up: WentUp::default(),
             roots,
             zones: Vec::new(),
             barriers: Vec::new(),
@@ -1305,6 +1343,7 @@ impl Capturer {
                 Ok(()) => a.late = Some(Late::new((x, y))),
                 Err(e) => log!("releasing the capture: {e}"),
             }
+            a.went_up.give_back();
             // Typed to the capture, with the cursor here already: they go
             // in now, each once and let go of at once.
             let typed = std::mem::take(&mut a.typed);
@@ -1348,6 +1387,7 @@ impl Capturer {
             && a.kept.take().is_some()
         {
             a.typed.clear();
+            a.went_up.give_back();
             crate::sink::KEEPS.free();
         }
     }
@@ -1587,6 +1627,7 @@ impl Capturer {
                     // The compositor ended the capture on its own.
                     a.activation = None;
                     log!("the compositor ended the capture");
+                    a.went_up.give_back();
                     a.engine.release(&mut self.out);
                     self.flush();
                 }
@@ -1756,6 +1797,7 @@ impl Capturer {
                                 Ok(()) => a.late = Some(Late::new(warp)),
                                 Err(e) => log!("releasing the capture: {e}"),
                             }
+                            a.went_up.give_back();
                         }
                         (None, _) => {}
                     }
@@ -1973,7 +2015,11 @@ impl Capturer {
                     self.stats.keys += 1;
                     let down = k.state == ei::keyboard::KeyState::Press;
                     // libei keys are evdev codes, which `Msg::Key` carries as is.
+                    let remote = a.engine.is_remote();
                     let taken = a.engine.on_evdev_key(k.key, down, &mut self.out);
+                    if remote && remote_desktop::on_kwin() {
+                        a.went_up.key(k.key, down, taken);
+                    }
                     let waits = a.clicked.until.is_some() || a.kept.is_some();
                     if waits && typed_to_no_one(k.key, down, taken) && !a.typed.contains(&k.key) {
                         a.typed.push(k.key);
@@ -2125,6 +2171,33 @@ mod tests {
         assert_eq!(of(Side::Top, 0), Some(vec![(0, -2160)]));
         assert_eq!(of(Side::Left, 0), Some(vec![(-7680, 0)]));
         assert_eq!(of(Side::Bottom, 1), Some(vec![(7680, 0), (0, 2160)]));
+    }
+
+    #[test]
+    fn keys_that_went_up_during_a_capture_and_were_down_before_it_are_kept_for_its_end() {
+        let mut w = WentUp::default();
+        // Pressed on a client and let go of there: the client's.
+        w.key(30, true, true);
+        w.key(30, false, true);
+        assert!(w.0.is_empty());
+        // Down before the capture: its going up is all the capture gets.
+        w.key(29, false, false);
+        w.key(42, false, false);
+        assert_eq!(w.0, [29, 42]);
+        // Pressed again meanwhile, it is down here as the desktop has it.
+        w.key(29, true, true);
+        assert_eq!(w.0, [42]);
+        w.key(29, false, true);
+        assert_eq!(w.0, [42]);
+        // Told twice, it is let go of once.
+        w.key(42, false, false);
+        assert_eq!(w.0, [42]);
+        // Not a key that does something when it is pressed once more.
+        w.key(125, false, false);
+        w.key(31, false, false);
+        assert_eq!(w.0, [42]);
+        w.give_back();
+        assert!(w.0.is_empty());
     }
 
     #[test]
