@@ -5726,9 +5726,9 @@ struct Pressed {
     /// typed ([`Pressed::is_surely_own`]).
     surely: bool,
     /// It goes on with the word of the one before it ([`Pressed::carries_on`]),
-    /// and its user's Floe may have nothing of that: until all of it went in,
-    /// and it counts anew ([`Hub::answered`]).
-    goes_on: bool,
+    /// and its user's Floe may have nothing of that: until all that the one before
+    /// left went in, up to this number, and it counts anew ([`Hub::answered`]).
+    goes_on: Option<u64>,
 }
 
 /// What the next input helper goes on with in place of one that is gone: its
@@ -5917,7 +5917,7 @@ impl Pressed {
         self.word = word;
         self.base = self.sent;
         self.keeps &= word.is_some();
-        self.goes_on = false;
+        self.goes_on = None;
         if let Some(word) = word {
             out.send(Msg::Helper(HelperNote::Word { word, sent: 0 }));
         }
@@ -6087,7 +6087,6 @@ impl Pressed {
         self.word = Some(c.word);
         self.worded = None;
         self.keeps = false;
-        self.goes_on = true;
         self.held = None;
         self.waited = c.waited;
         // The first of them is the next this session is sent.
@@ -6097,6 +6096,7 @@ impl Pressed {
             self.sent += 1;
             self.waiting.push_back(Waits { n: self.sent, ..w });
         }
+        self.goes_on = Some(self.sent);
         lates(c.word, self.base, &self.waiting, LATE_AT_ONCE)
     }
 
@@ -9258,6 +9258,7 @@ where
                 p.held = None;
             }
         }
+        let goes_on = carried.is_some();
         let mut lates = match carried {
             Some(c) => desk.of(id, &m.name).carries_on(c),
             None => Vec::new(),
@@ -9297,6 +9298,10 @@ where
                 }
             }
             m.out.send(late);
+        }
+        if goes_on {
+            // For it to count anew soon ([`Hub::answered`]).
+            let _ = m.out.tx.send(Event::PingNow);
         }
         if !helper {
             // None of them goes in where it does not know which did: the next
@@ -9703,8 +9708,9 @@ where
             p.went_in(presses);
             p.said_in = p.said_in.max(presses);
             // What the one before it left went in: from here on it is as one
-            // that came with nothing left to it.
-            if p.goes_on && p.known == p.sent && m.helper {
+            // that came with nothing left to it. Not only once nothing else is on
+            // the way: someone who types on may leave no such moment.
+            if p.goes_on.is_some_and(|left| p.known >= left) && m.helper {
                 let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&m.name);
                 let user = self.members.iter().find(user);
                 p.keeps = user.is_some_and(Member::keeps) && (!m.proven || m.vouch_own);
@@ -20705,6 +20711,10 @@ mod tests {
         }
     }
 
+    /// Whether the user's Floe heard first that Ctrl is up, the keys it got, and the
+    /// wheel turns.
+    type LeftByOne = (bool, Vec<(u32, bool)>, usize);
+
     /// An input helper goes on with the numbers of the one before it and puts in what
     /// was typed since that one was gone. Then it hangs, and is gone with `dies`, with
     /// the user's own window in front all along, or a UAC prompt with `prompt` by the
@@ -20712,11 +20722,13 @@ mod tests {
     /// until then, and the wheel turns. What the user's Floe got of what the helper
     /// has not answered for: whether it heard first that Ctrl is up, the keys, and
     /// the wheel turns. None if the input went on to the user's Floe before that
-    /// helper came.
+    /// helper came. How long after it was told to go on it counted anew is added to
+    /// `anew`.
     fn left_by_one_that_went_on(
         (dies, held_key, prompt): (bool, bool, bool),
         round: u32,
-    ) -> Option<(bool, Vec<(u32, bool)>, usize)> {
+        anew: &mut Vec<Duration>,
+    ) -> Option<LeftByOne> {
         let name = format!("gone-after-going-on-{dies}-{held_key}-{prompt}-{round}");
         let (script, addr, watch, _pins) = placed_a_keeping(&name);
         let held = Identity::generate().unwrap();
@@ -20762,7 +20774,17 @@ mod tests {
         if to_user.iter().any(|m| matches!(m, Msg::Enter { .. })) {
             return None;
         }
-        let got = keys(&all_within(&next, 0));
+        let (mut late, mut got) = (None, Vec::new());
+        for (at, m) in next.try_iter() {
+            let m = m.unwrap();
+            match (&m, late) {
+                (Msg::Late { .. }, _) => late = Some(at),
+                (Msg::Helper(HelperNote::Word { .. }), Some(late)) => anew.push(at - late),
+                _ => {}
+            }
+            got.push(m);
+        }
+        let got = keys(&got);
         assert_eq!(got[..2], [(18, true), (18, false)]);
         assert_eq!(got[2..], [(29, true)][..usize::from(held_key)]);
         assert_eq!(keys(&to_user), []);
@@ -20800,23 +20822,123 @@ mod tests {
         Some((up.is_some() && up < late, keys(&all), wheels))
     }
 
+    /// An input helper goes on with the numbers of the one before it, and answers a
+    /// ping `after` it came. With `stays` it answers the next ones at once, but only
+    /// ever for what went before the first. A key goes down or up every `every`
+    /// meanwhile. How many pings it was sent in the second from when it was told to
+    /// go on, and how long after that it counted anew.
+    /// None if the input went on to the user's Floe before that helper came.
+    fn pings_of_one_that_goes_on(
+        (stays, after, every): (bool, Duration, Duration),
+        round: u32,
+    ) -> Option<(usize, Option<Duration>)> {
+        let name = format!("goes-on-pings-{stays}-{}-{round}", after.as_millis());
+        let (script, addr, watch, _pins) = placed_a_keeping(&name);
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let (mut h, _first_socket, _first_vouches) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (first, first_say) = answering(h);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        says(&user_say, front_told(0, 0));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&first, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        thread::sleep(PING_QUICK * 2);
+        ends(&first_say);
+        let mut to_user = until_it_is_gone(&user);
+        says(&user_say, front_told(0, 1));
+        let press = |code, down| script.send(Input::Key(0x45, code, down)).unwrap();
+        press(18, true);
+        press(18, false);
+
+        let (mut h, _next_socket, _next_vouches) = proved_helper(addr, &held, true);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (mut reader, writer) = h.split();
+        let pings = Arc::new(Mutex::new(Vec::new()));
+        let noted = pings.clone();
+        let mut last = 0;
+        let recv = move || {
+            Ok(match reader.recv()? {
+                Msg::Ping { t_us } if t_us != proto::TAIL_PING => {
+                    lock(&noted).push(Instant::now());
+                    if !stays || last == 0 {
+                        thread::sleep(after);
+                        last = t_us;
+                    }
+                    Msg::Ping { t_us: last }
+                }
+                m => m,
+            })
+        };
+        let (next, _next_say) = answering_front(recv, writer, true, Arc::default());
+        let until = Instant::now() + LATE_MOST + Duration::from_millis(500);
+        while Instant::now() < until {
+            press(19, true);
+            thread::sleep(every);
+            press(19, false);
+            thread::sleep(every);
+        }
+        to_user.extend(all_within(&user, 0));
+        if to_user.iter().any(|m| matches!(m, Msg::Enter { .. })) {
+            return None;
+        }
+        let all: Vec<_> = next.try_iter().collect();
+        let at = |f: fn(&Msg) -> bool| {
+            let m = all.iter().rev().find(|(_, m)| m.as_ref().is_ok_and(f));
+            m.map(|(at, _)| *at)
+        };
+        let told = at(|m| matches!(m, Msg::Late { .. }))?;
+        let word = at(|m| matches!(m, Msg::Helper(HelperNote::Word { .. })));
+        let in_it = |at: &&Instant| **at >= told && **at < told + Duration::from_secs(1);
+        let pings = lock(&pings).iter().filter(in_it).count();
+        Some((pings, word.filter(|at| *at > told).map(|at| at - told)))
+    }
+
+    #[test]
+    fn a_helper_that_went_on_counts_anew_while_more_is_typed_and_is_not_asked_on_and_on() {
+        let ms = Duration::from_millis;
+        // It answers later than the next key comes: there is always one on the way.
+        let far = in_time(|round| {
+            let got = pings_of_one_that_goes_on((false, ms(30), ms(15)), round)?;
+            (got.1.is_none_or(|anew| anew < PING_QUICK) || round == 2).then_some(got)
+        });
+        if let Some((_, anew)) = far {
+            assert!(anew.is_some_and(|t| t < PING_QUICK), "{anew:?}");
+        }
+        // One that does not get on with what it is sent, and answers all the same.
+        if let Some((pings, _)) = in_time(|n| pings_of_one_that_goes_on((true, ms(30), ms(5)), n)) {
+            assert!(pings < 30, "{pings} pings in a second");
+        }
+    }
+
     #[test]
     fn what_a_helper_was_sent_last_that_went_on_for_the_one_before_is_not_lost() {
         let typed = vec![(19, true), (19, false)];
+        let mut anew = Vec::new();
+        let mut run = |case| in_time(|round| left_by_one_that_went_on(case, round, &mut anew));
         for dies in [true, false] {
-            let case = (dies, false, false);
-            if let Some(got) = in_time(|round| left_by_one_that_went_on(case, round)) {
+            if let Some(got) = run((dies, false, false)) {
                 assert_eq!(got, (false, typed.clone(), 0), "dies {dies}");
             }
-            let case = (dies, false, true);
-            if let Some((_, got, _)) = in_time(|round| left_by_one_that_went_on(case, round)) {
+            if let Some((_, got, _)) = run((dies, false, true)) {
                 assert!(!got.iter().any(|k| k.0 == 19), "dies {dies}: {got:?}");
             }
         }
         // Ctrl went down by the numbers of the one before, and up by its own.
-        if let Some(got) = in_time(|round| left_by_one_that_went_on((true, true, false), round)) {
+        if let Some(got) = run((true, true, false)) {
             assert_eq!(got, (true, typed, 1));
         }
+        // What it is sent until then is lost if it ends: that is not to
+        // wait for when its next ping is due.
+        let soon = |t: &Duration| *t < PING_QUICK / 2;
+        assert!(anew.is_empty() || anew.iter().any(soon), "{anew:?}");
     }
 
     /// What puts the input in hangs in the helper, and more came meanwhile than
