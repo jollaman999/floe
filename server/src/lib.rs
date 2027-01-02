@@ -18556,7 +18556,10 @@ mod tests {
     fn what_is_typed_before_the_first_word_of_a_helper_waits_for_it() {
         for known in [false, true] {
             for word in [Some(false), Some(true), None] {
-                typed_before_the_first_word(known, word);
+                assert!(
+                    (0..5).any(|n| typed_before_the_first_word(known, word, n)),
+                    "{known}-{word:?}: the word came too late each time"
+                );
             }
         }
     }
@@ -18725,8 +18728,10 @@ mod tests {
         assert_eq!(keys, [&key(32, false)]);
     }
 
-    fn typed_before_the_first_word(known: bool, word: Option<bool>) {
-        let what = format!("{known}-{word:?}");
+    /// False if the word came so late that what was typed before did not wait
+    /// for it ([`FIRST_WORD`]).
+    fn typed_before_the_first_word(known: bool, word: Option<bool>, n: u32) -> bool {
+        let what = format!("{known}-{word:?}-{n}");
         let (script, addr, watch, _pins) = placed_a_keeping(&format!("first-word-{what}"));
         let held = Identity::generate().unwrap();
         if known {
@@ -18749,6 +18754,7 @@ mod tests {
         wait_got(&user, 5, |m| (m == key(32, true)).then_some(()));
 
         let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let proves = Instant::now();
         h.send(&h.helper_proof(&held, "a")).unwrap();
         assert!(told_proven(&mut h).unwrap());
         let _socket = punch_with(&h, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
@@ -18768,6 +18774,7 @@ mod tests {
             h.send(&note(HelperNote::Hears)).unwrap();
             h.send(&Msg::Turn { mine: true }).unwrap();
         }
+        let late = proves.elapsed() >= FIRST_WORD;
         let (helper, _say) = answering_own(h);
         let counts = |m: &Msg| Press::of(m).is_some() || matches!(m, Msg::Wheel { .. });
         let all = [
@@ -18788,7 +18795,9 @@ mod tests {
         };
         let (by_user, by_helper) = (input(&user), input(&helper));
         // The one that is down already is let go of in its turn.
-        if word == Some(false) {
+        if word == Some(false) && late && by_user == all {
+            return false;
+        } else if word == Some(false) {
             // At once, where the input went on before the two were known to
             // share it: the helper would not let go of what is down there.
             let mut all = all.to_vec();
@@ -18802,6 +18811,7 @@ mod tests {
             assert_eq!(by_user, all, "{what}");
             assert_eq!(by_helper, [], "{what}");
         }
+        true
     }
 
     /// What puts the input in hangs in the helper, as in `SendInput`, while
