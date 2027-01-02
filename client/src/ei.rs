@@ -680,10 +680,30 @@ fn join_clipboard(session: &portal::Session) -> Option<Arc<ClipLink>> {
     }
 }
 
+/// The capabilities asked of a seat. mutter takes its absolute pointer away
+/// and gives another when its outputs change, and a button the old one had
+/// down stays down there for good: no other device lets go of it, and the
+/// mouse there cannot either. Its relative pointer stays, so on `mutter` that
+/// one is asked for too, for the buttons (see [`pick`]).
+fn asked_of_seat(mutter: bool) -> reis::enumflags2::BitFlags<DeviceCapability> {
+    let all = DeviceCapability::PointerAbsolute
+        | DeviceCapability::Button
+        | DeviceCapability::Scroll
+        | DeviceCapability::Keyboard;
+    if mutter {
+        all | DeviceCapability::Pointer
+    } else {
+        all
+    }
+}
+
 /// What routing needs to know about a libei device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct DevInfo {
     abs: bool,
+    /// A relative pointer: only asked for where the buttons go through it
+    /// (see [`asked_of_seat`]).
+    rel: bool,
     button: bool,
     scroll: bool,
     keyboard: bool,
@@ -695,7 +715,8 @@ struct DevInfo {
 
 /// Which device an operation goes to: a resumed one with the capability;
 /// for buttons and wheel the absolute pointer is preferred, for a move the one
-/// whose region holds the point.
+/// whose region holds the point. A relative pointer, where there is one, is
+/// there for the buttons.
 fn pick(devs: &[DevInfo], op: &Op) -> Option<usize> {
     let live = || devs.iter().enumerate().filter(|(_, d)| d.resumed);
     match *op {
@@ -716,7 +737,7 @@ fn pick(devs: &[DevInfo], op: &Op) -> Option<usize> {
         }
         Op::Button { .. } => live()
             .filter(|(_, d)| d.button)
-            .max_by_key(|(i, d)| (d.abs, std::cmp::Reverse(*i)))
+            .max_by_key(|(i, d)| (d.rel, d.abs, std::cmp::Reverse(*i)))
             .map(|(i, _)| i),
         Op::Scroll { .. } => live()
             .filter(|(_, d)| d.scroll)
@@ -744,6 +765,7 @@ impl Device {
     fn new(dev: reis::event::Device) -> Device {
         let info = DevInfo {
             abs: dev.has_capability(DeviceCapability::PointerAbsolute),
+            rel: dev.has_capability(DeviceCapability::Pointer),
             button: dev.has_capability(DeviceCapability::Button),
             scroll: dev.has_capability(DeviceCapability::Scroll),
             keyboard: dev.has_capability(DeviceCapability::Keyboard),
@@ -773,6 +795,7 @@ impl Device {
         let mut caps = Vec::new();
         for (on, name) in [
             (i.abs, "absolute"),
+            (i.rel, "relative"),
             (i.button, "button"),
             (i.scroll, "scroll"),
             (i.keyboard, "keyboard"),
@@ -795,10 +818,36 @@ impl Device {
     }
 }
 
+/// The buttons that are down, with what each went down through (`K`).
+struct Pressed<K>(Vec<(u32, K)>);
+
+impl<K> Default for Pressed<K> {
+    fn default() -> Self {
+        Pressed(Vec::new())
+    }
+}
+
+impl<K: Clone> Pressed<K> {
+    /// What button `code` goes through: `picked` as it goes down, and as it
+    /// goes up what it went down through, if that is `there` still. mutter
+    /// counts the presses of each device: a button let go of through another
+    /// one than it was pressed through stays down there.
+    fn through(&mut self, code: u32, down: bool, picked: K, there: impl Fn(&K) -> bool) -> K {
+        let n = self.0.iter().position(|(c, _)| *c == code);
+        let was = n.map(|n| self.0.swap_remove(n).1);
+        if down {
+            self.0.push((code, picked.clone()));
+            return picked;
+        }
+        was.filter(there).unwrap_or(picked)
+    }
+}
+
 /// What both threads use: the devices libei offers and the screen they make.
 #[derive(Default)]
 struct Core {
     devices: Vec<Device>,
+    pressed: Pressed<reis::event::Device>,
     /// The `info` of each of `devices`, kept in step, for routing.
     infos: Vec<DevInfo>,
     /// `None` until libei offers an absolute pointer with regions.
@@ -1101,10 +1150,7 @@ impl Reader {
     }
 
     fn read_ei(&mut self) -> Result<(), String> {
-        let bind = DeviceCapability::PointerAbsolute
-            | DeviceCapability::Button
-            | DeviceCapability::Scroll
-            | DeviceCapability::Keyboard;
+        let bind = asked_of_seat(self.answers.is_some());
         // Ok(0) is "nothing to read"; the end of the socket is an error.
         self.ctx.read().map_err(|e| format!("libei: {e}"))?;
         while let Some(r) = self.ctx.pending_event() {
@@ -1365,12 +1411,24 @@ impl Core {
                 end_frame(conn, self, touched);
                 frame = n;
             }
-            let Some(i) = pick(&self.infos, op) else {
+            let Some(mut i) = pick(&self.infos, op) else {
                 if self.unroutable.insert(op_kind(op)) {
                     log(format!("no resumed {} device, dropping input", op_kind(op)));
                 }
                 continue;
             };
+            if let Op::Button { code, down } = *op {
+                let devices = &self.devices;
+                let at = |d: &reis::event::Device| devices.iter().position(|x| x.dev == *d);
+                let there =
+                    |d: &reis::event::Device| at(d).is_some_and(|n| devices[n].info.resumed);
+                let by = (self.pressed).through(code, down, devices[i].dev.clone(), there);
+                i = at(&by).unwrap_or(i);
+            }
+            if out_of_turn(touched, i) {
+                end_frame(conn, self, touched);
+                frame = n;
+            }
             let dev = &self.devices[i].dev;
             let sent = match *op {
                 Op::MoveTo { x, y } => {
@@ -1413,6 +1471,14 @@ impl Core {
         }
         moves
     }
+}
+
+/// Whether the frames of the devices in `touched`, in the order they were
+/// first written to, are to end before device `i` is written to again: a
+/// device's own are taken at its frame, and what goes through it after
+/// another device's would be there before that.
+fn out_of_turn(touched: &[usize], i: usize) -> bool {
+    touched.last().is_some_and(|&last| last != i) && touched.contains(&i)
 }
 
 /// Whether `b` may not go in the frame `a` is in: libei takes one move, one
@@ -1525,6 +1591,94 @@ mod tests {
 
     fn r(x: i32, y: i32, w: u32, h: u32) -> Rect {
         Rect { x, y, w, h }
+    }
+
+    /// mutter keeps a button down that its absolute pointer had down when
+    /// the outputs changed (found with a file dragged as a monitor went: the
+    /// left button stayed down on the client until floe was stopped). The
+    /// buttons go through its relative pointer, which is asked for there
+    /// only; the moves and the wheel go as before.
+    #[test]
+    fn a_relative_pointer_takes_the_buttons_where_it_was_asked_for() {
+        assert!(asked_of_seat(true).contains(DeviceCapability::Pointer));
+        assert!(!asked_of_seat(false).contains(DeviceCapability::Pointer));
+        assert_eq!(
+            asked_of_seat(true) & !DeviceCapability::Pointer,
+            asked_of_seat(false)
+        );
+        let abs = DevInfo {
+            abs: true,
+            button: true,
+            scroll: true,
+            resumed: true,
+            regions: vec![r(0, 0, 1920, 1080)],
+            ..Default::default()
+        };
+        let rel = DevInfo {
+            rel: true,
+            button: true,
+            scroll: true,
+            resumed: true,
+            ..Default::default()
+        };
+        let button = Op::Button {
+            code: 0x110,
+            down: true,
+        };
+        for devs in [[abs.clone(), rel.clone()], [rel.clone(), abs.clone()]] {
+            let (a, r) = if devs[0].abs { (0, 1) } else { (1, 0) };
+            assert_eq!(pick(&devs, &button), Some(r));
+            assert_eq!(pick(&devs, &Op::Scroll { dx: 0, dy: 120 }), Some(a));
+            assert_eq!(pick(&devs, &Op::MoveTo { x: 10.0, y: 5.0 }), Some(a));
+        }
+        // Not there yet, or gone: as where there is none.
+        let waits = DevInfo {
+            resumed: false,
+            ..rel
+        };
+        assert_eq!(pick(&[abs.clone(), waits], &button), Some(0));
+        assert_eq!(pick(&[abs], &button), Some(0));
+    }
+
+    /// Pressed through the absolute pointer and let go of through the
+    /// relative one, which was asked for between the two, mutter 50 had the
+    /// button down until it went up through the absolute one as well.
+    #[test]
+    fn a_button_goes_up_through_what_it_went_down_through() {
+        let mut p = Pressed::default();
+        let all = |_: &char| true;
+        // The relative pointer is there only after the press.
+        assert_eq!(p.through(0x110, true, 'a', all), 'a');
+        assert_eq!(p.through(0x111, true, 'r', all), 'r');
+        assert_eq!(p.through(0x110, false, 'r', all), 'a');
+        assert_eq!(p.through(0x111, false, 'r', all), 'r');
+        // Up again, or never down: as picked.
+        assert_eq!(p.through(0x110, false, 'r', all), 'r');
+        // What it went down through is gone: no other way is left.
+        assert_eq!(p.through(0x110, true, 'a', all), 'a');
+        assert_eq!(p.through(0x110, false, 'r', |d| *d != 'a'), 'r');
+        // Down twice with no up between: the last one counts.
+        assert_eq!(p.through(0x110, true, 'a', all), 'a');
+        assert_eq!(p.through(0x110, true, 'r', all), 'r');
+        assert_eq!(p.through(0x110, false, 'a', all), 'r');
+        assert!(p.0.is_empty());
+    }
+
+    /// A button that goes through another device than the moves is not to
+    /// get there after a move that came after it: each device's own are
+    /// taken at its frame.
+    #[test]
+    fn what_goes_through_a_device_again_waits_for_the_frames_before_it() {
+        // Wheel and move through device 0, a press between them through 1:
+        // the move would be there before the press.
+        assert!(out_of_turn(&[0, 1], 0));
+        assert!(out_of_turn(&[0, 1, 2], 1));
+        // On through the device written to last, or a device not yet used:
+        // the frames end in the order the devices were first written to.
+        assert!(!out_of_turn(&[0, 1], 1));
+        assert!(!out_of_turn(&[0], 0));
+        assert!(!out_of_turn(&[0], 1));
+        assert!(!out_of_turn(&[], 0));
     }
 
     #[test]
