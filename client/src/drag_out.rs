@@ -55,8 +55,9 @@ const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 const RECENT: Duration = Duration::from_secs(2);
 /// How long after the copy of a drag that crossed was first seen to be all
 /// sent the end of the connection still waits for it ([`Busy::now`]): the
-/// server has yet to take the last of it in.
-const SENT_GRACE: Duration = Duration::from_secs(2);
+/// server has yet to take the last of it in, which took 3.3 s over a link of
+/// 10 Mbit/s.
+const SENT_GRACE: Duration = Duration::from_secs(6);
 /// How long after the cursor came to a border with a button held a drag of
 /// files is seen there at the latest: let go sooner, the button-up waits this
 /// long for it (see [`DragOut::let_go`]). Measured on Windows 11: 25 to 50 ms.
@@ -727,28 +728,42 @@ impl Pointer {
 pub(crate) struct Busy(Arc<Shared>);
 
 impl Busy {
-    /// The server holds a button down here, a drag of files from the server
-    /// is this client's own still, or the copy of one that crossed to the
-    /// server goes out yet, as `going` tells of it, or did so
+    /// The server holds a button down here; a drag of files from the server
+    /// that is this client's own was not dropped yet, or its copy comes in
+    /// still, as `coming` tells of it; or the copy of one that crossed to
+    /// the server goes out yet, as `going` tells of it, or did so
     /// [`SENT_GRACE`] ago. Once its copy is all there the end of the
     /// connection calls nothing of that drag off, and the server does not
-    /// tell of every end of it (called off there with its copy in).
-    pub fn now(&self, going: impl FnOnce(u64) -> bool) -> bool {
-        self.now_at(going, Instant::now())
+    /// tell of every end of it (called off there with its copy in). Nor
+    /// does it cut off a drop whose files are here, which the program they
+    /// were dropped on may read for as long as it likes, or never say it
+    /// is done with.
+    pub fn now(&self, going: impl FnOnce(u64) -> bool, coming: impl Fn(u64) -> bool) -> bool {
+        self.now_at(going, coming, Instant::now())
     }
 
-    fn now_at(&self, going: impl FnOnce(u64) -> bool, at: Instant) -> bool {
-        let id = {
+    fn now_at(
+        &self,
+        going: impl FnOnce(u64) -> bool,
+        coming: impl Fn(u64) -> bool,
+        at: Instant,
+    ) -> bool {
+        let (dropped, crossing) = {
             let seen = lock(&self.0.seen);
-            if seen.buttons != 0 || seen.own.iter().any(|o| o.leases > 0) {
+            let mut own = seen.own.iter().filter(|o| o.leases > 0);
+            if seen.buttons != 0 || own.clone().any(|o| o.button != Button::Up) {
                 return true;
             }
-            match seen.crossing {
-                Some((id, _)) => id,
-                None => return false,
-            }
+            let dropped: Vec<u64> = own.by_ref().map(|o| o.id).collect();
+            (dropped, seen.crossing.map(|(id, _)| id))
         };
-        // Asked without the lock: it takes that of the file copy.
+        // Asked without the lock: they take that of the file copy.
+        if dropped.into_iter().any(coming) {
+            return true;
+        }
+        let Some(id) = crossing else {
+            return false;
+        };
         let going = going(id);
         let mut seen = lock(&self.0.seen);
         match &mut seen.crossing {
@@ -3120,24 +3135,27 @@ mod tests {
         r.settled(exits(0b0001));
         r.msg(Msg::Enter { x: 9, y: 9 });
         let busy = r.out.busy();
-        assert!(!busy.now(|_| true));
+        assert!(!busy.now(|_| true, |_| false));
         r.msg(Msg::Button {
             button: 1,
             down: true,
         });
-        assert!(busy.now(|_| true));
+        assert!(busy.now(|_| true, |_| false));
         r.report(0, &["/a"]);
         r.msg(Msg::DragSend { transfer_id: 7 });
         r.msg(Msg::Leave);
-        assert!(busy.now(|id| id == 7), "its files are on their way");
+        assert!(
+            busy.now(|id| id == 7, |_| false),
+            "its files are on their way"
+        );
         let landed = |transfer_id| Msg::DragLanded {
             transfer_id,
             taken: true,
         };
         r.msg(landed(6));
-        assert!(busy.now(|_| true), "of another drag");
+        assert!(busy.now(|_| true, |_| false), "of another drag");
         r.msg(landed(7));
-        assert!(!busy.now(|_| true));
+        assert!(!busy.now(|_| true, |_| false));
     }
 
     #[test]
@@ -3162,9 +3180,9 @@ mod tests {
             for m in held {
                 r.msg(m.clone());
             }
-            assert!(busy.now(|_| false), "{way}: held");
+            assert!(busy.now(|_| false, |_| false), "{way}: held");
             r.msg(last.clone());
-            assert!(!busy.now(|_| false), "{way}");
+            assert!(!busy.now(|_| false, |_| false), "{way}");
         }
         // Another button is held still.
         let mut r = rig();
@@ -3176,7 +3194,7 @@ mod tests {
             down: true,
         }));
         r.msg(holds(false));
-        assert!(busy.now(|_| false));
+        assert!(busy.now(|_| false, |_| false));
     }
 
     #[test]
@@ -3194,13 +3212,38 @@ mod tests {
         r.msg(Msg::Leave);
         let t = Instant::now();
         let ms = Duration::from_millis;
-        assert!(busy.now_at(|id| id == 7, t), "it goes out");
-        assert!(busy.now_at(|_| false, t + ms(10)), "just sent");
-        assert!(busy.now_at(|_| false, t + SENT_GRACE));
-        assert!(!busy.now_at(|_| false, t + ms(10) + SENT_GRACE));
+        assert!(busy.now_at(|id| id == 7, |_| false, t), "it goes out");
+        assert!(busy.now_at(|_| false, |_| false, t + ms(10)), "just sent");
+        assert!(busy.now_at(|_| false, |_| false, t + SENT_GRACE));
+        assert!(!busy.now_at(|_| false, |_| false, t + ms(10) + SENT_GRACE));
         // Going out again, as one that waited its turn, it counts anew.
-        assert!(busy.now_at(|_| true, t + ms(20) + SENT_GRACE));
-        assert!(busy.now_at(|_| false, t + SENT_GRACE * 2));
-        assert!(!busy.now_at(|_| false, t + SENT_GRACE * 3));
+        assert!(busy.now_at(|_| true, |_| false, t + ms(20) + SENT_GRACE));
+        assert!(busy.now_at(|_| false, |_| false, t + SENT_GRACE * 2));
+        assert!(!busy.now_at(|_| false, |_| false, t + SENT_GRACE * 3));
+    }
+
+    #[test]
+    fn a_drag_from_the_server_is_busy_until_it_is_dropped_and_its_copy_is_in() {
+        let mut r = rig();
+        r.settled(exits(0b0001));
+        let own = r.out.own_drags();
+        let busy = r.out.busy();
+        let button = |down| Msg::Button { button: 1, down };
+        let now = |coming: bool| busy.now(|_| false, |id| coming && id == 0x51);
+        r.drag_files(0x51, &["a"]);
+        let (core, sink) = (own.lease(0x51), own.lease(0x51));
+        assert!(now(false), "its button comes");
+        r.msg(Msg::Enter { x: 9, y: 9 });
+        r.msg(button(true));
+        assert!(now(false), "dragged");
+        r.msg(button(false));
+        drop(core);
+        assert!(now(true), "dropped, its files come yet");
+        // The program it was dropped on never says it is done: the sink's
+        // drag goes on, and its lease with it.
+        assert!(!now(false));
+        assert_eq!(r.owned(), [0x51], "its own still");
+        drop(sink);
+        assert!(!now(true));
     }
 }
