@@ -14000,8 +14000,20 @@ mod tests {
         let (mut reader, mut writer) = client.split_with_input(sock, addr).unwrap();
         reader.set_read_timeout(Some(Duration::from_secs(5)), Duration::ZERO);
         let acks = reader.acks();
-        // Datagrams that came to the client within `d`, as it says every
-        // half a second that it takes them, and answers pings or not.
+        // Another test's keepalives go on for a while after its server is
+        // gone, to a port that this socket may have got by then: a stranger
+        // sends here all the while, and only the server's datagrams count.
+        let stranger = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = took.local_addr().unwrap();
+        thread::spawn(move || {
+            for _ in 0..200 {
+                let _ = stranger.send_to(&[0; proto::MOTION_PACKET_LEN], to);
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        // Datagrams that came to the client from the server within `d`, as it
+        // says every half a second that it takes them, and answers pings or
+        // not.
         let mut within = |d: Duration, answers: bool| {
             let (mut n, since) = (0, Instant::now());
             while since.elapsed() < d {
@@ -14012,7 +14024,8 @@ mod tests {
                         writer.send(&Msg::Pong { t_us: 0 }).unwrap();
                     }
                     let mut buf = [0; 2048];
-                    n += u32::from(took.recv(&mut buf).is_ok());
+                    let from = took.recv_from(&mut buf).map(|(_, from)| from);
+                    n += u32::from(from.is_ok_and(|from| from == addr));
                     thread::sleep(Duration::from_millis(20));
                 }
             }
