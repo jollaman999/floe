@@ -8098,11 +8098,13 @@ where
         }
     }
 
-    /// Whether the input waits for the next input helper in place of `helper`,
-    /// which is gone and said last that another window is in front.
+    /// Whether what the capture sends to `helper` is for the next input helper:
+    /// it is gone and said last that another window is in front, and none was
+    /// waited for long enough. Also before the capture knows that it is gone.
     fn waits_for_other(&self, helper: u64) -> bool {
-        let its = |h: &SeatHeld| h.helper == helper && h.gone.is_some() && !h.over;
-        self.seat_held.as_ref().is_some_and(its)
+        let over = |h: &SeatHeld| h.helper == helper && h.over;
+        !self.members.iter().any(|m| m.id == helper)
+            && !self.seat_held.as_ref().is_some_and(over)
             && (self.vouched(helper)).is_some_and(|v| v.since.is_none() && !v.last)
     }
 
@@ -19531,6 +19533,100 @@ mod tests {
                 "{case:?}: to the next helper"
             );
         }
+    }
+
+    /// A key that the capture sends to the helper as that is gone already, which
+    /// said that another window is in front, and the user's Floe the same or
+    /// nothing. One that is there gets it.
+    #[test]
+    fn what_goes_to_a_helper_that_is_gone_already_is_not_the_users() {
+        for own_ms in [None, Some(0)] {
+            for gone in [true, false] {
+                typed_to_one_gone(own_ms, gone);
+            }
+        }
+    }
+
+    fn typed_to_one_gone(own_ms: Option<u32>, gone: bool) {
+        let case = (own_ms, gone);
+        let name = format!("gone-already-{}-{gone}", own_ms.map_or(-1, i64::from));
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        let key = Identity::generate().unwrap();
+        let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let u = hello(addr, &name, 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, bits);
+        let (user, user_say) = answering(u);
+        says(&user_say, Msg::Turn { mine: true });
+        taken(&script, &user, &user_say);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 10, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+
+        let mut h = hello_as(addr, &name, 1920, 1080, true).0;
+        h.send(&h.helper_proof(&key, &name)).unwrap();
+        assert!(told_proven(&mut h).unwrap());
+        let _socket = punch_with(&h, addr, bits);
+        for m in [
+            note(HelperNote::Own(false)),
+            note(HelperNote::Hears),
+            Msg::Turn { mine: true },
+        ] {
+            h.send(&m).unwrap();
+        }
+        let (helper, helper_say) = answering(h);
+        taken(&script, &helper, &helper_say);
+        let asked = Msg::Helper(HelperNote::AskFront(0));
+        wait_got(&user, 10, |m| (m == asked).then_some(()));
+        if let Some(own_ms) = own_ms {
+            says(&user_say, front_told(0, own_ms));
+        }
+        taken(&script, &user, &user_say);
+
+        // The hub comes to both at once, and the capture hears of neither before.
+        let late = Event::Stuck(Duration::from_millis(600));
+        script.send(Input::Hub(late)).unwrap();
+        if gone {
+            ends(&helper_say);
+            thread::sleep(Duration::from_millis(200));
+        }
+        for down in [true, false] {
+            script.send(Input::Key(0x11E, 30, down)).unwrap();
+        }
+        let stroke = |k| [true, false].map(|down| (Press::Key(k), down));
+        let until = |got: &Got, k: u32| -> Vec<(Press, bool)> {
+            let mut all = Vec::new();
+            wait_got(got, 10, |m| {
+                all.extend(Press::of(&m));
+                (Press::of(&m) == Some((Press::Key(k), false))).then_some(())
+            });
+            all.extend(all_within(got, 300).iter().filter_map(Press::of));
+            all
+        };
+        if !gone {
+            assert_eq!(until(&helper, 30), stroke(30), "{case:?}: to the helper");
+            let users = taken(&script, &user, &user_say);
+            let users: Vec<_> = users.iter().filter_map(Press::of).collect();
+            assert_eq!(users, [], "{case:?}: to the user's Floe");
+            return;
+        }
+        hub_catches_up(&script);
+        let back = || watch.get().cursor == layout::Cursor::Server;
+        wait_for("the cursor back", back);
+        // Its own window is in front there by now: all that is typed is its.
+        says(&user_say, front_told(0, u32::MAX));
+        let mut users = taken(&script, &user, &user_say);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 10, |m| {
+            let there = matches!(m, Msg::Enter { .. });
+            users.push(m);
+            there.then_some(())
+        });
+        let users: Vec<_> = users.iter().filter_map(Press::of).collect();
+        assert_eq!(users, [], "{case:?}: to the user's Floe");
+        for down in [true, false] {
+            script.send(Input::Key(0x121, 33, down)).unwrap();
+        }
+        assert_eq!(until(&user, 33), stroke(33), "{case:?}: kept on");
     }
 
     /// The hub is at something else as a key and a click come, and then the word
