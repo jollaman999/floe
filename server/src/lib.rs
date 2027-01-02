@@ -717,6 +717,9 @@ pub(crate) enum Event {
     /// it had yet to put in goes to the user's Floe first. Whether it proved
     /// to hold the key known for that client's helper.
     Comes(String, IpAddr, bool, mpsc::Sender<()>),
+    /// To the hub: it gets on only after that long, as on a busy computer.
+    #[cfg(test)]
+    Stuck(Duration),
     /// A connection from this address is at its handshake, and is not any
     /// more without having joined.
     Coming(IpAddr),
@@ -1816,6 +1819,17 @@ impl Sessions {
         }
     }
 
+    /// What session `id`, which is gone, had yet to put in goes to whichever of
+    /// its client's two gets the input first ([`Pressed::for_either`]), no older
+    /// than it may be from when it was typed.
+    fn for_either(&self, id: u64) {
+        for p in &mut lock(&self.desk).pressed {
+            if p.session == id {
+                (p.for_either, p.held) = (true, None);
+            }
+        }
+    }
+
     /// A drag of files is on at session `id`, of client `on`, or over there
     /// if that is none ([`Pressed::dragging`]). How many it was sent so far.
     fn drags(&self, id: u64, on: Option<&str>) -> u64 {
@@ -1894,7 +1908,7 @@ impl Sessions {
         let desk = &mut *lock(&self.desk);
         for p in &mut desk.pressed {
             if p.name.eq_ignore_ascii_case(name) && !p.for_next {
-                if keeps {
+                if keeps && !p.for_either {
                     p.waiting.clear();
                 }
                 let again = keeps && !p.keeps;
@@ -4896,7 +4910,11 @@ pub(crate) fn session(
             ))
             .is_ok()
         {
-            let _ = is_ready.recv_timeout(COMES_WAIT);
+            // Not before the hub has it: what it takes until then is not its
+            // answer, and joining would be right behind.
+            if is_ready.recv().is_ok() {
+                let _ = is_ready.recv_timeout(COMES_WAIT);
+            }
         }
     }
     let (mut reader, mut writer) = conn.split();
@@ -5494,6 +5512,9 @@ struct Pressed {
     /// This one is gone, and what waits is the next input helper's alone: its
     /// user's Floe may not have it ([`Hub::left_to_helper`]).
     for_next: bool,
+    /// This one is gone, and what waits is for the first of the two that gets
+    /// the input, the user's Floe or the next input helper ([`Hub::comes_late`]).
+    for_either: bool,
 }
 
 /// What the next input helper goes on with in place of one that is gone: its
@@ -6074,9 +6095,12 @@ const KEY_ESC: u32 = 1;
 const FRONT_WAIT: Duration = Duration::from_millis(50);
 
 /// How long an input helper that connects waits at most until what the one
-/// before it had yet to put in went to the user's Floe ([`Event::Comes`]):
-/// that one is asked first, and the capture goes along then.
-const COMES_WAIT: Duration = Duration::from_millis(200);
+/// before it had yet to put in went to the user's Floe ([`Event::Comes`]),
+/// from when the hub has that: that one is asked first, and the capture goes
+/// along then, each of which may be late on a busy computer. What is there
+/// still after that may be the new one's as well ([`Hub::comes_late`]), and not
+/// too old ([`LATE_MOST`]) for it.
+const COMES_WAIT: Duration = Duration::from_millis(500);
 
 /// A drag of files whose buttons and moves the input helper puts in for the
 /// user's Floe ([`Hub::helps_drag`]).
@@ -6638,6 +6662,8 @@ where
     /// What is left for no user's Floe, as typed for an administrator's
     /// window, the new one goes on with itself ([`Pressed::carries_on`]).
     fn comes(&mut self, name: &str, ip: IpAddr, proven: bool, ready: mpsc::Sender<()>) {
+        // That wait is from here on.
+        let _ = ready.send(());
         let of = |m: &&Member| m.name.eq_ignore_ascii_case(name);
         // One that did not prove itself ends none that did, whatever the
         // key known by now: it is not let in either ([`Hub::join`]).
@@ -6672,6 +6698,45 @@ where
             return;
         }
         self.comes = Some((user, ready));
+    }
+
+    /// Nothing is left for the user's Floe that the next input helper waits for
+    /// ([`Hub::comes`]), or that one takes no input, as with an administrator's
+    /// window in front by now: it joins at once.
+    fn comes_over(&mut self) {
+        let Some(&(user, _)) = self.comes.as_ref() else {
+            return;
+        };
+        // What goes there is known once it was asked what is in front.
+        if self.front.as_ref().is_some_and(|f| f.gone) {
+            return;
+        }
+        let takes = |m: &&Member| m.id == user && m.claims;
+        let user = self.members.iter().find(takes);
+        if !user.is_some_and(|m| self.leaves_some_of(&m.name)) {
+            self.comes = None;
+        }
+    }
+
+    /// The input helper of client `name` that waited for that joins now, and
+    /// the user's Floe did not have the input yet: nothing of what is left went
+    /// there, and it goes to the one of them the capture goes to. Its word tells
+    /// that one how much the helper before it put in.
+    fn comes_late(&mut self, name: &str) {
+        let its = |(user, _): &mut (u64, _)| {
+            let of = |m: &&Member| m.id == *user && m.name.eq_ignore_ascii_case(name);
+            self.members.iter().any(|m| of(&m))
+        };
+        if self.comes.take_if(its).is_none() {
+            return;
+        }
+        let left: Vec<u64> = (lock(&self.motions.desk).pressed.iter())
+            .filter(|p| !p.user && p.name.eq_ignore_ascii_case(name) && p.late_since().is_some())
+            .map(|p| p.session)
+            .collect();
+        for id in left {
+            self.motions.for_either(id);
+        }
     }
 
     /// The connection of session `id` ended.
@@ -7002,6 +7067,7 @@ where
         loop {
             self.open_desk(std::mem::take(&mut passed_on));
             self.gone_unanswered();
+            self.comes_over();
             self.seat_held_over();
             self.hold_proven();
             self.vouch_over();
@@ -7047,6 +7113,8 @@ where
                 }
                 Event::Target(id) => self.goes_to(id),
                 Event::Comes(name, ip, proven, ready) => self.comes(&name, ip, proven, ready),
+                #[cfg(test)]
+                Event::Stuck(wait) => thread::sleep(wait),
                 Event::Coming(from) => self.coming.push((from, Instant::now())),
                 Event::CameNot(from) => self.came(from),
                 Event::Joined(j) => {
@@ -8224,6 +8292,9 @@ where
             );
             return;
         }
+        if j.helper {
+            self.comes_late(&j.name);
+        }
         let plan = self.shared.plan.clone();
         let slot = plan.slot_for(&j.name);
         // Nor does one of another name, which a placement for any client has
@@ -8601,7 +8672,7 @@ where
         let left = |p: &Pressed| {
             p.session != id
                 && p.name.eq_ignore_ascii_case(&m.name)
-                && (!p.keeps && !p.user && gone(p) && p.late_at().is_some())
+                && ((!p.keeps || p.for_either) && !p.user && gone(p) && p.late_at().is_some())
         };
         let carries = helper && takes_late && desk.pressed.iter().any(left);
         let mut carried = None;
@@ -11534,6 +11605,8 @@ mod tests {
         Sink(Arc<dyn sink::ServerSink>),
         /// Straight to the hub, as the sink would send it.
         Hub(Event),
+        /// The capture gets on only after that long, as on a busy computer.
+        Stuck(Duration),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -11558,7 +11631,7 @@ mod tests {
             Input::Wheel(dx, dy) => {
                 e.on_wheel(dx, dy, out);
             }
-            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) => {}
+            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) | Input::Stuck(_) => {}
         }
     }
 
@@ -11622,6 +11695,7 @@ mod tests {
                     Ok(Input::Hub(ev)) => {
                         let _ = p.events.send(ev);
                     }
+                    Ok(Input::Stuck(wait)) => thread::sleep(wait),
                     Ok(i) => apply(&mut e, i, &mut out),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -20299,65 +20373,116 @@ mod tests {
     fn what_a_helper_had_yet_to_put_in_is_not_lost_as_it_connects_again_at_once() {
         // Whether the server knows that the connection before is over; whether
         // the user's Floe answers what is in front there.
-        for (known, answers) in [(false, true), (true, true), (false, false)] {
-            let case = (known, answers);
-            let (script, addr, watch) = placed_a();
-            let u = hello(addr, "a", 1920, 1080);
-            wait_for("the client", || watch.get().clients.len() == 1);
-            let mut h = hello_as(addr, "a", 1920, 1080, true).0;
-            let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
-            let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
-            let (user, user_say) = answering(u);
-            h.send(&note(HelperNote::Hears)).unwrap();
-            h.send(&Msg::Turn { mine: true }).unwrap();
-            assert_eq!(next_got(&user), note(HelperNote::On));
+        for case in [(false, true), (true, true), (false, false)] {
+            assert!(
+                (0..5).any(|_| goes_on_as_it_connects_again(case, None) == Some(true)),
+                "{case:?}: the server was too late each time"
+            );
+        }
+    }
+
+    /// The same with the hub, or the capture, behind for a moment as it does:
+    /// one of the two gets them, and once.
+    #[test]
+    fn what_a_helper_had_yet_to_put_in_is_not_lost_on_a_server_that_is_behind() {
+        let ms = Duration::from_millis;
+        let hub = || Input::Hub(Event::Stuck(ms(400)));
+        let to_user = || Input::Stuck(COMES_WAIT - ms(100));
+        let to_next = || Input::Stuck(COMES_WAIT + ms(150));
+        let all: [&dyn Fn() -> Input; 3] = [&hub, &to_user, &to_next];
+        for (known, (n, behind)) in [false, true]
+            .into_iter()
+            .flat_map(|k| all.iter().enumerate().map(move |b| (k, b)))
+        {
+            let goes = |_| goes_on_as_it_connects_again((known, true), Some(behind())).is_some();
+            assert!((0..5).any(goes), "{known} {n}: too late each time");
+        }
+    }
+
+    /// Once each, whoever gets them: whether that is the user's Floe alone. None if
+    /// the server was so late that nothing tells: it took them only with the other
+    /// one there, or went on when they were too old ([`LATE_MOST`]).
+    fn goes_on_as_it_connects_again(case: (bool, bool), behind: Option<Input>) -> Option<bool> {
+        let (known, answers) = case;
+        let (script, addr, watch) = placed_a();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+        let (user, user_say) = match answers {
+            true => answering_own(u),
+            false => answering(u),
+        };
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        assert_eq!(next_got(&user), note(HelperNote::On));
+        if !answers {
             assert_eq!(next_got(&user), note(HelperNote::AskFront(0)));
             says(&user_say, front_told(0, u32::MAX));
-            thread::sleep(Duration::from_millis(100));
-            script.send(Input::Local(1919, 300)).unwrap();
-            assert_eq!(next_got(&user), note(HelperNote::Here));
-            for down in [true, false] {
-                script.send(Input::Key(0x41, 0x1E, down)).unwrap();
-            }
-            thread::sleep(Duration::from_millis(20));
-            // It put in none of these, and is there again.
-            if known {
-                let socket = h.try_clone_socket().unwrap();
-                socket.shutdown(std::net::Shutdown::Both).unwrap();
-            }
-            let next = thread::spawn(move || {
-                let n = hello_as(addr, "a", 1920, 1080, true).0;
-                let socket = punch_with(&n, addr, takes);
-                let (got, say) = answering(n);
-                says(&say, note(HelperNote::Hears));
-                says(&say, Msg::Turn { mine: true });
-                (got, say, socket)
-            });
-            let since = Instant::now();
-            let mut late = None;
-            while since.elapsed() < Duration::from_millis(1000) && late.is_none() {
-                let Ok((_, Ok(m))) = user.recv_timeout(Duration::from_millis(50)) else {
-                    continue;
-                };
-                match m {
-                    Msg::Helper(HelperNote::AskFront(n)) if answers => {
-                        says(&user_say, front_told(n, u32::MAX));
-                    }
-                    Msg::Late { .. } => late = Some(m),
-                    _ => {}
-                }
-            }
-            let _next = next.join().unwrap();
-            drop(h);
-            let Some(Msg::Late { first, presses, .. }) = late else {
-                assert!(!answers, "{case:?}: lost");
-                continue;
-            };
-            assert!(answers, "{case:?}: told");
-            let all: Vec<_> = presses.iter().map(|p| (p.code, p.down)).collect();
-            assert_eq!(first, 1, "{case:?}");
-            assert_eq!(all, [(30, true), (30, false)], "{case:?}");
         }
+        thread::sleep(Duration::from_millis(100));
+        script.send(Input::Local(1919, 300)).unwrap();
+        if next_got(&user) != note(HelperNote::Here) {
+            return None;
+        }
+        let typed = Instant::now();
+        for down in [true, false] {
+            script.send(Input::Key(0x41, 0x1E, down)).unwrap();
+        }
+        thread::sleep(Duration::from_millis(20));
+        let slow = behind.is_some();
+        if let Some(behind) = behind {
+            script.send(behind).unwrap();
+        }
+        // It put in none of these, and is there again.
+        if known {
+            let socket = h.try_clone_socket().unwrap();
+            socket.shutdown(std::net::Shutdown::Both).unwrap();
+        }
+        let since = Instant::now();
+        let n = hello_as(addr, "a", 1920, 1080, true).0;
+        let _socket = punch_with(&n, addr, takes);
+        let (next, say) = answering(n);
+        says(&say, note(HelperNote::Hears));
+        says(&say, Msg::Turn { mine: true });
+        let (mut to_user, mut to_next) = (Vec::new(), Vec::new());
+        let entered = std::cell::Cell::new(Duration::ZERO);
+        let keys = |got: &Got| {
+            let got = all_within(got, 10);
+            if got.iter().any(|m| matches!(m, Msg::Enter { .. })) {
+                entered.set(typed.elapsed());
+            }
+            (got.into_iter().filter(|m| !keys_in(m).is_empty())).collect::<Vec<_>>()
+        };
+        let most = Duration::from_millis(if answers { 5000 } else { 1000 });
+        while since.elapsed() < most && to_user.is_empty() && (to_next.is_empty() || !answers) {
+            to_user.extend(keys(&user));
+            to_next.extend(keys(&next));
+        }
+        // Nor does the other one get them as well, the capture behind or not.
+        thread::sleep(Duration::from_millis(if slow { 500 } else { 200 }));
+        to_user.extend(keys(&user));
+        to_next.extend(keys(&next));
+        drop(h);
+        // Taken by the server only with the other one there.
+        let straight = |m: &Msg| Press::of(m).is_some();
+        let late = !to_user.iter().chain(&to_next).any(straight);
+        if !answers {
+            assert!(to_user.is_empty() || !late, "{case:?}: told: {to_user:?}");
+            return late.then_some(true);
+        }
+        let got = [&to_user[..], &to_next].concat();
+        let all: Vec<_> = got.iter().flat_map(keys_in).collect();
+        if all.is_empty() && entered.get() + Duration::from_millis(50) > LATE_MOST {
+            return None;
+        }
+        let once = [(30, true), (30, false)];
+        assert_eq!(all, once, "{case:?}: {to_user:?} {to_next:?}");
+        if let [Msg::Late { first, .. }] = got[..] {
+            assert_eq!(first, 1, "{case:?}");
+        }
+        late.then_some(to_next.is_empty())
     }
 
     #[test]
