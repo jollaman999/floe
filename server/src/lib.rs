@@ -1917,9 +1917,26 @@ impl Sessions {
     /// how much that was: the input helper counts anew. The next helper may
     /// have that still while nothing is for the user's Floe.
     fn keeps(&self, name: &str, keeps: bool) {
+        self.keeps_of(name, keeps, |_| true);
+    }
+
+    /// The same as a helper that is there says what is in front, with `there`
+    /// whether a session still is. What one that is gone had yet to put in was
+    /// typed before that: it is for whichever of the two gets the input first
+    /// ([`Pressed::for_either`]), the user's Floe only if nothing else can have
+    /// been in front ([`Pressed::surely`]).
+    fn keeps_of(&self, name: &str, keeps: bool, there: impl Fn(u64) -> bool) {
         let desk = &mut *lock(&self.desk);
         for p in &mut desk.pressed {
             if p.name.eq_ignore_ascii_case(name) && !p.for_next {
+                if !p.user && !there(p.session) {
+                    if p.keeps {
+                        // Else it may go there as it is.
+                        p.surely |= !(keeps && p.for_either);
+                        p.for_either = true;
+                    }
+                    continue;
+                }
                 if keeps && !p.for_either {
                     p.waiting.clear();
                 }
@@ -4672,8 +4689,12 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
             }
             if m.y & KEEPALIVE_OWN != 0 {
                 pulse.own_at = Some(now);
+                pulse.own_from.get_or_insert(now);
                 again = std::mem::take(&mut pulse.own_lapsed);
             }
+        }
+        if m.y & KEEPALIVE_OWN == 0 {
+            lock(&p.pulse).own_from = None;
         }
         let mut addr = p.peer.addr.lock().unwrap_or_else(|e| e.into_inner());
         if *addr != src {
@@ -5326,6 +5347,8 @@ struct Pulse {
     beat: Option<Instant>,
     /// When its last keepalive with [`KEEPALIVE_OWN`] came.
     own_at: Option<Instant>,
+    /// The first of those with none since that does not vouch.
+    own_from: Option<Instant>,
     /// The hub took that for too old: it is to hear of the next.
     own_lapsed: bool,
     /// How many [`HelperNote::Own`] came that the hub did not get to yet.
@@ -5533,6 +5556,11 @@ struct Pressed {
     /// This one is gone, and what waits is for the first of the two that gets
     /// the input, the user's Floe or the next input helper ([`Hub::comes_late`]).
     for_either: bool,
+    /// The next one said that the user's own window is in front before what
+    /// waits went on, and before the user's Floe said so: the user's Floe has
+    /// that only if nobody can have missed another window in front as it was
+    /// typed ([`Pressed::is_surely_own`]).
+    surely: bool,
 }
 
 /// What the next input helper goes on with in place of one that is gone: its
@@ -5788,6 +5816,7 @@ impl Pressed {
             };
             front.is_some_and(|f| f.helper == self.session && f.was_own(w.at))
                 && said.is_none_or(|v| v.covers(w.at))
+                && (!self.surely || self.is_surely_own(w.at, front, said))
                 && press.is_none_or(|p| self.is_users(&p, front))
         };
         let last = self.waiting.iter().rfind(|w| !own(w));
@@ -5893,7 +5922,20 @@ impl Pressed {
             && own(first.at)
             && own(last.at)
             && said.is_none_or(|v| v.covers(last.at))
+            && (!self.surely
+                || [first, last]
+                    .iter()
+                    .all(|w| self.is_surely_own(w.at, front, said)))
             && (self.presses.iter()).all(|(press, ..)| self.is_users(press, front))
+    }
+
+    /// Whether what was typed at `at` was for the user's own window by both: the
+    /// user's Floe was asked after that, and hears of every window that comes to
+    /// the front, and the helper vouched before and after with no keepalive
+    /// between that did not, as the first one after another window does not.
+    fn is_surely_own(&self, at: Instant, front: Option<&Front>, said: Option<Vouched>) -> bool {
+        front.is_some_and(|f| f.helper == self.session && f.was_own(at) && at <= f.asked)
+            && said.is_some_and(|v| v.said(at) && v.unbroken.is_some_and(|from| from <= at))
     }
 
     fn button(&self) -> bool {
@@ -6079,6 +6121,8 @@ const NEXT_READY: Duration = Duration::from_secs(1);
 struct Vouched {
     since: Option<Instant>,
     through: Option<Instant>,
+    /// Since when every keepalive said so ([`Pulse::own_from`]).
+    unbroken: Option<Instant>,
     /// It held still as that helper was gone: also for what was sent there
     /// until the input went on.
     last: bool,
@@ -9313,7 +9357,7 @@ where
     /// Whether session `id`, an input helper's, was sent anything not known to
     /// have gone in that only the next one could take.
     fn leaves_for_next(&self, id: u64) -> bool {
-        let left = |p: &Pressed| p.session == id && !p.keeps && p.late_at().is_some();
+        let left = |p: &Pressed| p.session == id && (!p.keeps || p.surely) && p.late_at().is_some();
         lock(&self.motions.desk).pressed.iter().any(left)
     }
 
@@ -10113,11 +10157,15 @@ where
     fn vouched(&self, helper: u64) -> Option<Vouched> {
         let there = self.members.iter().find(|m| m.id == helper);
         match there {
-            Some(h) if h.proven => Some(Vouched {
-                since: h.own_since.filter(|_| h.vouch_own),
-                through: lock(&h.pulse).own_at.filter(|_| h.vouch_own),
-                last: false,
-            }),
+            Some(h) if h.proven => {
+                let pulse = lock(&h.pulse);
+                Some(Vouched {
+                    since: h.own_since.filter(|_| h.vouch_own),
+                    through: pulse.own_at.filter(|_| h.vouch_own),
+                    unbroken: pulse.own_from,
+                    last: false,
+                })
+            }
             Some(_) => None,
             None => {
                 let left = self.vouch_left.iter().rev();
@@ -10193,7 +10241,9 @@ where
         let name = m.name.clone();
         let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&name);
         let keeps = own && self.members.iter().find(user).is_some_and(Member::keeps);
-        self.motions.keeps(&name, keeps);
+        // What it says is in front now tells nothing of what was before it came.
+        let there = |id| !own || self.members.iter().any(|m| m.id == id);
+        self.motions.keeps_of(&name, keeps, there);
         if !own {
             // Before all else: what is typed goes there without the hub.
             self.mutes();
@@ -21016,6 +21066,146 @@ mod tests {
             let goes = |_| goes_on_as_it_connects_again((known, true), Some(behind())).is_some();
             assert!((0..5).any(goes), "{known} {n}: too late each time");
         }
+    }
+
+    /// The next input helper says that the user's own window is in front before
+    /// what the one before it had yet to put in went on, and before the user's
+    /// Floe says so as well, or after: that is for one of the two still, once.
+    /// What was typed for an administrator's window is not for the user's Floe,
+    /// whatever any of them says by now, nor what may have been: one was there so
+    /// shortly that only a keepalive of the helper does not vouch, or it was gone
+    /// before the next. That goes by the user's Floe alone where it had answered
+    /// before the next helper came.
+    #[test]
+    fn what_a_helper_left_is_not_lost_as_the_next_one_says_what_is_in_front() {
+        // Whether the user's Floe answers only after that, and whether the next
+        // one takes the input only after the capture goes on.
+        thread::scope(|s| {
+            for (late, takes_late) in [(true, true), (false, true), (true, false)] {
+                for was in [Was::Own, Was::Broken, Was::Untold, Was::Other] {
+                    s.spawn(move || {
+                        let known = (0..5).any(|n| left_then_own(was, late, takes_late, n));
+                        assert!(known, "{was:?} {late} {takes_late}: late each time");
+                    });
+                }
+            }
+        });
+    }
+
+    /// What was in front as keys were typed, by the keepalives of the helper.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Was {
+        Own,
+        /// One after that does not vouch, and the next ones do again.
+        Broken,
+        /// None came after that.
+        Untold,
+        Other,
+    }
+
+    /// Whether that tells: not where the server was so late that the input went
+    /// on before it heard of the next helper, or the keys were too old by then
+    /// ([`LATE_MOST`]).
+    fn left_then_own(was: Was, late: bool, takes_late: bool, n: u32) -> bool {
+        let own = was != Was::Other;
+        let (script, addr, watch, _pins) =
+            placed_a_keeping(&format!("left-then-own-{was:?}-{late}-{takes_late}-{n}"));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let user_gate = Arc::default();
+        let (user, _user_say) = answering_held(u, &user_gate, true);
+        // One that came with the helper would wait for the next.
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let joins = |own: bool, takes: bool| {
+            let (mut h, socket, says) = proved_helper(addr, &held, own);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            if takes {
+                h.send(&Msg::Turn { mine: true }).unwrap();
+            }
+            (h, socket, says)
+        };
+        let (h, _socket, helper_says) = joins(own, true);
+        let gate = Arc::default();
+        let (helper, helper_say) = answering_held(h, &gate, false);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        let word = |m| matches!(m, Msg::Helper(HelperNote::Word { .. })).then_some(());
+        wait_got(&helper, 5, word);
+        thread::sleep(PING_QUICK * 4);
+        hub_catches_up(&script);
+
+        // It answers for none of these, and the capture goes on only once the
+        // next one is there.
+        let stopped = lock(&gate);
+        if was == Was::Untold {
+            helper_says.store(-1, Ordering::Release);
+            thread::sleep(Duration::from_millis(50));
+        }
+        let (mut sent, typed) = (Vec::new(), Instant::now());
+        for (scan, code) in [(0x41, 30), (0x42, 48)] {
+            for down in [true, false] {
+                script.send(Input::Key(scan, code, down)).unwrap();
+                sent.push((code, down));
+            }
+        }
+        hub_catches_up(&script);
+        if was == Was::Broken {
+            helper_says.store(0, Ordering::Release);
+            thread::sleep(Duration::from_millis(100));
+            helper_says.store(KEEPALIVE_OWN, Ordering::Release);
+        }
+        thread::sleep(Duration::from_millis(100));
+        script
+            .send(Input::Stuck(COMES_WAIT + Duration::from_millis(250)))
+            .unwrap();
+        ends(&helper_say);
+        let ended = Instant::now();
+        let (h, _next_socket, _next_says) = joins(true, !takes_late);
+        let (next, next_say) = answering(h);
+        // The user's Floe answers nothing as that one joins, until the capture
+        // went on, and no longer than one that does not hang.
+        let at = |ms| thread::sleep(Duration::from_millis(ms).saturating_sub(ended.elapsed()));
+        at(400);
+        let asked = late.then(|| lock(&user_gate));
+        at(850);
+        drop(asked);
+        let (mut to_user, mut to_next) = (Vec::new(), Vec::new());
+        let (mut takes, mut went_on) = (takes_late, None);
+        let enters = |got: &[Msg]| got.iter().any(|m| matches!(m, Msg::Enter { .. }));
+        while ended.elapsed() < Duration::from_millis(2500) {
+            if takes && ended.elapsed() > Duration::from_millis(1200) {
+                says(&next_say, Msg::Turn { mine: true });
+                takes = false;
+            }
+            script.send(Input::Raw(0, 0)).unwrap();
+            to_user.extend(all_within(&user, 10));
+            to_next.extend(all_within(&next, 10));
+            if went_on.is_none() && (enters(&to_user) || enters(&to_next)) {
+                went_on = Some(Instant::now());
+            }
+        }
+        drop(stopped);
+        let keys = |got: &[Msg]| -> Vec<_> { got.iter().flat_map(keys_in).collect() };
+        let (by_user, by_next) = (keys(&to_user), keys(&to_next));
+        let case = format!("{was:?} {late} {takes_late}: {to_user:?} {to_next:?}");
+        let held = |m: &Msg| [30, 48].map(|k| holds(k, true)).contains(m);
+        let none = by_user.is_empty() && !to_user.iter().any(held);
+        let right = match was {
+            Was::Own if none => by_next == sent,
+            Was::Own => by_user == sent && by_next.is_empty(),
+            Was::Broken | Was::Untold if !late && by_user == sent => by_next.is_empty(),
+            _ => none && (by_next == sent || by_next.is_empty()),
+        };
+        // The user's Floe hears of the next one first.
+        let heard = (to_user.iter())
+            .find(|m| matches!(m, Msg::Enter { .. }) || **m == note(HelperNote::On))
+            .is_none_or(|m| *m == note(HelperNote::On));
+        let in_time = !none || went_on.is_some_and(|at| at < typed + LATE_MOST);
+        assert!(right || !(heard && in_time), "{case}");
+        right
     }
 
     /// Once each, whoever gets them: whether that is the user's Floe alone. None if
