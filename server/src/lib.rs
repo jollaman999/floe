@@ -20812,6 +20812,11 @@ mod tests {
         types(30, true);
         types(30, false);
         types(31, true);
+        // The capture takes the time of each as it gets to it, which may be
+        // later than this typed it: they are no younger to the hub than to this.
+        let (did, all_sent) = mpsc::channel();
+        script.send(Input::Did(did)).unwrap();
+        all_sent.recv_timeout(Duration::from_secs(5)).unwrap();
         let old = Instant::now();
         thread::sleep(HANG / 2);
         let since = Instant::now();
