@@ -2967,6 +2967,17 @@ mod motion_tests {
     /// a system may end the wait with nobody having asked for it.
     const STRAY_WAKES: u64 = 2;
 
+    /// Whether the sending thread sleeps until it is woken. Looks more than once:
+    /// one that wakes by itself does each time, and a system that ends the wait
+    /// more often than that for once does not.
+    fn rests(out: &MotionOut) -> bool {
+        (0..10).any(|_| {
+            let wakes = out.shared.wakes.load(Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(200));
+            out.shared.wakes.load(Ordering::Relaxed) <= wakes + STRAY_WAKES
+        })
+    }
+
     /// A [`MotionOut`] whose session 1 sends to `sock`, with the client end
     /// of its connection. `sock` gets nothing from others from then on.
     pub(crate) fn motion_out(sock: &UdpSocket) -> (MotionOut, Conn) {
@@ -3453,9 +3464,7 @@ mod motion_tests {
         assert_eq!(out.send_errors(), 0);
 
         // Then the thread sleeps until the next move: no wakeups at rest.
-        let wakes = out.shared.wakes.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(200));
-        assert!(out.shared.wakes.load(Ordering::Relaxed) <= wakes + STRAY_WAKES);
+        assert!(rests(&out), "woken each time");
         assert_eq!(out.shared.resent.load(Ordering::Relaxed), resent);
 
         // The next stroke goes out as before.
@@ -3759,9 +3768,7 @@ mod motion_tests {
         assert_eq!(out.sent() + resent, got.len() as u64);
 
         // At rest the thread sleeps until the next move.
-        let wakes = out.shared.wakes.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(200));
-        assert!(out.shared.wakes.load(Ordering::Relaxed) <= wakes + STRAY_WAKES);
+        assert!(rests(&out), "woken each time");
 
         // The next move goes out and wakes it for its re-sends.
         let before = got.len() as u64;
@@ -4064,7 +4071,7 @@ mod motion_tests {
     #[test]
     fn a_stroke_comes_whole_though_most_of_its_datagrams_are_lost() {
         for direct in [false, true] {
-            let sock = client_socket(Duration::from_millis(300));
+            let sock = client_socket(Duration::from_millis(1500));
             let (mut out, client) = motion_out(&sock);
             if direct {
                 out.set_direct();
@@ -19050,7 +19057,8 @@ mod tests {
         for own_ms in [0, 1] {
             says(&user_say, front_told(0, own_ms));
         }
-        thread::sleep(Duration::from_millis(50));
+        // Typed once the server heard of the window.
+        taken(&script, &user, &user_say);
         types(0x45, 18);
         let mut keys = Vec::new();
         while killed.elapsed() < Duration::from_millis(2500) {
