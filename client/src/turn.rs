@@ -176,11 +176,17 @@ impl Steady {
 
     /// A look while the helper takes all of the client's input. The turn does
     /// not hang on it then, but does from the moment the helper is gone: what
-    /// was taken has to be of now. `held`: a mouse button is held, with no
-    /// raised window in front; such a drag stays with the user's Floe, whatever
-    /// is under the cursor.
+    /// was taken has to be of now. That a raised window is gone is taken at once:
+    /// with the turn let go of by that one still, what is typed would wait for the
+    /// next helper, which cannot tell what it was typed for. `held`: a mouse button
+    /// is held, with no raised window in front; such a drag stays with the user's
+    /// Floe, whatever is under the cursor.
     pub(crate) fn helped(&mut self, raised: bool, held: bool, now: Instant) {
-        self.step(raised && !held, now);
+        let raised = raised && !held;
+        self.step(raised, now);
+        if !raised {
+            (self.raised, self.changing) = (false, None);
+        }
     }
 
     /// A look while a mouse button is held, with no raised window in front: the
@@ -969,11 +975,30 @@ mod tests {
             for at in (200..1000).step_by(100) {
                 steady.helped(before, false, ms(at));
             }
-            // One look alone does not tell.
+            // One look alone does not tell, but that the raised one is gone.
             steady.helped(after, false, ms(1000));
-            assert_eq!(steady.raised(), before);
+            assert_eq!(steady.raised(), before && after);
             steady.helped(after, false, ms(1100));
             assert_eq!(steady.step(after, ms(1101)), after, "as it is gone");
+        }
+    }
+
+    /// The helper is killed within moments of that: the user's Floe has the turn
+    /// then, and does not let go of it by what was in front before.
+    #[test]
+    fn the_users_own_window_that_just_came_to_the_front_counts_as_the_helper_is_gone() {
+        let t = Instant::now();
+        let ms = |ms| t + Duration::from_millis(ms);
+        for gone in [1, 10, 30, 59] {
+            let mut steady = Steady::new();
+            for at in (0..1000).step_by(100) {
+                steady.helped(true, false, ms(at));
+            }
+            steady.helped(false, false, ms(1000));
+            assert!(!steady.step(false, ms(1000 + gone)), "{gone} ms after");
+            // The other way round it is to stay as before.
+            steady.helped(true, false, ms(1060));
+            assert!(!steady.step(true, ms(1060 + gone)), "{gone} ms after");
         }
     }
 
