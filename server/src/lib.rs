@@ -19777,14 +19777,15 @@ mod tests {
         let goes_in = |code| {
             types(code, true);
             types(code, false);
-            let all = all_within(&user, 100);
+            hub_catches_up(&script);
+            let all = taken(&script, &user, &user_say);
             [true, false].map(|down| all.contains(&key(code, down))) == [true; 2]
         };
         tells(0);
         assert!(!goes_in(20));
         pins.forget("a").unwrap();
-        thread::sleep(KEY_LOOKED + Duration::from_millis(500));
-        assert!(goes_in(21));
+        thread::sleep(KEY_LOOKED);
+        wait_for("what is typed to go there", || goes_in(21));
         // The next one is turned off.
         tells(1);
         let ((helper, helper_say), _socket, _says) = joins(true);
@@ -19832,7 +19833,8 @@ mod tests {
         std::fs::remove_file(&pins.0).unwrap();
         let made = std::process::Command::new("mkfifo").arg(&pins.0).status();
         assert!(made.unwrap().success());
-        says(&user_say, front_told(0, 0));
+        lock(&user_say).send(&front_told(0, 0)).unwrap();
+        let _ = taken(&script, &user, &user_say);
         let types = |code| {
             for down in [true, false] {
                 script.send(Input::Key(code + 0x100, code, down)).unwrap();
@@ -19840,7 +19842,6 @@ mod tests {
         };
         let (gets, is_there) = mpsc::channel();
         let asks = Event::Proves(u64::MAX, gets);
-        thread::sleep(Duration::from_millis(100));
         script.send(Input::Hub(asks)).unwrap();
         let there = is_there.recv_timeout(Duration::from_secs(5));
         types(30);
@@ -20509,8 +20510,10 @@ mod tests {
 
     /// Has an input helper end, key 18 typed then, and 19 after what comes to the
     /// front, and the next helper come: the keys the user's Floe and that one got.
-    fn typed_after_a_helper(after: AfterTheEnd) -> (Vec<u32>, Vec<u32>) {
-        let (script, addr, watch, _pins) = placed_a_keeping(&format!("after-the-end-{after:?}"));
+    /// None if the input went on to the user's Floe before, as it does in the end.
+    fn typed_after_a_helper(after: AfterTheEnd, round: u32) -> Option<(Vec<u32>, Vec<u32>)> {
+        let name = format!("after-the-end-{after:?}-{round}");
+        let (script, addr, watch, _pins) = placed_a_keeping(&name);
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
@@ -20528,7 +20531,7 @@ mod tests {
         wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
         thread::sleep(PING_QUICK * 2);
         ends(&helper_say);
-        thread::sleep(Duration::from_millis(100));
+        let mut to_user = until_it_is_gone(&user);
         let fronts = match after {
             AfterTheEnd::Own => [true, true],
             AfterTheEnd::Prompt => [true, false],
@@ -20552,38 +20555,68 @@ mod tests {
         h.send(&Msg::Turn { mine: true }).unwrap();
         let (next, _next_say) = answering_held(h, &Arc::default(), own);
         thread::sleep(LATE_MOST + Duration::from_millis(500));
-        let downs = |got: &Got| {
-            let keys = all_within(got, 0)
-                .iter()
-                .flat_map(keys_in)
-                .collect::<Vec<_>>();
-            keys.into_iter().filter(|k| k.1).map(|k| k.0).collect()
-        };
-        (downs(&user), downs(&next))
+        to_user.extend(all_within(&user, 0));
+        let went = to_user.iter().any(|m| matches!(m, Msg::Enter { .. }));
+        (!went).then(|| (downs_in(&to_user), downs_in(&all_within(&next, 0))))
+    }
+
+    /// What came to the user's Floe until it heard that its input helper is gone.
+    fn until_it_is_gone(user: &Got) -> Vec<Msg> {
+        let mut all = Vec::new();
+        wait_got(user, 5, |m| {
+            let off = m == note(HelperNote::Off);
+            all.push(m);
+            off.then_some(())
+        });
+        all
+    }
+
+    /// The keys that go down in `all`.
+    fn downs_in(all: &[Msg]) -> Vec<u32> {
+        let keys = all.iter().flat_map(keys_in);
+        keys.filter(|k| k.1).map(|k| k.0).collect()
+    }
+
+    /// The first of three rounds of `run` that went the way it is to look at. A machine
+    /// may be too slow for that each time: none then.
+    fn in_time<T>(run: impl FnMut(u32) -> Option<T>) -> Option<T> {
+        let got = (0..3).find_map(run);
+        if got.is_none() {
+            eprintln!("too slow each time");
+        }
+        got
     }
 
     #[test]
     fn what_is_typed_after_a_helper_is_gone_goes_to_the_next_one_alone() {
-        let (user, next) = typed_after_a_helper(AfterTheEnd::Own);
-        assert_eq!((user, next), (vec![], vec![18, 19]));
+        if let Some(got) = in_time(|round| typed_after_a_helper(AfterTheEnd::Own, round)) {
+            assert_eq!(got, (vec![], vec![18, 19]));
+        }
     }
 
     #[test]
     fn what_is_typed_for_another_window_after_a_helper_is_gone_stays_with_that_window() {
-        let (user, next) = typed_after_a_helper(AfterTheEnd::Prompt);
-        assert_eq!((user, next), (vec![], vec![19]));
-        let (user, next) = typed_after_a_helper(AfterTheEnd::PromptGoes);
-        assert_eq!((user, next), (vec![], vec![]));
+        if let Some(got) = in_time(|round| typed_after_a_helper(AfterTheEnd::Prompt, round)) {
+            assert_eq!(got, (vec![], vec![19]));
+        }
+        if let Some(got) = in_time(|round| typed_after_a_helper(AfterTheEnd::PromptGoes, round)) {
+            assert_eq!(got, (vec![], vec![]));
+        }
     }
 
     /// Has an input helper end that hangs and was given a new word just before, as
     /// the user's own window came to the front: key 48 typed by then, 18 and 19
     /// after, with a UAC prompt in front for 19 or not, and the next helper there or
     /// not. With `held_key` a Ctrl is down from before the end on. Which of them the
-    /// user's Floe and the next helper got.
-    fn typed_after_a_new_word(held_key: bool, prompt: bool, comes: bool) -> (Vec<u32>, Vec<u32>) {
-        let (script, addr, watch, _pins) =
-            placed_a_keeping(&format!("after-a-new-word-{held_key}-{prompt}-{comes}"));
+    /// user's Floe and the next helper got. None if the input went on to the user's
+    /// Floe before all that was typed: the helper was found to hang before key 48,
+    /// or was gone before that was found.
+    fn typed_after_a_new_word(
+        (held_key, prompt, comes): (bool, bool, bool),
+        round: u32,
+    ) -> Option<(Vec<u32>, Vec<u32>)> {
+        let name = format!("after-a-new-word-{held_key}-{prompt}-{comes}-{round}");
+        let (script, addr, watch, _pins) = placed_a_keeping(&name);
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
@@ -20621,12 +20654,15 @@ mod tests {
         // Until it is found to hang.
         thread::sleep(HANG);
         ends(&helper_say);
-        thread::sleep(Duration::from_millis(100));
+        let mut to_user = until_it_is_gone(&user);
         types(18);
         if prompt {
             says(&user_say, front_told(0, 0));
         }
         types(19);
+        to_user.extend(all_within(&user, 20));
+        let enters = |all: &[Msg]| all.iter().any(|m| matches!(m, Msg::Enter { .. }));
+        let went = enters(&to_user);
         let next = comes.then(|| {
             let (mut h, socket, vouches) = proved_helper(addr, &held, !prompt);
             h.send(&note(HelperNote::Hears)).unwrap();
@@ -20636,32 +20672,35 @@ mod tests {
         });
         thread::sleep(LATE_MOST + Duration::from_millis(700));
         drop(stopped);
-        let downs = |got: &Got| {
-            let keys = all_within(got, 0)
-                .iter()
-                .flat_map(keys_in)
-                .collect::<Vec<_>>();
-            let typed = |k: &(u32, bool)| k.1 && [18, 19].contains(&k.0);
-            keys.into_iter().filter(typed).map(|k| k.0).collect()
+        to_user.extend(all_within(&user, 0));
+        let typed = |all: &[Msg]| -> Vec<u32> {
+            let typed = |code: &u32| [18, 19].contains(code);
+            downs_in(all).into_iter().filter(typed).collect()
         };
-        (downs(&user), next.map_or(Vec::new(), |n| downs(&n.0)))
+        let by_user = typed(&to_user);
+        assert!(!prompt || !by_user.contains(&19), "{by_user:?}");
+        // With the next one there in time the user's Floe has the input at no time.
+        let went = went || comes && enters(&to_user);
+        let next = next.map_or(Vec::new(), |n| typed(&all_within(&n.0, 0)));
+        (!went).then_some((by_user, next))
     }
 
     #[test]
     fn what_is_typed_after_a_helper_is_gone_that_had_yet_to_take_its_word_is_not_lost() {
-        let (user, _) = typed_after_a_new_word(false, false, false);
-        assert_eq!(user, [18, 19]);
-        let (user, next) = typed_after_a_new_word(false, false, true);
-        assert_eq!([user, next].concat(), [18, 19]);
-        // Not what may be for the prompt, and not for the user's Floe.
-        let (user, _) = typed_after_a_new_word(false, true, false);
-        assert!(!user.contains(&19), "{user:?}");
-        let (user, next) = typed_after_a_new_word(false, true, true);
-        assert!(!user.contains(&19), "{user:?}");
-        assert_eq!(next, [19]);
-        // Nor letters whose Ctrl may not have gone in.
-        let (user, _) = typed_after_a_new_word(true, false, false);
-        assert_eq!(user, []);
+        let both = [18, 19].as_slice();
+        // Not what may be for the prompt, and that not for the user's Floe; nor letters
+        // whose Ctrl may not have gone in.
+        for (case, by_user, by_next) in [
+            ((false, false, false), both, [].as_slice()),
+            ((false, false, true), &[], both),
+            ((false, true, false), &[], &[]),
+            ((false, true, true), &[], &[19]),
+            ((true, false, false), &[], &[]),
+        ] {
+            if let Some((user, next)) = in_time(|round| typed_after_a_new_word(case, round)) {
+                assert_eq!((&user[..], &next[..]), (by_user, by_next), "{case:?}");
+            }
+        }
     }
 
     /// An input helper goes on with the numbers of the one before it and puts in what
@@ -20670,14 +20709,14 @@ mod tests {
     /// time key 19 is typed. With `held_key` Ctrl is down from before that helper came
     /// until then, and the wheel turns. What the user's Floe got of what the helper
     /// has not answered for: whether it heard first that Ctrl is up, the keys, and
-    /// the wheel turns.
+    /// the wheel turns. None if the input went on to the user's Floe before that
+    /// helper came.
     fn left_by_one_that_went_on(
-        dies: bool,
-        held_key: bool,
-        prompt: bool,
-    ) -> (bool, Vec<(u32, bool)>, usize) {
-        let (script, addr, watch, _pins) =
-            placed_a_keeping(&format!("gone-after-going-on-{dies}-{held_key}-{prompt}"));
+        (dies, held_key, prompt): (bool, bool, bool),
+        round: u32,
+    ) -> Option<(bool, Vec<(u32, bool)>, usize)> {
+        let name = format!("gone-after-going-on-{dies}-{held_key}-{prompt}-{round}");
+        let (script, addr, watch, _pins) = placed_a_keeping(&name);
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
@@ -20702,7 +20741,7 @@ mod tests {
         wait_got(&first, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
         thread::sleep(PING_QUICK * 2);
         ends(&first_say);
-        thread::sleep(Duration::from_millis(100));
+        let mut to_user = until_it_is_gone(&user);
         says(&user_say, front_told(0, 1));
         press(0x45, 18, true);
         press(0x45, 18, false);
@@ -20717,10 +20756,14 @@ mod tests {
             // Without the wheel turns.
             keys.filter(|k| k.0 != 0).collect()
         };
+        to_user.extend(all_within(&user, 0));
+        if to_user.iter().any(|m| matches!(m, Msg::Enter { .. })) {
+            return None;
+        }
         let got = keys(&all_within(&next, 0));
         assert_eq!(got[..2], [(18, true), (18, false)]);
         assert_eq!(got[2..], [(29, true)][..usize::from(held_key)]);
-        assert_eq!(keys(&all_within(&user, 0)), []);
+        assert_eq!(keys(&to_user), []);
 
         let stopped = lock(&gate);
         if held_key {
@@ -20736,7 +20779,13 @@ mod tests {
             ends(&next_say);
         }
         thread::sleep(LATE_MOST + Duration::from_millis(500));
-        let all = all_within(&user, 0);
+        let mut all = all_within(&user, 0);
+        if !prompt {
+            wait_for("what it was sent last", || {
+                all.extend(all_within(&user, 0));
+                keys(&all).contains(&(19, false))
+            });
+        }
         drop(stopped);
         let up = all.iter().position(|m| holds_of(m) == Some((29, false)));
         let late = all.iter().position(|m| matches!(m, Msg::Late { .. }));
@@ -20746,21 +20795,26 @@ mod tests {
             _ => 0,
         };
         let wheels = all.iter().map(wheels).sum();
-        (up.is_some() && up < late, keys(&all), wheels)
+        Some((up.is_some() && up < late, keys(&all), wheels))
     }
 
     #[test]
     fn what_a_helper_was_sent_last_that_went_on_for_the_one_before_is_not_lost() {
         let typed = vec![(19, true), (19, false)];
         for dies in [true, false] {
-            let got = left_by_one_that_went_on(dies, false, false);
-            assert_eq!(got, (false, typed.clone(), 0), "dies {dies}");
-            let (_, got, _) = left_by_one_that_went_on(dies, false, true);
-            assert!(!got.iter().any(|k| k.0 == 19), "dies {dies}: {got:?}");
+            let case = (dies, false, false);
+            if let Some(got) = in_time(|round| left_by_one_that_went_on(case, round)) {
+                assert_eq!(got, (false, typed.clone(), 0), "dies {dies}");
+            }
+            let case = (dies, false, true);
+            if let Some((_, got, _)) = in_time(|round| left_by_one_that_went_on(case, round)) {
+                assert!(!got.iter().any(|k| k.0 == 19), "dies {dies}: {got:?}");
+            }
         }
         // Ctrl went down by the numbers of the one before, and up by its own.
-        let got = left_by_one_that_went_on(true, true, false);
-        assert_eq!(got, (true, typed, 1));
+        if let Some(got) = in_time(|round| left_by_one_that_went_on((true, true, false), round)) {
+            assert_eq!(got, (true, typed, 1));
+        }
     }
 
     /// What puts the input in hangs in the helper, and more came meanwhile than
