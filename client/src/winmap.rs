@@ -762,7 +762,7 @@ pub const HELD_WORDS: usize = 1 + HELD_CODES as usize / 32;
 pub(crate) const PAGE_WORD: usize = HELD_WORDS;
 pub(crate) const PAGE_COUNT: usize = HELD_WORDS + 1;
 /// The window in front and the one under the cursor, each with since when
-/// (`GetTickCount`).
+/// ([`front_time_of`]).
 const PAGE_SEEN: [(usize, usize); 2] = [
     (HELD_WORDS + 2, HELD_WORDS + 3),
     (HELD_WORDS + 4, HELD_WORDS + 5),
@@ -850,6 +850,17 @@ const CATCHES_UP: u32 = 500;
 const TYPES_ON: u32 = 1000;
 const ALL_OF_IT: u32 = 5000;
 
+/// How much earlier than it did a window may have come to the front by what
+/// Windows tells: `GetTickCount` goes on by that at once.
+const TOLD_EARLY: u32 = 16;
+
+/// The time [`InFront`] goes by, of an interrupt time of Windows (100 ns): that
+/// `GetTickCount` has, to the ms.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn front_time_of(interrupt: u64) -> u32 {
+    (interrupt / 10_000) as u32
+}
+
 /// A window the input helper saw.
 #[derive(Debug, Default, Clone, Copy)]
 struct Seen {
@@ -865,8 +876,8 @@ pub const FRONT: usize = 0;
 /// The window under the cursor, which takes the buttons and the wheel.
 pub const UNDER: usize = 1;
 
-/// What is in front of the input helper and under its cursor, in
-/// `GetTickCount`'s time, for a key, a button or a wheel turn made a while
+/// What is in front of the input helper and under its cursor, in the time of
+/// [`front_time_of`], for a key, a button or a wheel turn made a while
 /// ago: that goes in only where the same window was there as it was made.
 /// Kept from helper to helper.
 #[derive(Default)]
@@ -985,11 +996,12 @@ impl InFront {
         true
     }
 
-    /// When this helper was held up until `now`: when it looked last, and
-    /// what was in front then, for [`Came::other_since`].
+    /// When this helper was held up until `now`: when it looked last, as what
+    /// came right after that may be told of, and what was in front then, for
+    /// [`Came::other_since`].
     pub fn held_up(&self, now: u32) -> Option<(u32, (u32, bool))> {
         let at = self.at.filter(|at| now.wrapping_sub(*at) >= HELD_UP)?;
-        Some((at, self.last(FRONT)))
+        Some((at.wrapping_sub(TOLD_EARLY), self.last(FRONT)))
     }
 
     /// Another window was in front while it was held up, as found out right
@@ -1681,6 +1693,9 @@ mod tests {
             "the user's own"
         );
         assert_eq!(goes(&[(1100, 0, true)], true, &typed), [key(false)]);
+        // Told of as of before the look, by a clock that goes on by 15 ms.
+        let early = [(1000 - 15, 2, false), (1400, 1, false)];
+        assert_eq!(goes(&early, false, &typed), [key(false)]);
         // A click first: the keys are for what it brought to the front.
         let clicked = [click, key(true)];
         assert_eq!(goes(&other, false, &clicked), clicked);
@@ -1692,6 +1707,31 @@ mod tests {
         all.came(5, 2, false);
         assert!(all.other_since(u32::MAX - 5, (1, false)));
         assert!(!all.other_since(6, (1, false)));
+    }
+
+    /// The time does not go back where it starts over, and is that of each ms.
+    #[test]
+    fn a_key_pressed_right_after_a_window_came_goes_in_there_with_the_next_helper() {
+        let down = Cmd::Key {
+            code: 30,
+            down: true,
+        };
+        let wraps = u64::from(u32::MAX) + 1;
+        for came in [5_000, wraps - 50, wraps - 1, wraps, 3 * wraps + 7] {
+            for (after, goes) in [(0, true), (1, true), (8, true), (-1, false), (-8, false)] {
+                let page: &'static HeldPage = page();
+                let at = |ms: u64| front_time_of(ms * 10_000 + 9_999);
+                let seen = |window| [(window, false), (1, false)];
+                InFront::new(Some(page)).look(seen(3), at(came - 200));
+                InFront::new(Some(page)).look(seen(4), at(came));
+                let mut front = InFront::new(Some(page));
+                let now = came.checked_add_signed(after).unwrap() + 110;
+                front.look(seen(4), at(now));
+                let mut batch = vec![Cmd::Ago(110), down, Cmd::Ago(0)];
+                only_for_front(&mut batch, &mut front, 0, &mut false, at(now));
+                assert_eq!(batch.contains(&down), goes, "{after} ms after {came}");
+            }
+        }
     }
 
     #[test]

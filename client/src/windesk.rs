@@ -1634,6 +1634,32 @@ mod tests {
         }
     }
 
+    /// What is in front is held against the times that Windows tells of.
+    #[test]
+    fn the_time_of_what_is_in_front_is_that_of_windows_to_the_ms() {
+        // SAFETY: a plain call.
+        let tick = || unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() };
+        let (start, mut times) = (Instant::now(), std::collections::BTreeSet::new());
+        while start.elapsed() < Duration::from_millis(200) {
+            let (before, now, after) = (tick(), crate::win::front_time(), tick());
+            assert!(now.wrapping_sub(before) < u32::MAX / 2, "{now} {before}");
+            assert!(
+                after.wrapping_add(17).wrapping_sub(now) < u32::MAX / 2,
+                "{now} {after}"
+            );
+            times.insert(now);
+        }
+        assert!(times.len() > 50, "{} times in 200 ms", times.len());
+        let (start, mut n) = (Instant::now(), 0);
+        while start.elapsed() < Duration::from_millis(50) {
+            for _ in 0..100 {
+                std::hint::black_box(crate::win::front_time());
+            }
+            n += 100;
+        }
+        eprintln!("{} ns each", start.elapsed().as_nanos() / n);
+    }
+
     #[test]
     fn a_process_reads_its_own_integrity_level() {
         // SAFETY: a plain call.

@@ -38,6 +38,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::System::WindowsProgramming::QueryInterruptTimePrecise;
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
@@ -656,7 +657,7 @@ impl Injector {
         let same = self.scene.is_some_and(|(s, at)| {
             scene == Some(s) && (!here || now.saturating_duration_since(at) < SCENE_SURE)
         });
-        if same && self.front.looked(tick()) {
+        if same && self.front.looked(front_time()) {
             return;
         }
         self.scene = scene.map(|s| (s, now));
@@ -671,7 +672,7 @@ impl Injector {
             true => crate::windesk::helper_under(),
             false => self.front.last(winmap::UNDER),
         };
-        let now = tick();
+        let now = front_time();
         let held = self.front.held_up(now);
         self.front
             .look([crate::windesk::helper_front(), under], now);
@@ -971,7 +972,13 @@ impl Injector {
                     )
                 });
             }
-            winmap::only_for_front(batch, &mut self.front, self.ago, &mut self.off, tick());
+            winmap::only_for_front(
+                batch,
+                &mut self.front,
+                self.ago,
+                &mut self.off,
+                front_time(),
+            );
             // Not how much: it may have been typed on a UAC prompt.
             if self.front.left_out() {
                 log(
@@ -1256,6 +1263,15 @@ impl Injector {
 fn tick() -> u32 {
     // SAFETY: a plain call, which reads memory of this process.
     unsafe { GetTickCount() }
+}
+
+/// The time for [`InFront`]: [`tick`] goes on by 15 ms at once, and a key pressed
+/// right after a window came to the front would seem to be from before that.
+pub(crate) fn front_time() -> u32 {
+    let mut at = 0;
+    // SAFETY: the time is written into a local.
+    unsafe { QueryInterruptTimePrecise(&mut at) };
+    winmap::front_time_of(at)
 }
 
 /// See [`crate::let_go_of_held`]. Writes no log: what it lets go of may have been
