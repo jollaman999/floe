@@ -1199,6 +1199,11 @@ impl Engine {
         }
     }
 
+    /// Whether the cursor went to the session it is on ahead of the hub.
+    fn is_ahead(&self) -> bool {
+        matches!(&self.mode, Mode::Remote(r) if self.live.is_ahead(r.id))
+    }
+
     /// Reads which clients are connected if that changed, and comes back to the
     /// server if the client the cursor is on is gone, or the server's session
     /// is locked (see [`Engine::check_lock`]). When the same client
@@ -1207,19 +1212,24 @@ impl Engine {
     /// held, while the one it is on can still take input.
     fn check_live(&mut self, out: &mut Vec<Out>) {
         self.check_lock(out);
-        let generation = self.live.generation();
-        if generation != self.seen.0 {
-            self.take_live(generation);
-        } else if !self.waits || self.held_buttons != 0 {
+        if self.live.generation() == self.seen.0 && (!self.waits || self.held_buttons != 0) {
             return;
         }
+        let was_ahead = self.is_ahead();
+        self.take_live(self.live.generation());
         self.waits = false;
+        let ahead = self.is_ahead();
+        if was_ahead && !ahead {
+            // The hub caught up in between: what was read may be from before it
+            // put in there who gets the input.
+            self.take_live(self.live.generation());
+        }
         if let Mode::Remote(r) = self.mode {
             match self.seen.1.get(r.slot).copied().flatten() {
                 Some(p) if p.id == r.id => {}
                 // Just carried a drag to the client's user's Floe: the hub
                 // gives it the input as it hears of the drag.
-                Some(_) if self.live.is_ahead(r.id) => {}
+                Some(_) if ahead => {}
                 Some(p) if self.live.succeeds(r.id, p.id) => {
                     self.waits = self.held_buttons != 0
                         && self.live.takes_along(r.id, p.id)
@@ -5494,6 +5504,100 @@ pub(crate) mod tests {
         let generation = live.generation();
         live.caught_up(2);
         assert_eq!(live.generation(), generation);
+    }
+
+    /// A drag was carried to the user's Floe, session 2, whose helper, session 1,
+    /// had the input; `then` comes about right after the capture read the placement
+    /// for the next move, which this makes. The helper does not say that the user's
+    /// Floe may have the input but for the drag: else the button held keeps the
+    /// cursor there.
+    fn carried_as(then: fn(&Live)) -> (Engine, Vec<Out>) {
+        let d = drag_state(true);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let live = e.live.clone();
+        live.hand_over(0, 2, session(1));
+        let user_can = false;
+        live.set_pair(layout::Pair {
+            user_can,
+            ..both(1, 2)
+        });
+        let mut out = Vec::new();
+        e.on_button(BUTTON_LEFT, true, &mut out);
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 540), &mut out));
+        assert_eq!(out[0], Out::Target(2));
+        out.clear();
+        live.set(0, Some(session(1)));
+        *live.after_read.lock().unwrap() = Some(then);
+        for _ in 0..2 {
+            e.on_raw_motion(1, 0, &mut out);
+        }
+        assert!(live.after_read.lock().unwrap().is_none());
+        (e, out)
+    }
+
+    /// The hub puts the user's Floe in the placement and has caught up.
+    fn hub_hears(live: &Live) {
+        live.hand_over(0, 1, session(2));
+        live.caught_up(2);
+    }
+
+    #[test]
+    fn a_drag_goes_on_though_the_hub_catches_up_as_the_capture_looks() {
+        let (mut e, mut out) = carried_as(hub_hears);
+        assert!(
+            matches!(out[..], [Out::Motion(..), Out::Motion(..)]),
+            "{out:?}"
+        );
+        out.clear();
+        // It drops there, and the input goes back with nothing held.
+        let up = Msg::Button {
+            button: BUTTON_LEFT,
+            down: false,
+        };
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(out, [Out::Send(up)]);
+        out.clear();
+        e.live.hand_over(0, 2, session(1));
+        e.on_raw_motion(1, 0, &mut out);
+        assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(1)]);
+        assert_eq!(e.held_buttons, 0);
+    }
+
+    #[test]
+    fn a_drag_is_called_off_where_its_client_is_gone_or_the_helper_has_the_input() {
+        let called_off = |out: &[Out]| {
+            let cancel = matches!(out[0], Out::Send(Msg::DragCancel { .. }));
+            let up = Msg::Button {
+                button: BUTTON_LEFT,
+                down: false,
+            };
+            assert!(cancel && out[1] == Out::Send(up.clone()), "{out:?}");
+            let ups = out.iter().filter(|o| **o == Out::Send(up.clone()));
+            assert_eq!(ups.count(), 1, "{out:?}");
+        };
+        // The hub heard, and the input stays with the helper.
+        let (e, out) = carried_as(|live| live.caught_up(2));
+        called_off(&out);
+        assert_eq!(out[2..4], [Out::Send(KEPT), Out::Target(1)]);
+        assert_eq!(e.held_buttons, 0);
+        // It goes back to the helper later on.
+        let (mut e, mut out) = carried_as(hub_hears);
+        out.clear();
+        e.live.hand_over(0, 2, session(1));
+        e.on_raw_motion(1, 0, &mut out);
+        called_off(&out);
+        assert_eq!(out[2..4], [Out::Send(KEPT), Out::Target(1)]);
+        assert_eq!(e.held_buttons, 0);
+        // The client is gone.
+        let (e, out) = carried_as(|live| {
+            live.set(0, None);
+            live.caught_up(2);
+        });
+        called_off(&out);
+        let gone = |o: &Out| matches!(o, Out::Left { reason, .. } if *reason == LeaveReason::Gone);
+        assert!(gone(&out[2]), "{out:?}");
+        assert_eq!(e.held_buttons, 0);
     }
 
     #[test]

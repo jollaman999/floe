@@ -609,6 +609,9 @@ pub struct Live {
     /// Whether the client of each session takes where a button was made
     /// (`Msg::ButtonAt`), as far as it told; the session holds the other end.
     places: Mutex<Vec<(u64, Weak<AtomicBool>)>>,
+    /// What a test has the hub do once, right after the next [`Live::read`].
+    #[cfg(test)]
+    pub(crate) after_read: Mutex<Option<fn(&Live)>>,
 }
 
 /// See [`Live::set_pair`].
@@ -648,6 +651,8 @@ impl Live {
             again: AtomicBool::new(false),
             waker: Mutex::new(None),
             places: Mutex::default(),
+            #[cfg(test)]
+            after_read: Mutex::default(),
         }
     }
 
@@ -873,7 +878,15 @@ impl Live {
     }
 
     pub fn read(&self) -> Vec<Option<Present>> {
-        lock(&self.slots).clone()
+        let slots = lock(&self.slots).clone();
+        #[cfg(test)]
+        {
+            let then = lock(&self.after_read).take();
+            if let Some(then) = then {
+                then(self);
+            }
+        }
+        slots
     }
 }
 
