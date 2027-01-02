@@ -92,8 +92,8 @@ pub use conn::{Channel, Conn, ConnReader, ConnWriter, LastHeard};
 pub use crypto::{Cipher, random_word};
 pub use error::ProtoError;
 pub use identity::{
-    BINDING_LEN, FINGERPRINT_TEXT_LEN, Fingerprint, HelperPins, HelperProof, Identity, ServerKey,
-    Trust,
+    BINDING_LEN, FINGERPRINT_TEXT_LEN, Fingerprint, HelperPins, HelperProof, Identity,
+    KnownHelpers, ServerKey, Trust,
 };
 pub use input::{InputAcks, InputPeer, InputReader, InputSender, is_numbered};
 pub use motion::{

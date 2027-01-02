@@ -36,9 +36,9 @@ use proto::status::{Failure, Rate, Status};
 use proto::{
     ClipJoiner, ClipSender, Conn, ConnWriter, Fingerprint, Form, Frac, HelperNote, HelperPins,
     HelperProof, Identity, InputPeer, InputSender, KEEPALIVE_BEAT, KEEPALIVE_FRACTIONS,
-    KEEPALIVE_HELPER, KEEPALIVE_LATE, KEEPALIVE_OWN, KEEPALIVE_STROKES, LastHeard, LatePress,
-    LateWheel, MAX_LATE, MAX_LATE_WHEEL, MOTION_PACKET_LEN, MotionFilter, MotionSender, Msg,
-    PROTOCOL_VERSION, ProtoError, Spot,
+    KEEPALIVE_HELPER, KEEPALIVE_LATE, KEEPALIVE_OWN, KEEPALIVE_STROKES, KnownHelpers, LastHeard,
+    LatePress, LateWheel, MAX_LATE, MAX_LATE_WHEEL, MOTION_PACKET_LEN, MotionFilter, MotionSender,
+    Msg, PROTOCOL_VERSION, ProtoError, Spot,
 };
 
 use crate::layout::Plan;
@@ -596,6 +596,8 @@ where
     let (hub_tx, hub_rx) = mpsc::channel();
     let files_root = filelink::incoming_root();
     let pins = cfg.helpers.clone().map(HelperPins);
+    let noted = Noted::default();
+    let hub_noted = noted.clone();
     #[cfg(test)]
     let slept = tests::SLEPT.with_borrow(Clone::clone);
     let motions = Motions::default();
@@ -608,6 +610,7 @@ where
             let mut hub = Hub::new(plan, tx, watch, status, start_capture, open_clipboard);
             hub.files_root = files_root;
             hub.pins = pins;
+            hub.noted = hub_noted;
             hub.motions = hub_motions;
             #[cfg(test)]
             {
@@ -628,6 +631,7 @@ where
         secret: cfg.secret.clone(),
         identity: cfg.identity.clone(),
         pins: cfg.helpers.clone().map(HelperPins),
+        noted,
         hub: hub_tx,
         punchers: Arc::default(),
         motions,
@@ -897,6 +901,11 @@ pub(crate) struct Joined {
     helper: bool,
     /// It proved to hold the key known for the client's input helper.
     proven: bool,
+    /// The input helpers known, for one of those: read by its session, as a busy
+    /// disk would hold up all that goes through the hub.
+    known: Option<io::Result<KnownHelpers>>,
+    /// What [`Net::noted`] was for its client before that.
+    noted: u64,
     /// See [`Member::stays`].
     stays: Arc<AtomicBool>,
     /// Where it comes from.
@@ -4836,6 +4845,9 @@ pub(crate) struct Net {
     /// The input helpers known, to ask one for its proof before the hub
     /// hears of it.
     pins: Option<HelperPins>,
+    /// Goes up as the key of one is noted ([`takes_key`]), to tell what was read
+    /// of them before.
+    noted: Noted,
     hub: mpsc::Sender<Event>,
     punchers: Punchers,
     /// The hub's ([`Hub::motions`]).
@@ -4914,6 +4926,23 @@ fn proof_of(
     })
 }
 
+/// How often the key of an input helper was about to be noted, or was, by its
+/// client ([`HelperPins::id`]). Never held while the disk is waited for.
+#[derive(Clone, Default)]
+struct Noted(Arc<Mutex<BTreeMap<String, u64>>>);
+
+impl Noted {
+    fn of(&self, name: &str) -> u64 {
+        let id = HelperPins::id(name);
+        lock(&self.0).get(&id).copied().unwrap_or(0)
+    }
+
+    fn goes_up(&self, name: &str) {
+        let id = HelperPins::id(name);
+        *lock(&self.0).entry(id).or_default() += 1;
+    }
+}
+
 /// Held while the keys of input helpers are looked up to be noted or forgotten:
 /// of two that come at once, the second finds the first one's.
 static NOTING: Mutex<()> = Mutex::new(());
@@ -4921,14 +4950,20 @@ static NOTING: Mutex<()> = Mutex::new(());
 /// Whether `key` is that of the input helper of client `name`: where none is
 /// known, it is from now on. An error when that cannot be noted. It may wait for
 /// a busy disk for seconds, which all that goes through the hub would do with it.
-fn takes_key(pins: &HelperPins, name: &str, key: Fingerprint) -> io::Result<bool> {
+fn takes_key(pins: &HelperPins, noted: &Noted, name: &str, key: Fingerprint) -> io::Result<bool> {
     #[cfg(test)]
     stops_at(pins, StopsAt::ToNote);
     let _one = lock(&NOTING);
     #[cfg(test)]
     stops_at(pins, StopsAt::Notes);
     match pins.expected(name) {
-        Ok(None) => pins.remember(name, key)?,
+        Ok(None) => {
+            // Before and after: whoever reads meanwhile may find it there or not.
+            noted.goes_up(name);
+            let kept = pins.remember(name, key);
+            noted.goes_up(name);
+            kept?;
+        }
         known => return Ok(known.is_ok_and(|known| known == Some(key))),
     }
     log!(
@@ -5070,12 +5105,16 @@ pub(crate) fn session(
     #[cfg(windows)]
     let reading = reader.raw_socket();
     let clip = Arc::new(ClipSlot::default());
+    let noted = net.noted.of(&name);
+    let known = net.pins.as_ref().filter(|_| helper).map(HelperPins::known);
     let joined = Event::Joined(Box::new(Joined {
         id,
         name: name.clone(),
         app,
         helper,
         proven,
+        known,
+        noted,
         stays: stays.clone(),
         ip: client_ip.to_canonical(),
         size: client_size,
@@ -5089,6 +5128,10 @@ pub(crate) fn session(
         pulse: pulse.clone(),
         socket: Hangup(Some(control.try_clone_private()?)),
     }));
+    #[cfg(test)]
+    if let (true, Some(pins)) = (helper, &net.pins) {
+        stops_at(pins, StopsAt::Joins);
+    }
     coming.joined();
     if hub.send(joined).is_err() {
         // The run that accepted it is over (the settings were applied again,
@@ -5101,6 +5144,7 @@ pub(crate) fn session(
     let reader_thread = {
         let (hub, name, answers) = (hub.clone(), name.clone(), pulse.clone());
         let (motions, pins) = (net.motions.clone(), net.pins.clone());
+        let noted = net.noted.clone();
         let (heard, noting) = (heard.clone(), noting.clone());
         thread::spawn(move || {
             let mut joiner = ClipJoiner::new();
@@ -5203,7 +5247,7 @@ pub(crate) fn session(
                         }
                         let fp = HelperProof { key, sig }.proves(&binding, &name);
                         noting.store(true, Ordering::Release);
-                        let taken = fp.map_or(Ok(false), |fp| takes_key(pins, &name, fp));
+                        let taken = fp.map_or(Ok(false), |fp| takes_key(pins, &noted, &name, fp));
                         // What came meanwhile was not read.
                         heard.touch();
                         noting.store(false, Ordering::Release);
@@ -6666,7 +6710,8 @@ static VOUCHED_LAST: Mutex<BTreeMap<SocketAddr, Instant>> = Mutex::new(BTreeMap:
 /// helper to say that it has the turn ([`Hub::turn_over`]), or for the one after a
 /// helper that is gone ([`Hub::seat_held_over`]), or as it begins to wait for that
 /// one, or as it gives the input on to a user's Floe ([`Hub::seat`]); or a session
-/// as it is to note a helper's key ([`takes_key`]).
+/// as it is to note a helper's key ([`takes_key`]), or to have the hub let a helper
+/// in.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum StopsAt {
@@ -6679,6 +6724,7 @@ enum StopsAt {
     ToNote,
     Notes,
     Opened,
+    Joins,
 }
 
 /// Hubs to stop once, by the file each keeps the input helpers' keys in: it
@@ -6819,6 +6865,8 @@ struct Hub<F, C> {
     coming: Vec<(IpAddr, Instant)>,
     /// The input helpers known ([`ServerConfig::helpers`]).
     pins: Option<HelperPins>,
+    /// See [`Net::noted`].
+    noted: Noted,
     /// What the input helpers that proved themselves and are gone said last
     /// of what was in front there, by their session.
     vouch_left: Vec<(u64, Vouched)>,
@@ -6958,6 +7006,7 @@ where
             seats_held: Vec::new(),
             coming: Vec::new(),
             pins: None,
+            noted: Noted::default(),
             vouch_left: Vec::new(),
             lost_helpers: Vec::new(),
             alone: Vec::new(),
@@ -8650,9 +8699,12 @@ where
         // nor any where a helper's key is known by now: it had none to prove
         // as it said `Hello`, and connects again.
         if j.helper && !j.proven {
-            let known = self.pins.as_ref().map(|p| p.expected(&j.name));
+            let none = |k: &io::Result<KnownHelpers>| {
+                let none = k.as_ref().is_ok_and(|k| k.expected(&j.name).is_none());
+                none && self.noted.of(&j.name) == j.noted
+            };
             let proven = self.proven_helper(&j.name).is_some();
-            if proven || !matches!(known, None | Some(Ok(None))) {
+            if proven || !j.known.as_ref().is_none_or(none) {
                 log!(
                     "client {:?}: closed a connection that says it is its input helper, and did not prove it",
                     j.name
@@ -8688,12 +8740,8 @@ where
         let place = |m: &&Member| slot.is_some() && m.slot == slot && m.proven;
         let its = self.members.iter().filter(place);
         if let Some(h) = its.clone().find(|m| {
-            let known = |p: &HelperPins| p.known_before(&j.name, &m.name);
-            let before = j.proven
-                && self
-                    .pins
-                    .as_ref()
-                    .is_some_and(|p| known(p).unwrap_or(false));
+            let known = j.known.as_ref().and_then(|k| k.as_ref().ok());
+            let before = j.proven && known.is_some_and(|k| k.known_before(&j.name, &m.name));
             !m.name.eq_ignore_ascii_case(&j.name) && !lock(&m.pulse).ended && !before
         }) {
             log!(
@@ -13430,6 +13478,7 @@ mod tests {
             secret: SECRET.into(),
             identity: Arc::new(Identity::generate().unwrap()),
             pins: None,
+            noted: Noted::default(),
             hub,
             punchers: Arc::default(),
             motions: Arc::default(),
@@ -18536,6 +18585,92 @@ mod tests {
             wait_got(&user, 5, |m| (m == key(30, down)).then_some(()));
         }
         none_within(&helper, 100, told);
+    }
+
+    /// The disk holds up the look for the key of a helper that joins: nothing else
+    /// waits for that.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_is_busy_as_a_helper_joins_holds_up_no_input() {
+        let (script, addr, watch, pins) = placed_a_keeping("join-on-a-busy-disk");
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let (_user, _user_say) = answering(u);
+        hub_catches_up(&script);
+        // What opens that to read it waits until another one writes there.
+        std::fs::create_dir_all(pins.0.parent().unwrap()).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pins.0).status();
+        assert!(made.unwrap().success());
+        let h = hello_as(addr, "a", 1920, 1080, true).0;
+        // It is looked whether that one has to prove itself, and then as it joins.
+        std::fs::write(&pins.0, "").unwrap();
+        thread::sleep(COMES_WAIT + Duration::from_millis(300));
+        let (gets, is_there) = mpsc::channel();
+        script
+            .send(Input::Hub(Event::Proves(u64::MAX, gets)))
+            .unwrap();
+        let there = is_there.recv_timeout(Duration::from_secs(5));
+        std::fs::write(&pins.0, "").unwrap();
+        std::fs::remove_file(&pins.0).unwrap();
+        assert_eq!(there, Err(RecvTimeoutError::Disconnected), "the hub waits");
+        let held = Identity::generate().unwrap();
+        let mut h = h;
+        h.send(&h.helper_proof(&held, "a")).unwrap();
+        assert!(told_proven(&mut h).unwrap());
+    }
+
+    /// While a helper that proved nothing joins, another one proves itself and is
+    /// gone again: the first is not let in by what was known before. Nor where the
+    /// two write the client's name in another case.
+    #[test]
+    fn a_helper_that_joins_as_another_proves_itself_is_not_let_in_without_a_proof() {
+        for other in ["a", "A"] {
+            joins_as_another_proves_itself(other);
+        }
+    }
+
+    fn joins_as_another_proves_itself(other: &str) {
+        let (_script, addr, _watch, pins) = placed_a_keeping(&format!("joins-as-{other}"));
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel::<()>();
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Joins, there, goes_on));
+        let mut old = hello_as(addr, "a", 1920, 1080, true).0;
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+        let held = Identity::generate().unwrap();
+        drop(proved_helper_of(other, addr, &held, true));
+        thread::sleep(Duration::from_millis(300));
+        drop(go_on);
+        // As one from before 0.5.0, it sends no proof.
+        let from = Instant::now();
+        loop {
+            match old.recv() {
+                Ok(Msg::Ping { t_us }) => {
+                    let _ = old.send(&Msg::Pong { t_us });
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            assert!(from.elapsed() < Duration::from_secs(4), "it is let in");
+        }
+    }
+
+    /// The input helpers of two clients join for the first time at once: that the
+    /// key of one is noted does not close the other's connection.
+    #[test]
+    fn a_helper_that_joins_as_that_of_another_client_proves_itself_is_let_in() {
+        let two = two_clients("join-at-once", false, false);
+        let pins = HelperPins(two._t.0.join("known_helpers"));
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel::<()>();
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Joins, there, goes_on));
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut first = proves_at(two.addr, "a", &a);
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+        let _second = proved_helper_of("b", two.addr, &b, true);
+        drop(go_on);
+        assert!(told_proven(&mut first).unwrap(), "it was not let in");
+        assert_eq!(pins.expected("a").unwrap(), Some(a.fingerprint()));
+        assert_eq!(pins.expected("b").unwrap(), Some(b.fingerprint()));
     }
 
     #[test]

@@ -165,22 +165,17 @@ impl HelperPins {
     /// The key to expect of the input helper of client `name`; `None` when
     /// none is known.
     pub fn expected(&self, name: &str) -> io::Result<Option<Fingerprint>> {
-        let id = pin_id(name);
-        Ok(read_known(&self.0)?
-            .lines()
-            .filter_map(pin_line)
-            .find(|(k, ..)| *k == id)
-            .map(|(_, fp, _)| fp))
+        Ok(self.known()?.expected(name))
     }
 
-    /// Whether the input helper of client `name` was known before that of
-    /// client `other`.
-    pub fn known_before(&self, name: &str, other: &str) -> io::Result<bool> {
-        let (id, other) = (pin_id(name), pin_id(other));
-        let text = read_known(&self.0)?;
-        // In the order they were noted.
-        let mut known = text.lines().filter_map(pin_line).map(|(k, ..)| k);
-        Ok(id != other && known.find(|k| *k == id || *k == other) == Some(&id))
+    /// What client `name` goes by here: the same for names that are one client's.
+    pub fn id(name: &str) -> String {
+        pin_id(name)
+    }
+
+    /// All of them, as they are now.
+    pub fn known(&self) -> io::Result<KnownHelpers> {
+        read_known(&self.0).map(KnownHelpers)
     }
 
     /// Every client with a known input helper, by the name it had then.
@@ -221,6 +216,27 @@ impl HelperPins {
         fs::rename(&tmp, &self.0).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })
+    }
+}
+
+/// What [`HelperPins`] held as it was read.
+pub struct KnownHelpers(String);
+
+impl KnownHelpers {
+    /// See [`HelperPins::expected`].
+    pub fn expected(&self, name: &str) -> Option<Fingerprint> {
+        let id = pin_id(name);
+        let mut known = self.0.lines().filter_map(pin_line);
+        known.find(|(k, ..)| *k == id).map(|(_, fp, _)| fp)
+    }
+
+    /// Whether the input helper of client `name` was known before that of
+    /// client `other`.
+    pub fn known_before(&self, name: &str, other: &str) -> bool {
+        let (id, other) = (pin_id(name), pin_id(other));
+        // In the order they were noted.
+        let mut known = self.0.lines().filter_map(pin_line).map(|(k, ..)| k);
+        id != other && known.find(|k| *k == id || *k == other) == Some(&id)
     }
 }
 
@@ -542,7 +558,9 @@ mod tests {
                 ("my laptop# x".to_owned(), b.fingerprint())
             ]
         );
-        let before = |a, b| pins.known_before(a, b).unwrap();
+        assert_eq!(HelperPins::id("Desk"), HelperPins::id("dESK"));
+        assert_ne!(HelperPins::id("Desk"), HelperPins::id("Desk2"));
+        let before = |a, b| pins.known().unwrap().known_before(a, b);
         assert!(before("DESK", "my laptop\n# x") && before("desk", "other"));
         assert!(!before("my laptop\n# x", "Desk") && !before("desk", "Desk"));
         assert!(!before("other", "desk") && !before("my laptop# x", "Desk"));
