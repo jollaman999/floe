@@ -87,8 +87,7 @@ const MOVES_FROM_HOOK: bool = true;
 /// Shows (wparam 1) or hides (0) the veil that hides the server's cursor.
 const WM_VEIL: u32 = WM_APP + 4;
 /// Asks the capture thread to let go here of the buttons of a file drag
-/// carried to the client (wparam: bit `n` for button `n`, as
-/// [`Engine::drag_buttons`]); see [`let_go_of_carried_drag`].
+/// carried to the client ([`CARRIED`]); see [`let_go_of_carried_drag`].
 const WM_DRAG_UP: u32 = WM_APP + 5;
 /// Asks the capture thread to hand the server sink its queued calls, after
 /// the hook that queued them put the cursor where they belong.
@@ -139,6 +138,12 @@ const UNHELD_TIMER: usize = 3;
 /// before it is asked whether that window is above this process's level: as
 /// the change is told, Windows may still let the cursor be put anywhere.
 const UNHELD_LOOKS: u32 = 16;
+/// While the button-up that ends a carried file drag here is still to go in:
+/// how often it is put in again (see [`let_go_of_carried_drag`]).
+const DRAG_UP_TIMER: usize = 4;
+/// How many times it is put in before that is given up, every
+/// [`POLL_EVERY_MS`].
+const DRAG_UP_TRIES: u32 = 60;
 
 /// How far apart two looks at [`tick`] may be for the same moment, in ms.
 const TICK: u32 = 16;
@@ -233,6 +238,8 @@ pub(crate) fn start_capture(p: CaptureParams) -> Result<Box<dyn Capture>, Server
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
+    /// The buttons of the file drag carried to the client, as they are here.
+    static CARRIED: std::cell::Cell<Carried> = const { std::cell::Cell::new(Carried::NONE) };
     /// The keyboard hook of this capture thread and the module it came from.
     /// It is installed again whenever another program may have put its own
     /// low-level keyboard hook in front of it (see [`rehook_keyboard`]).
@@ -649,15 +656,9 @@ impl Ctx {
                     // A file drag came along: its button is let go here
                     // once the cursor is under the veil.
                     let carried = self.engine.drag_buttons();
-                    if carried != 0 {
-                        unsafe {
-                            PostThreadMessageW(
-                                GetCurrentThreadId(),
-                                WM_DRAG_UP,
-                                carried as WPARAM,
-                                0,
-                            )
-                        };
+                    CARRIED.set(CARRIED.get().over(carried));
+                    if CARRIED.get().to_put_in(true) != 0 {
+                        unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_DRAG_UP, 0, 0) };
                     }
                     // Not from inside a hook callback: the message loop does it.
                     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_REHOOK, 0, 0) };
@@ -1471,26 +1472,17 @@ fn warp(to: Option<(i32, i32)>) {
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-        if info.dwExtraInfo == INJECTED
-            && matches!(
-                wparam as u32,
-                WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP
-            )
-        {
+        let up = button_of(wparam as u32, info).and_then(|(b, down)| (!down).then_some(b));
+        if info.dwExtraInfo == INJECTED && up.is_some() {
             // The cursor may have come back to the server between putting
             // the up in and Windows taking it: then the up would land on a
             // real window there, the files with it.
-            let veil = VEIL.with(|v| v.get());
-            let under = unsafe { WindowFromPoint(info.pt) };
-            if veil.is_null() || under != veil {
-                with_ctx(|c| {
-                    c.log(format!(
-                        "file drag: dropped our own button-up: the cursor at ({}, {}) is no longer over the veil (window {under:?} \"{}\")",
-                        info.pt.x,
-                        info.pt.y,
-                        class_of(under)
-                    ))
-                });
+            if let Err(why) = over_veil((info.pt.x, info.pt.y)) {
+                if CARRIED.get().first_try() {
+                    with_ctx(|c| {
+                        c.log(format!("file drag: dropped our own button-up: {why}"));
+                    });
+                }
                 return 1;
             }
         }
@@ -1500,6 +1492,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             && mouse_event(wparam as u32, info, true) == Some(true)
         {
             return 1;
+        }
+        if let Some(button) = up {
+            CARRIED.set(CARRIED.get().went_up(button));
         }
     }
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
@@ -1593,6 +1588,9 @@ fn mouse_event(msg: u32, info: &MSLLHOOKSTRUCT, hooked: bool) -> Option<bool> {
         // Before the next button, which is to wait for this one's drop, and
         // with the cursor where it went up.
         hand_on_sink_calls();
+    }
+    if let (true, Some((button, false))) = (swallow, button) {
+        CARRIED.set(CARRIED.get().let_go_by_user(button));
     }
     Some(swallow)
 }
@@ -1754,85 +1752,195 @@ fn pass_key_once(
 /// The hooks pass the marked up on without the engine seeing it: to the
 /// engine the buttons are still held on the client, and the user's own
 /// release later goes to the client as before.
-fn let_go_of_carried_drag(buttons: u32) {
-    let at = with_ctx(|c| {
-        if !c.engine.is_remote() {
-            return Err("the cursor is back on the server".to_string());
+///
+/// The up may not get in: the cursor is not over the veil yet, or is not any
+/// more as Windows takes the up, which the hook then drops. So this runs
+/// again on [`DRAG_UP_TIMER`] until the hook let the up through, or Windows
+/// has no button down any more. If the cursor comes back first, the button is
+/// the user's again as long as they hold it. Let go on the client, it would
+/// stay down here for good: the veil stays up then, now where the cursor is,
+/// until the up got in.
+fn let_go_of_carried_drag() {
+    let window = WINDOW.with(|w| w.get());
+    let remote = with_ctx(|c| c.engine.is_remote()) == Some(true);
+    let mut carried = CARRIED.get();
+    if carried.tries > 0 && button_state() == Some(false) {
+        // Windows took the up without the hook: measured, every other time
+        // with the mouse pushed on at the border.
+        carried = Carried::NONE;
+        CARRIED.set(carried);
+    }
+    let buttons = carried.to_put_in(remote);
+    if buttons == 0 || carried.tries >= DRAG_UP_TRIES {
+        if !window.is_null() {
+            unsafe { KillTimer(window, DRAG_UP_TIMER) };
         }
-        let mut p = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut p) } == 0 {
-            return Err(format!(
-                "no cursor position: {}",
-                std::io::Error::last_os_error()
-            ));
+        if !remote {
+            hide_veil();
+            CARRIED.set(Carried::NONE);
         }
-        let veil = VEIL.with(|v| v.get());
-        let under = unsafe { WindowFromPoint(p) };
-        if veil.is_null() || under != veil {
-            let anchor = c
-                .anchor
-                .held()
-                .map_or("none".to_string(), |(x, y)| format!("({x}, {y})"));
-            return Err(format!(
-                "the window under the cursor at ({}, {}) is {under:?} \"{}\", not the veil (anchor {anchor})",
-                p.x,
-                p.y,
-                class_of(under)
-            ));
-        }
-        Ok((p.x, p.y))
-    });
-    let result = match at {
-        None => return,
-        Some(Err(why)) => Err(why),
-        Some(Ok(at)) => {
-            let inputs: Vec<INPUT> = BUTTON_UPS
-                .iter()
-                .filter(|&&(button, ..)| buttons & (1u32 << button) != 0)
-                .map(|&(_, flags, data)| INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: 0,
-                            dy: 0,
-                            mouseData: data,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: INJECTED,
-                        },
-                    },
-                })
-                .collect();
-            let n = unsafe {
-                SendInput(
-                    inputs.len() as u32,
-                    inputs.as_ptr(),
-                    size_of::<INPUT>() as i32,
-                )
-            };
-            if n as usize == inputs.len() {
-                Ok(at)
-            } else {
-                Err(format!(
-                    "SendInput put in {n} of {}: {}",
-                    inputs.len(),
-                    std::io::Error::last_os_error()
-                ))
-            }
-        }
-    };
-    with_ctx(|c| match result {
-        Ok((x, y)) => {
-            if proto::status::verbose() {
+        if buttons != 0 {
+            with_ctx(|c| {
                 c.log(format!(
-                    "file drag: put the button-up (buttons {buttons:#x}) in here over the veil at ({x}, {y}), so the drag on this computer ends"
-                ));
-            }
+                    "file drag: the button-up (buttons {buttons:#x}) did not get in here in {} tries: {} down on this computer",
+                    carried.tries,
+                    if remote { "until the cursor is back it stays" } else { "until the next click it stays" }
+                ))
+            });
         }
-        Err(why) => c.log(format!(
-            "file drag: did not put the button-up (buttons {buttons:#x}) in here: {why}"
-        )),
-    });
+        return;
+    }
+    CARRIED.set(carried.tried());
+    if !window.is_null() {
+        unsafe { SetTimer(window, DRAG_UP_TIMER, POLL_EVERY_MS, None) };
+    }
+    let put = cursor_pos()
+        .ok_or_else(|| format!("no cursor position: {}", std::io::Error::last_os_error()))
+        .and_then(|at| {
+            if !remote && let Some(m) = monitor_at(at) {
+                show_veil(m);
+            }
+            over_veil(at)?;
+            put_ups(buttons)?;
+            Ok(at)
+        });
+    match put {
+        Ok((x, y)) if proto::status::verbose() => with_ctx(|c| {
+            c.log(format!(
+                "file drag: put the button-up (buttons {buttons:#x}) in here over the veil at ({x}, {y}), so the drag on this computer ends"
+            ))
+        }),
+        Err(why) if CARRIED.get().first_try() => with_ctx(|c| {
+            c.log(format!(
+                "file drag: did not put the button-up (buttons {buttons:#x}) in here yet: {why}"
+            ))
+        }),
+        _ => None,
+    };
+}
+
+/// Whether the veil takes a button at `pt`, as the hook or `GetCursorPos`
+/// has it. The hook may have it past the border, where there is no window:
+/// it is where Windows holds the cursor that counts. Else why not.
+fn over_veil(pt: (i32, i32)) -> Result<(), String> {
+    let (x, y) = on_monitor(pt);
+    let veil = VEIL.with(|v| v.get());
+    let under = unsafe { WindowFromPoint(POINT { x, y }) };
+    if !veil.is_null() && under == veil {
+        return Ok(());
+    }
+    Err(format!(
+        "the window under the cursor at ({x}, {y}) is {under:?} \"{}\", not the veil",
+        class_of(under)
+    ))
+}
+
+/// Puts the up of each of `buttons` in, marked [`INJECTED`].
+fn put_ups(buttons: u32) -> Result<(), String> {
+    let inputs: Vec<INPUT> = BUTTON_UPS
+        .iter()
+        .filter(|&&(button, ..)| buttons & (1u32 << button) != 0)
+        .map(|&(_, flags, data)| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: INJECTED,
+                },
+            },
+        })
+        .collect();
+    let n = unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+    if n as usize == inputs.len() {
+        return Ok(());
+    }
+    Err(format!(
+        "SendInput put in {n} of {}: {}",
+        inputs.len(),
+        std::io::Error::last_os_error()
+    ))
+}
+
+/// The buttons of a file drag carried to the client, bit `n` for button `n`,
+/// that Windows still has down here (see [`let_go_of_carried_drag`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Carried {
+    /// Down here, as far as is known: the hook let no up of it through yet.
+    down: u32,
+    /// Of those, the ones the user let go of meanwhile, which went to the
+    /// client only.
+    let_go: u32,
+    /// How many times the up was put in, or could not be.
+    tries: u32,
+}
+
+impl Carried {
+    const NONE: Carried = Carried {
+        down: 0,
+        let_go: 0,
+        tries: 0,
+    };
+
+    /// The cursor went over with `buttons` held for the drag. What the user
+    /// let go of before is still to go up.
+    fn over(self, buttons: u32) -> Carried {
+        Carried {
+            down: self.let_go | buttons,
+            let_go: self.let_go & !buttons,
+            tries: 0,
+        }
+    }
+
+    /// The buttons whose up is to be put in, with the cursor on a client
+    /// (`remote`) or back here.
+    fn to_put_in(self, remote: bool) -> u32 {
+        if remote { self.down } else { self.let_go }
+    }
+
+    fn tried(self) -> Carried {
+        Carried {
+            tries: self.tries.saturating_add(1),
+            ..self
+        }
+    }
+
+    /// Whether the try that is on is the first.
+    fn first_try(self) -> bool {
+        self.tries == 1
+    }
+
+    /// The tries are counted anew.
+    fn anew(self) -> Carried {
+        Carried { tries: 0, ..self }
+    }
+
+    /// An up of `button` went on to Windows.
+    fn went_up(self, button: u8) -> Carried {
+        let b = 1u32 << button;
+        Carried {
+            down: self.down & !b,
+            let_go: self.let_go & !b,
+            ..self
+        }
+    }
+
+    /// The user's up of `button` was swallowed.
+    fn let_go_by_user(self, button: u8) -> Carried {
+        Carried {
+            let_go: self.let_go | self.down & (1u32 << button),
+            ..self
+        }
+    }
 }
 
 /// The drag that is back on the server ([`press_again`]).
@@ -2151,6 +2259,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER if wparam == UNHELD_TIMER => {
             look_at_unheld();
+            return 0;
+        }
+        WM_TIMER if wparam == DRAG_UP_TIMER => {
+            let_go_of_carried_drag();
             return 0;
         }
         WM_TIMER if wparam == POLL_TIMER => {
@@ -2819,6 +2931,7 @@ impl Drop for Resources {
             if !self.hwnd.is_null() {
                 KillTimer(self.hwnd, STATS_TIMER);
                 KillTimer(self.hwnd, UNHELD_TIMER);
+                KillTimer(self.hwnd, DRAG_UP_TIMER);
                 DestroyWindow(self.hwnd);
             }
             WINDOW.with(|w| w.set(null_mut()));
@@ -2926,7 +3039,7 @@ fn capture_thread(
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_DRAG_UP {
-            let_go_of_carried_drag(msg.wParam as u32);
+            let_go_of_carried_drag();
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_FILES {
@@ -2953,8 +3066,15 @@ fn capture_thread(
             let remote = with_ctx(|c| c.engine.is_remote()) == Some(true);
             if msg.wParam == 1 && remote {
                 show_veil(VEIL_AT.with(|v| v.get()));
+            } else if !remote && CARRIED.get().to_put_in(false) != 0 {
+                // It stays up for the button-up that is still to go in.
+                CARRIED.set(CARRIED.get().anew());
+                let_go_of_carried_drag();
             } else {
                 hide_veil();
+                if !remote {
+                    CARRIED.set(Carried::NONE);
+                }
             }
             continue;
         }
@@ -3426,6 +3546,60 @@ mod tests {
             bring(border());
             assert!(over_within(SOME), "says {says}: the user moved it");
         }
+    }
+
+    /// Measured: the cursor went over at the right border with the mouse
+    /// pushed on, and the hook got the up that ends the drag here at
+    /// (1925, 292), 5 pixels past it. It was dropped, and the button stayed
+    /// down on the server.
+    #[test]
+    #[ignore = "shows a window over the whole screen"]
+    fn an_up_past_the_border_is_over_the_veil() {
+        create_veil(unsafe { GetModuleHandleW(null()) });
+        let m = monitor_at((0, 0)).unwrap();
+        let desk = virtual_screen();
+        show_veil(m);
+        let y = m.top + 292;
+        let up = |x: i32| {
+            let mut info: MSLLHOOKSTRUCT = unsafe { zeroed() };
+            info.pt = POINT { x, y };
+            info.dwExtraInfo = INJECTED;
+            let info = &raw const info;
+            unsafe { mouse_hook(HC_ACTION as i32, WM_LBUTTONUP as WPARAM, info as LPARAM) }
+        };
+        let (inside, past) = (up(m.right - 1), up(desk.right + 5));
+        hide_veil();
+        let hidden = up(m.right - 1);
+        unsafe { DestroyWindow(VEIL.with(|v| v.replace(null_mut()))) };
+        assert_eq!((inside, past, hidden), (0, 0, 1));
+    }
+
+    #[test]
+    fn the_up_of_a_carried_drag_is_put_in_until_it_went_through() {
+        let left = 1 << BUTTON_LEFT;
+        let c = Carried::NONE.over(left);
+        assert_eq!(c.to_put_in(true), left);
+        // Dropped by the hook: once more.
+        assert_eq!(c.tried().to_put_in(true), left);
+        // Let through: that was it, and the user's own up later is the
+        // client's.
+        let up = c.tried().went_up(BUTTON_LEFT);
+        assert_eq!(up.to_put_in(true), 0);
+        assert_eq!(up.let_go_by_user(BUTTON_LEFT).to_put_in(false), 0);
+        assert_eq!(Carried::NONE.let_go_by_user(BUTTON_LEFT), Carried::NONE);
+    }
+
+    #[test]
+    fn a_carried_button_let_go_on_the_client_goes_up_here_once_the_cursor_is_back() {
+        let left = 1 << BUTTON_LEFT;
+        let c = Carried::NONE.over(left | 1 << BUTTON_RIGHT).tried();
+        // Still held as the cursor comes back: the user's own up comes here.
+        assert_eq!(c.to_put_in(false), 0);
+        let gone = c.let_go_by_user(BUTTON_LEFT);
+        assert_eq!(gone.to_put_in(false), left);
+        assert_eq!(gone.went_up(BUTTON_LEFT).to_put_in(false), 0);
+        // Over to a client again before that.
+        assert_eq!(gone.over(0).to_put_in(true), left);
     }
 
     #[test]
