@@ -135,6 +135,13 @@ pub(crate) trait Turn: Send + Sync {
         None
     }
 
+    /// Whether a mouse button is down on the desktop of this side, whoever
+    /// holds it. Asked while the input helper takes the input: the buttons go
+    /// to that one then, and the server tells this side of none.
+    fn button_held(&self) -> bool {
+        false
+    }
+
     /// Whether the turn may change: then the client asks for it, and looks
     /// for a quit request, every [`TAKING_TURNS_POLL`].
     fn changes(&self) -> bool {
@@ -582,7 +589,9 @@ fn wait_conn(
         let (quit_poll, turn_poll) = polls(mode, told);
         let quit_poll = quit_poll.min(conn.beat_in(&beat));
         if settle.due(Instant::now(), || {
-            conn.busy.now(|id| conn.sends(id), |id| conn.takes(id))
+            // The end of this connection also lets go of what the helper holds.
+            !mode.helper && conn.helped.on() && mode.turn.button_held()
+                || conn.busy.now(|id| conn.sends(id), |id| conn.takes(id))
         }) {
             log(format!(
                 "screen {screen} held for {} s, reconnecting to send it",
@@ -8572,6 +8581,105 @@ mod tests {
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
+    }
+
+    /// The input helper holds the button, of which the server tells the user's
+    /// Floe nothing: that one waits as well, and both connect again once the
+    /// button is up.
+    #[test]
+    fn a_new_screen_waits_for_the_button_that_the_input_helper_holds() {
+        struct Holds(Arc<AtomicBool>);
+        impl Turn for Holds {
+            fn mine(&self) -> bool {
+                true
+            }
+
+            fn stays(&self) -> bool {
+                true
+            }
+
+            fn button_held(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let big = Screen::new(vec![Rect {
+            x: 0,
+            y: 0,
+            w: 3840,
+            h: 2160,
+        }])
+        .unwrap();
+        let held = Arc::new(AtomicBool::new(true));
+        let side = |helper: bool| {
+            let (listener, _udp) = loopback_ports();
+            let addr = listener.local_addr().unwrap();
+            let (cmds, rx) = crate::inject::cmd_channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let cfg = ClientConfig {
+                server: addr.into(),
+                secret: "pw".into(),
+                trust: pinned(),
+                name: "test-desk".into(),
+            };
+            let (events, turn) = (ev_tx.clone(), Holds(held.clone()));
+            let client = thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds,
+                    direct: None,
+                    clip: None,
+                };
+                let mode = Mode {
+                    turn: &turn,
+                    grace: TURN_GRACE,
+                    drags: !helper,
+                    helper,
+                    proof: None,
+                    remote: &|| false,
+                };
+                serve_with(&cfg, screen(), &inj, &Status::new(), &events, &ev_rx, &mode)
+            });
+            (listener, rx, ev_tx, client)
+        };
+        let (user, helper) = (side(false), side(true));
+        let mut u = accept(&user.0);
+        let mut h = accept(&helper.0);
+        u.send(&Msg::Helper(HelperNote::On)).unwrap();
+        u.send(&Msg::Helper(HelperNote::Here)).unwrap();
+        h.send(&Msg::Enter { x: 5, y: 5 }).unwrap();
+        let button = |down| Msg::Button { button: 1, down };
+        h.send(&button(true)).unwrap();
+        for s in [&user, &helper] {
+            s.2.send(Event::Screen(big.clone())).unwrap();
+        }
+        let within = SCREEN_SETTLE + Duration::from_secs(2);
+        thread::scope(|s| {
+            for (side, conn) in [(&user.0, &mut u), (&helper.0, &mut h)] {
+                s.spawn(move || {
+                    let again = next_connection(side, conn, within);
+                    assert!(again.is_none(), "connected again with a button held");
+                });
+            }
+        });
+
+        h.send(&button(false)).unwrap();
+        held.store(false, Ordering::Release);
+        let within = Duration::from_secs(3);
+        thread::scope(|s| {
+            for (side, conn) in [(&user.0, &mut u), (&helper.0, &mut h)] {
+                s.spawn(move || {
+                    let (_next, hello) =
+                        next_connection(side, conn, within).expect("not connected again");
+                    assert!(
+                        matches!(hello, Msg::Hello { screen_w: 3840, .. }),
+                        "{hello:?}"
+                    );
+                });
+            }
+        });
+        for s in [user, helper] {
+            s.2.send(Event::Stop).unwrap();
+            assert!(s.3.join().unwrap().is_ok());
+        }
     }
 
     #[test]

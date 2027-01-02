@@ -769,6 +769,12 @@ impl Turn for UserTurn {
         CAME.load(Ordering::Acquire)
     }
 
+    /// Not seen while an administrator's window is in front or another desktop
+    /// has the input ([`cursor_here`]).
+    fn button_held(&self) -> bool {
+        button_held()
+    }
+
     fn changes(&self) -> bool {
         self.service.running()
     }
