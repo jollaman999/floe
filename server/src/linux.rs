@@ -606,6 +606,28 @@ impl Capture for LinuxCapture {
     }
 }
 
+/// When input that came with the barriers down was last let go of, or the
+/// capture stopped (see [`Capturer::caught`]).
+#[derive(Default)]
+struct Caught(Option<Instant>);
+
+impl Caught {
+    /// The capture stopped at `now`: what it still sends is not caught.
+    fn stopped(&mut self, now: Instant) {
+        self.0 = Some(now);
+    }
+
+    /// Whether input that came at `now` is to be let go of, which it then
+    /// is: not within [`CAUGHT_EVERY`] of the last time, or of the stop.
+    fn due(&mut self, now: Instant) -> bool {
+        if self.0.is_some_and(|t| now < t + CAUGHT_EVERY) {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
+}
+
 /// evdev button code to the protocol's `BUTTON_*`.
 fn proto_button(code: u32) -> Option<u8> {
     Some(match code {
@@ -1019,9 +1041,8 @@ struct Capturer {
     blind: bool,
     /// When the hotkey took the cursor back here (see [`ECHO`]).
     hopped: Option<Instant>,
-    /// When input that came with the barriers down was last let go of, or
-    /// the capture stopped (see [`Capturer::caught`]).
-    caught: Option<Instant>,
+    /// See [`Capturer::caught`].
+    caught: Caught,
 }
 
 impl Capturer {
@@ -1048,7 +1069,7 @@ impl Capturer {
             hopped: None,
             active: None,
             out: Vec::new(),
-            caught: None,
+            caught: Caught::default(),
             stats: Stats::default(),
             stats_at: Instant::now(),
         }
@@ -1539,7 +1560,7 @@ impl Capturer {
             log!("disabling the input capture: {e}");
         }
         self.active = None;
-        self.caught = Some(Instant::now());
+        self.caught.stopped(Instant::now());
         if was_remote {
             log!("input capture stopped while remote, local input released");
         } else {
@@ -1903,10 +1924,9 @@ impl Capturer {
     /// down once more, at most every [`CAUGHT_EVERY`]: what a capture that
     /// just stopped still sends is not that.
     fn caught(&mut self) {
-        if self.caught.is_some_and(|t| t.elapsed() < CAUGHT_EVERY) {
+        if !self.caught.due(Instant::now()) {
             return;
         }
-        self.caught = Some(Instant::now());
         log!("input was captured with the barriers down: let go of, and they are taken down again");
         if let Err(e) = self.portal.release(None, None) {
             log!("letting go of the input: {e}");
@@ -2596,6 +2616,25 @@ mod tests {
         assert!(!attempt.cancelled());
         drop(s);
         assert!(attempt.cancelled());
+    }
+
+    /// With the barriers left up by a desktop, the input it captures comes
+    /// for as long as the cursor is pushed against one: it is let go of once
+    /// a second at most, and not for what a capture that just stopped still
+    /// sends.
+    #[test]
+    fn caught_input_is_let_go_of_once_a_second_and_not_right_after_a_stop() {
+        let t = Instant::now();
+        let mut c = Caught::default();
+        assert!(c.due(t));
+        assert!(!c.due(t + CAUGHT_EVERY / 2));
+        assert!(!c.due(t + CAUGHT_EVERY - Duration::from_millis(1)));
+        assert!(c.due(t + CAUGHT_EVERY));
+        assert!(!c.due(t + CAUGHT_EVERY + Duration::from_millis(10)));
+        let stop = t + CAUGHT_EVERY * 5;
+        c.stopped(stop);
+        assert!(!c.due(stop + Duration::from_millis(300)));
+        assert!(c.due(stop + CAUGHT_EVERY));
     }
 
     #[test]
