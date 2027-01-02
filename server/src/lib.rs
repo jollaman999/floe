@@ -17876,6 +17876,15 @@ mod tests {
             self.silent(from, to) <= QUIET / 2
         }
 
+        /// Whether the server may have had what was typed at `at` while they vouched
+        /// no more, as none came for [`QUIET`], or right as the next one came.
+        fn broke(&self, at: Instant) -> bool {
+            let own = lock(&self.own);
+            let broke =
+                |w: &[Instant]| w[1] - w[0] >= QUIET && w[0] <= at && at <= w[1] + QUIET / 8;
+            own.windows(2).any(broke)
+        }
+
         /// When the last that vouches went before `at`.
         fn last(&self, at: Instant) -> Instant {
             let own = lock(&self.own);
@@ -19319,6 +19328,21 @@ mod tests {
             if all || dropped.elapsed() > HANDS_ON {
                 break;
             }
+        }
+        // Its word held no more for a moment as one was typed, by which the input
+        // went to the helper and maybe back: that one is the helper's alone, or
+        // nobody's.
+        let rest = &sent[gone..];
+        let same = keys.iter().zip(rest).take_while(|(k, s)| k == s).count();
+        let astray = |n: &usize| {
+            let after = rest.get(same + n..);
+            after.is_some_and(|after| together(&keys[same..], &by_helper, after))
+        };
+        if !together(&keys, &by_helper, rest)
+            && (1..=2).any(|n| astray(&n))
+            && says.broke(sent_at[gone + same])
+        {
+            return false;
         }
         go_together(&keys, &by_helper, &sent[gone..]);
         if vouches && held {
