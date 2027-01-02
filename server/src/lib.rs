@@ -14755,6 +14755,33 @@ mod tests {
         came
     }
 
+    /// [`taken`], or `None` where the hub was at its stop before that
+    /// ([`STOPS`]): it gets to nothing until it goes on.
+    fn taken_before_stop(
+        script: &mpsc::Sender<Input>,
+        got: &Got,
+        say: &Mutex<ConnWriter>,
+        stopped: &mpsc::Receiver<()>,
+    ) -> Option<Vec<Msg>> {
+        lock(say).send(&Msg::Ping { t_us: 9 }).unwrap();
+        let mut came = Vec::new();
+        wait_got(got, 10, |m| {
+            let answered = m == Msg::Pong { t_us: 9 };
+            came.push(m);
+            answered.then_some(())
+        });
+        came.pop();
+        let (gets, there) = mpsc::channel();
+        let asks = Event::Proves(u64::MAX, gets);
+        script.send(Input::Hub(asks)).unwrap();
+        let mut caught_up = false;
+        wait_for("the hub", || {
+            caught_up = there.try_recv() == Err(mpsc::TryRecvError::Disconnected);
+            caught_up || stopped.try_recv().is_ok()
+        });
+        caught_up.then_some(came)
+    }
+
     /// Whether the input, `all` of it, went from the user's Floe to the helper
     /// at one point, nothing twice or out of order: the user's Floe has what came
     /// before, and is let go of what is down there then, as `held` was before.
@@ -19841,8 +19868,16 @@ mod tests {
     /// The keys that the user's Floe is told of, with key 18 typed right as the hub
     /// has the input go to it, and `own` before for the user's own window.
     fn typed_as_the_input_goes_on(before: Before, own: u32) -> Vec<(u32, bool)> {
+        (0..5)
+            .find_map(|n| typed_before_it_goes_on(before, own, n))
+            .unwrap_or_else(|| panic!("{before:?} {own}: it went on too soon each time"))
+    }
+
+    /// `None` where the input was about to go on before all was said and typed that
+    /// comes before that.
+    fn typed_before_it_goes_on(before: Before, own: u32, n: u32) -> Option<Vec<(u32, bool)>> {
         let (script, addr, watch, pins) =
-            placed_a_keeping(&format!("as-it-goes-on-{before:?}-{own}"));
+            placed_a_keeping(&format!("as-it-goes-on-{before:?}-{own}-{n}"));
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
@@ -19895,14 +19930,14 @@ mod tests {
         if again || before == Before::Other {
             says(&user_say, front_told(0, 0));
         }
-        let mut got = taken(&script, &user, &user_say);
+        let mut got = taken_before_stop(&script, &user, &user_say, &is_there)?;
         if before == Before::OwnAgainTyped {
             types(0x44, 32);
             thread::sleep(Duration::from_millis(50));
         }
         if again {
             says(&user_say, front_told(0, 1));
-            got.extend(taken(&script, &user, &user_say));
+            got.extend(taken_before_stop(&script, &user, &user_say, &is_there)?);
         }
         is_there.recv_timeout(Duration::from_secs(5)).unwrap();
         types(0x45, 18);
@@ -19916,7 +19951,7 @@ mod tests {
         let entered = |m: &Msg| matches!(m, Msg::Enter { .. });
         assert!(got.iter().any(entered), "{before:?}: {got:?}");
         let held = got.iter().filter_map(holds_of);
-        got.iter().flat_map(keys_in).chain(held).collect()
+        Some(got.iter().flat_map(keys_in).chain(held).collect())
     }
 
     /// An input helper is killed and no other one comes: what is typed right as
