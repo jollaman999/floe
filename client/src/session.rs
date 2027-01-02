@@ -5993,18 +5993,33 @@ mod tests {
     /// seconds on a busy computer.
     fn reached_within(listener: &TcpListener, within: Duration) -> Option<TcpStream> {
         listener.set_nonblocking(true).unwrap();
-        let deadline = Instant::now() + within;
+        let (began, deadline) = (Instant::now(), Instant::now() + within);
         let got = loop {
             match listener.accept() {
                 Ok((s, _)) => break Some(s),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
                     thread::sleep(Duration::from_millis(20));
                 }
-                Err(_) => break None,
+                Err(e) => {
+                    // Told where a test fails for it: the time ran out (it
+                    // would block), or the listener could not take one.
+                    eprintln!(
+                        "no connection to {:?} in {:?} of {within:?}: {e:?}; {} files open here",
+                        listener.local_addr().ok(),
+                        began.elapsed(),
+                        files_open()
+                    );
+                    break None;
+                }
             }
         };
         listener.set_nonblocking(false).unwrap();
         got
+    }
+
+    /// How many files this process has open, 0 where that is not told.
+    fn files_open() -> usize {
+        std::fs::read_dir("/proc/self/fd").map_or(0, Iterator::count)
     }
 
     /// Has the client on `s` in.
@@ -6413,7 +6428,27 @@ mod tests {
             let again = reached_within(&listener, RECONNECT_DELAY * 3);
             let took = since.elapsed();
             assert_eq!(took < RECONNECT_DELAY, lost, "{took:?}");
-            let again = welcomed(again.expect("not connected again"));
+            let again = again.unwrap_or_else(|| {
+                // Whether it comes later, and whether the listener takes one.
+                let probe = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+                let probed = probe.as_ref().map(|_| ()).map_err(|e| e.kind());
+                let mut later = None;
+                for _ in 0..2 {
+                    let waited = Instant::now();
+                    let came = reached_within(&listener, RECONNECT_DELAY * 5);
+                    later = came.map(|s| (waited.elapsed(), s.peer_addr().ok()));
+                    let its_own = probe.as_ref().ok().and_then(|p| p.local_addr().ok());
+                    if later.as_ref().is_none_or(|l| l.1 != its_own) {
+                        break;
+                    }
+                }
+                panic!(
+                    "not connected again ({helper} {bye} {heard} {broke} {by_sending}) {took:?} \
+                     after it ended; the listener took a connection of this test: {probed:?}; \
+                     the client came later: {later:?}"
+                );
+            });
+            let again = welcomed(again);
             // As it lets the server go itself, it lets go of what is held.
             while cmd_rx.try_recv().is_ok() {}
             ev_tx.send(Event::Stop).unwrap();
