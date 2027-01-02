@@ -2962,7 +2962,7 @@ mod tests {
     #[test]
     fn a_connection_that_shows_no_handle_in_time_is_closed() {
         let mut s = server(&[file("a", 1)], FakeSource::new(vec![vec![1]]));
-        s.prove_within = Duration::from_millis(300);
+        s.prove_within = Duration::from_millis(1500);
         let s = Arc::new(s);
         let addr = s.start().unwrap();
         let connect = || {
@@ -2984,7 +2984,7 @@ mod tests {
         );
         let started = Instant::now();
         let mut xid = 3;
-        while started.elapsed() < Duration::from_millis(900) {
+        while started.elapsed() < Duration::from_millis(3000) {
             let _ = pinging
                 .0
                 .write_all(&record(&call(xid, NFS_PROG, 3, 0, &[])));

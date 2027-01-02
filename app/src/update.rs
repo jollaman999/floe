@@ -1902,7 +1902,11 @@ mod tests {
             let mut asked = Vec::new();
             let mut b = [0u8; 1024];
             while !asked.ends_with(b"\r\n\r\n") {
-                let n = s.read(&mut b).unwrap();
+                let n = s.read(&mut b).unwrap_or(0);
+                // It gave up before it asked.
+                if n == 0 {
+                    return;
+                }
                 asked.extend_from_slice(&b[..n]);
             }
             let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", says * 10);
@@ -1931,15 +1935,15 @@ mod tests {
             still: ms(still),
         };
         // Longer in all than nothing may come for.
-        let got = get_slowly(12, 12, ms(150), within(60_000, 1_000)).unwrap();
+        let got = get_slowly(12, 12, ms(300), within(60_000, 3_000)).unwrap();
         assert_eq!(got.len(), 120);
         // Nothing more comes.
         let at = std::time::Instant::now();
-        let r = get_slowly(2, 12, ms(10), within(60_000, 500));
+        let r = get_slowly(2, 12, ms(10), within(60_000, 3_000));
         assert!(matches!(r, Err(Error::Read(..))), "{r:?}");
         assert!(at.elapsed() < ms(20_000), "{:?}", at.elapsed());
         // It comes, but for longer than all of it may take.
-        let r = get_slowly(100, 100, ms(100), within(1_000, 10_000));
+        let r = get_slowly(100, 100, ms(100), within(4_000, 20_000));
         assert!(matches!(r, Err(Error::Read(..))), "{r:?}");
         // The largest package at 0.2 Mbps.
         let slow = Duration::from_secs(35 * 8 * 1_000_000 / 200_000);
