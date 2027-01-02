@@ -845,6 +845,10 @@ fn held_bits(page: &HeldPage) -> impl Iterator<Item = &AtomicU32> {
 const HELD_UP: u32 = 500;
 /// How long after that what it finds to put in may have been made before.
 const CATCHES_UP: u32 = 500;
+/// How long after the last key another one is typed on with it, for
+/// [`Away`], and how long that is waited for at most.
+const TYPES_ON: u32 = 1000;
+const ALL_OF_IT: u32 = 5000;
 
 /// A window the input helper saw.
 #[derive(Debug, Default, Clone, Copy)]
@@ -878,6 +882,21 @@ pub struct InFront {
     other: bool,
     /// A key was left out for that, and whether that is still to be told.
     left_out: Option<bool>,
+    /// A button made a while ago was left out: what is typed on after it is
+    /// for the window that was to bring to the front.
+    away: Option<Away>,
+    /// The Alt or Win that is down.
+    switches: Option<u32>,
+}
+
+/// See [`InFront::away`].
+struct Away {
+    /// The one in front all the same.
+    front: u32,
+    /// When a key was pressed last, at first the button.
+    last: u32,
+    /// When the first one was left out.
+    since: Option<u32>,
 }
 
 /// What came to the front as Windows told of it, in `GetTickCount`'s time:
@@ -936,6 +955,8 @@ impl InFront {
             (self.other, self.left_out) = (false, None);
         }
         self.at = Some(now);
+        let front = seen[FRONT].0;
+        self.away.take_if(|a| front != 0 && front != a.front);
         for (which, (window, own)) in seen.into_iter().enumerate() {
             let s = &mut self.seen[which];
             s.own = own && window != 0;
@@ -1019,6 +1040,36 @@ impl InFront {
         })
     }
 
+    /// A button made a while ago is left out at `now`. What is typed after one
+    /// on the window in front is for that window all the same.
+    fn leaves_button(&mut self, now: u32) {
+        let front = self.last(FRONT).0;
+        self.away = (front != self.last(UNDER).0).then_some(Away {
+            front,
+            last: now,
+            since: None,
+        });
+    }
+
+    /// Whether the key `code` pressed at `now` is typed on after such a
+    /// button. Not one that is for no window, as with Win or Alt and Tab, nor
+    /// Shift and the like, which may be held for the next button.
+    fn is_away(&mut self, code: u32, now: u32) -> bool {
+        let past = |since: u32, most| now.wrapping_sub(since) >= most;
+        self.away
+            .take_if(|a| past(a.last, TYPES_ON) || a.since.is_some_and(|s| past(s, ALL_OF_IT)));
+        let Some(a) = &mut self.away else {
+            return false;
+        };
+        a.last = now;
+        let switches = matches!((self.switches, code), (Some(125 | 126), _) | (Some(_), 15));
+        let away = !switches && !MODIFIERS.contains(&code);
+        if away {
+            a.since.get_or_insert(now);
+        }
+        away
+    }
+
     /// Whether what comes now may have been made before this helper was held
     /// up.
     pub fn catches_up(&self) -> bool {
@@ -1063,7 +1114,8 @@ pub fn judged_at(batch: &[Cmd], ago: u32, catching: bool) -> Option<usize> {
 /// down does nothing. `ago` and `off` go on from batch to batch: see
 /// [`Cmd::Ago`], and whether one of those made a while ago was left out. None
 /// of them after that one goes in, as a key may be another without the one
-/// held down before it, in however many `Msg::Late` they came.
+/// held down before it, in however many `Msg::Late` they came. What is typed
+/// on after a button left out so goes in nowhere ([`InFront::is_away`]).
 pub fn only_for_front(
     batch: &mut Vec<Cmd>,
     front: &mut InFront,
@@ -1076,18 +1128,31 @@ pub fn only_for_front(
         if let Cmd::Ago(ms) = *c {
             ago = ms;
         }
+        match *c {
+            Cmd::Key { code, down } if matches!(code, 56 | 100 | 125 | 126) => {
+                front.switches = down.then_some(code);
+            }
+            Cmd::Enter { .. } => front.switches = None,
+            _ => {}
+        }
         let Some(which) = taken_by(c) else {
             return true;
         };
         if ago == 0 {
             *off = false;
+            if matches!(*c, Cmd::Key { code, .. } if front.is_away(code, now)) {
+                return false;
+            }
             let takes = front.takes(which, now);
             if takes && matches!(c, Cmd::Button { .. }) {
-                front.other = false;
+                (front.other, front.away) = (false, None);
             }
             return takes;
         }
         *off |= !front.was_there(which, now.wrapping_sub(ago));
+        if *off && matches!(c, Cmd::Button { .. }) {
+            front.leaves_button(now);
+        }
         !*off
     });
 }
@@ -1682,6 +1747,181 @@ mod tests {
         let mut batch = vec![key, wheel, left(true), left(false)];
         only_for_front(&mut batch, &mut front, 0, &mut false, 100 + HELD_UP);
         assert_eq!(batch, [key, left(false)], "the cursor is on another window");
+    }
+
+    /// A click that is left out, as the window under it may have come since, was
+    /// to bring that one to the front: what is typed on and on after it is not
+    /// for the window that is there still.
+    #[test]
+    fn what_is_typed_after_a_click_that_was_left_out_is_not_for_the_window_before_it() {
+        const SHIFT: u32 = 42;
+        const ALT: u32 = 56;
+        const WIN: u32 = 125;
+        let press = |down| Cmd::Button {
+            button: proto::BUTTON_LEFT,
+            down,
+        };
+        let click = [press(true), press(false)];
+        let typed = |code| [true, false].map(|down| Cmd::Key { code, down });
+        // The window in front all along, the one under the click, and what
+        // comes then, each so many ms after the click: another window in front,
+        // or this, with what of it goes in.
+        enum Then {
+            Front(u32),
+            Comes(Vec<Cmd>, Vec<u32>),
+        }
+        use Then::{Comes, Front};
+        let goes = |code| Comes(typed(code).to_vec(), vec![code]);
+        let none = |code| Comes(typed(code).to_vec(), vec![]);
+        let down = |code, goes: bool| {
+            let goes = goes.then_some(code).into_iter().collect();
+            Comes(vec![Cmd::Key { code, down: true }], goes)
+        };
+        let cases: Vec<(&str, u32, u32, Vec<(u32, Then)>)> = vec![
+            ("typed on", 3, 7, vec![(10, none(32)), (900, none(33))]),
+            (
+                "typed again later",
+                3,
+                7,
+                vec![(10, none(32)), (10 + TYPES_ON, goes(33)), (1100, goes(34))],
+            ),
+            ("typed only later", 3, 7, vec![(TYPES_ON, goes(32))]),
+            (
+                "typed without end",
+                3,
+                7,
+                (0..10)
+                    .map(|i| (100 + i * 500, none(32)))
+                    .chain([(100 + ALL_OF_IT, goes(33))])
+                    .collect(),
+            ),
+            (
+                "clicked again",
+                3,
+                7,
+                vec![
+                    (10, none(32)),
+                    (20, down(SHIFT, true)),
+                    (30, Comes([click, typed(33)].concat(), vec![BTN_LEFT, 33])),
+                ],
+            ),
+            (
+                "another window in front",
+                3,
+                7,
+                vec![
+                    (10, none(32)),
+                    (20, Front(0)),
+                    (30, Front(3)),
+                    (40, none(33)),
+                    (50, Front(4)),
+                    (60, goes(34)),
+                ],
+            ),
+            (
+                "Alt and Tab",
+                3,
+                7,
+                vec![
+                    (10, none(15)),
+                    (20, down(ALT, true)),
+                    (30, goes(15)),
+                    (40, none(32)),
+                    (
+                        50,
+                        Comes(
+                            vec![Cmd::Key {
+                                code: ALT,
+                                down: false,
+                            }],
+                            vec![],
+                        ),
+                    ),
+                    (60, none(15)),
+                ],
+            ),
+            (
+                "Win and a letter",
+                3,
+                7,
+                vec![
+                    (10, down(WIN, true)),
+                    (20, goes(19)),
+                    (30, Comes(vec![Cmd::Enter { x: 1, y: 1 }], vec![])),
+                    (40, none(19)),
+                ],
+            ),
+            ("on the window in front", 3, 3, vec![(10, goes(32))]),
+            (
+                "neither known, as on no desktop",
+                0,
+                0,
+                vec![(10, goes(32))],
+            ),
+            (
+                "not known what is under it",
+                3,
+                0,
+                vec![(10, none(32)), (10 + TYPES_ON, goes(33))],
+            ),
+        ];
+        // Also let go of only once this helper is there.
+        let all = [true, false].map(|whole| cases.iter().map(move |c| (whole, c)));
+        for (whole, &(case, in_front, under, ref then)) in all.into_iter().flatten() {
+            let case = format!("{case}, let go of before: {whole}");
+            // The helper before this one looked last as the cursor was on 9.
+            let page: &'static HeldPage = page();
+            InFront::new(Some(page)).look([(in_front, false), (9, false)], 500);
+            let mut front = InFront::new(Some(page));
+            let (mut ago, mut off) = (0, false);
+            let mut comes = |front: &mut InFront, all: &[Cmd], now: u32| {
+                let mut batch = all.to_vec();
+                only_for_front(&mut batch, front, ago, &mut off, now);
+                for c in all {
+                    if let Cmd::Ago(ms) = c {
+                        ago = *ms;
+                    }
+                }
+                let down = |c: &Cmd| match *c {
+                    Cmd::Key { code, down: true } => Some(code),
+                    Cmd::Button { down: true, .. } => Some(BTN_LEFT),
+                    _ => None,
+                };
+                batch.iter().filter_map(down).collect::<Vec<_>>()
+            };
+            let (at, mut looked) = (1000, 1000);
+            front.look([(in_front, false), (under, true)], at);
+            let to = Cmd::Motion(crate::inject::Pos::new(5, 5));
+            let (made, over) = ([Cmd::Ago(200), to], [Cmd::Ago(0)]);
+            let batches = match whole {
+                true => [
+                    [&made[..], &click].concat(),
+                    [&typed(30)[..], &over].concat(),
+                ],
+                false => [[&made[..], &click[..1], &over].concat(), vec![press(false)]],
+            };
+            for batch in batches {
+                assert_eq!(comes(&mut front, &batch, at), [0; 0], "{case}: the click");
+            }
+            let mut is = in_front;
+            for (after, then) in then {
+                // As often as the helper does.
+                while looked + 200 < at + after {
+                    looked += 200;
+                    front.look([(is, false), (under, true)], looked);
+                }
+                match then {
+                    Front(window) => {
+                        is = *window;
+                        front.look([(is, false), (under, true)], at + after);
+                    }
+                    Comes(all, goes) => {
+                        let got = comes(&mut front, all, at + after);
+                        assert_eq!(got, *goes, "{case}, {after} ms after");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
