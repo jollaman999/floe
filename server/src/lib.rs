@@ -6847,11 +6847,15 @@ where
 
     /// Whether `event`, which just came, waits for that: what is typed, and all
     /// of the capture that comes after it. Or for what is on the way to the other
-    /// connection.
+    /// connection. What came before the word that another window is in front, and
+    /// this gets to only after that was heard, waited as well: it is the helper's
+    /// ([`Hub::is_for_helper`]), a click too.
     fn waits(&self, event: &Event) -> bool {
         match event {
             Event::Send(msg) if self.waiting.is_empty() => {
-                is_counted(msg) && self.awaits_word().is_some()
+                let says_other = |at| lock(&self.motions.desk).says_other(at, &self.target_name);
+                is_counted(msg)
+                    && (self.awaits_word().is_some() || self.target.is_some_and(says_other))
             }
             Event::Target(to) if self.waiting.is_empty() => self.goes_over_later(*to),
             Event::Send(_) | Event::Target(_) => !self.waiting.is_empty(),
@@ -11713,6 +11717,8 @@ mod tests {
         Hub(Event),
         /// The capture gets on only after that long, as on a busy computer.
         Stuck(Duration),
+        /// The capture got to this.
+        Did(mpsc::Sender<()>),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -11737,7 +11743,7 @@ mod tests {
             Input::Wheel(dx, dy) => {
                 e.on_wheel(dx, dy, out);
             }
-            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) | Input::Stuck(_) => {}
+            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) | Input::Stuck(_) | Input::Did(_) => {}
         }
     }
 
@@ -11802,6 +11808,9 @@ mod tests {
                         let _ = p.events.send(ev);
                     }
                     Ok(Input::Stuck(wait)) => thread::sleep(wait),
+                    Ok(Input::Did(tell)) => {
+                        let _ = tell.send(());
+                    }
                     Ok(i) => apply(&mut e, i, &mut out),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -19278,6 +19287,84 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The hub is at something else as a key and a click come, and then the word
+    /// that another window is in front: it gets to them only once that was heard.
+    /// They are the helper's all the same. Where the helper is gone by then,
+    /// nothing waits for it.
+    #[test]
+    fn what_came_before_the_word_is_the_helpers_though_the_hub_is_late() {
+        for gone in [false, true] {
+            assert!(
+                (0..5).any(|n| came_before_the_word(gone, n)),
+                "{gone}: too late each time"
+            );
+        }
+    }
+
+    /// False if all that took longer than what is typed waits for the word.
+    fn came_before_the_word(gone: bool, n: u32) -> bool {
+        let name = format!("late-hub-{gone}-{n}");
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        lock(&FIRST_WORDS).push((name.clone(), VOUCH_FIRST));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, &name, 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let _user_socket = punch_with(&u, addr, bits);
+        let (user, user_say) = answering_own(u);
+        says(&user_say, Msg::Turn { mine: true });
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+
+        let mut h = hello_as(addr, &name, 1920, 1080, true).0;
+        let proves = Instant::now();
+        h.send(&h.helper_proof(&held, &name)).unwrap();
+        assert!(told_proven(&mut h).unwrap());
+        let _socket = punch_with(&h, addr, bits);
+        thread::sleep(Duration::from_millis(50));
+        hub_catches_up(&script);
+        let late = Event::Stuck(Duration::from_millis(300));
+        script.send(Input::Hub(late)).unwrap();
+        for down in [true, false] {
+            script.send(Input::Button(BUTTON_LEFT, down)).unwrap();
+        }
+        for down in [true, false] {
+            script.send(Input::Key(0x11E, 30, down)).unwrap();
+        }
+        let (did, all_sent) = mpsc::channel();
+        script.send(Input::Did(did)).unwrap();
+        all_sent.recv_timeout(Duration::from_secs(5)).unwrap();
+        for m in [
+            note(HelperNote::Own(false)),
+            note(HelperNote::Hears),
+            Msg::Turn { mine: true },
+        ] {
+            h.send(&m).unwrap();
+        }
+        let (helper, say) = answering_own(h);
+        if gone {
+            thread::sleep(Duration::from_millis(50));
+            ends(&say);
+        }
+        hub_catches_up(&script);
+        if proves.elapsed() >= VOUCH_FIRST {
+            return false;
+        }
+        let typed =
+            |got: Vec<Msg>| -> Vec<(Press, bool)> { got.iter().filter_map(Press::of).collect() };
+        if gone {
+            let back = || watch.get().cursor == layout::Cursor::Server;
+            wait_for("the cursor back", back);
+        }
+        assert_eq!(typed(all_within(&user, 600)), [], "{gone}");
+        let click = Press::Button(BUTTON_LEFT);
+        let all = [click, click, Press::Key(30), Press::Key(30)];
+        let all: Vec<_> = all.into_iter().zip([true, false, true, false]).collect();
+        assert!(gone || typed(all_within(&helper, 0)) == all);
+        true
     }
 
     /// What is clicked meanwhile goes in where it was clicked, whoever gets it:
