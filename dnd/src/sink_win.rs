@@ -308,7 +308,7 @@ mod imp {
     use clip::files::virtual_win::{AddRef, Contents, Offered, QueryInterface, query};
     use windows_sys::Win32::Foundation::{
         DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, LRESULT,
-        POINT, S_OK, SIZE, WPARAM,
+        POINT, RECT, S_OK, SIZE, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
         ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
@@ -333,12 +333,12 @@ mod imp {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
         DrawIconEx, GetClassNameW, GetCursorPos, GetMessagePos, GetMessageW, GetSystemMetrics,
-        HICON, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG,
-        PM_REMOVE, PeekMessageW, RegisterClassExW, SM_CXICON, SW_HIDE, SWP_NOACTIVATE,
-        SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
-        WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN,
-        WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP, WindowFromPoint,
+        GetWindowRect, HICON, HWND_TOPMOST, IDC_ARROW, KillTimer, LWA_ALPHA, LoadCursorW,
+        MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SM_CXICON, SW_HIDE,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+        ShowWindow, WM_LBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MOUSEACTIVATE,
+        WM_RBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
     };
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
@@ -690,6 +690,47 @@ mod imp {
         }
     }
 
+    /// Where the grip goes: all of the monitor the cursor is on.
+    fn grip_place() -> RECT {
+        // SAFETY: plain calls, which write into locals.
+        unsafe {
+            let mut at = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut at);
+            let mut monitor = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..zeroed()
+            };
+            if GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut monitor) != 0 {
+                return monitor.rcMonitor;
+            }
+            let (left, top) = (at.x - GRIP / 2, at.y - GRIP / 2);
+            RECT {
+                left,
+                top,
+                right: left + GRIP,
+                bottom: top + GRIP,
+            }
+        }
+    }
+
+    /// Puts `grip` where it goes, unless it is there.
+    fn place_grip(grip: HWND, flags: u32) {
+        let to = grip_place();
+        // SAFETY: plain calls, on a window of this thread; the rectangle is
+        // written into a local.
+        unsafe {
+            let mut is: RECT = zeroed();
+            GetWindowRect(grip, &mut is);
+            let sides = |r: &RECT| (r.left, r.top, r.right, r.bottom);
+            if sides(&is) == sides(&to) {
+                return;
+            }
+            let (w, h) = (to.right - to.left, to.bottom - to.top);
+            let flags = flags | SWP_NOACTIVATE;
+            SetWindowPos(grip, HWND_TOPMOST, to.left, to.top, w, h, flags);
+        }
+    }
+
     /// Makes the grip, shown over the monitor the cursor is on; not shown,
     /// an error, once `called_off`: it would take the clicks that go in then.
     /// `shown` is told of it before.
@@ -731,21 +772,6 @@ mod imp {
             }
             // Alpha 1, not 0: a fully transparent window lets the press through.
             SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
-            let mut at = POINT { x: 0, y: 0 };
-            GetCursorPos(&mut at);
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..zeroed()
-            };
-            let (x, y, w, h) =
-                if GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut monitor)
-                    != 0
-                {
-                    let r = monitor.rcMonitor;
-                    (r.left, r.top, r.right - r.left, r.bottom - r.top)
-                } else {
-                    (at.x - GRIP / 2, at.y - GRIP / 2, GRIP, GRIP)
-                };
             // Told first, then asked: one of the two threads sees the other.
             shown.store(hwnd as isize, Ordering::SeqCst);
             if called_off() {
@@ -753,23 +779,17 @@ mod imp {
                 DestroyWindow(hwnd);
                 return Err("called off before it started".into());
             }
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                w,
-                h,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            place_grip(hwnd, SWP_SHOWWINDOW);
             Ok(hwnd)
         }
     }
 
-    /// Runs this thread's messages until the grip is pressed, and returns
+    /// Runs this thread's messages until `grip` is pressed, and returns
     /// with which button (`MK_*`); `None` once `cancelled`, or when
-    /// [`GRIP_WAIT`] passed with no message left.
-    fn wait_press(cancelled: impl Fn() -> bool) -> Option<u32> {
+    /// [`GRIP_WAIT`] passed with no message left. Meanwhile the grip goes
+    /// along as the cursor gets to another monitor: the press may come late,
+    /// with a window in the way that takes none.
+    fn wait_press(grip: HWND, cancelled: impl Fn() -> bool) -> Option<u32> {
         let start = Instant::now();
         // SAFETY: a thread timer, so the loop below wakes up to look at the
         // flag and the time; killed before returning.
@@ -793,6 +813,9 @@ mod imp {
                 // Timers come last: the press is not in the queue, which
                 // this thread may not have got to look at for a while.
                 break None;
+            } else {
+                // Not shown again if it was hidden since, as one called off is.
+                place_grip(grip, 0);
             }
         };
         if timer != 0 {
@@ -1016,7 +1039,7 @@ mod imp {
         if let Some(press) = told.press {
             press();
         }
-        let pressed = wait_press(&called_off);
+        let pressed = wait_press(grip, &called_off);
         // Called off right after the press went in, which the grip has.
         let mut up_comes = pressed.is_none() && grip_pressed(grip);
         if up_comes {
