@@ -6516,8 +6516,8 @@ static VOUCHED_LAST: Mutex<BTreeMap<SocketAddr, Instant>> = Mutex::new(BTreeMap:
 /// ([`Event::VouchesAgain`]), or before it hears that a helper said that another
 /// window is in front ([`Hub::own_from`]), or as it waited long enough for a
 /// helper to say that it has the turn ([`Hub::turn_over`]), or for the one after a
-/// helper that is gone ([`Hub::seat_held_over`]); or a session as it is to note a
-/// helper's key ([`takes_key`]).
+/// helper that is gone ([`Hub::seat_held_over`]), or as it begins to wait for that
+/// one; or a session as it is to note a helper's key ([`takes_key`]).
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum StopsAt {
@@ -6525,6 +6525,7 @@ enum StopsAt {
     Other,
     Turn,
     Over,
+    Gone,
     ToNote,
     Notes,
 }
@@ -10730,6 +10731,8 @@ where
             over: false,
             lost: waits,
         });
+        #[cfg(test)]
+        self.stops(StopsAt::Gone);
     }
 
     /// Whether the input of the client in `slot` stays with session `now`,
@@ -19061,14 +19064,18 @@ mod tests {
     /// the user's Floe.
     #[test]
     fn what_was_typed_for_a_window_that_came_and_went_goes_to_nobody_without_a_helper() {
-        let (script, addr, watch, _pins) = placed_a_keeping("came-and-went");
+        let name = "came-and-went";
+        let (script, addr, watch, pins) = placed_keeping(name, Some(name.into()));
+        // No machine is so far behind that the input goes on before.
+        let most = Duration::from_secs(5);
+        lock(&LATE_MOSTS).push((name.into(), most));
         let held = Identity::generate().unwrap();
-        let u = hello(addr, "a", 1920, 1080);
+        let u = hello(addr, name, 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
         let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
         let (user, user_say) = answering_own(u);
         thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
-        let (mut h, _socket, vouches) = proved_helper(addr, &held, false);
+        let (mut h, _socket, vouches) = proved_helper_of(name, addr, &held, false);
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
         let gate = Arc::default();
@@ -19083,7 +19090,12 @@ mod tests {
         says(&user_say, front_told(0, 1));
         says(&helper_say, note(HelperNote::Own(true)));
         vouches.store(KEEPALIVE_OWN, Ordering::Release);
-        thread::sleep(Duration::from_millis(200));
+        // It counts for the user's Floe from here on, and the server knows that it
+        // does once it answered a ping after that.
+        let word = |m| matches!(m, Msg::Helper(HelperNote::Word { .. })).then_some(());
+        wait_got(&helper, 5, word);
+        thread::sleep(PING_QUICK * 2);
+        hub_catches_up(&script);
         let stopped = lock(&gate);
         script.send(Input::Key(0x41, 30, false)).unwrap();
         thread::sleep(Duration::from_millis(30));
@@ -19094,9 +19106,19 @@ mod tests {
         // One that was sent there, as it is in front for a moment.
         types(0x42, 48);
         thread::sleep(Duration::from_millis(30));
+        hub_catches_up(&script);
+        let (there, is_there) = mpsc::channel();
+        let (go_on, goes_on) = mpsc::channel();
+        lock(&STOPS).push((pins.0.clone(), StopsAt::Gone, there, goes_on));
         ends(&helper_say);
+        // The server hears of no window before it knows that the helper is gone,
+        // and what it asks then is answered.
+        is_there.recv_timeout(Duration::from_secs(5)).unwrap();
         let killed = Instant::now();
-        thread::sleep(Duration::from_millis(50));
+        drop(go_on);
+        for _ in 0..2 {
+            taken(&script, &user, &user_say);
+        }
         // And one that was not.
         types(0x44, 32);
         thread::sleep(Duration::from_millis(60));
@@ -19107,7 +19129,10 @@ mod tests {
         taken(&script, &user, &user_say);
         types(0x45, 18);
         let mut keys = Vec::new();
-        while killed.elapsed() < Duration::from_millis(2500) {
+        let typed = Instant::now();
+        while killed.elapsed() < most + Duration::from_millis(1500)
+            || typed.elapsed() < Duration::from_millis(1500)
+        {
             script.send(Input::Raw(1, 0)).unwrap();
             for m in all_within(&user, 10) {
                 match &m {
