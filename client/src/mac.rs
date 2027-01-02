@@ -183,6 +183,9 @@ const STATS_EVERY: Duration = Duration::from_secs(1);
 /// the mouse is ([`dnd::sink_mac::see_move`]), and as long again for what is
 /// there to answer.
 const SEE_MOVE_WAIT: Duration = Duration::from_secs(3);
+/// Longest what follows that button-up waits for the files to be where they go,
+/// when what is there was slow to answer.
+const LANDS_WAIT: Duration = Duration::from_secs(1);
 /// What posting one move costs before it is measured here: taken as dear as
 /// `SendInput` on Windows, not measured on a Mac.
 const MOVE_COST: InputCost = InputCost::new(Duration::from_micros(350));
@@ -913,7 +916,7 @@ impl Injector {
                 down: false,
                 code: BTN_LEFT
             }
-        ) && dnd::sink_mac::carrying()
+        ) && dnd::sink_mac::drops_next()
             && self.drop_files(op))
         {
             self.put(op);
@@ -922,8 +925,9 @@ impl Injector {
 
     /// Has `up`, the button-up of files dragged here, go in once the drag saw
     /// where the mouse is and what is there answers, and what comes until then
-    /// behind it ([`Dropping`]). Waited for on a thread of its own: keys go in
-    /// meanwhile. False when there is none.
+    /// behind it ([`Dropping`]), once a slow program there took the files.
+    /// Waited for on a thread of its own: keys go in meanwhile. False when there
+    /// is none.
     fn drop_files(&mut self, up: Op) -> bool {
         let Some(shared) = self.own.upgrade() else {
             return false;
@@ -933,18 +937,20 @@ impl Injector {
             x: at.0 as f32,
             y: at.1 as f32,
         };
-        self.dropping.begin(up);
+        let n = self.dropping.begin(up);
         let waits = thread::Builder::new().name("drop".into()).spawn(move || {
             let move_there = || shared.lock().put(to);
             if !dnd::sink_mac::see_move(at, move_there, SEE_MOVE_WAIT) {
                 log("file drag: it saw no move before its button goes up");
             }
             let mut inj = shared.lock();
-            let mut ops = inj.dropping.end().into_iter();
-            if let Some(up) = ops.next() {
+            if let Some(up) = inj.dropping.up(n) {
                 inj.put(up);
             }
-            for op in ops {
+            drop(inj);
+            dnd::sink_mac::lands(LANDS_WAIT);
+            let mut inj = shared.lock();
+            for op in inj.dropping.landed(n) {
                 inj.post(op);
             }
         });

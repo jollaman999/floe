@@ -33,7 +33,7 @@ impl DragSink for NoSink {
 /// The drag sink of this system, opened once per [`crate::session::serve`];
 /// `cmds` puts in what the sink asks for itself.
 pub(crate) fn open_sink(cmds: &CmdSender) -> Box<dyn DragSink> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = cmds;
     #[cfg(windows)]
     {
@@ -58,8 +58,12 @@ pub(crate) fn open_sink(cmds: &CmdSender) -> Box<dyn DragSink> {
     }
     #[cfg(target_os = "macos")]
     {
-        Box::new(dnd::sink_mac::MacDragSink::new(
+        let cmds = cmds.clone();
+        Box::new(dnd::sink_mac::MacDragSink::stirring(
             |args| log(args.to_string()),
+            move || {
+                let _ = cmds.send(Cmd::Stir);
+            },
         ))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

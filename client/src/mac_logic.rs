@@ -229,19 +229,40 @@ impl Still {
 /// where the mouse is, and what came after it, to go in behind it. The moves
 /// too: macOS drops the files where the cursor is by the time it looks.
 #[derive(Debug, Default)]
-pub struct Dropping(Vec<Op>);
+pub struct Dropping {
+    /// The button-up first.
+    ops: Vec<Op>,
+    /// That one is in, and the rest waits for the files to be where they go.
+    up_in: bool,
+    /// Counts the drops: one that was ended is no longer waited for.
+    n: u64,
+}
 
 impl Dropping {
-    /// `up` waits from now on.
-    pub fn begin(&mut self, up: Op) {
-        self.0 = vec![up];
+    /// `up` waits from now on, as the drop returned.
+    pub fn begin(&mut self, up: Op) -> u64 {
+        (self.ops, self.up_in) = (vec![up], false);
+        self.n += 1;
+        self.n
+    }
+
+    /// The button-up of drop `n`, to go in now, when it still waits.
+    pub fn up(&mut self, n: u64) -> Option<Op> {
+        let up = (self.ops.first().copied()).filter(|_| self.n == n && !self.up_in)?;
+        self.up_in = true;
+        Some(up)
+    }
+
+    /// The wait of drop `n` is over: what is to go in behind its button-up.
+    pub fn landed(&mut self, n: u64) -> Vec<Op> {
+        if self.n == n { self.end() } else { Vec::new() }
     }
 
     /// `op` comes next: handed back when it goes in at once. So does a key
     /// while nothing but moves waits, for an Escape to end the drag.
     pub fn next(&mut self, op: Op) -> Option<Op> {
         let moves = |op: &Op| matches!(op, Op::MoveTo { .. });
-        let Some((_, after)) = self.0.split_first_mut() else {
+        let Some((_, after)) = self.ops.split_first_mut() else {
             return Some(op);
         };
         if matches!(op, Op::Key { .. }) && after.iter().all(moves) {
@@ -249,15 +270,19 @@ impl Dropping {
         }
         match after.last_mut() {
             Some(last) if moves(last) && moves(&op) => *last = op,
-            _ => self.0.push(op),
+            _ => self.ops.push(op),
         }
         None
     }
 
-    /// The wait is over: the button-up and all that is to go in behind it,
-    /// in order.
+    /// The wait is over: the button-up, unless it is in, and all that is to go
+    /// in behind it, in order.
     pub fn end(&mut self) -> Vec<Op> {
-        std::mem::take(&mut self.0)
+        let mut ops = std::mem::take(&mut self.ops);
+        if std::mem::take(&mut self.up_in) {
+            ops.remove(0);
+        }
+        ops
     }
 }
 
@@ -1132,6 +1157,23 @@ mod tests {
         let all = [up, to(2.0), button(BTN_LEFT, true), to(3.0), key(30), wheel];
         assert_eq!(b.end(), all);
         assert_eq!(b.next(to(4.0)), Some(to(4.0)));
+
+        // In two steps: what comes in between waits on, and the button-up goes
+        // in once.
+        let n = b.begin(up);
+        assert_eq!(b.next(to(1.0)), None);
+        assert_eq!(b.up(n), Some(up));
+        assert_eq!(b.up(n), None);
+        assert_eq!(b.next(button(BTN_LEFT, true)), None);
+        assert_eq!(b.landed(n), [to(1.0), button(BTN_LEFT, true)]);
+        assert_eq!(b.next(wheel), Some(wheel));
+        let n = b.begin(up);
+        assert_eq!(b.up(n), Some(up));
+        assert_eq!(b.end(), [], "let go of at once: it is in already");
+        // One ended otherwise meanwhile is not taken for the next.
+        let then = b.begin(up);
+        assert_eq!((b.up(n), b.landed(n)), (None, vec![]));
+        assert_eq!(b.up(then), Some(up));
     }
 
     #[test]

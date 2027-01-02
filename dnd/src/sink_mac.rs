@@ -205,7 +205,10 @@ fn fill_cancelled(fills: &mut [Fill], i: usize) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{MacDragSink, carrying, move_goes_in, restart_with, see_move, stop_copies_with};
+pub use imp::{
+    MacDragSink, carrying, drops_next, lands, move_goes_in, restart_with, see_move,
+    stop_copies_with,
+};
 
 /// What the loop of a drag told of the mouse, for who waits for that. macOS
 /// waits for the button-up without end when that comes before the loop saw the
@@ -223,13 +226,20 @@ struct Seen {
     /// How many moves it saw, and where the last one was.
     moves: u64,
     at: (f64, f64),
+    /// When it saw that one.
+    saw: Option<Instant>,
     /// When the first move it did not see yet went in.
     went_in: Option<Instant>,
-    /// It saw one late ([`LATE`]), and the mouse did not come anew to what is
-    /// under it since ([`Moves::anew`]).
-    late: bool,
+    /// It saw one late ([`LATE`]) with the mouse over this window, and the
+    /// mouse did not come anew to what is under it since ([`Moves::anew`]).
+    late: Option<isize>,
     /// The mouse is over the drag's own window.
     over_own: bool,
+    /// The wait for its button-up to go in is over ([`imp::see_move`]), and it
+    /// was for a program slow to answer.
+    let_go: Option<bool>,
+    /// How many moves the loop had seen by then.
+    by_then: u64,
 }
 
 /// From a move to the drag's loop seeing it, when the program under the mouse
@@ -239,6 +249,17 @@ struct Seen {
 /// on it is lost, and the drag does not end.
 #[cfg(any(target_os = "macos", test))]
 const LATE: Duration = Duration::from_millis(200);
+
+/// From the loop seeing the mouse to what is there having answered, or macOS
+/// waiting for it no more.
+#[cfg(any(target_os = "macos", test))]
+const REST: Duration = Duration::from_millis(300);
+
+/// Whether the mouse, last seen at `p`, is at `at`.
+#[cfg(any(target_os = "macos", test))]
+fn there(p: (f64, f64), at: (f64, f64)) -> bool {
+    (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0
+}
 
 /// Between two moves put in for the drag's own window to come under the mouse
 /// or go from it: the window server is told of the window on its own way.
@@ -253,9 +274,12 @@ impl Moves {
                 began: false,
                 moves: 0,
                 at: (0.0, 0.0),
+                saw: None,
                 went_in: None,
-                late: false,
+                late: None,
                 over_own: false,
+                let_go: None,
+                by_then: 0,
             }),
             told: Condvar::new(),
         }
@@ -268,8 +292,8 @@ impl Moves {
     /// A drag is to come, whose loop does not run yet.
     fn next(&self) {
         let mut seen = self.lock();
-        (seen.began, seen.went_in) = (false, None);
-        (seen.late, seen.over_own) = (false, false);
+        (seen.began, seen.went_in, seen.saw) = (false, None, None);
+        (seen.late, seen.over_own, seen.let_go) = (None, false, None);
     }
 
     fn began(&self) {
@@ -290,15 +314,32 @@ impl Moves {
 
     /// The mouse came over the drag's own window, or left it.
     fn over_own(&self, over: bool) {
-        self.lock().over_own = over;
+        let mut seen = self.lock();
+        seen.over_own = over;
+        // What was under the mouse until now is no other program's: as a drag
+        // begins that takes the loop a while.
+        if seen.went_in.is_some() {
+            seen.went_in = Some(Instant::now());
+        }
+        drop(seen);
         self.told.notify_all();
     }
 
-    fn saw(&self, at: (f64, f64)) {
+    /// The loop saw the mouse `at` there, where `under` tells the window.
+    fn saw(&self, at: (f64, f64), under: impl FnOnce() -> isize) {
         let mut seen = self.lock();
         let after = seen.went_in.take().map(|t| t.elapsed());
-        seen.late |= after.is_some_and(|t| t >= LATE);
-        (seen.moves, seen.at) = (seen.moves + 1, at);
+        let late = after.is_some_and(|t| t >= LATE);
+        if late || seen.late.is_some() {
+            drop(seen);
+            let window = under();
+            seen = self.lock();
+            // Another window is told of the drag from the start.
+            if late || seen.late.is_some_and(|w| w != window) {
+                seen.late = late.then_some(window);
+            }
+        }
+        (seen.moves, seen.at, seen.saw) = (seen.moves + 1, at, Some(Instant::now()));
         self.told.notify_all();
     }
 
@@ -306,6 +347,45 @@ impl Moves {
     fn over(&self) {
         drop(self.lock());
         self.told.notify_all();
+    }
+
+    /// Whether the mouse is at rest `at` there: the loop saw it there and no
+    /// move after, and what is there answered so far, with the time to for that
+    /// one. The button-up needs no more moves before it then: a program that
+    /// hangs since would not answer them, and gets the files once it goes on.
+    fn rests(&self, at: (f64, f64)) -> bool {
+        let seen = self.lock();
+        let answers = seen.began && seen.went_in.is_none() && seen.late.is_none() && !seen.over_own;
+        answers && there(seen.at, at) && seen.saw.is_some_and(|t| t.elapsed() >= REST)
+    }
+
+    /// The button-up is to go in now. What is there was `slow` to answer: what
+    /// comes after the button-up would change where the files go ([`Self::lands`]).
+    fn lets_go(&self, slow: bool) {
+        let mut seen = self.lock();
+        (seen.let_go, seen.by_then) = (Some(slow), seen.moves);
+    }
+
+    /// The loop saw no move since its button-up, which is one as well, though
+    /// some were made for it: it has the button-up, and waits for what is there
+    /// to answer. One that took the button-up for a move alone would see those.
+    fn drops_there(&self) -> bool {
+        let seen = self.lock();
+        seen.let_go.is_some() && seen.moves <= seen.by_then + 1
+    }
+
+    /// The button-up of the drag did not go in yet.
+    fn drops_next(&self) -> bool {
+        self.lock().let_go.is_none()
+    }
+
+    /// Waits for the drag to be over, its button-up in, for up to `wait` while
+    /// it is `going`. Not at all when what is there answered in time.
+    fn lands(&self, wait: Duration, going: impl Fn() -> bool) {
+        let slow = self.lock();
+        if slow.let_go == Some(true) {
+            drop(self.wait_while(slow, wait, &going, |_| true));
+        }
     }
 
     /// Waits while `f` holds and the drag is `going`, for up to `wait`.
@@ -336,7 +416,6 @@ impl Moves {
         wait: Duration,
         going: impl Fn() -> bool,
     ) -> bool {
-        let there = |p: (f64, f64)| (p.0 - at.0).abs() < 1.0 && (p.1 - at.1).abs() < 1.0;
         let mut seen = self.wait_while(self.lock(), begins, &going, |s| !s.began);
         let from = Instant::now();
         let mut was_there = false;
@@ -350,10 +429,10 @@ impl Moves {
             put();
             seen = self.wait_while(self.lock(), left, &going, |s| s.moves == before);
             if seen.moves != before {
-                if was_there && there(seen.at) {
+                if was_there && there(seen.at, at) {
                     return true;
                 }
-                was_there = there(seen.at);
+                was_there = there(seen.at, at);
             }
         }
         true
@@ -378,8 +457,8 @@ impl Moves {
         let left = || wait.saturating_sub(from.elapsed());
         let mut times = 0;
         let mut seen = self.lock();
-        while (seen.late || seen.over_own) && going() {
-            let late = std::mem::take(&mut seen.late);
+        while (seen.late.is_some() || seen.over_own) && going() {
+            let late = seen.late.take().is_some();
             for over in [true, false] {
                 if over && !late {
                     continue;
@@ -762,6 +841,9 @@ mod imp {
     /// How long after a drop or cancel the window goes even when the session
     /// did not say it ended.
     const CLEANUP_AFTER: Duration = Duration::from_secs(5);
+    /// How often again, while what is under the cursor does not answer to the
+    /// drop: macOS waits for it, and it gets the files once it goes on.
+    const CLEANUPS_MOST: u32 = 6;
     /// How long after one try to end a session that goes on the next one is,
     /// and how many there are ([`end_last`]).
     const END_AGAIN: Duration = Duration::from_millis(150);
@@ -858,9 +940,15 @@ mod imp {
     pub fn see_move(at: (f64, f64), put: impl Fn(), wait: Duration) -> bool {
         // SAFETY: a plain query.
         let at = flip_point(at, unsafe { main_height() });
+        if MOVES.rests(at) {
+            MOVES.lets_go(false);
+            return true;
+        }
         LETTING_GO.store(true, Ordering::Release);
         let seen = MOVES.after(at, &put, PRESS_WAIT_MAX, wait, carrying);
-        match MOVES.anew(put, |over| cover(at, over), wait, carrying) {
+        let anew = MOVES.anew(put, |over| cover(at, over), wait, carrying);
+        MOVES.lets_go(!seen || anew != Some(0));
+        match anew {
             Some(0) => {}
             Some(n) => log(format!(
                 "file drag: what is under the cursor was slow to answer, or the drag's own window in front of it: came to it anew {n} time(s)"
@@ -869,6 +957,18 @@ mod imp {
         }
         LETTING_GO.store(false, Ordering::Release);
         seen
+    }
+
+    /// The next button-up is the one that drops the files dragged here.
+    pub fn drops_next() -> bool {
+        carrying() && MOVES.drops_next()
+    }
+
+    /// The button-up that [`see_move`] waited for is in: waits for the drag to
+    /// be over, for up to `wait`, when what is under the cursor was slow to
+    /// answer. Where the cursor goes until then the files would go as well.
+    pub fn lands(wait: Duration) {
+        MOVES.lands(wait, carrying);
     }
 
     /// A move of the mouse is let by that the drag going on here is to see.
@@ -907,14 +1007,24 @@ mod imp {
         MOVES.over_own(false);
     }
 
-    /// The drag's loop runs.
+    type Stir = Box<dyn Fn() + Send>;
+    /// Has the mouse move to where it is ([`MacDragSink::stirring`]).
+    static STIR: Mutex<Option<Stir>> = Mutex::new(None);
+
+    /// The drag's loop runs. A move right now tells whether what is under the
+    /// mouse answers in time: with the next one only, one that came late would
+    /// not be told from a mouse at rest.
     unsafe extern "C" fn session_began(_this: Id, _sel: Sel, _session: Id, _at: NSPoint) {
         MOVES.began();
+        if let Some(stir) = &*lock(&STIR) {
+            stir();
+        }
     }
 
     /// The drag's loop saw the mouse move.
     unsafe extern "C" fn session_moved(_this: Id, _sel: Sel, _session: Id, at: NSPoint) {
-        MOVES.saw((at.x, at.y));
+        // SAFETY: on the main thread, as AppKit calls it.
+        MOVES.saw((at.x, at.y), || unsafe { window_at(at) });
     }
 
     /// A drag going on, for [`carrying`] and the core, which waits for it to
@@ -1749,10 +1859,19 @@ mod imp {
     unsafe fn under_cursor(window: Id) -> bool {
         unsafe {
             let (x, y) = cursor();
-            let at = msg!(isize; class(c"NSWindow"),
+            window_at(NSPoint { x, y }) == msg!(isize; window, c"windowNumber")
+        }
+    }
+
+    /// The number of the window a press `at` there goes to, of any program.
+    ///
+    /// # Safety
+    /// Main thread only.
+    unsafe fn window_at(at: NSPoint) -> isize {
+        unsafe {
+            msg!(isize; class(c"NSWindow"),
                 c"windowNumberAtPoint:belowWindowWithWindowNumber:",
-                NSPoint { x, y } => NSPoint, 0isize => isize);
-            at == msg!(isize; window, c"windowNumber")
+                at => NSPoint, 0isize => isize)
         }
     }
 
@@ -2168,7 +2287,7 @@ mod imp {
 
     /// Takes the window of drag `generation` away later, when its session
     /// did not say it ended by then.
-    fn cleanup_later(generation: u64) {
+    fn cleanup_later(generation: u64, left: u32) {
         on_main_after(CLEANUP_AFTER, move || {
             let stale = CURRENT.with(|c| {
                 c.borrow()
@@ -2177,7 +2296,9 @@ mod imp {
             });
             if stale && LETTING_GO.load(Ordering::Acquire) {
                 // Its button is not up yet.
-                cleanup_later(generation);
+                cleanup_later(generation, left);
+            } else if stale && left > 0 && MOVES.drops_there() {
+                cleanup_later(generation, left - 1);
             } else if stale {
                 log("file drag: the session did not end");
                 end_last(0, || {
@@ -2366,6 +2487,13 @@ mod imp {
             }
         }
 
+        /// The same, with `stir` to have the mouse move to where it is, as a
+        /// drag begins.
+        pub fn stirring(log: Log, stir: impl Fn() + Send + 'static) -> MacDragSink {
+            *lock(&STIR) = Some(Box::new(stir));
+            MacDragSink::new(log)
+        }
+
         /// Puts the panel the drag of `items` starts from under the cursor,
         /// on the main thread.
         fn begin_with(&mut self, items: Items) -> Result<(), String> {
@@ -2467,7 +2595,7 @@ mod imp {
             on_main(move || {
                 // SAFETY: on the main thread.
                 if let Some(generation) = unsafe { cancel_current() } {
-                    cleanup_later(generation);
+                    cleanup_later(generation, 0);
                 }
                 CURRENT.with(|c| {
                     if let Some(c) = c.borrow_mut().as_mut().filter(|c| c.cancelled) {
@@ -2511,7 +2639,7 @@ mod imp {
                 if let Some(generation) = current() {
                     wait_for_press(generation, PRESS_WAIT);
                     move_until_over(generation, MOVES_MOST);
-                    cleanup_later(generation);
+                    cleanup_later(generation, CLEANUPS_MOST);
                 }
             });
         }
@@ -2926,15 +3054,15 @@ mod tests {
         assert!(moves.after(at, none, LONG, LONG, || false));
         // It sees none: the button goes up all the same.
         moves.began();
-        moves.saw(at);
+        moves.saw(at, || 1);
         let never = moves.after(at, || (), LONG, SHORT, || true);
         assert!(!never, "that was before");
         // The user's own moves come in between: moved there again.
         let puts = AtomicU32::new(0);
         let put = || match puts.fetch_add(1, Ordering::Relaxed) {
-            0 | 1 => moves.saw((240.0, 200.0)),
-            3 => moves.saw((260.0, 200.0)),
-            _ => moves.saw((300.4, 200.0)),
+            0 | 1 => moves.saw((240.0, 200.0), || 1),
+            3 => moves.saw((260.0, 200.0), || 1),
+            _ => moves.saw((300.4, 200.0), || 1),
         };
         assert!(moves.after(at, put, LONG, LONG, || true));
         // There once is not enough: what is there may not be told yet.
@@ -2970,10 +3098,95 @@ mod tests {
             });
             let put = || {
                 assert!(began.load(Ordering::Acquire), "too early");
-                moves.saw(at);
+                moves.saw(at, || 1);
             };
             assert!(moves.after(at, put, LONG, LONG, || true));
         });
+    }
+
+    #[test]
+    fn a_button_up_waits_for_nothing_once_the_mouse_is_at_rest() {
+        let at = (300.0, 200.0);
+        let rest = || moves_at_rest(at);
+        assert!(rest().rests((300.4, 200.0)));
+        assert!(!rest().rests((340.0, 200.0)), "the last move was not seen");
+        let m = rest();
+        m.saw(at, || 1);
+        assert!(!m.rests(at), "what is there may not have answered yet");
+        let m = rest();
+        m.goes_in();
+        assert!(!m.rests(at), "a move is on its way");
+        let m = rest();
+        m.goes_in();
+        thread::sleep(LATE);
+        m.saw(at, || 1);
+        thread::sleep(REST);
+        assert!(!m.rests(at), "what is there may have forgotten the drag");
+        m.saw(at, || 1);
+        thread::sleep(REST);
+        assert!(!m.rests(at), "the same program");
+        m.saw(at, || 2);
+        thread::sleep(REST);
+        assert!(m.rests(at), "another one hears of the drag from the start");
+        let m = rest();
+        m.over_own(true);
+        assert!(!m.rests(at), "nothing is dropped there");
+        let m = Moves::new();
+        m.next();
+        m.began();
+        m.over_own(true);
+        thread::sleep(LATE);
+        m.over_own(false);
+        m.saw(at, || 1);
+        thread::sleep(REST);
+        assert!(m.rests(at), "the drag's own window took that long");
+        m.next();
+        assert!(!m.rests(at), "that was the drag before");
+    }
+
+    /// A drag whose loop saw the mouse `at` there in time, a while ago.
+    fn moves_at_rest(at: (f64, f64)) -> Moves {
+        let moves = Moves::new();
+        moves.next();
+        moves.began();
+        moves.saw(at, || 1);
+        thread::sleep(REST);
+        moves
+    }
+
+    /// Where the mouse goes before a slow program took the files, they go.
+    #[test]
+    fn what_follows_a_drop_waits_for_it_on_a_slow_program_only() {
+        const LONG: Duration = Duration::from_secs(20);
+        let moves = Moves::new();
+        moves.next();
+        assert!(moves.drops_next());
+        assert!(!moves.drops_there(), "not let go of yet");
+        moves.lets_go(false);
+        assert!(!moves.drops_next(), "a click while the drop is under way");
+        assert!(moves.drops_there(), "what is there has yet to answer");
+        moves.saw((300.0, 200.0), || 1);
+        assert!(moves.drops_there(), "that was the button-up");
+        moves.saw((300.0, 200.0), || 1);
+        assert!(!moves.drops_there(), "it was taken for a move alone");
+        let from = Instant::now();
+        moves.lands(LONG, || true);
+        assert!(from.elapsed() < LONG);
+        moves.lets_go(true);
+        moves.lands(Duration::from_millis(20), || true);
+        assert!(from.elapsed() >= Duration::from_millis(20));
+        let going = AtomicBool::new(true);
+        thread::scope(|s| {
+            s.spawn(|| {
+                thread::sleep(Duration::from_millis(20));
+                going.store(false, Ordering::Release);
+                moves.over();
+            });
+            moves.lands(LONG, || going.load(Ordering::Acquire));
+        });
+        assert!(!going.load(Ordering::Acquire) && from.elapsed() < LONG);
+        moves.next();
+        assert!(moves.drops_next(), "another drag");
     }
 
     /// What is under the mouse may have forgotten the drag when a move was
@@ -2991,7 +3204,7 @@ mod tests {
             if puts.fetch_add(1, Ordering::Relaxed) % 3 == 2 {
                 moves.over_own(covered.load(Ordering::Relaxed));
             }
-            moves.saw(at);
+            moves.saw(at, || 1);
         };
         moves.next();
         moves.began();
@@ -3004,7 +3217,7 @@ mod tests {
         // Late, as of a move of the user's own: once is enough.
         moves.goes_in();
         thread::sleep(LATE);
-        moves.saw(at);
+        moves.saw(at, || 1);
         assert_eq!(moves.anew(put, cover, LONG, || true), Some(1));
         assert!(!covered.load(Ordering::Relaxed) && !moves.lock().over_own);
         assert_eq!(moves.anew(put, none, LONG, || true), Some(0));
@@ -3013,13 +3226,14 @@ mod tests {
         let was = AtomicBool::new(false);
         let put = || {
             let over = covered.load(Ordering::Relaxed);
-            if was.swap(over, Ordering::Relaxed) && !over && slow.swap(false, Ordering::Relaxed) {
+            let left = was.swap(over, Ordering::Relaxed) && !over;
+            moves.over_own(over);
+            if left && slow.swap(false, Ordering::Relaxed) {
                 thread::sleep(LATE);
             }
-            moves.over_own(over);
-            moves.saw(at);
+            moves.saw(at, || 1);
         };
-        moves.lock().late = true;
+        moves.lock().late = Some(1);
         assert_eq!(moves.anew(put, cover, LONG, || true), Some(2));
         // The window of the press is still there: only out of the way.
         let gone = |over: bool| {
@@ -3031,7 +3245,7 @@ mod tests {
         assert!(!moves.lock().over_own);
         // No answer at all: the button goes up all the same, with the window
         // out of the way.
-        moves.lock().late = true;
+        moves.lock().late = Some(1);
         let wait = Duration::from_millis(20);
         assert_eq!(moves.anew(|| (), cover, wait, || true), None);
         assert!(!covered.load(Ordering::Relaxed));
@@ -3039,7 +3253,7 @@ mod tests {
         assert!(moves.anew(|| (), cover, LONG, || false).is_some());
         // The next one starts afresh.
         moves.next();
-        assert!(!moves.lock().late);
+        assert!(moves.lock().late.is_none());
     }
 
     /// The loop tells of a move before it looks what is there: that the
@@ -3057,7 +3271,7 @@ mod tests {
             let own_loop = s.spawn(move || {
                 let mut found = [false, true, false].into_iter();
                 for () in puts {
-                    moves.saw((300.0, 200.0));
+                    moves.saw((300.0, 200.0), || 1);
                     thread::sleep(Duration::from_millis(10));
                     moves.over_own(found.next().unwrap_or(false));
                 }
