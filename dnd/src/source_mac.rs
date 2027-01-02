@@ -236,6 +236,12 @@ impl Look {
         !std::mem::replace(&mut self.going, true)
     }
 
+    /// Whether the strips are to be where the edges are now: as a press begins,
+    /// `down` now, and when the displays `moved` in the middle of one.
+    fn places(&self, down: bool, moved: bool) -> bool {
+        down && (!self.pressed || moved)
+    }
+
     /// What `sight` at `now` means: whether the strips are to take the mouse.
     /// Another look is to come while `going`.
     fn look(&mut self, sight: Sight, now: Instant) -> bool {
@@ -1229,6 +1235,10 @@ mod imp {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> NSRect;
         fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayRegisterReconfigurationCallback(
+            callback: unsafe extern "C" fn(u32, u32, *mut c_void),
+            user_info: *mut c_void,
+        ) -> i32;
         fn CGEventCreate(source: *mut c_void) -> *mut c_void;
         fn CGEventGetLocation(event: *mut c_void) -> NSPoint;
         fn CGEventCreateMouseEvent(
@@ -1347,6 +1357,8 @@ mod imp {
     const COVER_LEVEL: isize = 101;
     /// The size of the window put under the cursor to end a crossed drag.
     const COVER: f64 = 64.0;
+    /// kCGDisplayBeginConfigurationFlag: a display is about to change.
+    const BEGIN_CONFIGURATION: u32 = 1;
     // CGEventType.
     const LEFT_MOUSE_DOWN: u32 = 1;
     const LEFT_MOUSE_UP: u32 = 2;
@@ -2226,6 +2238,27 @@ mod imp {
             .collect()
     }
 
+    /// A display came, went or moved since the strips were placed.
+    static DISPLAYS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+    /// Has [`DISPLAYS_CHANGED`] tell, from now on; on the main thread, whose
+    /// loop is told.
+    fn watch_displays() {
+        unsafe extern "C" fn changed(_display: u32, flags: u32, _user: *mut c_void) {
+            if flags & BEGIN_CONFIGURATION == 0 {
+                DISPLAYS_CHANGED.store(true, Ordering::Relaxed);
+            }
+        }
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: a function of this program, never unregistered.
+            let err = unsafe { CGDisplayRegisterReconfigurationCallback(changed, null_mut()) };
+            if err != 0 {
+                log!("the displays are not watched during a drag: error {err}");
+            }
+        });
+    }
+
     /// The height of the main display, which Cocoa coordinates count from.
     fn main_height() -> f64 {
         // SAFETY: plain calls with values.
@@ -2688,12 +2721,17 @@ mod imp {
             if PASSED.with(|p| p.borrow().0.step != Step::Idle) {
                 self.let_by(pointer(), false);
             }
-            let (was, pressed) = {
+            let (was, pressed, places) = {
                 let look = self.look();
-                (look.taking, look.pressed)
+                let moved = DISPLAYS_CHANGED.load(Ordering::Relaxed);
+                (look.taking, look.pressed, look.places(down || held, moved))
             };
-            if (down || held) && !pressed {
-                self.place();
+            if places && self.place() {
+                // In the middle of a drag: new ones, which it is not on.
+                if self.shared.watch().over {
+                    left(&self.shared);
+                }
+                self.take(was);
             }
             let sight = Sight {
                 down,
@@ -2870,8 +2908,9 @@ mod imp {
         }
 
         /// Puts the windows where the edges are now, letting the mouse through,
-        /// unless they are there already; on the main thread.
-        fn place(&self) {
+        /// unless they are there already, which it says; on the main thread.
+        fn place(&self) -> bool {
+            let moved = DISPLAYS_CHANGED.swap(false, Ordering::Relaxed);
             let wanted = strips_on(&self.edges, &monitors(), main_height());
             let there = self.windows.with(|made| {
                 made.iter()
@@ -2879,7 +2918,17 @@ mod imp {
                     .eq(wanted.iter().map(|(_, _, r)| *r))
             });
             if there {
-                return;
+                // macOS takes the windows of a display that goes to another one.
+                self.windows.with(|made| {
+                    for (r, w) in made.iter().filter(|_| moved) {
+                        let frame: NSRect = (*r).into();
+                        // SAFETY: on the main thread; made by `open_window`.
+                        unsafe {
+                            msg!((); w.id(), c"setFrame:display:", frame => NSRect, 1u8 => u8)
+                        };
+                    }
+                });
+                return false;
             }
             self.close();
             for (side, s, frame) in wanted {
@@ -2903,6 +2952,7 @@ mod imp {
                     Err(e) => log!("file drags not watched at the {side:?} edge: {e}"),
                 }
             }
+            true
         }
 
         /// Takes the windows away; on the main thread.
@@ -2986,6 +3036,7 @@ mod imp {
             let (made_tx, made) = mpsc::channel();
             on_main(move || {
                 if !strips.windows.stopped() {
+                    watch_displays();
                     strips.no_drag();
                     strips.place();
                     if strips.hold && told {
@@ -3872,6 +3923,21 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[test]
+    fn the_strips_go_where_the_edges_are_when_a_display_changes_in_a_drag() {
+        let (mut l, now) = (Look::default(), Instant::now());
+        let down = Sight {
+            down: true,
+            at: (700.0, 500.0),
+            ..Sight::default()
+        };
+        assert!(l.places(true, false), "a press begins");
+        l.look(down, now);
+        assert!(!l.places(true, false), "they are there since the press");
+        assert!(l.places(true, true), "a display came or went since");
+        assert!(!l.places(false, true), "with the next press");
     }
 
     #[test]
