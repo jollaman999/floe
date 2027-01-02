@@ -488,6 +488,9 @@ struct Seen {
     pressed_there: bool,
     /// See [`DragOut::let_go`].
     thrown: Option<Thrown>,
+    /// The copy of the drag that crossed to the server, until the server told
+    /// of its end.
+    crossing: Option<u64>,
     /// The buttons the server holds down here, a bit each.
     buttons: u32,
     /// The size of this screen, as the server's positions see it.
@@ -713,6 +716,20 @@ impl Pointer {
     }
 }
 
+/// Tells whether the end of the connection would cut something off; see
+/// [`DragOut::busy`].
+#[derive(Clone)]
+pub(crate) struct Busy(Arc<Shared>);
+
+impl Busy {
+    /// The server holds a button down here, or a drag of files that crossed,
+    /// this way or that, is not over.
+    pub fn now(&self) -> bool {
+        let seen = lock(&self.0.seen);
+        seen.buttons != 0 || seen.crossing.is_some() || seen.own.iter().any(|o| o.leases > 0)
+    }
+}
+
 /// Hands out the leases that keep a copy's drag this client's own.
 #[derive(Clone)]
 pub(crate) struct OwnDrags(Arc<Shared>);
@@ -732,6 +749,14 @@ impl OwnDrags {
 }
 
 impl Shared {
+    /// The drag of copy `id`, which crossed to the server, is over there.
+    fn crossed(&self, id: u64) {
+        let mut seen = lock(&self.seen);
+        if seen.crossing == Some(id) {
+            seen.crossing = None;
+        }
+    }
+
     /// The cursor goes to `at`, with a button held perhaps: has the sources
     /// look at once as it comes near a border. Waits for nobody, being on the
     /// way of the motion: the next move does as well.
@@ -1021,6 +1046,11 @@ impl DragOut {
         Pointer(self.shared.clone())
     }
 
+    /// Whether a button or a drag is on its way at the moment.
+    pub fn busy(&self) -> Busy {
+        Busy(self.shared.clone())
+    }
+
     /// This screen is `w` x `h` with `monitors`, as `Hello` told the
     /// server and its positions and `DragExits` see it.
     pub fn set_screen(&mut self, w: u32, h: u32, monitors: Vec<proto::Monitor>) {
@@ -1044,6 +1074,8 @@ impl DragOut {
                 true
             }
             Msg::DragFiles { transfer_id, .. } => {
+                // Its own may come back.
+                self.shared.crossed(*transfer_id);
                 let dirs = files
                     .dir_of(*transfer_id)
                     .into_iter()
@@ -1053,6 +1085,7 @@ impl DragOut {
                 false
             }
             Msg::DragLanded { transfer_id, taken } => {
+                self.shared.crossed(*transfer_id);
                 log(format!(
                     "drop of copy {transfer_id:016x} {} over there",
                     if *taken { "taken" } else { "not taken" }
@@ -1065,6 +1098,7 @@ impl DragOut {
                 true
             }
             Msg::DragCancel { transfer_id } => {
+                self.shared.crossed(*transfer_id);
                 if self.sending == Some(*transfer_id) {
                     self.sending = None;
                     log(format!(
@@ -1292,6 +1326,7 @@ impl DragOut {
                         "file drag crossed the {side} border: sending {n} item(s) as copy {id:016x}"
                     ));
                     self.sending = Some(id);
+                    lock(&self.shared.seen).crossing = Some(id);
                 } else {
                     log(format!(
                         "file drag crossed the {side} border, but file copy is off or has no \
@@ -3037,5 +3072,31 @@ mod tests {
         assert!(r.owned().is_empty(), "refused");
         assert_eq!(count.over(), 5);
         assert!(r.to_server().is_empty());
+    }
+
+    #[test]
+    fn it_is_busy_while_a_button_is_held_and_until_the_server_tells_of_the_drop() {
+        let mut r = rig();
+        r.settled(exits(0b0001));
+        r.msg(Msg::Enter { x: 9, y: 9 });
+        let busy = r.out.busy();
+        assert!(!busy.now());
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        assert!(busy.now());
+        r.report(0, &["/a"]);
+        r.msg(Msg::DragSend { transfer_id: 7 });
+        r.msg(Msg::Leave);
+        assert!(busy.now(), "its files are on their way");
+        let landed = |transfer_id| Msg::DragLanded {
+            transfer_id,
+            taken: true,
+        };
+        r.msg(landed(6));
+        assert!(busy.now(), "of another drag");
+        r.msg(landed(7));
+        assert!(!busy.now());
     }
 }

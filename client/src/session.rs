@@ -25,7 +25,7 @@ use proto::{
 use crate::cliplink::{ClipLink, Offered};
 use crate::dial::{Dialer, Server};
 use crate::drag::{self, DragCount, DragHost};
-use crate::drag_out::{self, DragOut, Pointer};
+use crate::drag_out::{self, Busy, DragOut, Pointer};
 use crate::inject::{
     Cmd, CmdSender, DirectMotion, Order, Pos, Screen, lock_order, queue_commands, queue_motions,
 };
@@ -85,6 +85,10 @@ pub(crate) const TURN_GRACE: Duration = Duration::from_secs(3);
 /// so too. Connecting again for each put the client out of reach for a few
 /// seconds and sent the cursor on it back to the server.
 const SCREEN_SETTLE: Duration = Duration::from_secs(5);
+/// How long it waits at most, from the change on, for the button held here and
+/// the drag of files on its way: the end of the connection lets go of the one
+/// and calls off the other. The server may never tell of its end.
+const SCREEN_WAITS: Duration = Duration::from_secs(300);
 
 /// Whether this side is to be connected now: on a Windows client whose
 /// input helper runs, the user's client and the helper take turns
@@ -577,7 +581,7 @@ fn wait_conn(
         let told = conn.helped.on() && conn.drags.came() == drags_told;
         let (quit_poll, turn_poll) = polls(mode, told);
         let quit_poll = quit_poll.min(conn.beat_in(&beat));
-        if settle.due(Instant::now()) {
+        if settle.due(Instant::now(), || conn.busy.now()) {
             log(format!(
                 "screen {screen} held for {} s, reconnecting to send it",
                 SCREEN_SETTLE.as_secs()
@@ -1026,10 +1030,11 @@ impl Settle {
     }
 
     /// Whether at `at` the layout in use is another than the server's and
-    /// held for [`SCREEN_SETTLE`].
-    fn due(&self, at: Instant) -> bool {
-        self.since
-            .is_some_and(|since| at.saturating_duration_since(since) >= SCREEN_SETTLE)
+    /// held for [`SCREEN_SETTLE`], longer while it is `busy` here
+    /// ([`SCREEN_WAITS`]).
+    fn due(&self, at: Instant, busy: impl FnOnce() -> bool) -> bool {
+        let held = (self.since).map(|since| at.saturating_duration_since(since));
+        held.is_some_and(|held| held >= SCREEN_SETTLE && (held >= SCREEN_WAITS || !busy()))
     }
 }
 
@@ -1046,6 +1051,8 @@ struct Connection {
     clip: Option<Arc<ClipLink>>,
     /// The drag of files from the server; ends with the connection.
     drag: Option<Arc<DragCtl>>,
+    /// Whether its end would cut a button or a drag off.
+    busy: Busy,
     /// To the writer.
     out: Sender<Out>,
     /// To the injector.
@@ -1360,6 +1367,7 @@ impl Connection {
             )
         };
         drag_out.set_screen(b.w, b.h, screen.monitors());
+        let busy = drag_out.busy();
         if !drags {
             drag_out.for_helper();
         }
@@ -1529,6 +1537,7 @@ impl Connection {
             server_app,
             clip: inj.clip.clone(),
             drag: Some(drag),
+            busy,
             out,
             cmds: inj.cmds.clone(),
             last_drag,
@@ -8240,19 +8249,23 @@ mod tests {
         let secs = Duration::from_secs;
         let t = Instant::now();
         let mut s = Settle::new(screen());
-        assert!(!s.due(t + SCREEN_SETTLE * 2));
+        assert!(!s.due(t + SCREEN_SETTLE * 2, || false));
         s.changed(&big, t);
-        assert!(!s.due(t));
-        assert!(!s.due(t + SCREEN_SETTLE - Duration::from_millis(1)));
-        assert!(s.due(t + SCREEN_SETTLE));
+        assert!(!s.due(t, || false));
+        assert!(!s.due(t + SCREEN_SETTLE - Duration::from_millis(1), || false));
+        assert!(s.due(t + SCREEN_SETTLE, || false));
         // Back to the one the server has: nothing to send.
         s.changed(&screen(), t + secs(1));
-        assert!(!s.due(t + SCREEN_SETTLE * 3));
+        assert!(!s.due(t + SCREEN_SETTLE * 3, || false));
         // Each change starts the wait again.
         s.changed(&big, t + secs(2));
         s.changed(&other, t + secs(4));
-        assert!(!s.due(t + secs(2) + SCREEN_SETTLE));
-        assert!(s.due(t + secs(4) + SCREEN_SETTLE));
+        assert!(!s.due(t + secs(2) + SCREEN_SETTLE, || false));
+        assert!(s.due(t + secs(4) + SCREEN_SETTLE, || false));
+        // Not with a button held or a drag on its way, but not without end.
+        assert!(!s.due(t + secs(4) + SCREEN_SETTLE, || true));
+        assert!(!s.due(t + secs(3) + SCREEN_WAITS, || true));
+        assert!(s.due(t + secs(4) + SCREEN_WAITS, || true));
     }
 
     #[test]
@@ -8317,6 +8330,59 @@ mod tests {
         // Without the pause that follows a lost connection. `next_connection`
         // may take 0.6 s of this to look.
         assert!(took < SCREEN_SETTLE + RECONNECT_DELAY, "{took:?}");
+
+        ev_tx.send(Event::Stop).unwrap();
+        assert!(client.join().unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_new_screen_waits_for_the_button_that_is_held() {
+        let (listener, _udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr.into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let client = {
+            let ev_tx = ev_tx.clone();
+            thread::spawn(move || {
+                let inj = InjectorHandle {
+                    cmds: cmd_tx.into(),
+                    direct: None,
+                    clip: None,
+                };
+                serve(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx)
+            })
+        };
+        let big = || {
+            Screen::new(vec![Rect {
+                x: 0,
+                y: 0,
+                w: 3840,
+                h: 2160,
+            }])
+            .unwrap()
+        };
+        let mut conn = accept(&listener);
+        conn.send(&Msg::Enter { x: 5, y: 5 }).unwrap();
+        let button = |down| Msg::Button { button: 1, down };
+        conn.send(&button(true)).unwrap();
+        ev_tx.send(Event::Screen(big())).unwrap();
+        let within = SCREEN_SETTLE + Duration::from_secs(2);
+        let again = next_connection(&listener, &mut conn, within);
+        assert!(again.is_none(), "connected again with a button held");
+
+        conn.send(&button(false)).unwrap();
+        let (_next, hello) = next_connection(&listener, &mut conn, Duration::from_secs(3))
+            .expect("not connected again");
+        assert!(
+            matches!(hello, Msg::Hello { screen_w: 3840, .. }),
+            "{hello:?}"
+        );
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
