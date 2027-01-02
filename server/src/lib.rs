@@ -799,6 +799,9 @@ pub(crate) enum Event {
     /// To the hub: whether that proof ([`HelperNote::Proof`]) holds for the key
     /// known for its client, which it is from now on where none was ([`takes_key`]).
     ProofFrom(u64, bool),
+    /// Whether the key of an input helper is known for the client of that user's
+    /// Floe, as looked for then ([`Hub::looks_for_keys`]).
+    KeyLooked(u64, Instant, bool),
     /// To the hub: the input helper `session` says whether what is typed may
     /// go to the client's user's Floe ([`HelperNote::Own`]).
     OwnFrom(u64, bool),
@@ -6324,6 +6327,21 @@ struct LostHelper {
 /// The evdev code of Escape.
 const KEY_ESC: u32 = 1;
 
+/// How often it is looked whether the key of an input helper that is gone is
+/// known still, while that has keys withheld ([`Hub::looks_for_keys`]).
+const KEY_LOOKED: Duration = Duration::from_secs(1);
+
+/// A user's Floe with no input helper there that proved itself.
+struct Alone {
+    user: u64,
+    /// When it was last looked whether the key of one is known.
+    looked: Instant,
+    /// That look is not over.
+    looks: bool,
+    /// It is, or nothing tells that it is not.
+    known: bool,
+}
+
 /// How long the input waits for that answer.
 const FRONT_WAIT: Duration = Duration::from_millis(50);
 
@@ -6440,8 +6458,10 @@ struct Member {
     /// It was asked what is in front (`HelperNote::AskFront(0)`) and did not
     /// answer yet: what it says next is no news of another window.
     asked_front: bool,
-    /// What it said last of what is in front, asked or not.
-    said_own: bool,
+    /// Whether that was the user's own window as it last said what is in front,
+    /// asked or not: it says so as long as it was asked once, with an input helper
+    /// there or not.
+    said_own: Option<bool>,
     /// When it was sent `Msg::Late` and has yet to answer that all went in,
     /// with the keys and buttons that came behind it meanwhile: the helper
     /// gets the input back after that, as two that put some in at once keep
@@ -6759,6 +6779,8 @@ struct Hub<F, C> {
     /// of what was in front there, by their session.
     vouch_left: Vec<(u64, Vouched)>,
     lost_helpers: Vec<LostHelper>,
+    /// See [`Hub::looks_for_keys`].
+    alone: Vec<Alone>,
     /// What [`Desk::mute`] holds.
     muted: Vec<u64>,
     /// [`Desk::words`] likewise.
@@ -6890,6 +6912,7 @@ where
             pins: None,
             vouch_left: Vec::new(),
             lost_helpers: Vec::new(),
+            alone: Vec::new(),
             muted: Vec::new(),
             words: Vec::new(),
             helps: None,
@@ -7419,6 +7442,12 @@ where
                     }
                 }
                 Event::ProofFrom(id, taken) => self.proof_from(id, taken),
+                Event::KeyLooked(user, looked, known) => {
+                    let its = |a: &&mut Alone| a.user == user && a.looked == looked;
+                    if let Some(a) = self.alone.iter_mut().find(its) {
+                        (a.looks, a.known) = (false, known);
+                    }
+                }
                 Event::OwnFrom(id, own) => self.own_from(id, own),
                 Event::VouchesAgain(id) => {
                     #[cfg(test)]
@@ -7452,7 +7481,7 @@ where
                     let now = !own[0].is_zero();
                     let (answers, was) = (self.members.iter_mut().find(of))
                         .map(|m| {
-                            let was = std::mem::replace(&mut m.said_own, now);
+                            let was = m.said_own.replace(now) == Some(true);
                             (std::mem::take(&mut m.asked_front), was)
                         })
                         .unwrap_or_default();
@@ -8739,7 +8768,7 @@ where
             own: false,
             passing: None,
             asked_front: false,
-            said_own: false,
+            said_own: None,
             catches_up: None,
             marks: 0,
             helped: false,
@@ -10390,15 +10419,19 @@ where
 
     /// Has no key go to a user's Floe that its client's input helper, which
     /// proved itself, does not vouch for: one may have the input all the same,
-    /// for a drag of files ([`Desk::mute`]).
+    /// for a drag of files ([`Desk::mute`]). Nor, while the helper known there is
+    /// gone, to one that says that another window is in front: it has the turn
+    /// until it saw that window for a while.
     fn mutes(&mut self) {
+        self.looks_for_keys();
         let of = |h: &Member| {
             let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&h.name);
             let u = self.members.iter().find(user)?;
             (!self.vouches(h) || u.says_not_own()).then_some(u.id)
         };
         let proven = self.members.iter().filter(|h| h.helper && h.proven);
-        let mute: Vec<u64> = proven.filter_map(of).collect();
+        let alone = self.alone.iter().filter(|a| a.known).map(|a| a.user);
+        let mute: Vec<u64> = proven.filter_map(of).chain(alone).collect();
         if self.muted != mute {
             lock(&self.motions.desk).mute.clone_from(&mute);
             #[cfg(test)]
@@ -10428,6 +10461,53 @@ where
             lock(&self.motions.desk).words.clone_from(&words);
             self.words = words;
         }
+    }
+
+    /// Looks for each user's Floe that says that another window is in front, with
+    /// no input helper there that proved itself, whether the key of one is known:
+    /// not once it is turned off, or forgotten in the settings, which nothing
+    /// tells of. On a thread of its own, as a busy disk may hold that up for
+    /// seconds, and all the input with it; until that is through it is known.
+    /// Where it is not, it stays so until the next one proves itself.
+    fn looks_for_keys(&mut self) {
+        let Some(pins) = &self.pins else {
+            return;
+        };
+        let mut alone = std::mem::take(&mut self.alone);
+        alone.retain(|a| {
+            let u = self.members.iter().find(|u| u.id == a.user);
+            u.is_some_and(|u| {
+                (u.said_own == Some(false) || !a.known) && self.proven_helper(&u.name).is_none()
+            })
+        });
+        for u in self
+            .members
+            .iter()
+            .filter(|u| !u.helper && u.said_own == Some(false))
+        {
+            let i = alone.iter().position(|a| a.user == u.id);
+            let due = |a: &Alone| a.known && !a.looks && a.looked.elapsed() >= KEY_LOOKED;
+            if i.is_some_and(|i| !due(&alone[i])) || self.proven_helper(&u.name).is_some() {
+                continue;
+            }
+            let looked = Instant::now();
+            let (pins, name, user, tx) = (pins.clone(), u.name.clone(), u.id, self.tx.clone());
+            let looks = thread::Builder::new().name("key".into()).spawn(move || {
+                let known = !matches!(pins.expected(&name), Ok(None));
+                let _ = tx.send(Event::KeyLooked(user, looked, known));
+            });
+            let now = Alone {
+                user,
+                looked,
+                looks: looks.is_ok(),
+                known: true,
+            };
+            match i {
+                Some(i) => alone[i] = now,
+                None => alone.push(now),
+            }
+        }
+        self.alone = alone;
     }
 
     /// While a drag of files goes on at a user's Floe with a window of an
@@ -11301,11 +11381,13 @@ where
         let retry = next.filter(|_| self.capture.is_none() && self.placed());
         let asked = self.asked.iter().filter(|f| f.gone);
         let held = self.seats_held.iter().filter_map(|h| self.waits_until(h));
+        let looks = self.alone.iter().filter(|a| a.known && !a.looks);
         let until = [
             retry,
             asked.map(|f| f.asked + FRONT_WAIT).min(),
             held.min(),
             self.vouch_until(),
+            looks.map(|a| a.looked + KEY_LOOKED).min(),
             self.lost_until(),
             self.turn_until(),
             self.awaits_word().filter(|_| !self.waiting.is_empty()),
@@ -19353,6 +19435,162 @@ mod tests {
         }
         drop(stopped);
         assert_eq!(keys, [(18, true), (18, false)]);
+    }
+
+    /// With the input helper gone, an administrator's window comes to the front:
+    /// what is typed once the user's Floe said so does not go there, though it has
+    /// the turn still, but for the end of what it had down. What is typed for the
+    /// user's own window again does. The next helper presses the Ctrl that is held.
+    /// Once the helper's key is forgotten, in the settings or as it is turned off,
+    /// all goes there: such a Floe may be an administrator's.
+    #[test]
+    fn what_is_typed_for_another_window_goes_to_no_users_floe_without_a_helper() {
+        let (script, addr, watch, pins) = placed_a_keeping("other-front-alone");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let joins = |own| {
+            let (mut h, socket, says) = proved_helper(addr, &held, own);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            (answering(h), socket, says)
+        };
+        let ((helper, helper_say), _socket, _says) = joins(true);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&user_say, front_told(0, 1));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        ends(&helper_say);
+        let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
+        let comes = || {
+            wait_for("the input to go to the user's Floe", || {
+                script.send(Input::Raw(1, 0)).unwrap();
+                all_within(&user, 10).iter().any(enters)
+            });
+            heard(&script, &user, &user_say);
+        };
+        comes();
+        let types = |code, down| script.send(Input::Key(code + 0x100, code, down)).unwrap();
+        let tells = |own_ms| {
+            lock(&user_say).send(&front_told(0, own_ms)).unwrap();
+            heard(&script, &user, &user_say);
+        };
+        types(42, true);
+        assert_eq!(next_got(&user), key(42, true));
+        tells(0);
+        types(18, true);
+        types(18, false);
+        types(42, false);
+        assert_eq!(next_got(&user), key(42, false));
+        tells(1);
+        types(19, true);
+        types(19, false);
+        assert_eq!(next_got(&user), key(19, true));
+        assert_eq!(next_got(&user), key(19, false));
+        tells(0);
+        types(29, true);
+        heard(&script, &user, &user_say);
+        let ((helper, helper_say), _socket, _says) = joins(false);
+        wait_for("the input to go to the next helper", || {
+            script.send(Input::Raw(1, 0)).unwrap();
+            all_within(&helper, 10).contains(&key(29, true))
+        });
+        types(29, false);
+        wait_got(&helper, 5, |m| (m == key(29, false)).then_some(()));
+        let told = user.try_iter().filter_map(|(_, m)| m.ok());
+        assert_eq!(told.filter(tells_input).collect::<Vec<_>>(), []);
+        tells(1);
+        says(&helper_say, note(HelperNote::Own(true)));
+        ends(&helper_say);
+        comes();
+        let goes_in = |code| {
+            types(code, true);
+            types(code, false);
+            let all = all_within(&user, 100);
+            [true, false].map(|down| all.contains(&key(code, down))) == [true; 2]
+        };
+        tells(0);
+        assert!(!goes_in(20));
+        pins.forget("a").unwrap();
+        thread::sleep(KEY_LOOKED + Duration::from_millis(500));
+        assert!(goes_in(21));
+        // The next one is turned off.
+        tells(1);
+        let ((helper, helper_say), _socket, _says) = joins(true);
+        wait_for("the input to go to that helper", || {
+            script.send(Input::Raw(1, 0)).unwrap();
+            all_within(&helper, 10).iter().any(enters)
+        });
+        says(&helper_say, note(HelperNote::Leaves { forget: true }));
+        ends(&helper_say);
+        comes();
+        tells(0);
+        wait_for("what is typed to go there", || goes_in(22));
+        // It is not looked for again where there is none.
+        tells(1);
+        tells(0);
+        assert!(goes_in(23));
+    }
+
+    /// The disk holds up the look for that key: the input goes on meanwhile, and
+    /// what is typed for that window still goes to no user's Floe.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_is_busy_as_a_helpers_key_is_looked_for_holds_up_no_input() {
+        let (script, addr, watch, pins) = placed_a_keeping("key-on-a-busy-disk");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let (mut h, _socket, _says) = proved_helper(addr, &held, true);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let (_helper, helper_say) = answering_own(h);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        ends(&helper_say);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_for("the input to go to the user's Floe", || {
+            script.send(Input::Raw(1, 0)).unwrap();
+            let all = all_within(&user, 10);
+            all.iter().any(|m| matches!(m, Msg::Enter { .. }))
+        });
+        // What opens that to read it waits until another one writes there.
+        std::fs::remove_file(&pins.0).unwrap();
+        let made = std::process::Command::new("mkfifo").arg(&pins.0).status();
+        assert!(made.unwrap().success());
+        says(&user_say, front_told(0, 0));
+        let types = |code| {
+            for down in [true, false] {
+                script.send(Input::Key(code + 0x100, code, down)).unwrap();
+            }
+        };
+        let (gets, is_there) = mpsc::channel();
+        let asks = Event::Proves(u64::MAX, gets);
+        thread::sleep(Duration::from_millis(100));
+        script.send(Input::Hub(asks)).unwrap();
+        let there = is_there.recv_timeout(Duration::from_secs(5));
+        types(30);
+        let keys = |ms| {
+            let all = all_within(&user, ms);
+            all.iter().flat_map(keys_in).collect::<Vec<_>>()
+        };
+        let held_back = keys(300);
+        // No more than one look waits for it.
+        thread::sleep(KEY_LOOKED);
+        std::fs::write(&pins.0, "").unwrap();
+        std::fs::remove_file(&pins.0).unwrap();
+        assert_eq!(there, Err(RecvTimeoutError::Disconnected), "the hub waits");
+        assert_eq!(held_back, []);
+        wait_for("what is typed to go there", || {
+            types(31);
+            keys(50).contains(&(31, true))
+        });
     }
 
     /// What is in front at the client as its input helper is killed and no other
