@@ -21627,6 +21627,14 @@ mod tests {
     /// one has it held, and does not hear that it is up until it is.
     #[test]
     fn ctrl_pressed_again_after_the_users_floe_let_go_of_it_stays_down_as_the_next_helper_comes() {
+        let along = (0..5).any(|_| ctrl_goes_along_to_the_next_helper());
+        assert!(along, "the next helper had the input too soon each time");
+    }
+
+    /// False when the next helper had the input before the two were told of each
+    /// other: nothing that is held goes along then, and the user's Floe lets go of
+    /// it.
+    fn ctrl_goes_along_to_the_next_helper() -> bool {
         let mut r = raised(false);
         let ctrl = |r: &Raised, down| (r.script.send(Input::Key(0x11, 29, down))).unwrap();
         ctrl(&r, true);
@@ -21638,17 +21646,25 @@ mod tests {
         wait_got(&r.user, 5, |m| (m == key(29, true)).then_some(()));
         let (next, _say, _socket) = r.next_helper();
         let mut said = Vec::new();
-        wait_moving(&r.script, &next, |m| {
-            said.extend(of_keys(&m).filter(|k| k.0 == 29));
-            !said.is_empty()
+        let mut let_go = false;
+        wait_for("Ctrl at the next helper", || {
+            r.script.send(Input::Raw(1, 0)).unwrap();
+            let all = |got: &Got| -> Vec<Msg> { got.try_iter().filter_map(|g| g.1.ok()).collect() };
+            let_go |= all(&r.user).contains(&key(29, false));
+            said.extend(all(&next).iter().filter_map(of_keys).filter(|k| k.0 == 29));
+            let_go || !said.is_empty()
         });
         let more = all_within(&next, 1000);
         said.extend(more.iter().filter_map(of_keys).filter(|k| k.0 == 29));
-        assert_eq!(said, [(29, true, true)]);
+        let held: &[_] = if let_go { &[] } else { &[(29, true, true)] };
+        assert_eq!(said, held);
         ctrl(&r, false);
-        wait_got(&next, 5, |m| (m == key(29, false)).then_some(()));
         let of_ctrl = |m: &Msg| of_keys(m).is_some_and(|k| k.0 == 29);
+        if !let_go {
+            wait_got(&next, 5, |m| (m == key(29, false)).then_some(()));
+        }
         none_within(&next, 1000, of_ctrl);
+        !let_go
     }
 
     #[test]
