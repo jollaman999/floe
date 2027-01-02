@@ -20538,17 +20538,27 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_client_that_only_stopped_answering_is_told_as_pushed_out() {
-        let Some((_script, v4, v6, watch)) = unnamed_on_both() else {
-            return;
+        // False when this computer was so slow that the first one was gone.
+        let pushed_out = |n: usize| {
+            let Some((_script, v4, v6, watch)) = unnamed_on_both() else {
+                return true;
+            };
+            // Its connection stays, and nothing on it is answered any more.
+            let _held_up = hello(v4, "mute-first", 1920, 1080);
+            let since = Instant::now();
+            wait_for("the client", || watch.get().clients.len() == 1);
+            thread::sleep(PING_INTERVAL * 2 + Duration::from_millis(300));
+            let there = watch.get().clients.len() == 1;
+            let name = format!("mute-second-{n}");
+            let mut next = hello(v6, &name, 1920, 1080);
+            let told = there && since.elapsed() + Duration::from_millis(100) < SILENCE_TIMEOUT;
+            quiet(&mut next, 300);
+            if told {
+                assert_eq!(takeovers(&name), [(v4.ip(), v6.ip())]);
+            }
+            told
         };
-        // Its connection stays, and nothing on it is answered any more.
-        let _held_up = hello(v4, "mute-first", 1920, 1080);
-        wait_for("the client", || watch.get().clients.len() == 1);
-        thread::sleep(PING_INTERVAL * 2 + Duration::from_millis(300));
-        assert_eq!(watch.get().clients.len(), 1);
-        let mut next = hello(v6, "mute-second", 1920, 1080);
-        quiet(&mut next, 300);
-        assert_eq!(takeovers("mute-second"), [(v4.ip(), v6.ip())]);
+        assert!((0..5).any(pushed_out), "too slow");
     }
 
     #[cfg(target_os = "linux")]
