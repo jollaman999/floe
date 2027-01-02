@@ -7343,14 +7343,17 @@ mod tests {
         for t_us in [6001, 6002] {
             conn.send(&Msg::Ping { t_us }).unwrap();
         }
-        let two_beats = |filter: &mut MotionFilter| {
+        // Pinged on as by the server, with what else gets to the injector taken
+        // off: to the client that waits otherwise, and it beats no more.
+        let two_beats = |conn: &mut Aside, filter: &mut MotionFilter| {
             let (since, mut n) = (Instant::now(), 0);
             while n < 2 {
                 assert!(since.elapsed() < Duration::from_secs(10), "{n} beats");
+                answered(conn, true, 6100);
                 n += beats(&heard_on, filter, 50);
             }
         };
-        two_beats(&mut filter);
+        two_beats(&mut conn, &mut filter);
         conn.send(&key(29, true)).unwrap();
         let down = |code| command_of(&key(code, true)).unwrap();
         taken(&mut conn, &mut batch, down(29));
@@ -7369,7 +7372,7 @@ mod tests {
         for t_us in [6003, 6004] {
             answered(&mut conn, true, t_us);
         }
-        two_beats(&mut filter);
+        two_beats(&mut conn, &mut filter);
         // The next ping comes late enough for it to look again, after one
         // that found nothing waiting.
         thread::sleep(BEAT);
