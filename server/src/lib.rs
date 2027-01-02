@@ -20868,7 +20868,7 @@ mod tests {
         h.send(&note(HelperNote::Hears)).unwrap();
         h.send(&Msg::Turn { mine: true }).unwrap();
         let gate = Arc::default();
-        let (_helper, _helper_say) = answering_held(h, &gate, true);
+        let (helper, _helper_say) = answering_held(h, &gate, true);
         wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
         thread::sleep(Duration::from_millis(200));
         script.send(Input::Local(1919, 300)).unwrap();
@@ -20904,7 +20904,20 @@ mod tests {
         drop(hangs);
         let leaked: Vec<_> = got.iter().filter(|k| after.contains(&k.0)).collect();
         assert!(leaked.is_empty(), "{leaked:?} of {after:?}");
-        assert!(got.contains(&(29, false)), "{got:?}");
+        // Let go of at the user's Floe. Or the hub went on first, and the input
+        // back to the helper: that one hears that it is held, and lets go of it.
+        if !got.contains(&(29, false)) {
+            let holds = HelperNote::HoldsKey {
+                code: 29,
+                down: true,
+            };
+            let mut held = false;
+            let (_, told) = wait_got(&helper, 5, |m| {
+                held |= m == note(holds);
+                (m == key(29, false)).then_some(held)
+            });
+            assert!(told, "let go of at the helper that was not told it is held");
+        }
         !after.is_empty() && got.contains(&(31, true))
     }
 
