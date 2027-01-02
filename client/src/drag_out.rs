@@ -58,6 +58,10 @@ const RECENT: Duration = Duration::from_secs(2);
 /// server has yet to take the last of it in, which took 3.3 s over a link of
 /// 10 Mbit/s.
 const SENT_GRACE: Duration = Duration::from_secs(6);
+/// The same while the cursor is not back from there: the drag may be held on
+/// the server still, which calls it off as the connection ends. The server
+/// does not tell of every end of it, so this is not for good.
+const HELD_GRACE: Duration = Duration::from_secs(60);
 /// How long after the cursor came to a border with a button held a drag of
 /// files is seen there at the latest: let go sooner, the button-up waits this
 /// long for it (see [`DragOut::let_go`]). Measured on Windows 11: 25 to 50 ms.
@@ -540,6 +544,10 @@ impl Seen {
         self.thrown = None;
         self.by_helper = by_helper;
         self.helper_left = false;
+        // Its button may come right after: that wait starts anew.
+        if let Some((_, sent)) = &mut self.crossing {
+            *sent = None;
+        }
         self.stir();
     }
 
@@ -731,13 +739,10 @@ impl Busy {
     /// The server holds a button down here; a drag of files from the server
     /// that is this client's own was not dropped yet, or its copy comes in
     /// still, as `coming` tells of it; or the copy of one that crossed to
-    /// the server goes out yet, as `going` tells of it, or did so
-    /// [`SENT_GRACE`] ago. Once its copy is all there the end of the
-    /// connection calls nothing of that drag off, and the server does not
-    /// tell of every end of it (called off there with its copy in). Nor
-    /// does it cut off a drop whose files are here, which the program they
-    /// were dropped on may read for as long as it likes, or never say it
-    /// is done with.
+    /// the server goes out yet, as `going` tells of it, or may be held there
+    /// ([`HELD_GRACE`], [`SENT_GRACE`]). The end of the connection cuts off no
+    /// drop whose files are here, which the program they were dropped on may
+    /// read for as long as it likes, or never say it is done with.
     pub fn now(&self, going: impl FnOnce(u64) -> bool, coming: impl Fn(u64) -> bool) -> bool {
         self.now_at(going, coming, Instant::now())
     }
@@ -766,13 +771,14 @@ impl Busy {
         };
         let going = going(id);
         let mut seen = lock(&self.0.seen);
+        let grace = if seen.away { HELD_GRACE } else { SENT_GRACE };
         match &mut seen.crossing {
             Some((of, sent)) if *of == id => {
                 if going {
                     *sent = None;
                     return true;
                 }
-                at.saturating_duration_since(*sent.get_or_insert(at)) < SENT_GRACE
+                at.saturating_duration_since(*sent.get_or_insert(at)) < grace
             }
             _ => false,
         }
@@ -3198,7 +3204,7 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_that_crossed_is_busy_a_moment_past_its_copy_though_the_server_tells_nothing() {
+    fn a_drag_that_crossed_is_busy_while_it_may_be_held_there_though_the_server_tells_nothing() {
         let mut r = rig();
         r.settled(exits(0b0001));
         r.msg(Msg::Enter { x: 9, y: 9 });
@@ -3214,12 +3220,22 @@ mod tests {
         let ms = Duration::from_millis;
         assert!(busy.now_at(|id| id == 7, |_| false, t), "it goes out");
         assert!(busy.now_at(|_| false, |_| false, t + ms(10)), "just sent");
-        assert!(busy.now_at(|_| false, |_| false, t + SENT_GRACE));
-        assert!(!busy.now_at(|_| false, |_| false, t + ms(10) + SENT_GRACE));
-        // Going out again, as one that waited its turn, it counts anew.
-        assert!(busy.now_at(|_| true, |_| false, t + ms(20) + SENT_GRACE));
+        // Its button is held on the server, which calls it off with the end
+        // of the connection.
         assert!(busy.now_at(|_| false, |_| false, t + SENT_GRACE * 2));
-        assert!(!busy.now_at(|_| false, |_| false, t + SENT_GRACE * 3));
+        assert!(busy.now_at(|_| false, |_| false, t + HELD_GRACE));
+        assert!(!busy.now_at(|_| false, |_| false, t + ms(10) + HELD_GRACE));
+        // Going out again, as one that waited its turn, it counts anew.
+        let t = t + ms(20) + HELD_GRACE;
+        assert!(busy.now_at(|_| true, |_| false, t));
+        assert!(busy.now_at(|_| false, |_| false, t + SENT_GRACE * 2));
+        // The cursor is back: that is soon over, and not before the button
+        // that may come with it.
+        r.msg(Msg::Enter { x: 9, y: 9 });
+        let t = t + SENT_GRACE * 3;
+        assert!(busy.now_at(|_| false, |_| false, t));
+        assert!(busy.now_at(|_| false, |_| false, t + SENT_GRACE - ms(1)));
+        assert!(!busy.now_at(|_| false, |_| false, t + SENT_GRACE));
     }
 
     #[test]
