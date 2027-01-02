@@ -18723,7 +18723,13 @@ mod tests {
         wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
         says(&user_say, front_told(0, 1));
         script.send(Input::Local(1919, 300)).unwrap();
-        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        // The helper may get the input only as the cursor is there already, and
+        // is entered then with what is put in next: the mouse does not rest.
+        wait_for("the cursor at the input helper", || {
+            script.send(Input::Raw(0, 1)).unwrap();
+            let all = all_within(&helper, 10);
+            all.iter().any(|m| matches!(m, Msg::Enter { .. }))
+        });
         let types = |code, down| script.send(Input::Key(code + 0x100, code, down)).unwrap();
         // The capture may be over by then, and the hub cannot be asked through it.
         let settles = || all_within(&user, 100);
