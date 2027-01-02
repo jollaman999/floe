@@ -1,16 +1,16 @@
 {
-    "version": "0.4.4",
+    "version": "0.5.0",
     "description": "Low-latency, pixel-precise KVM built for high polling rate mice.",
     "homepage": "https://github.com/jollaman999/floe",
     "license": "Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/jollaman999/floe/releases/download/v0.4.4/floe-windows-x86_64.exe#/floe.exe",
-            "hash": "deaeea4e52456773a1afaf24a763034b6c516f46edfc60b910fdec385bd8f11b"
+            "url": "https://github.com/jollaman999/floe/releases/download/v0.5.0/floe-windows-x86_64.exe#/floe.exe",
+            "hash": "ffc52708d1423a98587345bec4623c91d3c313b30f0b415381739e7b9d55f94b"
         },
         "arm64": {
-            "url": "https://github.com/jollaman999/floe/releases/download/v0.4.4/floe-windows-aarch64.exe#/floe.exe",
-            "hash": "047345dbc1efcf87ddfe3c371486bc8cf7c6233d68e222fd4bda30891e4a1847"
+            "url": "https://github.com/jollaman999/floe/releases/download/v0.5.0/floe-windows-aarch64.exe#/floe.exe",
+            "hash": "07c1c576849105bb806084833b8dfe9de872efa3351a772ee8615118e26fb5e6"
         }
     },
     "bin": "floe.exe",
