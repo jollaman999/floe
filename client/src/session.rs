@@ -627,6 +627,9 @@ fn wait_conn(
                 // at: the server goes by it the moment it changes. Looked at
                 // as often as the turn is, and before each beat that says so.
                 let due = look || turn_at.elapsed() >= turn_poll;
+                if look && mode.helper {
+                    let _ = conn.cmds.send(Cmd::Turn);
+                }
                 if due || conn.vouches_now() {
                     conn.vouch(mode);
                 }
@@ -6455,6 +6458,9 @@ mod tests {
         turn.0.store(false, Ordering::Release);
         assert_eq!(next(&mut conn), Msg::Turn { mine: false });
         assert_eq!(cmd_rx.try_recv(), Ok(Cmd::Turn));
+        // Another window came to the front: the injector looks at once.
+        ev_tx.send(Event::Look).unwrap();
+        assert_eq!(cmd_rx.recv_timeout(wait), Ok(Cmd::Turn));
         // The connection stays well past the grace of one that lets go.
         thread::sleep(grace + TAKING_TURNS_POLL * 3);
         conn.send(&Msg::Ping { t_us: 5 }).unwrap();

@@ -1115,6 +1115,10 @@ unsafe extern "system" fn on_switch(
 /// The input helper: how often Windows told of another window in front.
 static FRONTS_THERE: AtomicU32 = AtomicU32::new(0);
 
+/// The injecting thread is to look at that one, and did not yet: should this
+/// helper be killed, the next one knows since when it is there.
+static TO_NOTE: AtomicBool = AtomicBool::new(false);
+
 /// What the windows in front and under the cursor are as they were by:
 /// the switches of the desktop, the windows that came to the front, the one
 /// there now, and the last input, which may have moved the cursor.
@@ -1125,6 +1129,8 @@ pub(crate) fn scene() -> Option<Scene> {
     let told = turns().heard.told && FRONTS.load(Ordering::Acquire) != 0;
     // SAFETY: a plain call.
     let window = || unsafe { GetForegroundWindow() } as usize;
+    // One that comes from now on is told again.
+    TO_NOTE.swap(false, Ordering::AcqRel);
     told.then(|| {
         let fronts = FRONTS_THERE.load(Ordering::Acquire);
         (switches(), fronts, window(), crate::win::last_input())
@@ -1151,6 +1157,11 @@ unsafe extern "system" fn on_helper_front(
     // One that is gone again is not known: not the user's own.
     let own = window_level(window).is_some_and(|l| !turn::raised(l));
     lock_came().came(at, window as usize as u32, own);
+    if !TO_NOTE.swap(true, Ordering::AcqRel)
+        && let Some(events) = &turns().events
+    {
+        let _ = events.send(Event::Look);
+    }
 }
 
 /// How long the injecting thread of a helper that was held up waits to be
@@ -1632,6 +1643,28 @@ mod tests {
             });
             assert!(taken, "still {} as before", !now);
         }
+    }
+
+    /// The main loop is told once of however many came until they are looked at.
+    #[test]
+    fn windows_that_come_to_the_front_wake_the_helper_once_until_it_looks() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tell_turns(tx, true);
+        let came = || {
+            (0..300).for_each(|_| {
+                let (none, no) = (std::ptr::null_mut(), std::ptr::null_mut());
+                // SAFETY: no window is looked up for none.
+                unsafe { on_helper_front(none, 0, no, 0, 0, 0, 0) };
+            });
+            rx.try_iter().count()
+        };
+        let _ = scene();
+        rx.try_iter().for_each(drop);
+        assert_eq!(came(), 1);
+        assert_eq!(came(), 0);
+        let _ = scene();
+        assert_eq!(came(), 1);
+        turns().events = None;
     }
 
     /// What is in front is held against the times that Windows tells of.
