@@ -5602,6 +5602,21 @@ struct Waits {
 /// it was much later.
 const LATE_MOST: Duration = Duration::from_secs(1);
 
+/// [`LATE_MOST`] for client `name`.
+fn late_most(name: &str) -> Duration {
+    #[cfg(test)]
+    if let Some(l) = lock(&LATE_MOSTS).iter().find(|l| l.0 == name) {
+        return l.1;
+    }
+    let _ = name;
+    LATE_MOST
+}
+
+/// The clients where that is as long instead, for a test on a machine that is
+/// behind not to be about what was too old.
+#[cfg(test)]
+static LATE_MOSTS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
 impl Pressed {
     /// It was sent `msg`, one that [`is_counted`], with the cursor at `at` if
     /// that is known.
@@ -5695,7 +5710,8 @@ impl Pressed {
 
     /// From what age on it is.
     fn old_at(&self) -> Duration {
-        LATE_MOST + self.waited + self.held.map_or(Duration::ZERO, |since| since.elapsed())
+        let held = self.held.map_or(Duration::ZERO, |since| since.elapsed());
+        late_most(&self.name) + self.waited + held
     }
 
     /// The client lets go of all of it on its own. What was typed is not for
@@ -17706,6 +17722,8 @@ mod tests {
     struct Says {
         y: std::sync::atomic::AtomicI32,
         own: Mutex<Vec<Instant>>,
+        /// How many went in all.
+        all: AtomicU64,
     }
 
     impl Says {
@@ -17713,7 +17731,19 @@ mod tests {
             Arc::new(Says {
                 y: y.into(),
                 own: Mutex::default(),
+                all: AtomicU64::default(),
             })
+        }
+
+        /// They say `y` from now on: returns once two that do went, and had a
+        /// moment to get there.
+        fn goes_on(&self, y: i32) {
+            self.store(y, Ordering::Release);
+            let before = self.all.load(Ordering::Acquire);
+            wait_for("its keepalives", || {
+                self.all.load(Ordering::Acquire) > before + 2
+            });
+            thread::sleep(Duration::from_millis(20));
         }
 
         /// For how long at most none that vouches went between `from` and `to`.
@@ -17768,6 +17798,7 @@ mod tests {
                 let each = Duration::from_millis(if y & AS_A_CLIENT != 0 { 100 } else { 0 });
                 if y >= 0 && last.is_none_or(|l| l.elapsed() >= each) {
                     let _ = sender.send(x, y & !AS_A_CLIENT);
+                    says.all.fetch_add(1, Ordering::AcqRel);
                     let now = Instant::now();
                     last = Some(now);
                     if y & KEEPALIVE_OWN != 0 {
@@ -21723,16 +21754,16 @@ mod tests {
     fn what_a_helper_left_is_not_lost_as_the_next_one_says_what_is_in_front() {
         // Whether the user's Floe answers only after that, and whether the next
         // one takes the input only after the capture goes on.
-        thread::scope(|s| {
-            for (late, takes_late) in [(true, true), (false, true), (true, false)] {
+        for (late, takes_late) in [(true, true), (false, true), (true, false)] {
+            thread::scope(|s| {
                 for was in [Was::Own, Was::Broken, Was::Untold, Was::Other] {
                     s.spawn(move || {
                         let known = (0..5).any(|n| left_then_own(was, late, takes_late, n));
-                        assert!(known, "{was:?} {late} {takes_late}: late each time");
+                        assert!(known, "{was:?} {late} {takes_late}: lost each time");
                     });
                 }
-            }
-        });
+            });
+        }
     }
 
     /// What was in front as keys were typed, by the keepalives of the helper.
@@ -21746,23 +21777,45 @@ mod tests {
         Other,
     }
 
-    /// Whether that tells: not where the server was so late that the input went
-    /// on before it heard of the next helper, or the keys were too old by then
-    /// ([`LATE_MOST`]).
+    /// Whether each went where it is to. Not so where the server was so late that
+    /// the input went on before the user's Floe heard of the next helper, or that
+    /// it could not tell any more what was in front: what was typed is lost then,
+    /// and goes nowhere else. It is not for being too old ([`late_most`]).
     fn left_then_own(was: Was, late: bool, takes_late: bool, n: u32) -> bool {
         let own = was != Was::Other;
-        let (script, addr, watch, _pins) =
-            placed_a_keeping(&format!("left-then-own-{was:?}-{late}-{takes_late}-{n}"));
+        let name = format!("left-then-own-{was:?}-{late}-{takes_late}-{n}");
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        lock(&LATE_MOSTS).push((name.clone(), Duration::from_secs(30)));
         let held = Identity::generate().unwrap();
-        let u = hello(addr, "a", 1920, 1080);
+        let u = hello(addr, &name, 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
         let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
-        let user_gate = Arc::default();
-        let (user, _user_say) = answering_held(u, &user_gate, true);
+        // It answers each ping all the while: it does not hang. Late, it says what is
+        // in front as the next one joined (0) only once it is to. What it is asked as
+        // the one before is gone, it answers at once.
+        let (got, user_say) = answering(u);
+        let is_late = Arc::new(Mutex::new(false));
+        let (to, user) = mpsc::channel();
+        let (say, late_now) = (user_say.clone(), is_late.clone());
+        let (waits, waited) = mpsc::channel();
+        thread::spawn(move || {
+            for (at, m) in got {
+                if let Ok(Msg::Helper(HelperNote::AskFront(n))) = m {
+                    let late = lock(&late_now);
+                    if n == 0 && *late {
+                        let _ = waits.send(());
+                    } else {
+                        let _ = lock(&say).send(&front_told(n, u32::MAX));
+                    }
+                } else if to.send((at, m)).is_err() {
+                    return;
+                }
+            }
+        });
         // One that came with the helper would wait for the next.
         thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
         let joins = |own: bool, takes: bool| {
-            let (mut h, socket, says) = proved_helper(addr, &held, own);
+            let (mut h, socket, says) = proved_helper_of(&name, addr, &held, own);
             h.send(&note(HelperNote::Hears)).unwrap();
             if takes {
                 h.send(&Msg::Turn { mine: true }).unwrap();
@@ -21782,12 +21835,12 @@ mod tests {
 
         // It answers for none of these, and the capture goes on only once the
         // next one is there.
-        let stopped = lock(&gate);
         if was == Was::Untold {
             helper_says.store(-1, Ordering::Release);
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(Duration::from_millis(150));
         }
-        let (mut sent, typed) = (Vec::new(), Instant::now());
+        let stopped = lock(&gate);
+        let mut sent = Vec::new();
         for (scan, code) in [(0x41, 30), (0x42, 48)] {
             for down in [true, false] {
                 script.send(Input::Key(scan, code, down)).unwrap();
@@ -21795,40 +21848,41 @@ mod tests {
             }
         }
         hub_catches_up(&script);
-        if was == Was::Broken {
-            helper_says.store(0, Ordering::Release);
-            thread::sleep(Duration::from_millis(100));
-            helper_says.store(KEEPALIVE_OWN, Ordering::Release);
+        match was {
+            Was::Own => helper_says.goes_on(KEEPALIVE_OWN),
+            Was::Broken => {
+                helper_says.goes_on(0);
+                helper_says.goes_on(KEEPALIVE_OWN);
+            }
+            Was::Untold | Was::Other => thread::sleep(Duration::from_millis(100)),
         }
-        thread::sleep(Duration::from_millis(100));
-        script
-            .send(Input::Stuck(COMES_WAIT + Duration::from_millis(250)))
-            .unwrap();
+        *lock(&is_late) = late;
+        let stuck = COMES_WAIT + Duration::from_millis(250);
+        script.send(Input::Stuck(stuck)).unwrap();
         ends(&helper_say);
         let ended = Instant::now();
         let (h, _next_socket, _next_says) = joins(true, !takes_late);
         let (next, next_say) = answering(h);
-        // The user's Floe answers nothing as that one joins, until the capture
-        // went on, and no longer than one that does not hang.
-        let at = |ms| thread::sleep(Duration::from_millis(ms).saturating_sub(ended.elapsed()));
-        at(400);
-        let asked = late.then(|| lock(&user_gate));
-        at(850);
-        drop(asked);
+        // What the user's Floe is asked as that one joins it answers only after
+        // the capture went on, if late.
+        hub_catches_up(&script);
+        thread::sleep(Duration::from_millis(100));
+        let mut late_now = lock(&is_late);
+        for () in waited.try_iter() {
+            says(&user_say, front_told(0, u32::MAX));
+        }
+        *late_now = false;
+        drop(late_now);
         let (mut to_user, mut to_next) = (Vec::new(), Vec::new());
-        let (mut takes, mut went_on) = (takes_late, None);
-        let enters = |got: &[Msg]| got.iter().any(|m| matches!(m, Msg::Enter { .. }));
-        while ended.elapsed() < Duration::from_millis(2500) {
-            if takes && ended.elapsed() > Duration::from_millis(1200) {
+        let mut takes = takes_late;
+        while ended.elapsed() < stuck + Duration::from_millis(1750) {
+            if takes && ended.elapsed() > stuck + Duration::from_millis(450) {
                 says(&next_say, Msg::Turn { mine: true });
                 takes = false;
             }
             script.send(Input::Raw(0, 0)).unwrap();
             to_user.extend(all_within(&user, 10));
             to_next.extend(all_within(&next, 10));
-            if went_on.is_none() && (enters(&to_user) || enters(&to_next)) {
-                went_on = Some(Instant::now());
-            }
         }
         drop(stopped);
         let keys = |got: &[Msg]| -> Vec<_> { got.iter().flat_map(keys_in).collect() };
@@ -21846,8 +21900,8 @@ mod tests {
         let heard = (to_user.iter())
             .find(|m| matches!(m, Msg::Enter { .. }) || **m == note(HelperNote::On))
             .is_none_or(|m| *m == note(HelperNote::On));
-        let in_time = !none || went_on.is_some_and(|at| at < typed + LATE_MOST);
-        assert!(right || !(heard && in_time), "{case}");
+        let lost = none && by_next.is_empty();
+        assert!(right || lost || !heard, "{case}");
         right
     }
 
