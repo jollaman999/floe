@@ -1519,6 +1519,9 @@ struct Desk {
     /// the input for a drag of files, and the input helper does not say that
     /// it may be theirs ([`Hub::mutes`]).
     mute: Vec<u64>,
+    /// The other users' Floes whose client's input helper proved itself, as long
+    /// as its word holds: it is looked at with each key, as the hub may be late.
+    words: Vec<Word>,
     /// The input helpers that said that another window is in front, and of
     /// which client, which the hub did not get to yet: its user's Floe hears
     /// of no key pressed now either.
@@ -1535,6 +1538,37 @@ struct Desk {
     /// The buttons an input helper was told of as let go of
     /// ([`HelperNote::HoldsButton`]) and did not answer for yet.
     unheard: Vec<Unheard>,
+}
+
+/// Until when what is typed is for the user's Floe `user` by the last word of its
+/// client's input helper ([`Hub::vouches`]).
+#[derive(Clone)]
+struct Word {
+    user: u64,
+    pulse: Arc<Mutex<Pulse>>,
+    /// That one has yet to say what is in front: until when that is waited for.
+    due: Option<Instant>,
+    /// From when on it holds for [`QUIET`] only ([`Hub::vouch_for`]).
+    settled: Option<Instant>,
+}
+
+impl Word {
+    fn is_over(&self, now: Instant) -> bool {
+        if let Some(due) = self.due {
+            return now > due;
+        }
+        let holds = match self.settled.is_some_and(|at| at <= now) {
+            true => QUIET,
+            false => VOUCH_IDLE,
+        };
+        let at = lock(&self.pulse).own_at;
+        at.is_none_or(|at| now.saturating_duration_since(at) > holds)
+    }
+
+    fn same(&self, other: &Word) -> bool {
+        (self.user, self.due, self.settled) == (other.user, other.due, other.settled)
+            && Arc::ptr_eq(&self.pulse, &other.pulse)
+    }
 }
 
 /// The keys held for what is typed with them to be another thing than typed
@@ -1627,6 +1661,19 @@ impl Desk {
         &mut self.pressed[i]
     }
 
+    /// Whether session `id`, of client `name`, hears of no key pressed now
+    /// ([`Desk::mute`], [`Desk::words`], [`Desk::other`]).
+    fn is_mute(&self, id: u64, name: &str) -> bool {
+        let over = |w: &Word| w.user == id && w.is_over(Instant::now());
+        self.mute.contains(&id) || self.words.iter().any(over) || self.says_other(id, name)
+    }
+
+    /// Whether another thread is at what [`Desk::is_mute`] looks at for session `id`.
+    fn is_at_word(&self, id: u64) -> bool {
+        let busy = |w: &Word| w.user == id && try_lock(&w.pulse).is_none();
+        self.words.iter().any(busy)
+    }
+
     /// Whether `id` is the user's Floe of client `name`, and the input helper
     /// there just said that another window is in front.
     fn says_other(&self, id: u64, name: &str) -> bool {
@@ -1693,8 +1740,7 @@ impl Desk {
             // Escape calls the drag off, and tells of nothing that is typed.
             let typed = down && matches!(press, Press::Key(code) if code != KEY_ESC);
             let new = typed && !id.is_some_and(|id| self.has_down(id, press));
-            let mutes =
-                new && id.is_some_and(|id| self.mute.contains(&id) || self.says_other(id, name));
+            let mutes = new && id.is_some_and(|id| self.is_mute(id, name));
             // Ctrl+C without its Ctrl would go in as a letter.
             let alone = new
                 && self.dead.iter().any(|(n, p)| {
@@ -1819,7 +1865,7 @@ impl Sessions {
                 || desk.helped_drag == Some(id) && !matches!(msg, Msg::Key { .. })
                 || desk.ends_dead(&o.name, &msg)
                 || matches!(msg, Msg::Key { .. })
-                    && (desk.mute.contains(&id) || desk.says_other(id, &o.name))
+                    && (desk.is_at_word(id) || desk.is_mute(id, &o.name))
         }) {
             return Err(msg);
         }
@@ -6714,6 +6760,8 @@ struct Hub<F, C> {
     lost_helpers: Vec<LostHelper>,
     /// What [`Desk::mute`] holds.
     muted: Vec<u64>,
+    /// [`Desk::words`] likewise.
+    words: Vec<Word>,
     helps: Option<Helps>,
     /// How many [`Front`] there were.
     fronts: u32,
@@ -6843,6 +6891,7 @@ where
             vouch_left: Vec::new(),
             lost_helpers: Vec::new(),
             muted: Vec::new(),
+            words: Vec::new(),
             helps: None,
             fronts: 0,
             comes: None,
@@ -7047,7 +7096,7 @@ where
             _ => false,
         });
         let desk = lock(&self.motions.desk);
-        let muted = desk.mute.contains(&at) || desk.says_other(at, &self.target_name);
+        let muted = desk.is_mute(at, &self.target_name);
         drop(desk);
         if again || typed && muted {
             return;
@@ -7205,7 +7254,7 @@ where
         let mut desk = lock(&self.motions.desk);
         let dropped = desk.drops(to, &self.target_name, msg);
         let Some(to) = to.filter(|&t| {
-            let muted = desk.mute.contains(&t) || desk.says_other(t, &self.target_name);
+            let muted = desk.is_mute(t, &self.target_name);
             let owed = self.owes(t);
             (!self.for_helper.is_empty() || self.waited && muted || owed)
                 && desk.users.contains(&t)
@@ -10075,7 +10124,7 @@ where
                 && !own(w.1)
         };
         let desk = lock(&self.motions.desk);
-        let muted = |t| desk.mute.contains(&t) || desk.says_other(t, &m.name);
+        let muted = |t| desk.is_mute(t, &m.name);
         let owes = held || self.target.is_some_and(muted) || self.waiting.iter().any(others);
         self.owed = owes.then_some(m.id);
     }
@@ -10321,6 +10370,27 @@ where
                 lock(&MUTED).insert(pins.0.clone(), Instant::now());
             }
             self.muted = mute;
+        }
+        let proven = self.members.iter().filter(|h| h.helper && h.proven);
+        let word = |h: &Member| {
+            let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&h.name);
+            let u = self.members.iter().find(user)?;
+            let quick = h.quick_since.filter(|_| !h.helped);
+            (!self.muted.contains(&u.id)).then(|| Word {
+                user: u.id,
+                pulse: h.pulse.clone(),
+                due: h.vouch_due.map(|since| since + VOUCH_FIRST),
+                settled: match h.hangs {
+                    true => Some(h.joined),
+                    false => quick.map(|since| since + VOUCH_SETTLE),
+                },
+            })
+        };
+        let words: Vec<Word> = proven.filter_map(word).collect();
+        let same = words.iter().zip(&self.words).all(|(a, b)| a.same(b));
+        if !same || words.len() != self.words.len() {
+            lock(&self.motions.desk).words.clone_from(&words);
+            self.words = words;
         }
     }
 
@@ -19801,6 +19871,67 @@ mod tests {
         true
     }
 
+    /// A helper that hangs is kept from running once its user's Floe has the input,
+    /// and the hub is held up as that gets too long: no key is sent there that was
+    /// pressed after its last word held, whoever is late. What was down is let go of.
+    #[test]
+    fn a_word_that_holds_no_more_is_seen_while_the_hub_is_held_up() {
+        let known = (0..5).any(typed_as_the_word_ends_with_the_hub_held_up);
+        assert!(known, "this was held up each time");
+    }
+
+    /// False if this was held up too, and typed nothing in the meantime.
+    fn typed_as_the_word_ends_with_the_hub_held_up(n: u32) -> bool {
+        let (script, addr, watch, _pins) = placed_a_keeping(&format!("hub-late-{n}"));
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, _user_say) = answering_own(u);
+        let (mut h, _socket, says) = proved_helper(addr, &held, true);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (_helper, _helper_say) = answering_held(h, &gate, true);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        thread::sleep(PING_QUICK * 3);
+
+        let hangs = lock(&gate);
+        let types = |code: u32, down| {
+            script.send(Input::Key(code + 0x100, code, down)).unwrap();
+        };
+        types(30, true);
+        types(30, false);
+        wait_moving(&script, &user, |m| matches!(m, Msg::Enter { .. }));
+        types(29, true);
+        wait_got(&user, 5, |m| (m == key(29, true)).then_some(()));
+        says.store(-1, Ordering::Release);
+        let last = says.last(Instant::now());
+        // Longer than it waits to look again.
+        script.send(Input::Hub(Event::Stuck(QUIET * 2))).unwrap();
+        let (mut after, mut n_sent) = (Vec::new(), 0);
+        while last.elapsed() < QUIET * 2 - Duration::from_millis(50) {
+            let code = 31 + n_sent;
+            if last.elapsed() > QUIET + Duration::from_millis(20) {
+                after.push(code);
+            }
+            types(code, true);
+            types(code, false);
+            n_sent += 1;
+            thread::sleep(Duration::from_millis(20));
+        }
+        types(29, false);
+        let got: Vec<_> = (all_within(&user, 500).iter()).flat_map(keys_in).collect();
+        drop(hangs);
+        let leaked: Vec<_> = got.iter().filter(|k| after.contains(&k.0)).collect();
+        assert!(leaked.is_empty(), "{leaked:?} of {after:?}");
+        assert!(got.contains(&(29, false)), "{got:?}");
+        !after.is_empty() && got.contains(&(31, true))
+    }
+
     /// What puts the input in hangs in the helper, and more came meanwhile than
     /// goes on at once by what is in time, as the user's Floe was held up too, or
     /// than a hundred keys: all goes on to the user's Floe, in order and what
@@ -20826,12 +20957,8 @@ mod tests {
             Then::Starved,
             Then::StarvedLate,
         ];
-        let mut done = None;
-        for (then, n) in all.iter().flat_map(|&then| (0..5).map(move |n| (then, n))) {
-            if done == Some(then) {
-                continue;
-            }
-            let (script, addr, watch, pins) = placed_a_keeping(&format!("fast-{then:?}-{n}"));
+        for then in all {
+            let (script, addr, watch, pins) = placed_a_keeping(&format!("fast-{then:?}"));
             let held = Identity::generate().unwrap();
             let u = hello(addr, "a", 1920, 1080);
             wait_for("the client", || watch.get().clients.len() == 1);
@@ -20846,7 +20973,7 @@ mod tests {
             says_own.store(KEEPALIVE_OWN | AS_A_CLIENT, Ordering::Release);
             let stopped = AtomicBool::new(false);
             let by_helper = Mutex::new(Vec::new());
-            let too_late = thread::scope(|s| {
+            thread::scope(|s| {
                 let _ends = EndsAtLast(&writer);
                 // The thread that puts the input in, which also answers.
                 s.spawn(|| {
@@ -20977,7 +21104,7 @@ mod tests {
                     if held {
                         assert_eq!(got, sent[gone..], "{then:?}");
                     }
-                    return false;
+                    return;
                 }
                 // No key that was pressed once the server knew of the prompt, until
                 // it was over, or once the last word of the helper held no more.
@@ -20993,15 +21120,6 @@ mod tests {
                     .map(|k| *k.0)
                     .collect();
                 let leaked: Vec<_> = got.iter().filter(|k| theirs.contains(k)).collect();
-                // The hub got to see that the word held no more only after those
-                // were typed: not on each try, and none after that.
-                let before = |at: &Instant| muted().is_some_and(|muted| *at <= muted);
-                let typed = sent.iter().zip(&sent_at);
-                let late = typed.filter(|k| leaked.contains(&k.0)).all(|k| before(k.1));
-                let starved = matches!(then, Then::Starved | Then::StarvedLate);
-                if !leaked.is_empty() && starved && late && n < 4 {
-                    return true;
-                }
                 assert!(leaked.is_empty(), "{then:?}: {leaked:?}");
                 // Nor the others, which the helper has yet to put in. But where the
                 // machine stood still the input was the user's Floe's before.
@@ -21009,11 +21127,7 @@ mod tests {
                 if !still && !matches!(then, Then::PromptLate | Then::StarvedLate) {
                     assert_eq!(got, [], "{then:?}");
                 }
-                false
             });
-            if !too_late {
-                done = Some(then);
-            }
         }
     }
 
