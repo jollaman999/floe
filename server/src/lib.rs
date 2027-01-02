@@ -6583,6 +6583,8 @@ struct Hub<F, C> {
     target_name: String,
     /// The input leaves it, with what is held ([`HelperNote::Kept`]).
     leaving: bool,
+    /// The session that the cursor left last, until it enters one.
+    cursor_left: Option<u64>,
     capture: Option<Box<dyn Capture>>,
     /// Counts the captures started, to tell the end of this one.
     capture_run: u64,
@@ -6767,6 +6769,7 @@ where
             target: None,
             target_name: String::new(),
             leaving: false,
+            cursor_left: None,
             capture: None,
             capture_run: 0,
             recovery: Recovery::default(),
@@ -6917,6 +6920,10 @@ where
         if let Some(i) = self.members.iter().position(|m| m.id == id) {
             let name = self.members[i].name.clone();
             self.remove(i);
+            // The cursor left it before this heard that it is gone.
+            if self.cursor_left == Some(id) {
+                self.leaves_down_of_gone(&name);
+            }
             self.relays_gone(id);
             self.settle();
             // Nothing the user's Floe is to have before the next one joins.
@@ -8264,6 +8271,11 @@ where
         }
         if let Some(t) = target {
             self.note_pressed(t, &msg);
+        }
+        match msg {
+            Msg::Leave => self.cursor_left = target,
+            Msg::Enter { .. } => self.cursor_left = None,
+            _ => {}
         }
         if matches!(msg, Msg::Leave) {
             let name = self.target_name.clone();
@@ -22014,24 +22026,30 @@ mod tests {
         };
         let (shift, b) = (Press::Key(42), Press::Key(48));
         let left = Press::Button(BUTTON_LEFT);
-        // The cursor leaves; a UAC prompt is in front; or the user's Floe lets go
-        // of the turn after the helper is gone, and has it again right after the
-        // next one came.
-        for way in ["leaves", "prompt", "no turn"] {
+        // The cursor leaves, or did right before the server hears that the helper is
+        // gone; a UAC prompt is in front; or the user's Floe lets go of the turn
+        // after the helper is gone, and has it again right after the next one came.
+        for way in ["leaves", "left", "prompt", "no turn"] {
             let mut r = raised(way == "prompt");
-            let button = way != "leaves";
+            let button = !["leaves", "left"].contains(&way);
             r.script.send(Input::Key(0x42, 48, true)).unwrap();
             // The cursor does not leave with a button held.
             if button {
                 (r.script.send(Input::Button(BUTTON_LEFT, true))).unwrap();
             }
             thread::sleep(PING_QUICK * 3);
-            drop(r.stops());
+            let gone = r.stops();
+            if way == "left" {
+                r.script.send(Input::Raw(-3000, 0)).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                hub_catches_up(&r.script);
+            }
+            drop(gone);
             thread::sleep(Duration::from_millis(50));
             if way == "leaves" {
                 r.script.send(Input::Raw(-3000, 0)).unwrap();
                 thread::sleep(Duration::from_millis(100));
-            } else {
+            } else if button {
                 if way == "no turn" {
                     says(&r.user_say, Msg::Turn { mine: false });
                 }
