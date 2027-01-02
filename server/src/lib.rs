@@ -7083,7 +7083,8 @@ where
 
     /// When what is kept for the helper is too old.
     fn kept_until(&self) -> Option<Instant> {
-        self.for_helper.first().map(|k| k.2 + LATE_MOST)
+        let most = late_most(&self.target_name);
+        self.for_helper.first().map(|k| k.2 + most)
     }
 
     /// An input helper is there to get what is typed for the user's Floe `user`,
@@ -7132,7 +7133,7 @@ where
         let its = |(user, _, at): &(u64, Msg, Instant)| {
             let both = of(id).filter(|h| h.helper).zip(of(*user));
             both.is_some_and(|(h, u)| h.name.eq_ignore_ascii_case(&u.name))
-                && at.elapsed() <= LATE_MOST
+                && at.elapsed() <= late_most(&self.target_name)
         };
         if !self.for_helper.first().is_some_and(its) {
             // Here again without having left: it is for the helper still.
@@ -10613,13 +10614,14 @@ where
              the input waits for the next one",
             m.name
         );
+        let name = m.name.clone();
         self.motions.for_next(m.id);
         self.motions.waits_for_next(m.id, true);
         self.seat_held = Some(SeatHeld {
             slot,
             helper: m.id,
             gone: Some(user),
-            until: Some(Instant::now() + LATE_MOST),
+            until: Some(Instant::now() + late_most(&name)),
             over: false,
             lost: waits,
         });
@@ -19406,6 +19408,10 @@ mod tests {
     fn typed_as_it_is_gone(next: bool, held: bool) {
         let case = (next, held);
         let name = format!("gone-typed-{next}-{held}");
+        if next {
+            // Not about how long it takes to come.
+            lock(&LATE_MOSTS).push((name.clone(), Duration::from_secs(30)));
+        }
         let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
         let key = Identity::generate().unwrap();
         let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE;
@@ -19418,15 +19424,15 @@ mod tests {
         let say = user_say.clone();
         thread::spawn(move || {
             while let Ok(m) = reader.recv() {
-                let answer = match m {
-                    Msg::Ping { t_us } => Msg::Pong { t_us },
-                    Msg::Helper(HelperNote::AskFront(0)) => front_told(0, u32::MAX),
-                    m => {
-                        let _ = got.send((Instant::now(), Ok(m)));
-                        continue;
-                    }
+                let answer = match &m {
+                    Msg::Ping { t_us } => Some(Msg::Pong { t_us: *t_us }),
+                    Msg::Helper(HelperNote::AskFront(0)) => Some(front_told(0, u32::MAX)),
+                    _ => None,
                 };
-                let _ = lock(&say).send(&answer);
+                if let Some(answer) = answer {
+                    let _ = lock(&say).send(&answer);
+                }
+                let _ = got.send((Instant::now(), Ok(m)));
             }
         });
         says(&user_say, Msg::Turn { mine: true });
@@ -19454,12 +19460,15 @@ mod tests {
             let (got, say) = answering(h);
             (got, say, socket)
         };
-        let (_first, first_say, _first_socket) = joins();
-        thread::sleep(Duration::from_millis(100));
+        let (first, first_say, _first_socket) = joins();
+        let helper = |n: HelperNote| move |m| (m == Msg::Helper(n.clone())).then_some(());
+        wait_got(&user, 10, helper(HelperNote::AskFront(0)));
+        taken(&script, &user, &user_say);
+        taken(&script, &first, &first_say);
         ends(&first_say);
-        let gone = Instant::now();
         // The user's Floe had its time to answer.
-        thread::sleep(FRONT_WAIT * 2);
+        wait_got(&user, 10, helper(HelperNote::Off));
+        let gone = Instant::now();
         let typed = [30, 31, 32];
         for code in typed {
             for down in [true, false] {
@@ -19477,22 +19486,38 @@ mod tests {
             let most = LATE_MOST + Duration::from_secs(1);
             assert!(took < most, "{case:?}: {took:?}");
         }
-        let of = |got: &Got| -> Vec<(Press, bool)> {
-            (all_within(got, 500).iter().filter_map(Press::of)).collect()
+        // All until that, and what comes after it.
+        let until = |got: &Got, last: &dyn Fn(&Msg) -> bool| -> Vec<(Press, bool)> {
+            let mut all = Vec::new();
+            wait_got(got, 10, |m| {
+                all.extend(Press::of(&m));
+                last(&m).then_some(())
+            });
+            all.extend(all_within(got, 300).iter().filter_map(Press::of));
+            all
         };
-        let (users, helpers) = (of(&user), second.as_ref().map(|s| of(&s.0)));
+        let up = (Press::Key(50), false);
+        let last = if held { up } else { (Press::Key(32), false) };
+        let helpers = (second.as_ref()).map(|s| until(&s.0, &|m| Press::of(m) == Some(last)));
+        let users: Vec<_> = match next {
+            true => (taken(&script, &user, &user_say)
+                .iter()
+                .filter_map(Press::of))
+            .collect(),
+            false => until(&user, &|m| *m == Msg::Leave),
+        };
         let after = (!next).then(|| {
             // Its own window is in front there by now: nothing is kept any more.
             says(&user_say, front_told(0, u32::MAX));
+            taken(&script, &user, &user_say);
             script.send(Input::Local(1919, 300)).unwrap();
-            wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+            wait_got(&user, 10, |m| matches!(m, Msg::Enter { .. }).then_some(()));
             script.send(Input::Key(0x121, 33, true)).unwrap();
             script.send(Input::Key(0x121, 33, false)).unwrap();
-            of(&user)
+            until(&user, &|m| Press::of(m) == Some((Press::Key(33), false)))
         });
         let stroke = |k| [true, false].map(|down| (Press::Key(k), down));
         assert!(after.is_none_or(|a| a == stroke(33)), "{case:?}: kept on");
-        let up = (Press::Key(50), false);
         let mut all = users.iter().chain(helpers.iter().flatten());
         assert_eq!(all.any(|&p| p == up), held, "{case:?}: still down");
         let others: Vec<_> = users.into_iter().filter(|&p| p != up).collect();
