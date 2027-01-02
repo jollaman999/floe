@@ -14448,6 +14448,8 @@ mod tests {
         let (addr, server) = start(single(), capture, no_clipboard);
         let mut client = hello(addr, "test", 2560, 1440);
         while !matches!(next(&mut client), Msg::Key { down: true, .. }) {}
+        // One that is silent for [`SILENCE_TIMEOUT`] is gone, from its greeting on.
+        client.send(&Msg::Ping { t_us: 1 }).unwrap();
         let since = Instant::now();
         server.status.request_quit();
         while next(&mut client) != Msg::Leave {}
