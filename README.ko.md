@@ -54,23 +54,24 @@ floe는 바다에 떠다니는 넓적한 얼음, 곧 유빙을 뜻하는 영어 
 
 ## 무엇이 다른가
 
-| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
-|---|---|---|---|---|---|---|
-| Windows | 지원 | 지원 | 지원 | 지원 | 지원 | 지원 |
-| macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 |
-| X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 |
-| Wayland의 Linux | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ |
-| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.22 / 1.88ms | 0.42 / 2.91ms | 0.41 / 2.93ms | 4.23 / 8.35ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 |
-| 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 |
-| 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max |
-| 암호화 | 두 CPU 모두 AES 가속을 지원하면 AES-256-GCM, 아니면 ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS 1.2 이상(AES-256-GCM) |
-| 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 인증서 지문. 두 화면에 뜬 코드를 비교 |
-| 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 |
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy | Logitech Flow |
+|---|---|---|---|---|---|---|---|
+| 동작 방식 | 마우스는 한 컴퓨터에 연결되어 있고, 그 컴퓨터가 입력을 네트워크로 보냄 | 같음 | 같음 | 같음 | 같음 | 같음 | 마우스를 컴퓨터마다 페어링해 두고, 커서가 넘어갈 때 마우스의 무선 연결을 바꿈 |
+| Windows | 지원 | 지원 | 지원 | 지원 | 지원 | 지원 | 지원 |
+| macOS | 지원 | 지원 | 지원 | 지원 | 미지원 | 지원 | 지원 |
+| X11의 Linux | 지원 | 지원 | 지원 | 받는 쪽만 | 미지원 | 지원 | 미지원 |
+| Wayland의 Linux | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | 지원 | GNOME 45+, KDE Plasma 6.1+, wlroots | 미지원 | GNOME 46+, KDE Plasma 6.1+ | 미지원 |
+| 커서 지연, 1000Hz 중앙값: 깨끗한 네트워크 / 손실 1% | 0.22 / 1.88ms | 0.42 / 2.91ms | 0.41 / 2.93ms | 4.23 / 8.35ms | 0.54 / 2.64ms (가상 머신끼리, 아래 참고) | 측정 안 함 | 측정 안 함(아래 참고) |
+| 클립보드 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 | 없음 | 텍스트, 이미지 | 텍스트, 이미지 | 텍스트, 이미지 |
+| 파일 | 복사해 붙여넣기, 가장자리 너머로 끌어 놓기 | 없음 | 끌어 놓기(Windows, macOS) | 없음 | 파일 하나: 복사(100MB까지)나 끌어 놓기 | Synergy 4 Plus, Max | 복사해 붙여넣기 |
+| 암호화 | 두 CPU 모두 AES 가속을 지원하면 AES-256-GCM, 아니면 ChaCha20-Poly1305, 항상 켜짐 | TLS 1.2 이상(AES-256-GCM), 기본으로 켜짐 | TLS(AES-256-GCM), 기본으로 켜짐 | DTLS 1.2(AES-128-GCM), 항상 켜짐 | AES-256-GCM, 항상 켜짐 | Synergy 3 Plus, Max에서 TLS 1.2 이상(AES-256-GCM) | 암호화함(방식은 밝히지 않음) |
+| 상대 컴퓨터 확인 | 페어링 시크릿(CPace)과 서버 고유 키 | 인증서 지문 | 인증서 지문 | 받는 쪽이 보내는 쪽의 인증서 지문을 확인 | 공유 보안 키 | 인증서 지문. 두 화면에 뜬 코드를 비교 | 네트워크에서 같은 마우스와 페어링된 컴퓨터를 찾음 |
+| 라이선스, 가격 | Apache-2.0, 무료 | GPL-2.0, 무료 | GPL-2.0, 무료 | GPL-3.0, 무료 | MIT, 무료(PowerToys에 포함) | 유료: Synergy 3 $49부터, 한 번 결제 | 무료 앱(Logi Options+), Flow 지원 로지텍 마우스 필요 |
 
 - 2027년 1월에 Floe 0.5.0, Deskflow 1.27.0, Input Leap 3.0.3, Lan Mouse 0.12.0,
-  PowerToys 0.103과 Synergy 웹사이트를 각 프로젝트의 README, 문서, 소스로
-  확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다. Input
-  Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.
+  PowerToys 0.103과 Synergy·로지텍 웹사이트를 각 프로젝트의 README, 문서,
+  소스로 확인했습니다. Synergy 열은 다른 버전을 적지 않았으면 Synergy 3입니다.
+  Input Leap 저장소는 보관(archived) 상태이고, Synergy 4는 얼리 액세스입니다.
 - 지연은 아래 그래프와 같은 측정이고, 뒤의 수는 손실 1%·흔들림 2ms입니다.
   Input Leap은 3.0.2로, 같은 조건에서 먼저 쟀습니다. Synergy는 재지 않았습니다.
 - Mouse Without Borders는 Windows끼리만 되므로 Windows 11 가상 머신 두 대
@@ -78,6 +79,13 @@ floe는 바다에 떠다니는 넓적한 얼음, 곧 유빙을 뜻하는 영어 
   0.83 / 3.40ms였습니다. 125Hz에서는 깨끗한 네트워크에서 Floe가 가장
   낮았고(0.44ms, Mouse Without Borders 0.79ms), 손실이 있을 때는 Mouse Without
   Borders가 가장 낮았습니다(2.05ms, Floe 2.51ms). 이 값들은 서로만 비교하세요.
+- Logitech Flow는 로지텍의 Easy-Switch로 마우스 자체를 상대 컴퓨터로 옮깁니다.
+  네트워크는 컴퓨터를 찾고, 전환하고, 복사한 내용을 보내는 데 씁니다. 넘어간
+  뒤에는 마우스가 그 컴퓨터와 직접 통신하므로, 이동을 네트워크로 보내는 시간을
+  잰 여기의 지연은 해당하지 않습니다. 대신 커서가 넘어갈 때 기다립니다. 마우스가
+  한 컴퓨터와 연결을 끊고 다른 컴퓨터에 연결하며, 그동안 커서가 멈춥니다. 이
+  시간은 재지 않았습니다. 컴퓨터는 세 대까지 되고, 로그인 화면에서는 되지
+  않습니다.
 - Deskflow, Input Leap, Synergy는 암호 방식을 OpenSSL에 맡기고, 두 컴퓨터 모두
   TLS 1.3을 쓸 때 OpenSSL은 AES-256-GCM을 고릅니다.
 - Wayland의 클립보드: Floe는 클라이언트가 KDE Plasma 6.6, 서버가 6.7부터이고,

@@ -50,21 +50,22 @@ floe 在英语中指海上的浮冰。把每台电脑比作一块浮冰，光标
 
 ## 有何不同
 
-| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
-|---|---|---|---|---|---|---|
-| Windows | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 |
-| macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 |
-| X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 |
-| Wayland 上的 Linux | GNOME 45+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ |
-| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.22 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 4.23 / 8.35 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 |
-| 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 |
-| 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max |
-| 加密 | 两台电脑的 CPU 都支持 AES 加速时用 AES-256-GCM，否则用 ChaCha20-Poly1305，始终开启 | TLS 1.2 及以上（AES-256-GCM），默认开启 | TLS（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | AES-256-GCM，始终开启 | Synergy 3 Plus、Max 提供 TLS 1.2 及以上（AES-256-GCM） |
-| 如何确认对方电脑 | 配对密钥（CPace）加服务端自己的密钥 | 证书指纹 | 证书指纹 | 接收端校验发送端的证书指纹 | 共享安全密钥 | 证书指纹，以两边屏幕上的代码核对 |
-| 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 |
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy | Logitech Flow |
+|---|---|---|---|---|---|---|---|
+| 工作方式 | 鼠标始终连接在一台电脑上，由这台电脑通过网络发送输入 | 相同 | 相同 | 相同 | 相同 | 相同 | 鼠标与每台电脑分别配对，光标越过边缘时切换鼠标的无线连接 |
+| Windows | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 | 支持 |
+| macOS | 支持 | 支持 | 支持 | 支持 | 不支持 | 支持 | 支持 |
+| X11 上的 Linux | 支持 | 支持 | 支持 | 仅接收端 | 不支持 | 支持 | 不支持 |
+| Wayland 上的 Linux | GNOME 45+、KDE Plasma 6.1+、wlroots | GNOME 46+、KDE Plasma 6.1+ | 支持 | GNOME 45+、KDE Plasma 6.1+、wlroots | 不支持 | GNOME 46+、KDE Plasma 6.1+ | 不支持 |
+| 光标延迟，1000 Hz 中位数：干净网络 / 1% 丢包 | 0.22 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 4.23 / 8.35 ms | 0.54 / 2.64 ms（虚拟机之间，见下文） | 未测量 | 未测量（见下文） |
+| 剪贴板 | 文本、图片 | 文本、图片 | 文本、图片 | 无 | 文本、图片 | 文本、图片 | 文本、图片 |
+| 文件 | 复制粘贴，或拖过屏幕边缘 | 无 | 拖放（Windows、macOS） | 无 | 仅单个文件：复制（最大 100 MB）或拖放 | Synergy 4 Plus、Max | 复制粘贴 |
+| 加密 | 两台电脑的 CPU 都支持 AES 加速时用 AES-256-GCM，否则用 ChaCha20-Poly1305，始终开启 | TLS 1.2 及以上（AES-256-GCM），默认开启 | TLS（AES-256-GCM），默认开启 | DTLS 1.2（AES-128-GCM），始终开启 | AES-256-GCM，始终开启 | Synergy 3 Plus、Max 提供 TLS 1.2 及以上（AES-256-GCM） | 加密（未说明算法） |
+| 如何确认对方电脑 | 配对密钥（CPace）加服务端自己的密钥 | 证书指纹 | 证书指纹 | 接收端校验发送端的证书指纹 | 共享安全密钥 | 证书指纹，以两边屏幕上的代码核对 | 在网络中查找与同一只鼠标配对的电脑 |
+| 许可证、价格 | Apache-2.0，免费 | GPL-2.0，免费 | GPL-2.0，免费 | GPL-3.0，免费 | MIT，免费（PowerToys 的一部分） | 付费：Synergy 3 起价 $49，一次性购买 | 免费应用（Logi Options+），需要支持 Flow 的罗技鼠标 |
 
 - 2027 年 1 月对照 Floe 0.5.0、Deskflow 1.27.0、Input Leap 3.0.3、Lan Mouse
-  0.12.0、PowerToys 0.103 和 Synergy 官网，根据各项目的 README、文档和源代码核实。
+  0.12.0、PowerToys 0.103 以及 Synergy 和罗技官网，根据各项目的 README、文档和源代码核实。
   Synergy 一列除非注明其他版本，均指 Synergy 3。Input Leap 的仓库已归档，
   Synergy 4 处于抢先体验阶段。
 - 延迟与下方图表是同一次测量，第二个数是 1% 丢包加 2 ms 抖动时的结果。
@@ -74,6 +75,11 @@ floe 在英语中指海上的浮冰。把每台电脑比作一块浮冰，光标
   0.83 / 3.40 ms。125 Hz 时，干净网络下 Floe 最低（0.44 ms，Mouse Without
   Borders 为 0.79 ms），有丢包时 Mouse Without Borders 最低（2.05 ms，Floe 为
   2.51 ms）。这些数值只宜相互比较。
+- Logitech Flow 通过罗技的 Easy-Switch 把鼠标本身切换到另一台电脑。网络只用于查找
+  电脑、切换以及传输复制的内容。切换之后鼠标直接与那台电脑通信，因此这里测量的
+  延迟（通过网络发送每次移动所需的时间）不适用于它。等待发生在光标
+  越过边缘时：鼠标要断开与一台电脑的连接，再连接另一台，在此期间光标停住不动。
+  这段时间没有测量。最多支持三台电脑，在登录界面不能使用。
 - Deskflow、Input Leap 和 Synergy 把加密算法交给 OpenSSL 选择；两台电脑都支持
   TLS 1.3 时，OpenSSL 选用 AES-256-GCM。
 - Wayland 上的剪贴板：Floe 要求客户端为 KDE Plasma 6.6 及以上、服务端为 6.7 及以上，

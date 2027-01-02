@@ -55,24 +55,25 @@ command.
 
 ## How it differs
 
-| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy |
-|---|---|---|---|---|---|---|
-| Windows | Yes | Yes | Yes | Yes | Yes | Yes |
-| macOS | Yes | Yes | Yes | Yes | No | Yes |
-| Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes |
-| Linux on Wayland | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ |
-| Cursor latency, 1000 Hz median: clean / 1% loss | 0.22 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 4.23 / 8.35 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured |
-| Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images |
-| Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max |
-| Encryption | AES-256-GCM when both CPUs have AES acceleration, ChaCha20-Poly1305 otherwise, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max |
-| How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Certificate fingerprints, as a code to compare on both screens |
-| License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once |
+| | Floe | Deskflow | Input Leap | Lan Mouse | Mouse Without Borders | Synergy | Logitech Flow |
+|---|---|---|---|---|---|---|---|
+| How it works | The mouse stays on one computer, which sends its input over the network | Same | Same | Same | Same | Same | The mouse is paired with each computer and changes its wireless connection as the cursor crosses |
+| Windows | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| macOS | Yes | Yes | Yes | Yes | No | Yes | Yes |
+| Linux on X11 | Yes | Yes | Yes | Receiving side only | No | Yes | No |
+| Linux on Wayland | GNOME 45+, KDE Plasma 6.1+, wlroots | GNOME 46+, KDE Plasma 6.1+ | Yes | GNOME 45+, KDE Plasma 6.1+, wlroots | No | GNOME 46+, KDE Plasma 6.1+ | No |
+| Cursor latency, 1000 Hz median: clean / 1% loss | 0.22 / 1.88 ms | 0.42 / 2.91 ms | 0.41 / 2.93 ms | 4.23 / 8.35 ms | 0.54 / 2.64 ms (between VMs, see below) | Not measured | Not measured (see below) |
+| Clipboard | Text, images | Text, images | Text, images | No | Text, images | Text, images | Text, images |
+| Files | Copy and paste, or drag across the edge | No | Drag, on Windows and macOS | No | One file: copy (up to 100 MB) or drag | Synergy 4 Plus and Max | Copy and paste |
+| Encryption | AES-256-GCM when both CPUs have AES acceleration, ChaCha20-Poly1305 otherwise, always on | TLS 1.2+ (AES-256-GCM), on by default | TLS (AES-256-GCM), on by default | DTLS 1.2 (AES-128-GCM), always on | AES-256-GCM, always on | TLS 1.2+ (AES-256-GCM), in Synergy 3 Plus and Max | Encrypted (cipher not named) |
+| How the computers know each other | Pairing secret (CPace), and the server's own key | Certificate fingerprints | Certificate fingerprints | The receiving side checks the sender's certificate fingerprint | Shared security key | Certificate fingerprints, as a code to compare on both screens | Finds the computers on the network that are paired with the same mouse |
+| License, price | Apache-2.0, free | GPL-2.0, free | GPL-2.0, free | GPL-3.0, free | MIT, free (part of PowerToys) | Paid: Synergy 3 from $49, once | Free app (Logi Options+), for a Logitech mouse that supports Flow |
 
 - Checked in January 2027 against Floe 0.5.0, Deskflow 1.27.0, Input Leap
-  3.0.3, Lan Mouse 0.12.0, PowerToys 0.103 and the Synergy website, from each
-  project's README, documentation and source. The Synergy column is Synergy 3
-  unless another version is named. Input Leap's repository is archived, and
-  Synergy 4 is in early access.
+  3.0.3, Lan Mouse 0.12.0, PowerToys 0.103 and the Synergy and Logitech
+  websites, from each project's README, documentation and source. The Synergy
+  column is Synergy 3 unless another version is named. Input Leap's repository
+  is archived, and Synergy 4 is in early access.
 - Latency is measured as in the chart below; the second number is with 1%
   loss and 2 ms jitter. The Input Leap measured is 3.0.2, in an
   earlier run under the same conditions. Synergy was not measured.
@@ -81,6 +82,14 @@ command.
   0.37 / 2.04 ms and Deskflow 0.83 / 3.40 ms. At 125 Hz Floe was lowest on a
   clean network (0.44 ms, Mouse Without Borders 0.79 ms), and Mouse Without
   Borders with loss (2.05 ms, Floe 2.51 ms). Compare these only with each other.
+- Logitech Flow moves the mouse itself to the other computer, with Logitech's
+  Easy-Switch. The network is for finding the computers, switching between them
+  and what is copied. From then on the mouse talks to that computer directly, so
+  the latency measured here, that of sending each move over the network, does
+  not apply to it. It waits as the cursor crosses instead: the mouse leaves one
+  computer and connects to the other, and the cursor stands still until it has.
+  How long that takes was not measured. It works with up to three computers,
+  and not on the sign-in screen.
 - Deskflow, Input Leap and Synergy leave the choice of cipher to OpenSSL, which
   picks AES-256-GCM when both computers have TLS 1.3.
 - Clipboard on Wayland: Floe needs KDE Plasma 6.6 on a client and 6.7 on a
