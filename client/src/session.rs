@@ -2953,11 +2953,11 @@ fn motion_loop(
         let nothing = || io::ErrorKind::TimedOut.into();
         let got = if !arrived {
             Err(nothing())
-        } else if cfg!(windows) {
-            // No wait in the read, not even after a repeat it drops.
-            rx.recv_one().and_then(|got| got.ok_or_else(nothing))
         } else {
-            rx.recv()
+            // No wait for another one after one it drops: as often as those
+            // come, this thread sends its keepalives and hears that it is to
+            // stop.
+            rx.recv_one().and_then(|got| got.ok_or_else(nothing))
         };
         match got {
             Ok((m, from)) => {
@@ -8614,6 +8614,81 @@ mod tests {
             }
         }
         assert!(heard.elapsed() < Duration::from_secs(2));
+    }
+
+    /// Datagrams that are not the server's keep coming to where the motion is
+    /// taken: the keepalives still go out, and the connection closes at once.
+    #[test]
+    fn datagrams_of_others_hold_up_neither_the_keepalives_nor_the_end() {
+        let (listener, udp) = loopback_ports();
+        let addr = listener.local_addr().unwrap();
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (ev_tx, _ev_rx) = mpsc::channel();
+        let cfg = ClientConfig {
+            server: addr.into(),
+            secret: "pw".into(),
+            trust: pinned(),
+            name: "test-desk".into(),
+        };
+        let inj = InjectorHandle {
+            cmds: cmd_tx.into(),
+            direct: None,
+            clip: None,
+        };
+        let mode = Mode {
+            turn: &Always,
+            grace: TURN_GRACE,
+            drags: false,
+            helper: false,
+            proof: None,
+            remote: &|| false,
+        };
+        let server = thread::spawn(move || accept(&listener));
+        let conn = Connection::open(
+            &cfg,
+            reach(&cfg),
+            &screen(),
+            &inj,
+            &no_sink(),
+            &ev_tx,
+            1,
+            &mode,
+        )
+        .unwrap();
+        let _server = server.join().unwrap();
+        udp.set_read_timeout(Some(KEEPALIVE_EVERY * 2)).unwrap();
+        let mut buf = [0; 2048];
+        let (_, motion) = udp.recv_from(&mut buf).expect("the first keepalive");
+        let over = Arc::new(AtomicBool::new(false));
+        let other = thread::spawn({
+            let over = over.clone();
+            move || {
+                let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+                while !over.load(Ordering::Relaxed) {
+                    let _ = other.send_to(&[7; 40], motion);
+                    thread::sleep(MOTION_POLL / 10);
+                }
+            }
+        });
+        // Past the ones that go out soon after one another.
+        let first: u64 = KEEPALIVE_FIRST.iter().sum();
+        let until = Instant::now() + Duration::from_millis(first) + KEEPALIVE_EVERY * 2;
+        let mut last = Instant::now();
+        while Instant::now() < until {
+            udp.recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("no keepalive for {:?}: {e}", last.elapsed()));
+            last = Instant::now();
+        }
+        let started = Instant::now();
+        let closer = thread::spawn(move || conn.close());
+        while !closer.is_finished() && started.elapsed() < KEEPALIVE_EVERY * 2 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let took = started.elapsed();
+        over.store(true, Ordering::Relaxed);
+        other.join().unwrap();
+        closer.join().unwrap();
+        assert!(took < KEEPALIVE_EVERY, "close took {took:?}");
     }
 
     /// Runs `serve` with `cfg` on a thread of its own until a quit.
