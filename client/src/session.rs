@@ -581,7 +581,7 @@ fn wait_conn(
         let told = conn.helped.on() && conn.drags.came() == drags_told;
         let (quit_poll, turn_poll) = polls(mode, told);
         let quit_poll = quit_poll.min(conn.beat_in(&beat));
-        if settle.due(Instant::now(), || conn.busy.now()) {
+        if settle.due(Instant::now(), || conn.busy.now(|id| conn.sends(id))) {
             log(format!(
                 "screen {screen} held for {} s, reconnecting to send it",
                 SCREEN_SETTLE.as_secs()
@@ -1552,6 +1552,12 @@ impl Connection {
             motion: Some(motion),
             files_again,
         })
+    }
+
+    /// Whether copy `id` goes out to the server still.
+    fn sends(&self, id: u64) -> bool {
+        let files = self.clip.as_ref().and_then(|c| c.files());
+        files.is_some_and(|f| f.sending(id).is_some())
     }
 
     fn shutdown(&self) {

@@ -53,6 +53,10 @@ const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 /// How long after a drag was seen at a border a crossing with none over it
 /// still ends that drag here.
 const RECENT: Duration = Duration::from_secs(2);
+/// How long after the copy of a drag that crossed was first seen to be all
+/// sent the end of the connection still waits for it ([`Busy::now`]): the
+/// server has yet to take the last of it in.
+const SENT_GRACE: Duration = Duration::from_secs(2);
 /// How long after the cursor came to a border with a button held a drag of
 /// files is seen there at the latest: let go sooner, the button-up waits this
 /// long for it (see [`DragOut::let_go`]). Measured on Windows 11: 25 to 50 ms.
@@ -489,8 +493,9 @@ struct Seen {
     /// See [`DragOut::let_go`].
     thrown: Option<Thrown>,
     /// The copy of the drag that crossed to the server, until the server told
-    /// of its end.
-    crossing: Option<u64>,
+    /// of its end, and when it was first seen to be all sent
+    /// ([`Busy::now`]).
+    crossing: Option<(u64, Option<Instant>)>,
     /// The buttons the server holds down here, a bit each.
     buttons: u32,
     /// The size of this screen, as the server's positions see it.
@@ -722,11 +727,40 @@ impl Pointer {
 pub(crate) struct Busy(Arc<Shared>);
 
 impl Busy {
-    /// The server holds a button down here, or a drag of files that crossed,
-    /// this way or that, is not over.
-    pub fn now(&self) -> bool {
-        let seen = lock(&self.0.seen);
-        seen.buttons != 0 || seen.crossing.is_some() || seen.own.iter().any(|o| o.leases > 0)
+    /// The server holds a button down here, a drag of files from the server
+    /// is this client's own still, or the copy of one that crossed to the
+    /// server goes out yet, as `going` tells of it, or did so
+    /// [`SENT_GRACE`] ago. Once its copy is all there the end of the
+    /// connection calls nothing of that drag off, and the server does not
+    /// tell of every end of it (called off there with its copy in).
+    pub fn now(&self, going: impl FnOnce(u64) -> bool) -> bool {
+        self.now_at(going, Instant::now())
+    }
+
+    fn now_at(&self, going: impl FnOnce(u64) -> bool, at: Instant) -> bool {
+        let id = {
+            let seen = lock(&self.0.seen);
+            if seen.buttons != 0 || seen.own.iter().any(|o| o.leases > 0) {
+                return true;
+            }
+            match seen.crossing {
+                Some((id, _)) => id,
+                None => return false,
+            }
+        };
+        // Asked without the lock: it takes that of the file copy.
+        let going = going(id);
+        let mut seen = lock(&self.0.seen);
+        match &mut seen.crossing {
+            Some((of, sent)) if *of == id => {
+                if going {
+                    *sent = None;
+                    return true;
+                }
+                at.saturating_duration_since(*sent.get_or_insert(at)) < SENT_GRACE
+            }
+            _ => false,
+        }
     }
 }
 
@@ -752,7 +786,7 @@ impl Shared {
     /// The drag of copy `id`, which crossed to the server, is over there.
     fn crossed(&self, id: u64) {
         let mut seen = lock(&self.seen);
-        if seen.crossing == Some(id) {
+        if seen.crossing.is_some_and(|(of, _)| of == id) {
             seen.crossing = None;
         }
     }
@@ -1123,13 +1157,19 @@ impl DragOut {
                 self.end_crossed();
                 false
             }
-            Msg::Helper(HelperNote::Kept) => {
+            // Let go of here as the input goes to the other connection, or
+            // held on there.
+            Msg::Turn { mine: false } | Msg::Helper(HelperNote::Kept) => {
                 lock(&self.shared.seen).hold(0);
                 false
             }
-            Msg::Helper(HelperNote::HoldsButton { button, down: true }) => {
+            Msg::Helper(HelperNote::HoldsButton { button, down }) => {
+                let bit = 1u32 << u32::from(*button).min(31);
                 let mut seen = lock(&self.shared.seen);
-                let held = seen.buttons | 1u32 << u32::from(*button).min(31);
+                let held = match down {
+                    true => seen.buttons | bit,
+                    false => seen.buttons & !bit,
+                };
                 seen.hold(held);
                 false
             }
@@ -1326,7 +1366,7 @@ impl DragOut {
                         "file drag crossed the {side} border: sending {n} item(s) as copy {id:016x}"
                     ));
                     self.sending = Some(id);
-                    lock(&self.shared.seen).crossing = Some(id);
+                    lock(&self.shared.seen).crossing = Some((id, None));
                 } else {
                     log(format!(
                         "file drag crossed the {side} border, but file copy is off or has no \
@@ -3080,23 +3120,87 @@ mod tests {
         r.settled(exits(0b0001));
         r.msg(Msg::Enter { x: 9, y: 9 });
         let busy = r.out.busy();
-        assert!(!busy.now());
+        assert!(!busy.now(|_| true));
         r.msg(Msg::Button {
             button: 1,
             down: true,
         });
-        assert!(busy.now());
+        assert!(busy.now(|_| true));
         r.report(0, &["/a"]);
         r.msg(Msg::DragSend { transfer_id: 7 });
         r.msg(Msg::Leave);
-        assert!(busy.now(), "its files are on their way");
+        assert!(busy.now(|id| id == 7), "its files are on their way");
         let landed = |transfer_id| Msg::DragLanded {
             transfer_id,
             taken: true,
         };
         r.msg(landed(6));
-        assert!(busy.now(), "of another drag");
+        assert!(busy.now(|_| true), "of another drag");
         r.msg(landed(7));
-        assert!(!busy.now());
+        assert!(!busy.now(|_| true));
+    }
+
+    #[test]
+    fn it_is_busy_no_more_once_the_button_is_let_go_of_or_told_to_be_up() {
+        let press = Msg::Button {
+            button: 1,
+            down: true,
+        };
+        let holds = |down| Msg::Helper(HelperNote::HoldsButton { button: 1, down });
+        let ways = [
+            ("turn", vec![press.clone(), Msg::Turn { mine: false }]),
+            ("kept", vec![press.clone(), Msg::Helper(HelperNote::Kept)]),
+            ("left", vec![press.clone(), Msg::Leave]),
+            ("told to be up", vec![holds(true), holds(false)]),
+        ];
+        for (way, msgs) in ways {
+            let mut r = rig();
+            r.settled(exits(0b0001));
+            r.msg(Msg::Enter { x: 9, y: 9 });
+            let busy = r.out.busy();
+            let (last, held) = msgs.split_last().unwrap();
+            for m in held {
+                r.msg(m.clone());
+            }
+            assert!(busy.now(|_| false), "{way}: held");
+            r.msg(last.clone());
+            assert!(!busy.now(|_| false), "{way}");
+        }
+        // Another button is held still.
+        let mut r = rig();
+        r.msg(Msg::Enter { x: 9, y: 9 });
+        let busy = r.out.busy();
+        r.msg(holds(true));
+        r.msg(Msg::Helper(HelperNote::HoldsButton {
+            button: 2,
+            down: true,
+        }));
+        r.msg(holds(false));
+        assert!(busy.now(|_| false));
+    }
+
+    #[test]
+    fn a_drag_that_crossed_is_busy_a_moment_past_its_copy_though_the_server_tells_nothing() {
+        let mut r = rig();
+        r.settled(exits(0b0001));
+        r.msg(Msg::Enter { x: 9, y: 9 });
+        let busy = r.out.busy();
+        r.msg(Msg::Button {
+            button: 1,
+            down: true,
+        });
+        r.report(0, &["/a"]);
+        r.msg(Msg::DragSend { transfer_id: 7 });
+        r.msg(Msg::Leave);
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(busy.now_at(|id| id == 7, t), "it goes out");
+        assert!(busy.now_at(|_| false, t + ms(10)), "just sent");
+        assert!(busy.now_at(|_| false, t + SENT_GRACE));
+        assert!(!busy.now_at(|_| false, t + ms(10) + SENT_GRACE));
+        // Going out again, as one that waited its turn, it counts anew.
+        assert!(busy.now_at(|_| true, t + ms(20) + SENT_GRACE));
+        assert!(busy.now_at(|_| false, t + SENT_GRACE * 2));
+        assert!(!busy.now_at(|_| false, t + SENT_GRACE * 3));
     }
 }
