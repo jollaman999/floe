@@ -1966,6 +1966,10 @@ const ALL: Reach = Reach {
     ..REACH
 };
 
+/// So many positions kept are sent at once: half a trail, less the re-sends of
+/// the one before, which are in the trail too.
+const TRAIL_HALF: usize = TRAIL_MOST / 2 - RESEND_AFTER.len();
+
 /// Once the cursor on a client stops, its last position goes out again this
 /// long after the last move, each time. Motion goes over UDP and a position
 /// lost on the way is only made up for by the next one, so without these the
@@ -2087,6 +2091,9 @@ struct Queued {
     at: (i32, i32),
     frac: Frac,
     selection: u64,
+    /// The only one sent of a [`MotionOut::flush_newest`]: all the others are
+    /// in its trail ([`ALL`]), also when it has to wait for the thread.
+    newest: bool,
 }
 
 /// Most positions waiting for the sending thread. It sends one in a few
@@ -2169,6 +2176,7 @@ impl Pending {
             at,
             frac,
             selection: self.selection,
+            newest: false,
         };
         let Some(line) = &self.line else {
             return q;
@@ -2224,7 +2232,8 @@ impl Pending {
     fn trail_of(&self, q: &Queued, out: &mut Vec<Spot>) {
         out.clear();
         if q.held {
-            self.before(q.index, Some((REACH, q.count)), out);
+            let reach = if q.newest { ALL } else { REACH };
+            self.before(q.index, Some((reach, q.count)), out);
         }
     }
 }
@@ -2485,10 +2494,10 @@ impl MotionOut {
     }
 
     /// Whether so much is kept that [`MotionOut::flush_newest`] should not
-    /// wait: half a trail, so that the next one takes these along again.
+    /// wait: the next one takes these along again ([`TRAIL_HALF`]).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn fills_a_trail(&self) -> bool {
-        self.held.len() + self.over.len() >= TRAIL_MOST / 2
+        self.held.len() + self.over.len() >= TRAIL_HALF
     }
 
     fn flush_as(&mut self, newest: bool) {
@@ -2518,15 +2527,12 @@ impl MotionOut {
             if skip && p.buttons == 0 {
                 continue;
             }
-            let q = p.number(id, at, frac, made);
+            let mut q = p.number(id, at, frac, made);
             if skip {
                 continue;
             }
-            if newest && q.held {
-                p.before(q.index, Some((ALL, q.count)), &mut self.trail);
-            } else {
-                p.trail_of(&q, &mut self.trail);
-            }
+            q.newest = newest;
+            p.trail_of(&q, &mut self.trail);
             if p.queue.is_empty()
                 && !p.sending
                 && let Some(sent) = send_now(&self.targets, &q, &self.trail)
@@ -3604,6 +3610,33 @@ mod motion_tests {
         );
     }
 
+    /// It waits for the thread where that sends one again just then.
+    #[test]
+    fn direct_a_backlog_goes_out_whole_through_the_thread_too() {
+        let sock = client_socket(Duration::from_millis(300));
+        let (mut out, client) = motion_out(&sock);
+        take_strokes(&out, true);
+        out.set_direct();
+        button(&mut out, true);
+        for x in 1..=200 {
+            out.send(x * 9, x * 7, (x as u8, 3));
+        }
+        // As during such a send: the thread sends what is queued next.
+        lock(&out.shared.pending).sending = true;
+        out.flush_newest();
+        assert_eq!(sent_by_now(&out, 1), 1);
+        let mut rx = MotionFilter::new(client.udp_rx_key());
+        let mut got = Vec::new();
+        for d in datagrams(&sock) {
+            if let Ok(m) = rx.open(&d) {
+                got.extend(rx.passed().iter().map(|m| m.x / 9));
+                got.push(m.x / 9);
+            }
+        }
+        got.dedup();
+        assert_eq!(got, Vec::from_iter(1..=200));
+    }
+
     /// Read in one go, as after a while the capture did not run.
     #[test]
     fn direct_a_long_stroke_goes_out_whole_in_few_datagrams_though_some_are_lost() {
@@ -3620,17 +3653,22 @@ mod motion_tests {
             }
         }
         assert_eq!(
-            sent_by_now(&out, 1000 / (TRAIL_MOST as u64 / 2)),
-            1000 / (TRAIL_MOST as u64 / 2)
+            sent_by_now(&out, 1000 / TRAIL_HALF as u64),
+            1000 / TRAIL_HALF as u64
         );
         out.flush();
         let sent = datagrams(&sock);
+        // Which of the long trails each ends, by its position: the last one may
+        // go out again before the next.
+        let mut rx = MotionFilter::new(client.udp_rx_key());
+        let nth = |m: proto::Motion| m.x / 9 / TRAIL_HALF as i32;
+        let nth: Vec<i32> = (sent.iter().map(|d| rx.open(d).map_or(0, nth))).collect();
         for lost in [None, Some(0), Some(1)] {
             let mut rx = MotionFilter::new(client.udp_rx_key());
             let mut got = Vec::new();
-            for (i, d) in sent.iter().enumerate() {
+            for (d, n) in sent.iter().zip(&nth) {
                 // Never the last of those: the stroke goes on after it.
-                if i < 6 && lost == Some(i % 2) {
+                if (1..=6).contains(n) && lost == Some(n % 2) {
                     continue;
                 }
                 if let Ok(m) = rx.open(d) {
