@@ -777,6 +777,22 @@ impl St {
         }
     }
 
+    /// Whether the layer strips, once placed, are all gone with the monitors
+    /// they were on. A stale drag has nothing to end on then: swept for, it
+    /// held back the strips placed next for as long ([`St::place_in`]).
+    fn bare(&self) -> bool {
+        self.placed.is_some() && self.strips.is_empty()
+    }
+
+    /// A layer strip went with its monitor.
+    fn strip_gone(&mut self, qh: &QueueHandle<St>) {
+        self.outputs_changed();
+        if self.bare() && self.sweeping.is_some() {
+            self.declining = false;
+            self.sweep(false, qh);
+        }
+    }
+
     /// How long until the layer strips are to be placed again; `None` while
     /// they are not. A drag over them ends on them first.
     fn place_in(&self) -> Option<Duration> {
@@ -983,6 +999,10 @@ impl St {
     /// Sweeps (input everywhere) or not: every layer strip, or the cover
     /// over the toplevel.
     fn sweep(&mut self, on: bool, qh: &QueueHandle<St>) {
+        if on && self.bare() {
+            self.declining = false;
+            return;
+        }
         if self.sweeping.is_some() == on {
             return;
         }
@@ -2173,7 +2193,7 @@ impl Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, ()> for St {
                 for s in gone {
                     s.destroy();
                 }
-                st.outputs_changed();
+                st.strip_gone(qh);
             }
             _ => {}
         }
@@ -2785,6 +2805,38 @@ mod tests {
             st.place_in().is_some_and(|t| t > SETTLE),
             "not over and over"
         );
+    }
+
+    /// With files of a KDE server held over a client as the monitor next to
+    /// it went, the server had no strips for 30 s: the drag, ended for the
+    /// strip it was over being gone, was swept for with no strip left. A
+    /// file dragged to the edge meanwhile went nowhere.
+    #[test]
+    fn a_sweep_with_no_strip_left_does_not_hold_the_next_strips_back() {
+        let Some((_to, _conn, queue, mut st, _told)) = wired(false) else {
+            return;
+        };
+        let qh = queue.handle();
+        let now = Instant::now();
+        st.placed = now.checked_sub(PLACE_EVERY);
+        // The drag is ended after its strip went.
+        st.strip_gone(&qh);
+        st.changed = now.checked_sub(SETTLE);
+        st.declining = true;
+        st.sweep(true, &qh);
+        assert!(st.sweeping.is_none() && !st.declining);
+        assert_eq!(st.place_in(), Some(Duration::ZERO));
+        // Or before: the strip goes as it sweeps.
+        (st.sweeping, st.declining) = (Some(now), true);
+        assert_eq!(st.place_in(), None);
+        st.strip_gone(&qh);
+        assert!(st.sweeping.is_none() && !st.declining);
+        assert!(st.place_in().is_some());
+        // Where no strips were placed (the toplevel, and its cover, stay)
+        // the sweep is as it was.
+        st.placed = None;
+        st.sweep(true, &qh);
+        assert!(st.sweeping.is_some());
     }
 
     #[test]
