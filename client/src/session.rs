@@ -4998,6 +4998,10 @@ mod tests {
         test: impl FnOnce(&mut Conn, &UdpSocket, SocketAddr, &Slow, &mpsc::Receiver<Cmd>) -> T,
     ) -> T {
         let (listener, udp) = loopback_ports();
+        // The port may have been another test's before, whose client sends
+        // there still: such a datagram comes first.
+        let stray = UdpSocket::bind("127.0.0.1:0").unwrap();
+        stray.send_to(&[7; 24], udp.local_addr().unwrap()).unwrap();
         let cfg = ClientConfig {
             server: listener.local_addr().unwrap().into(),
             secret: "pw".into(),
@@ -5024,7 +5028,15 @@ mod tests {
         };
         let mut conn = accept(&listener);
         udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let (_, peer) = udp.recv_from(&mut [0; 64]).unwrap();
+        // Only the client's own tells where it is.
+        let mut its = MotionFilter::new(conn.udp_rx_key());
+        let mut buf = [0; 64];
+        let peer = loop {
+            let (n, from) = udp.recv_from(&mut buf).unwrap();
+            if its.open(&buf[..n]).is_ok() {
+                break from;
+            }
+        };
         conn.send(&Msg::Enter { x: 0, y: 5 }).unwrap();
         conn.send(&left_at(1, 0, Vec::new())).unwrap();
         conn.send(&Msg::Ping { t_us: 9 }).unwrap();
