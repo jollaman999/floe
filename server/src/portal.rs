@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use proto::bus::{Connection, Messages, timed_out};
 use proto::wake::Wake;
 use zbus::connection::Builder;
+use zbus::message::Sequence;
 use zbus::{Message, ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 use crate::Side;
@@ -331,6 +332,8 @@ enum Raw {
     Session {
         path: String,
         signal: Signal,
+        /// Where it came among all that the bus brought.
+        at: Sequence,
     },
 }
 
@@ -366,12 +369,14 @@ fn raw_of(msg: &Message) -> Option<Raw> {
         (SESSION, "Closed") => Raw::Session {
             path: h.path()?.to_string(),
             signal: Signal::Closed,
+            at: msg.recv_position(),
         },
         (INPUT_CAPTURE, _) => {
             let (path, options): (OwnedObjectPath, Dict) = msg.body().deserialize().ok()?;
             Raw::Session {
                 path: path.to_string(),
                 signal: parse_signal(member, &options)?,
+                at: msg.recv_position(),
             }
         }
         _ => return None,
@@ -453,6 +458,8 @@ pub struct Portal {
     wake: Arc<Wake>,
     /// Session signals that came while waiting for a `Response`.
     early: VecDeque<Signal>,
+    /// Where the answer to the last `Enable` came (see [`Portal::enable`]).
+    enabled_at: Option<Sequence>,
     clipboard: bool,
     tokens: u32,
     attempt: Arc<Attempt>,
@@ -488,6 +495,7 @@ impl Portal {
             signals,
             wake,
             early: VecDeque::new(),
+            enabled_at: None,
             clipboard: false,
             tokens: 0,
             attempt,
@@ -546,7 +554,10 @@ impl Portal {
                     code,
                     results,
                 }) if path == request => return Ok((code, results)),
-                Ok(Raw::Session { path, signal }) if path == self.path => {
+                Ok(Raw::Session { path, signal, at }) if path == self.path => {
+                    if self.outdated(&signal, at) {
+                        continue;
+                    }
                     let closed = signal == Signal::Closed;
                     // Kept also for the thread that runs the session: it is over.
                     self.early.push_back(signal);
@@ -745,6 +756,9 @@ impl Portal {
             &(self.session_path(), options),
         );
         let results = self.finish("GetZones", reply, CALL_WAIT)?;
+        // What the portal said of the zones before this answer is in it. The
+        // KDE portal says it once for every `GetZones` there was.
+        self.early.retain(|s| *s != Signal::ZonesChanged);
         let zone_set =
             dict_u32(&results, "zone_set").ok_or_else(|| "GetZones: no zone_set".to_string())?;
         Ok((dict_zones(&results, "zones"), zone_set))
@@ -798,7 +812,7 @@ impl Portal {
         Ok(fd.into())
     }
 
-    fn simple(&self, method: &str, options: HashMap<&str, Variant>) -> Result<(), String> {
+    fn simple(&self, method: &str, options: HashMap<&str, Variant>) -> Result<Message, String> {
         self.conn
             .call_method(
                 Some(PORTAL),
@@ -807,16 +821,29 @@ impl Portal {
                 method,
                 &(self.session_path(), options),
             )
-            .map_err(call_err(method))?;
+            .map_err(call_err(method))
+    }
+
+    /// Puts the barriers up. A `Disabled` from before the portal answered
+    /// this is not told: the session was enabled after it. The KDE portal
+    /// takes the capture down to set the barriers of a session that is
+    /// enabled, which the desktop says `Disabled` of: barriers placed again
+    /// for that were taken down the same way, and so on without end.
+    pub fn enable(&mut self) -> Result<(), String> {
+        let answer = self.simple("Enable", HashMap::new())?;
+        self.enabled_at = Some(answer.recv_position());
+        self.early.retain(|s| *s != Signal::Disabled);
         Ok(())
     }
 
-    pub fn enable(&self) -> Result<(), String> {
-        self.simple("Enable", HashMap::new())
+    /// Whether the session signal that came at `at` is a `Disabled` from
+    /// before the session was last enabled.
+    fn outdated(&self, signal: &Signal, at: Sequence) -> bool {
+        *signal == Signal::Disabled && self.enabled_at.is_some_and(|e| at < e)
     }
 
     pub fn disable(&self) -> Result<(), String> {
-        self.simple("Disable", HashMap::new())
+        self.simple("Disable", HashMap::new()).map(drop)
     }
 
     /// Ends the capture `id` and puts the pointer at `cursor` (zone coordinates).
@@ -828,7 +855,7 @@ impl Portal {
         if let Some(c) = cursor {
             options.insert("cursor_position", Variant::from(c));
         }
-        self.simple("Release", options)
+        self.simple("Release", options).map(drop)
     }
 
     /// Woken after each signal from the portal and when the bus connection
@@ -849,7 +876,11 @@ impl Portal {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.signals.recv_timeout(left) {
-                Ok(Raw::Session { path, signal }) if path == self.path => return Ok(Some(signal)),
+                Ok(Raw::Session { path, signal, at }) if path == self.path => {
+                    if !self.outdated(&signal, at) {
+                        return Ok(Some(signal));
+                    }
+                }
                 Ok(_) => {}
                 Err(RecvTimeoutError::Timeout) => return Ok(None),
                 Err(RecvTimeoutError::Disconnected) => {
@@ -1205,6 +1236,32 @@ mod tests {
                             block_on(c.reply(&h, &d))
                         }
                         "Start" => block_on(c.reply(&h, &request)),
+                        // As the KDE portal: the zones changed, said before
+                        // the answer that has them.
+                        "GetZones" => {
+                            let r = block_on(c.reply(&h, &request));
+                            said(c, "ZonesChanged");
+                            let zones = Variant::from(vec![(1920u32, 1080u32, 0i32, 0i32)]);
+                            let results = HashMap::from([
+                                ("zone_set", Variant::from(7u32)),
+                                ("zones", zones),
+                            ]);
+                            let to = None::<zbus::names::BusName>;
+                            let _ = block_on(c.emit_signal(
+                                to,
+                                &request,
+                                REQUEST,
+                                "Response",
+                                &(0u32, results),
+                            ));
+                            r
+                        }
+                        // And the capture it took down, said before the
+                        // answer that it is up.
+                        "Enable" => {
+                            said(c, "Disabled");
+                            block_on(c.reply(&h, &()))
+                        }
                         _ => block_on(c.reply(&h, &())),
                     };
                     let wait = match member.as_str() {
@@ -1260,6 +1317,15 @@ mod tests {
         }
     }
 
+    /// The portal on `c` says `member` of its session.
+    fn said(c: &zbus::Connection, member: &str) {
+        let session = OwnedObjectPath::try_from(format!("{PORTAL_PATH}/session/1")).unwrap();
+        let to = None::<zbus::names::BusName>;
+        let options = HashMap::<&str, Variant>::new();
+        block_on(c.emit_signal(to, PORTAL_PATH, INPUT_CAPTURE, member, &(session, options)))
+            .unwrap();
+    }
+
     impl Drop for MutePortal {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
@@ -1297,6 +1363,37 @@ mod tests {
             Portal::open_on(bus, None, Arc::default(), |_| {}).err()
         });
         assert_eq!(failed.as_deref(), Some(NO_REPLY));
+    }
+
+    /// With a monitor of a KDE server gone, the barriers were placed again
+    /// hundreds of times a second for as long as it ran: for the `Disabled`
+    /// that came of placing them. And its portal says `ZonesChanged` once
+    /// for every time the zones were asked for.
+    #[test]
+    fn what_the_portal_said_before_its_answer_is_not_told_after_it() {
+        let Some(portal) = MutePortal::start(&[], Some(Duration::ZERO)) else {
+            return;
+        };
+        let address = portal.address.clone();
+        let mut opened = soon(move || {
+            let bus = Builder::address(address.as_str());
+            Portal::open_on(bus, None, Arc::default(), |_| {})
+        })
+        .unwrap();
+        let none = Duration::from_millis(300);
+        let some = Duration::from_secs(5);
+        assert_eq!(opened.zones().unwrap().1, 7);
+        assert_eq!(opened.next_signal(none), Ok(None));
+        opened.enable().unwrap();
+        assert_eq!(opened.next_signal(none), Ok(None));
+        // What it says after is told, and so is what it said of the zones
+        // before the capture was enabled.
+        said(portal.bus.inner(), "Disabled");
+        assert_eq!(opened.next_signal(some), Ok(Some(Signal::Disabled)));
+        said(portal.bus.inner(), "ZonesChanged");
+        opened.enable().unwrap();
+        assert_eq!(opened.next_signal(some), Ok(Some(Signal::ZonesChanged)));
+        assert_eq!(opened.next_signal(none), Ok(None));
     }
 
     #[test]
