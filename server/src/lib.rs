@@ -6035,6 +6035,10 @@ struct LeftDown {
     /// An input helper had it, and the user's Floe was not told of it
     /// ([`Desk::withholds`], [`Hub::tell_user_left`]).
     withheld: bool,
+    /// The user's Floe was told since, which may not have been able to let go
+    /// of it, with an administrator's window in front: the next helper looks
+    /// too, unless it was pressed again meanwhile.
+    user_told: bool,
 }
 
 /// What an input helper held as the input went to its client's user's Floe,
@@ -8213,6 +8217,10 @@ where
         if let Some(t) = target {
             self.note_pressed(t, &msg);
         }
+        if matches!(msg, Msg::Leave) {
+            let name = self.target_name.clone();
+            self.leaves_down_of_gone(&name);
+        }
         // What the client's user's Floe hears of a cursor that goes to the
         // helper, and the helper of input that comes from there.
         let note = match (&msg, target) {
@@ -9039,6 +9047,16 @@ where
             let answered = lock(&m.pulse).answered;
             !answered.is_some_and(|(sent, _)| sent > at + LOOKS_BY)
         });
+        let desk = lock(&self.motions.desk);
+        self.left_down.retain(|l| {
+            let again = |p: &Pressed| {
+                p.name.eq_ignore_ascii_case(&l.name)
+                    && p.presses.iter().any(|q| q.0 == l.press && q.1)
+                    && members.iter().any(|m| m.id == p.session)
+            };
+            !l.user_told || !desk.pressed.iter().any(again)
+        });
+        drop(desk);
         // One whose client's user's Floe is not there is to take all there is.
         let alone = |m: &Member| {
             let user = |u: &Member| !u.helper && u.name.eq_ignore_ascii_case(&m.name);
@@ -9100,17 +9118,14 @@ where
             }
             let here =
                 self.target == Some(m.id) && cursor == layout::Cursor::Client(m.name.clone());
-            // Its own to let go of, right away, before what is typed next, and
-            // not the next helper's. With the cursor elsewhere it only looks.
+            // Its own to let go of, right away, before what is typed next. With
+            // the cursor elsewhere it only looks.
             m.out.send(l.press.note(here));
             if here {
                 desk.of(m.id, &m.name).takes_of(&up, None, Instant::now());
                 m.out.send(up);
             }
-            // An administrator's window may be in front then, with which it
-            // can let go of nothing: the next helper looks too.
-            l.withheld = false;
-            l.told = here.then(|| (m.id, Instant::now()));
+            (l.withheld, l.user_told) = (false, true);
         }
     }
 
@@ -9911,7 +9926,31 @@ where
         {
             self.target = None;
             self.cursor_to(layout::Cursor::Server);
+            let name = self.target_name.clone();
+            self.leaves_down_of_gone(&name);
         }
+    }
+
+    /// The cursor left client `name`, or went home as its input helper was gone:
+    /// what one that is gone had down may be down there still, and is not held
+    /// for it here any more. The next one looks as it comes, the cursor there or
+    /// not, and the user's Floe as soon as it can ([`Hub::tell_user_left`]).
+    fn leaves_down_of_gone(&mut self, name: &str) {
+        let members = &self.members;
+        let gone = |p: &&mut Pressed| {
+            let its = !p.user && p.name.eq_ignore_ascii_case(name);
+            its && !members.iter().any(|m| m.id == p.session)
+        };
+        let mut left = Vec::new();
+        let mut desk = lock(&self.motions.desk);
+        for p in desk.pressed.iter_mut().filter(gone) {
+            for (press, down, _) in &mut p.presses {
+                *down = false;
+                left.push(*press);
+            }
+        }
+        drop(desk);
+        leaves_down(&mut self.left_down, name, left, None, true);
     }
 
     /// Member `i` is about to be forgotten: notes what is the next input helper's
@@ -11671,6 +11710,7 @@ fn leaves_down(
             press,
             told,
             withheld,
+            user_told: false,
         });
     }
 }
@@ -21381,6 +21421,206 @@ mod tests {
         let got: Vec<_> = all.iter().filter_map(of_button).collect();
         let click = [(false, true), (false, false)];
         assert_eq!(got, [&[(true, true), (false, false)][..], &click].concat());
+    }
+
+    /// As above, with a UAC prompt or the lock screen in front, which the user's
+    /// Floe cannot put anything in on: the cursor goes back to the server, with
+    /// Ctrl let go of before or after. Once that Floe is on the desktop in front
+    /// again it hears that Ctrl is up, the cursor there or not, and what is typed
+    /// there goes in.
+    #[test]
+    fn ctrl_held_on_a_uac_prompt_with_no_helper_left_goes_up_once_the_prompt_is_gone() {
+        for before in [true, false] {
+            let mut r = raised(true);
+            let ctrl = |r: &Raised, down| (r.script.send(Input::Key(0x11, 29, down))).unwrap();
+            ctrl(&r, true);
+            thread::sleep(PING_QUICK * 3);
+            drop(r.stops());
+            if before {
+                thread::sleep(Duration::from_millis(100));
+                ctrl(&r, false);
+            }
+            wait_for("the cursor back", || !r.on_client());
+            if !before {
+                thread::sleep(Duration::from_millis(100));
+                ctrl(&r, false);
+            }
+            r.script.send(Input::Key(0x10, 42, false)).unwrap();
+            none_within(&r.user, 500, |m| of_keys(m).is_some());
+            says(&r.user_say, Msg::Turn { mine: true });
+            let keys = |r: &Raised| -> Vec<_> {
+                let all = all_within(&r.user, 1000);
+                all.iter().filter_map(of_keys).collect()
+            };
+            let mut ups = keys(&r);
+            ups.sort_unstable();
+            r.script.send(Input::Local(1919, 300)).unwrap();
+            wait_for("the cursor there", || r.on_client());
+            r.types(&[30]);
+            let mut typed = keys(&r);
+            let letter = typed.split_off(typed.len().saturating_sub(2));
+            let up = [(29, true, false), (42, true, false)];
+            assert_eq!(ups, up, "before {before}");
+            assert_eq!(letter, [(30, false, true), (30, false, false)], "{typed:?}");
+            // That they are up may come again.
+            let held = |k: &(u32, bool, bool)| ![29, 42].contains(&k.0) || !k.1 && k.2;
+            assert!(!typed.iter().any(held), "before {before}: {typed:?}");
+        }
+    }
+
+    /// The cursor leaves with Ctrl held, of a client whose input helper is there
+    /// and of one without: the user's Floe of the first hears of no key, that of
+    /// the other that it goes up, once.
+    #[test]
+    fn the_users_floe_hears_no_more_than_before_as_the_cursor_leaves_with_ctrl_held() {
+        let leaves = |script: &mpsc::Sender<Input>, user: &Got| -> Vec<Msg> {
+            script.send(Input::Key(0x11, 29, true)).unwrap();
+            thread::sleep(PING_QUICK * 3);
+            script.send(Input::Raw(-3000, 0)).unwrap();
+            let all = all_within(user, 1500).into_iter();
+            all.filter(|m| of_keys(m).is_some() || matches!(m, Msg::Leave | Msg::Enter { .. }))
+                .collect()
+        };
+        let r = raised(false);
+        assert_eq!(leaves(&r.script, &r.user), []);
+        let (script, addr, watch) = placed_a();
+        let (user, _say) = answering(hello(addr, "a", 1920, 1080));
+        wait_for("the client", || watch.get().clients.len() == 1);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        let ctrl = |down| key(29, down);
+        assert_eq!(
+            leaves(&script, &user),
+            [ctrl(true), ctrl(false), Msg::Leave]
+        );
+    }
+
+    /// Shift, B and a button are held on an administrator's window or a UAC
+    /// prompt as the input helper is killed, the cursor goes back to the server,
+    /// and they go up there. The next helper hears of all of them as it comes,
+    /// with the cursor still at the server. Until then the user's Floe, where it
+    /// is on the desktop in front, looks at Shift, and hears nothing of B.
+    #[test]
+    fn what_a_killed_helper_left_down_is_let_go_of_by_the_next_with_the_cursor_at_the_server() {
+        let of = |m: &Msg| match *m {
+            Msg::Helper(HelperNote::HoldsKey { code, down }) => Some((Press::Key(code), down)),
+            Msg::Helper(HelperNote::HoldsButton { button, down }) => {
+                Some((Press::Button(button), down))
+            }
+            _ => Press::of(m),
+        };
+        let (shift, b) = (Press::Key(42), Press::Key(48));
+        let left = Press::Button(BUTTON_LEFT);
+        // The cursor leaves; a UAC prompt is in front; or the user's Floe lets go
+        // of the turn after the helper is gone, and has it again right after the
+        // next one came.
+        for way in ["leaves", "prompt", "no turn"] {
+            let mut r = raised(way == "prompt");
+            let button = way != "leaves";
+            r.script.send(Input::Key(0x42, 48, true)).unwrap();
+            // The cursor does not leave with a button held.
+            if button {
+                (r.script.send(Input::Button(BUTTON_LEFT, true))).unwrap();
+            }
+            thread::sleep(PING_QUICK * 3);
+            drop(r.stops());
+            thread::sleep(Duration::from_millis(50));
+            if way == "leaves" {
+                r.script.send(Input::Raw(-3000, 0)).unwrap();
+                thread::sleep(Duration::from_millis(100));
+            } else {
+                if way == "no turn" {
+                    says(&r.user_say, Msg::Turn { mine: false });
+                }
+                wait_for(&format!("the cursor back, {way}"), || !r.on_client());
+            }
+            r.script.send(Input::Key(0x10, 42, false)).unwrap();
+            r.script.send(Input::Key(0x42, 48, false)).unwrap();
+            if button {
+                (r.script.send(Input::Button(BUTTON_LEFT, false))).unwrap();
+            }
+            let all = all_within(&r.user, 1500);
+            let user: Vec<_> = all.iter().filter_map(of).collect();
+            assert!(user.iter().all(|k| k.0 == shift), "{way}: {user:?}");
+            assert_eq!(user.is_empty(), button, "{way}: {user:?}");
+            let (next, _say, _socket) = r.next_helper();
+            if way == "no turn" {
+                says(&r.user_say, Msg::Turn { mine: true });
+            }
+            let mut all = BTreeSet::from([(shift, false), (b, false)]);
+            all.extend(button.then_some((left, false)));
+            let mut told = BTreeSet::new();
+            wait_got(&next, 5, |m| {
+                assert!(!matches!(m, Msg::Enter { .. }), "the cursor is there");
+                told.extend(of(&m));
+                (told.len() == all.len()).then_some(())
+            });
+            assert_eq!(told, all, "{way}");
+            // It may look too, if it had the turn again before the next one was
+            // there: nothing was pressed since.
+            let all = all_within(&r.user, 300);
+            let late: Vec<_> = all.iter().filter_map(of).collect();
+            let looks = |k: &(Press, bool)| [(shift, false), (left, false)].contains(k);
+            assert!(late.iter().all(looks), "{way}: {late:?}");
+            assert!(late.len() <= 2, "{way}: {late:?}");
+        }
+    }
+
+    /// The same with the cursor still on the client, where the user's Floe has
+    /// the input: B goes up as the next helper comes, and the user's Floe hears
+    /// nothing of it.
+    #[test]
+    fn a_letter_that_a_killed_helper_left_down_goes_up_as_the_next_one_comes_to_the_cursor() {
+        let mut r = raised(false);
+        r.script.send(Input::Key(0x42, 48, true)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        drop(r.stops());
+        let of_b = |m: &Msg| of_keys(m).is_some_and(|k| k.0 == 48);
+        wait_moving(&r.script, &r.user, |m| {
+            assert!(!of_b(m), "{m:?}");
+            matches!(m, Msg::Enter { .. })
+        });
+        r.script.send(Input::Key(0x42, 48, false)).unwrap();
+        none_within(&r.user, 300, of_b);
+        assert!(r.on_client());
+        let (next, _say, _socket) = r.next_helper();
+        wait_moving(&r.script, &next, |m| holds_of(m) == Some((48, false)));
+        none_within(&r.user, 300, of_b);
+    }
+
+    /// The next helper is there, and the button is pressed anew through it: the
+    /// user's Floe, which has the turn again only then, is not to look at the
+    /// button that the helper before left down, or it would let go of this one.
+    #[test]
+    fn a_button_pressed_through_the_next_helper_is_none_for_the_users_floe_to_let_go_of() {
+        let mut r = raised(false);
+        let left = |r: &Raised, down| {
+            (r.script.send(Input::Button(BUTTON_LEFT, down))).unwrap();
+        };
+        left(&r, true);
+        thread::sleep(PING_QUICK * 3);
+        drop(r.stops());
+        thread::sleep(Duration::from_millis(50));
+        says(&r.user_say, Msg::Turn { mine: false });
+        wait_for("the cursor back", || !r.on_client());
+        left(&r, false);
+        r.script.send(Input::Key(0x10, 42, false)).unwrap();
+        let (next, _say, _socket) = r.next_helper();
+        let up = Press::Button(BUTTON_LEFT).note(false);
+        wait_got(&next, 5, |m| (m == up).then_some(()));
+        r.script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&next, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        left(&r, true);
+        let pressed = |m: &Msg, down| Press::of(m) == Some((Press::Button(BUTTON_LEFT), down));
+        wait_got(&next, 5, |m| pressed(&m, true).then_some(()));
+        says(&r.user_say, Msg::Turn { mine: true });
+        none_within(&r.user, 1000, |m| {
+            let held = matches!(m, Msg::Helper(HelperNote::HoldsButton { .. }));
+            held || Press::of(m).is_some() || holds_of(m).is_some()
+        });
+        none_within(&next, 100, |m| *m == up || pressed(m, false));
+        left(&r, false);
+        wait_got(&next, 5, |m| pressed(&m, false).then_some(()));
     }
 
     /// As above, and Ctrl is pressed again before the next helper comes: that
