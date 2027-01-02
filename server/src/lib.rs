@@ -8430,6 +8430,7 @@ where
         let id = m.id;
         if entered {
             self.pass_pressed(id);
+            self.presses_dead(id);
             self.comes.take_if(|(user, _)| *user == id);
             self.tell_left(id);
             self.tell_kept_for_helper(id);
@@ -9133,6 +9134,27 @@ where
             // Behind the `Msg::Late`: what it answers after this, it answers
             // after that.
             m.marks = m.out.mark();
+        }
+    }
+
+    /// Ctrl, Shift and the like went nowhere as the user's Floe of the client had
+    /// the input, and are down here still: input helper `id`, which has it now,
+    /// presses them, so that what is typed next is typed with them.
+    fn presses_dead(&mut self, id: u64) {
+        let Some(m) = self.members.iter().find(|m| m.id == id && m.helper) else {
+            return;
+        };
+        let mut desk = lock(&self.motions.desk);
+        let with = |code| HELD_WITH.contains(&code) || SHIFTS.contains(&code);
+        let its = |d: &mut (String, Press)| {
+            d.0.eq_ignore_ascii_case(&m.name) && matches!(d.1, Press::Key(code) if with(code))
+        };
+        for (_, press) in desk.dead.extract_if(.., its).collect::<Vec<_>>() {
+            if let Press::Key(code) = press {
+                let msg = Msg::Key { code, down: true };
+                desk.of(id, &m.name).takes_of(&msg, None, Instant::now());
+                m.out.send(msg);
+            }
         }
     }
 
@@ -22538,6 +22560,88 @@ mod tests {
         none_within(&r.user, 500, of);
         let (next, _say, _socket) = r.next_helper();
         none_within(&next, 500, of);
+    }
+
+    /// The input helper is killed with Ctrl held, or Shift, the input goes to the
+    /// user's Floe, and the next helper has it before it said what it takes: what
+    /// is typed there is typed with that key, which goes up as it does here.
+    #[test]
+    fn what_is_typed_with_ctrl_or_shift_held_goes_to_the_next_helper_with_it() {
+        for (vk, scan, code) in [(0xA2, 0x1D, 29), (0x10, 0x2A, 42)] {
+            let (script, addr, watch) = placed_a();
+            let p = pair_own(addr, &watch);
+            says(&p.helper_say, Msg::Turn { mine: true });
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            script.send(Input::Key(vk, scan, true)).unwrap();
+            input_until(&p.helper, &key(code, true), 0);
+            // That it went in is known by then.
+            thread::sleep(PING_QUICK * 3);
+            ends(&p.helper_say);
+            wait_moving(&script, &p.user, |m| matches!(m, Msg::Enter { .. }));
+            thread::sleep(Duration::from_millis(300));
+            let h = hello_as(addr, "a", 1920, 1080, true).0;
+            let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let mut keepalives = h.motion_sender(sock, addr);
+            let (next, say) = answering(h);
+            let enters = |m: &Msg| matches!(m, Msg::Enter { .. });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            // Not while the user's Floe has yet to answer for what it got.
+            let mut all = Vec::new();
+            while !all.iter().any(enters) {
+                assert!(Instant::now() < deadline, "never");
+                lock(&say).send(&Msg::Turn { mine: true }).unwrap();
+                script.send(Input::Raw(1, 0)).unwrap();
+                all.extend(all_within(&next, 20));
+            }
+            keepalives.send(TAKES, 0).unwrap();
+            says(&say, note(HelperNote::Hears));
+            for (vk, scan, down) in [(0x43, 46, true), (0x43, 46, false), (vk, scan, false)] {
+                script.send(Input::Key(vk, scan, down)).unwrap();
+            }
+            all.extend(all_within(&next, 500));
+            let keys: Vec<_> = all.iter().flat_map(keys_in).collect();
+            let want = [(code, true), (46, true), (46, false), (code, false)];
+            assert_eq!(keys, want, "with {code}");
+        }
+    }
+
+    /// The same on an administrator's window, where the user's Floe heard nothing of
+    /// Ctrl and Shift, and with a next helper that said what it takes before it has
+    /// the input: both are pressed there, and go up as they do here. B, which was
+    /// held too, is not pressed again.
+    #[test]
+    fn ctrl_and_shift_that_went_nowhere_are_pressed_by_the_next_helper() {
+        let mut r = raised(false);
+        (r.script.send(Input::Key(0xA2, 29, true))).unwrap();
+        (r.script.send(Input::Key(0x42, 48, true))).unwrap();
+        r.known_in();
+        drop(r.stops());
+        wait_moving(&r.script, &r.user, |m| matches!(m, Msg::Enter { .. }));
+        none_within(&r.user, 300, |m| of_keys(m).is_some());
+        let h = hello_as(r.addr, "a", 1920, 1080, true).0;
+        let _socket = punch_with(&h, r.addr, TAKES);
+        let (next, say) = answering(h);
+        says(&say, note(HelperNote::Hears));
+        wait_got(&next, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&say, Msg::Turn { mine: true });
+        wait_moving(&r.script, &next, |m| matches!(m, Msg::Enter { .. }));
+        r.types(&[46]);
+        for (vk, code) in [(0x42, 48), (0xA2, 29), (0x10, 42)] {
+            r.script.send(Input::Key(vk, code, false)).unwrap();
+        }
+        r.types(&[32]);
+        let all = all_within(&next, 500);
+        let mut keys: Vec<_> = all.iter().flat_map(keys_in).collect();
+        keys[..2].sort_unstable();
+        let typed = |code| [(code, true), (code, false)];
+        let want = [
+            [(29, true), (42, true)],
+            typed(46),
+            [(29, false), (42, false)],
+            typed(32),
+        ];
+        assert_eq!(keys, want.concat());
     }
 
     /// The helper is gone, the input is the user's Floe's with the mouse at rest, and

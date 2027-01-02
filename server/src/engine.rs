@@ -1266,11 +1266,17 @@ impl Engine {
     fn hand_over(&mut self, mut r: Remote, to: Present, out: &mut Vec<Out>) {
         self.late_drag = None;
         self.cancel_carried(out);
+        let mut again = Vec::new();
         if self.live.takes_along(r.id, to.id) {
             self.let_go_of_drag(out);
             out.push(Out::Send(Msg::Helper(HelperNote::Kept)));
         } else {
+            // What is typed next is typed with these, here as there.
+            let of = |code| MODIFIERS.iter().any(|(_, m)| m.contains(&code));
+            let with = |h: &&Held| h.code.is_some_and(of);
+            again.extend(self.held_keys.iter().filter(with).copied());
             self.release_held(true, out);
+            (self.orphan_keys).retain(|vk| !again.iter().any(|h| h.vk == *vk));
             out.push(Out::Send(Msg::Turn { mine: false }));
         }
         let v = (
@@ -1280,6 +1286,12 @@ impl Engine {
         let (piece, v) = self.piece_at(r.slot, v);
         out.push(Out::Target(to.id));
         out.push(Out::Send(Msg::Enter { x: v.0, y: v.1 }));
+        for held in again {
+            if let Some(code) = held.code {
+                out.push(Out::Send(Msg::Key { code, down: true }));
+            }
+            self.held_keys.push(held);
+        }
         self.remote.set_on(Some(to.id));
         r.id = to.id;
         r.size = to.size;
@@ -5478,6 +5490,51 @@ pub(crate) mod tests {
             }
             e.on_raw_motion(1, 0, &mut out);
             assert_eq!(out[..2], [Out::Send(KEPT), Out::Target(2)], "gone: {gone}");
+        }
+    }
+
+    /// To one that is no pair with the one before it (an input helper that did
+    /// not say yet what it takes), Ctrl, Shift and AltGr are pressed anew, in
+    /// their order, before what is typed with them. A letter held is not: it would
+    /// go in twice.
+    #[test]
+    fn ctrl_shift_and_alt_gr_held_are_pressed_again_at_one_that_is_no_pair() {
+        let ctrl = (0xA2, 0x1D, false, 29);
+        let alt_gr = [(0xA2, 0x21D, false, 29), (0xA5, 0x38, true, 100)];
+        let a = (VK_A, 0x1E, false, 30);
+        let shift = (0xA0, 0x2A, false, 42);
+        for (held, goes) in [
+            (vec![ctrl], vec![29]),
+            (vec![a, shift, ctrl], vec![42, 29]),
+            (alt_gr.to_vec(), vec![29, 100]),
+        ] {
+            let mut e = single(RIGHT, CLIENT);
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            for &(vk, scan, extended, _) in &held {
+                assert!(e.on_key(vk, scan, extended, true, &mut out));
+            }
+            e.live.hand_over(0, 1, session(2));
+            out.clear();
+            assert!(e.on_key(0x43, 0x2E, false, true, &mut out));
+            let key = |code, down| Out::Send(Msg::Key { code, down });
+            let mut want: Vec<_> = held.iter().rev().map(|k| key(k.3, false)).collect();
+            want.push(Out::Send(Msg::Turn { mine: false }));
+            want.push(Out::Target(2));
+            let enter = out
+                .iter()
+                .find(|o| matches!(o, Out::Send(Msg::Enter { .. })));
+            want.extend(enter.cloned());
+            want.extend(goes.iter().map(|&c| key(c, true)));
+            want.push(key(46, true));
+            assert_eq!(out, want);
+            // They go up there as they do here, and the letter nowhere.
+            out.clear();
+            for &(vk, scan, extended, _) in &held {
+                assert!(e.on_key(vk, scan, extended, false, &mut out));
+            }
+            let ups: Vec<_> = goes.iter().map(|&c| key(c, false)).collect();
+            assert_eq!(out, ups);
         }
     }
 
