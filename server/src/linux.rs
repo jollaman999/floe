@@ -103,6 +103,9 @@ const STATS_EVERY: Duration = Duration::from_secs(5);
 /// compositor hangs up on libei as it ends a session, before the portal says
 /// so.
 const CLOSED_WAIT: Duration = Duration::from_millis(500);
+/// The least time from letting go of input that was captured with the
+/// barriers down to doing so again (see `Capturer::caught`).
+const CAUGHT_EVERY: Duration = Duration::from_secs(1);
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -1016,6 +1019,9 @@ struct Capturer {
     blind: bool,
     /// When the hotkey took the cursor back here (see [`ECHO`]).
     hopped: Option<Instant>,
+    /// When input that came with the barriers down was last let go of, or
+    /// the capture stopped (see [`Capturer::caught`]).
+    caught: Option<Instant>,
 }
 
 impl Capturer {
@@ -1042,6 +1048,7 @@ impl Capturer {
             hopped: None,
             active: None,
             out: Vec::new(),
+            caught: None,
             stats: Stats::default(),
             stats_at: Instant::now(),
         }
@@ -1200,7 +1207,7 @@ impl Capturer {
         if wanted {
             return self.replace_barriers(false);
         }
-        if let Err(e) = self.portal.disable() {
+        if let Err(e) = self.portal.take_down() {
             log!("disabling the input capture: {e}");
         }
         Ok(())
@@ -1528,10 +1535,11 @@ impl Capturer {
         {
             sink.stop();
         }
-        if let Err(e) = self.portal.disable() {
+        if let Err(e) = self.portal.take_down() {
             log!("disabling the input capture: {e}");
         }
         self.active = None;
+        self.caught = Some(Instant::now());
         if was_remote {
             log!("input capture stopped while remote, local input released");
         } else {
@@ -1873,6 +1881,41 @@ impl Capturer {
         Ok(())
     }
 
+    /// Whether the barriers are down, with nothing of a capture still to
+    /// come.
+    fn down(&self) -> bool {
+        self.active.as_ref().is_none_or(|a| {
+            !a.enabled
+                && !a.engine.is_remote()
+                && a.reached.is_none()
+                && a.kept.is_none()
+                && a.push.is_none()
+                && a.clicked.until.is_none()
+                && a.late.as_ref().is_none_or(|l| Instant::now() >= l.until)
+        })
+    }
+
+    /// Input came with the barriers down: the desktop has them up and
+    /// captures, though it was told not to, and tells nothing of it. Where
+    /// taking them down failed (the KDE portal leaves them up at `Disable`,
+    /// see [`Portal::take_down`]) the mouse and the keyboard were caught
+    /// there for good. The input is let go of and the barriers are taken
+    /// down once more, at most every [`CAUGHT_EVERY`]: what a capture that
+    /// just stopped still sends is not that.
+    fn caught(&mut self) {
+        if self.caught.is_some_and(|t| t.elapsed() < CAUGHT_EVERY) {
+            return;
+        }
+        self.caught = Some(Instant::now());
+        log!("input was captured with the barriers down: let go of, and they are taken down again");
+        if let Err(e) = self.portal.release(None, None) {
+            log!("letting go of the input: {e}");
+        }
+        if let Err(e) = self.portal.take_down() {
+            log!("disabling the input capture: {e}");
+        }
+    }
+
     fn ei_event(&mut self, ev: EiEvent) -> Result<(), String> {
         let input = matches!(
             ev,
@@ -1891,6 +1934,9 @@ impl Capturer {
                 self.flush();
             }
             return Ok(());
+        }
+        if input && self.down() {
+            self.caught();
         }
         if input
             && (self.active.as_ref()).is_none_or(|a| a.clicked.until.is_none() && a.kept.is_none())

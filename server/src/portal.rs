@@ -460,6 +460,8 @@ pub struct Portal {
     early: VecDeque<Signal>,
     /// Where the answer to the last `Enable` came (see [`Portal::enable`]).
     enabled_at: Option<Sequence>,
+    /// The barriers last set, and their zone set (see [`Portal::take_down`]).
+    set: Option<(Vec<Barrier>, u32)>,
     clipboard: bool,
     tokens: u32,
     attempt: Arc<Attempt>,
@@ -496,6 +498,7 @@ impl Portal {
             wake,
             early: VecDeque::new(),
             enabled_at: None,
+            set: None,
             clipboard: false,
             tokens: 0,
             attempt,
@@ -789,6 +792,7 @@ impl Portal {
             &(self.session_path(), options, list, zone_set),
         );
         let results = self.finish("SetPointerBarriers", reply, CALL_WAIT)?;
+        self.set = Some((barriers.to_vec(), zone_set));
         Ok(dict_u32_list(&results, "failed_barriers"))
     }
 
@@ -844,6 +848,25 @@ impl Portal {
 
     pub fn disable(&self) -> Result<(), String> {
         self.simple("Disable", HashMap::new()).map(drop)
+    }
+
+    /// Takes the barriers down. At `Disable` the KDE portal has KWin enable
+    /// the capture anew: the barriers stayed up, and the cursor that came to
+    /// one was caught, with the keyboard, and nothing said of it. To set
+    /// barriers it does take the capture down, so the ones there were are set
+    /// again.
+    pub fn take_down(&mut self) -> Result<(), String> {
+        self.disable()?;
+        let Some((barriers, zone_set)) = self.set.clone() else {
+            return Ok(());
+        };
+        if self.set_barriers(&barriers, zone_set).is_ok() {
+            return Ok(());
+        }
+        // The monitors changed just now: it takes barriers with the number
+        // of the zones there are only.
+        let (_, zone_set) = self.zones()?;
+        self.set_barriers(&barriers, zone_set).map(drop)
     }
 
     /// Ends the capture `id` and puts the pointer at `cursor` (zone coordinates).
@@ -1183,6 +1206,8 @@ mod tests {
         bus: Connection,
         /// The members called, with who called.
         calls: Receiver<(String, String)>,
+        /// The number of its zones now: barriers with another are refused.
+        zone_set: Arc<std::sync::atomic::AtomicU32>,
     }
 
     impl MutePortal {
@@ -1211,6 +1236,8 @@ mod tests {
             let calls = Messages::all(&bus);
             let (told, seen) = mpsc::channel();
             let served = bus.clone();
+            let zone_set = Arc::new(std::sync::atomic::AtomicU32::new(7));
+            let zone_now = zone_set.clone();
             thread::spawn(move || {
                 let c = served.inner();
                 for m in calls.flatten() {
@@ -1243,7 +1270,7 @@ mod tests {
                             said(c, "ZonesChanged");
                             let zones = Variant::from(vec![(1920u32, 1080u32, 0i32, 0i32)]);
                             let results = HashMap::from([
-                                ("zone_set", Variant::from(7u32)),
+                                ("zone_set", Variant::from(zone_now.load(Ordering::Relaxed))),
                                 ("zones", zones),
                             ]);
                             let to = None::<zbus::names::BusName>;
@@ -1253,6 +1280,23 @@ mod tests {
                                 REQUEST,
                                 "Response",
                                 &(0u32, results),
+                            ));
+                            r
+                        }
+                        "SetPointerBarriers" => {
+                            let r = block_on(c.reply(&h, &request));
+                            type Call = (OwnedObjectPath, Dict, Vec<Dict>, u32);
+                            let (.., of): Call = m.body().deserialize().unwrap();
+                            let code = u32::from(of != zone_now.load(Ordering::Relaxed)) * 2;
+                            let none = Variant::from(Vec::<u32>::new());
+                            let results = HashMap::from([("failed_barriers", none)]);
+                            let to = None::<zbus::names::BusName>;
+                            let _ = block_on(c.emit_signal(
+                                to,
+                                &request,
+                                REQUEST,
+                                "Response",
+                                &(code, results),
                             ));
                             r
                         }
@@ -1286,6 +1330,7 @@ mod tests {
                 address,
                 bus,
                 calls: seen,
+                zone_set,
             })
         }
 
@@ -1394,6 +1439,48 @@ mod tests {
         opened.enable().unwrap();
         assert_eq!(opened.next_signal(some), Ok(Some(Signal::ZonesChanged)));
         assert_eq!(opened.next_signal(none), Ok(None));
+    }
+
+    /// On KDE the mouse and the keyboard of the server were caught at the
+    /// edge to a client that had gone, and with the cursor to cross by the
+    /// hotkey only: its portal leaves the barriers up at `Disable`.
+    #[test]
+    fn barriers_taken_down_are_set_again_after_the_disable() {
+        let Some(portal) = MutePortal::start(&[], Some(Duration::ZERO)) else {
+            return;
+        };
+        let address = portal.address.clone();
+        let mut opened = soon(move || {
+            let bus = Builder::address(address.as_str());
+            Portal::open_on(bus, None, Arc::default(), |_| {})
+        })
+        .unwrap();
+        // None were set: nothing to take down.
+        opened.take_down().unwrap();
+        portal.called("Disable");
+        let (zones, zone_set) = opened.zones().unwrap();
+        let barriers = barriers_for(Side::Right, &zones);
+        assert_eq!(barriers.len(), 1);
+        assert_eq!(opened.set_barriers(&barriers, zone_set), Ok(Vec::new()));
+        opened.enable().unwrap();
+        portal.called("Enable");
+        opened.take_down().unwrap();
+        portal.called("Disable");
+        portal.called("SetPointerBarriers");
+        // The monitors change as they are taken down: the zones are asked
+        // for again, and the barriers set with their number.
+        opened.enable().unwrap();
+        portal.zone_set.store(8, Ordering::Relaxed);
+        opened.take_down().unwrap();
+        for member in [
+            "Disable",
+            "SetPointerBarriers",
+            "GetZones",
+            "SetPointerBarriers",
+        ] {
+            portal.called(member);
+        }
+        assert_eq!(opened.set.as_ref().map(|s| s.1), Some(8));
     }
 
     #[test]
