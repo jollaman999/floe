@@ -19130,11 +19130,15 @@ mod tests {
                 let mut helper_hangs = Some(lock(&gates[1]));
                 let (mut sent, mut after) = (Vec::new(), 0);
                 let since = Instant::now();
+                // From when the helper gets on, however late this comes to that.
+                let mut gets_on = None;
                 for n in 0u32.. {
                     let ms = since.elapsed().as_millis() as u64;
                     user_hangs.take_if(|_| ms >= held_up);
-                    helper_hangs.take_if(|_| ms >= held_up + 1500);
-                    if ms >= held_up + 1900 {
+                    if helper_hangs.take_if(|_| ms >= held_up + 1500).is_some() {
+                        gets_on = Some(ms);
+                    }
+                    if gets_on.is_some_and(|at| ms >= at + 400) {
                         break;
                     }
                     after += u32::from(helper_hangs.is_none());
