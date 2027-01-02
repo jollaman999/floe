@@ -10986,6 +10986,18 @@ where
         let name = m.name.clone();
         let user = |u: &&Member| !u.helper && u.name.eq_ignore_ascii_case(&name);
         let keeps = own && self.members.iter().find(user).is_some_and(Member::keeps);
+        // Another window was in front as the helper before this one was gone, and
+        // after that by the last word of the user's Floe, whose answer may come only
+        // once the input went on to this one: what was typed there is not for the
+        // user's own window.
+        let other = |u: &&Member| own && user(u) && u.said_own == Some(false);
+        let other = self.members.iter().find(other).map(|u| u.id);
+        let held = |h: &&SeatHeld| h.gone.is_some() && h.gone == other && h.helper != id;
+        let held = self.seats_held.iter().find(held).map(|h| h.helper);
+        let before = held.filter(|&h| self.vouched(h).is_some_and(|v| v.since.is_none()));
+        if let Some(before) = before {
+            self.spoils(before);
+        }
         // What it says is in front now tells nothing of what was before it came.
         let there = |id| !own || self.members.iter().any(|m| m.id == id);
         self.motions.keeps_of(&name, keeps, there);
@@ -20870,19 +20882,31 @@ mod tests {
         Prompt,
         /// That prompt stays, and is gone as the next helper comes.
         PromptGoes,
+        /// The user's own window was there by the last word of that helper, and the
+        /// user's Floe had yet to say so.
+        Before,
     }
 
     /// Has an input helper end, key 18 typed then, and 19 after what comes to the
     /// front, and the next helper come: the keys the user's Floe and that one got.
     /// None if the input went on to the user's Floe before, as it does in the end.
-    fn typed_after_a_helper(after: AfterTheEnd, round: u32) -> Option<(Vec<u32>, Vec<u32>)> {
-        let name = format!("after-the-end-{after:?}-{round}");
+    /// The user's Floe `answers` what is in front there as the next one comes, or
+    /// that is on the way still. Shift is down from before the end until after 19,
+    /// and is let go of there.
+    fn typed_after_a_helper(
+        after: AfterTheEnd,
+        answers: bool,
+        round: u32,
+    ) -> Option<(Vec<u32>, Vec<u32>)> {
+        let name = format!("after-the-end-{after:?}-{answers}-{round}");
         let (script, addr, watch, _pins) = placed_a_keeping(&name);
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
         let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
-        let (user, user_say) = answering_own(u);
+        let (mut reader, writer) = u.split();
+        let (user, user_say) =
+            answering_front(move || reader.recv(), writer, answers, Arc::default());
         thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
         let (mut h, _socket, _vouches) = proved_helper(addr, &held, false);
         h.send(&note(HelperNote::Hears)).unwrap();
@@ -20893,13 +20917,18 @@ mod tests {
         says(&user_say, front_told(0, 0));
         script.send(Input::Local(1919, 300)).unwrap();
         wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        if after == AfterTheEnd::Before {
+            says(&helper_say, note(HelperNote::Own(true)));
+        }
+        let shift = |down| script.send(Input::Key(0x12A, 42, down)).unwrap();
+        shift(true);
         thread::sleep(PING_QUICK * 2);
         ends(&helper_say);
         let mut to_user = until_it_is_gone(&user);
         let fronts = match after {
             AfterTheEnd::Own => [true, true],
             AfterTheEnd::Prompt => [true, false],
-            AfterTheEnd::PromptGoes => [false, false],
+            AfterTheEnd::PromptGoes | AfterTheEnd::Before => [false, false],
         };
         let mut was = false;
         for (own, code) in fronts.into_iter().zip([18, 19]) {
@@ -20913,6 +20942,8 @@ mod tests {
             }
             hub_catches_up(&script);
         }
+        shift(false);
+        hub_catches_up(&script);
         let own = after != AfterTheEnd::Prompt;
         let (mut h, _socket, _vouches) = proved_helper(addr, &held, own);
         h.send(&note(HelperNote::Hears)).unwrap();
@@ -20921,7 +20952,15 @@ mod tests {
         thread::sleep(LATE_MOST + Duration::from_millis(500));
         to_user.extend(all_within(&user, 0));
         let went = to_user.iter().any(|m| matches!(m, Msg::Enter { .. }));
-        (!went).then(|| (downs_in(&to_user), downs_in(&all_within(&next, 0))))
+        let to_next = all_within(&next, 0);
+        let up = |m: &Msg| match m {
+            Msg::Late { presses, .. } => presses.iter().any(|p| (p.code, p.down) == (42, false)),
+            m => *m == holds(42, false),
+        };
+        (!went).then(|| {
+            assert!(to_next.iter().any(up), "{after:?}: {to_next:?}");
+            (downs_in(&to_user), downs_in(&to_next))
+        })
     }
 
     /// What came to the user's Floe until it heard that its input helper is gone.
@@ -20953,18 +20992,32 @@ mod tests {
 
     #[test]
     fn what_is_typed_after_a_helper_is_gone_goes_to_the_next_one_alone() {
-        if let Some(got) = in_time(|round| typed_after_a_helper(AfterTheEnd::Own, round)) {
-            assert_eq!(got, (vec![], vec![18, 19]));
+        for (after, answers) in [
+            (AfterTheEnd::Own, true),
+            (AfterTheEnd::Own, false),
+            (AfterTheEnd::Before, false),
+        ] {
+            if let Some(got) = in_time(|round| typed_after_a_helper(after, answers, round)) {
+                assert_eq!(
+                    got,
+                    (vec![], vec![18, 19]),
+                    "{after:?}, answered: {answers}"
+                );
+            }
         }
     }
 
     #[test]
     fn what_is_typed_for_another_window_after_a_helper_is_gone_stays_with_that_window() {
-        if let Some(got) = in_time(|round| typed_after_a_helper(AfterTheEnd::Prompt, round)) {
-            assert_eq!(got, (vec![], vec![19]));
-        }
-        if let Some(got) = in_time(|round| typed_after_a_helper(AfterTheEnd::PromptGoes, round)) {
-            assert_eq!(got, (vec![], vec![]));
+        for answers in [true, false] {
+            for (after, next) in [
+                (AfterTheEnd::Prompt, vec![19]),
+                (AfterTheEnd::PromptGoes, vec![]),
+            ] {
+                if let Some(got) = in_time(|round| typed_after_a_helper(after, answers, round)) {
+                    assert_eq!(got, (vec![], next), "{after:?}, answered: {answers}");
+                }
+            }
         }
     }
 
