@@ -17580,13 +17580,14 @@ mod tests {
         ];
         assert_eq!(got, want);
         // As many of each as there is room for; one more, and not all are
-        // there.
+        // there. None is too old by then, however slow this is.
+        let made = Instant::now() + Duration::from_secs(60);
         p.went_in(5);
         for i in 0..MAX_LATE as u32 {
-            p.takes(&key(30 + i / 2, i.is_multiple_of(2)), None);
+            p.takes_of(&key(30 + i / 2, i.is_multiple_of(2)), None, made);
         }
         for _ in 0..MAX_LATE_WHEEL {
-            p.takes(&wheel(1), None);
+            p.takes_of(&wheel(1), None, made);
         }
         assert!(p.late_since().is_some());
         let late = p.late().unwrap();
@@ -17599,7 +17600,7 @@ mod tests {
         assert_eq!(sum, MAX_LATE_WHEEL as i32);
         p.went_in(p.sent);
         for _ in 0..=MAX_LATE_WHEEL {
-            p.takes(&wheel(1), None);
+            p.takes_of(&wheel(1), None, made);
         }
         assert_eq!(p.waiting.len(), MAX_LATE_WHEEL);
         assert_eq!(p.late(), None);
