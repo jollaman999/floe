@@ -8826,8 +8826,8 @@ where
     }
 
     /// Session `id` answered: once it put in all that was on the way there as
-    /// the input went on without it, the other one is told of that. Not with the
-    /// input there again, which may have one of those down since.
+    /// the input went on without it, the other one is told of that. With the
+    /// input there again it is told itself, but of what it was sent since.
     fn is_in(&mut self, id: u64) {
         let known = (lock(&self.motions.desk).pressed.iter())
             .find(|p| p.session == id)
@@ -8836,11 +8836,31 @@ where
         if !self.overdue.iter().any(by_now) {
             return;
         }
-        if self.target == Some(id) {
-            self.overdue.retain(|o| !by_now(o));
-        } else {
+        if self.target != Some(id) {
             self.tell_overdue(id);
+            return;
         }
+        let mut late: Vec<Press> = Vec::new();
+        for o in self.overdue.extract_if(.., |o| by_now(o)) {
+            late.extend(o.presses);
+        }
+        let Some(m) = self.members.iter().find(|m| m.id == id) else {
+            return;
+        };
+        let mut desk = lock(&self.motions.desk);
+        let sent = desk.pressed.iter().find(|p| p.session == id);
+        let sent = sent.map_or(&[][..], |p| &p.presses[..]);
+        late.retain(|press| !sent.iter().any(|p| p.0 == *press));
+        late.sort_unstable();
+        late.dedup();
+        for press in &late {
+            m.out.send(press.note(false));
+        }
+        desk.told_up(m, &late);
+        let name = m.name.clone();
+        drop(desk);
+        let told = Some((id, Instant::now()));
+        leaves_down(&mut self.left_down, &name, late, told);
     }
 
     /// Session `back` hung and gets on again, or put in all it was sent before
@@ -17835,6 +17855,51 @@ mod tests {
             drop(stopped);
             assert!(told.is_empty(), "connected long before: {known}: {told:?}");
         }
+    }
+
+    /// A key is pressed on an input helper that hangs, and let go of on the
+    /// user's Floe, which has the input by then. The input is at the helper
+    /// again as it gets on and presses that key: it is told that it is up.
+    #[test]
+    fn a_key_pressed_late_is_let_go_of_with_the_input_back_at_the_helper() {
+        let (script, addr, watch, _pins) = placed_a_keeping("pressed-late");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        let (mut h, _socket, vouches) = proved_helper(addr, &held, true);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (helper, helper_say) = answering_held(h, &gate, false);
+        thread::sleep(Duration::from_millis(300));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        thread::sleep(PING_QUICK * 4);
+
+        let stopped = lock(&gate);
+        script.send(Input::Key(0x41, 30, true)).unwrap();
+        wait_moving(&script, &user, |m| matches!(m, Msg::Enter { .. }));
+        thread::sleep(PING_QUICK * 2);
+        script.send(Input::Key(0x41, 30, false)).unwrap();
+        // It answers for that.
+        thread::sleep(PING_QUICK * 4);
+        let _ = all_within(&user, 0);
+        // A UAC prompt.
+        says(&user_say, front_told(0, 0));
+        says(&user_say, Msg::Turn { mine: false });
+        vouches.store(0, Ordering::Release);
+        says(&helper_say, note(HelperNote::Own(false)));
+        wait_moving(&script, &user, |m| {
+            matches!(m, Msg::Helper(HelperNote::Kept) | Msg::Leave)
+        });
+        thread::sleep(Duration::from_millis(100));
+        drop(stopped);
+        let got = all_within(&helper, 1000);
+        let pressed = got.iter().position(|m| *m == key(30, true));
+        let up = got.iter().rposition(|m| holds_of(m) == Some((30, false)));
+        assert!(pressed.is_some() && up > pressed, "{got:?}");
     }
 
     #[test]
