@@ -116,6 +116,10 @@ pub(crate) const STEADY: Duration = Duration::from_millis(60);
 /// count again and again, and a change waited for a quiet moment.
 pub(crate) const LOOK_GAP: Duration = Duration::from_millis(150);
 
+/// After how long without a look what was taken before says nothing of now: no
+/// side looks while the helper takes all of the client's input.
+const FORGOTTEN: Duration = Duration::from_secs(1);
+
 /// [`dropped`] as both sides take it: a change counts once every look for
 /// [`STEADY`] saw it. A look after a pause longer than [`LOOK_GAP`] starts
 /// the count again, so a side that stopped looking (the service was not
@@ -127,6 +131,8 @@ pub(crate) struct Steady {
     changing: Option<Instant>,
     /// The last look.
     last: Option<Instant>,
+    /// That, or the last one that took no change ([`Steady::held`]).
+    asked: Option<Instant>,
 }
 
 impl Steady {
@@ -135,6 +141,7 @@ impl Steady {
             raised: false,
             changing: None,
             last: None,
+            asked: None,
         }
     }
 
@@ -144,6 +151,7 @@ impl Steady {
             .last
             .is_some_and(|last| now.saturating_duration_since(last) > LOOK_GAP);
         self.last = Some(now);
+        self.asked = Some(now);
         if raised == self.raised {
             self.changing = None;
             return self.raised;
@@ -154,6 +162,17 @@ impl Steady {
         };
         if now.saturating_duration_since(since) >= STEADY {
             self.raised = raised;
+            self.changing = None;
+        }
+        self.raised
+    }
+
+    /// A look while a mouse button is held, with no raised window in front: the
+    /// state taken stays, but for one that is [`FORGOTTEN`].
+    pub(crate) fn held(&mut self, now: Instant) -> bool {
+        let asked = self.asked.replace(now);
+        if asked.is_some_and(|at| now.saturating_duration_since(at) > FORGOTTEN) {
+            self.raised = false;
             self.changing = None;
         }
         self.raised
@@ -695,6 +714,31 @@ mod tests {
                 "{every} ms from {phase}: {seen:?}"
             );
         }
+    }
+
+    /// An administrator's window was in front as the helper was gone for a
+    /// moment, and then it took all of the client's input: nobody looked. Gone
+    /// again in a later drag, with that window long closed, the turn is the
+    /// user's Floe's, which has the drag.
+    #[test]
+    fn what_was_in_front_long_ago_does_not_end_a_drag() {
+        let t = Instant::now();
+        let ms = |ms| t + Duration::from_millis(ms);
+        let mut steady = Steady::new();
+        for at in [0, 30, 60, 90] {
+            steady.step(true, ms(at));
+        }
+        assert!(steady.raised());
+        let mut later = steady;
+        for at in (120..5000).step_by(30) {
+            assert!(steady.held(ms(at)), "a drag all the while, at {at}");
+        }
+        assert!(!later.held(ms(5000)), "not looked at for long");
+        assert!(!later.held(ms(5030)));
+        // Of a drag that goes on no change is taken at once as it is over.
+        assert!(steady.step(false, ms(5000)));
+        assert!(steady.step(false, ms(5030)));
+        assert!(!steady.step(false, ms(5060)));
     }
 
     #[test]

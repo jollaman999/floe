@@ -362,7 +362,7 @@ fn steady_raised() -> bool {
     // release in anyway. Both sides see that window in front alike, and the
     // helper takes the turn, button and all.
     if button_held() && !front_raised() {
-        return before;
+        return steady.held(Instant::now());
     }
     let taken = steady.step(raised, Instant::now());
     if taken != before {
