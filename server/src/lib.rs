@@ -5735,6 +5735,14 @@ impl Pressed {
         self.leaves_out(n)
     }
 
+    /// Whether all of those not known to have gone in were made longer than `most`
+    /// ago.
+    fn all_old(&self, most: Duration) -> bool {
+        let whole = self.waiting.front().is_some_and(|w| w.n == self.known + 1);
+        let last = self.waiting.back().filter(|w| whole && w.n == self.sent);
+        self.worded.is_none() && last.is_some_and(|w| w.at.elapsed() > most)
+    }
+
     /// What was sent up to number `n` goes in nowhere any more. The keys and
     /// buttons that were let go of there, which may be down.
     fn leaves_out(&mut self, n: u64) -> Vec<Press> {
@@ -5853,11 +5861,17 @@ impl Pressed {
     /// every way the input goes on: all of it, in order, or the input does not
     /// go there before.
     fn goes_to_user(&self, front: Option<&Front>, said: Option<Vouched>) -> bool {
-        let Some((first, last)) = self.late_since().zip(self.waiting.back()) else {
+        self.late_since().is_some() && self.is_for_user(front, said)
+    }
+
+    /// The same of what is too old as well.
+    fn is_for_user(&self, front: Option<&Front>, said: Option<Vouched>) -> bool {
+        let Some((first, last)) = self.waiting.front().zip(self.waiting.back()) else {
             return false;
         };
         let own = |at| front.is_some_and(|f| f.helper == self.session && f.was_own(at));
-        own(first)
+        self.keeps
+            && own(first.at)
             && own(last.at)
             && said.is_none_or(|v| v.covers(last.at))
             && (self.presses.iter()).all(|(press, ..)| self.is_users(press, front))
@@ -10493,7 +10507,15 @@ where
         };
         let mut rest = p.clone();
         let left = rest.drops_old(LATE_MOST);
-        if !rest.goes_to_user(front.as_ref(), said) {
+        if rest.goes_to_user(front.as_ref(), said) {
+            // The rest goes on.
+        } else if rest.all_old(LATE_MOST) && rest.is_for_user(front.as_ref(), said) {
+            // The hub was late to see that it hangs, say: nothing goes on, and the
+            // input has nothing to wait for. What was let go of may be down there,
+            // and is told with the rest ([`Hub::pass_pressed`]).
+            rest.waiting.clear();
+            rest.known = rest.sent;
+        } else {
             return;
         }
         *p = rest;
@@ -20662,6 +20684,66 @@ mod tests {
             enters(m)
         });
         none_within(&user, 500, |m| matches!(m, Msg::Late { .. }));
+    }
+
+    /// The hub was behind, so all that the helper had yet to put in is too old
+    /// as that is found to hang: it goes in nowhere, and the input does not wait
+    /// for the helper's connection to end.
+    #[test]
+    fn a_helper_found_to_hang_with_all_it_has_left_too_old_does_not_keep_the_input() {
+        // The key down before is let go of there as well, or goes on with the
+        // input.
+        for let_go in [false, true] {
+            let (script, addr, watch) = placed_a();
+            let u = hello(addr, "a", 1920, 1080);
+            wait_for("the client", || watch.get().clients.len() == 1);
+            let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+            let takes = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+            let _sockets = [&u, &h].map(|c| punch_with(c, addr, takes));
+            let (user, _user_say) = answering_own(u);
+            h.send(&note(HelperNote::Hears)).unwrap();
+            h.send(&Msg::Turn { mine: true }).unwrap();
+            let gate = Arc::default();
+            let (helper, _helper_say) = answering_held(h, &gate, true);
+            assert_eq!(next_got(&user), note(HelperNote::On));
+            thread::sleep(Duration::from_millis(200));
+            script.send(Input::Local(1919, 300)).unwrap();
+            assert_eq!(next_got(&user), note(HelperNote::Here));
+            script.send(Input::Key(0x42, 48, true)).unwrap();
+            wait_got(&helper, 5, |m| (m == key(48, true)).then_some(()));
+            // Known to have gone in.
+            thread::sleep(PING_QUICK * 3);
+
+            let hangs = lock(&gate);
+            let typed = Instant::now();
+            for down in [true, false] {
+                script.send(Input::Key(0x41, 30, down)).unwrap();
+            }
+            if let_go {
+                script.send(Input::Key(0x42, 48, false)).unwrap();
+            }
+            let behind = LATE_MOST + Duration::from_millis(200);
+            script.send(Input::Hub(Event::Stuck(behind))).unwrap();
+            let mut all = Vec::new();
+            let at = wait_moving(&script, &user, |m| {
+                all.push(m.clone());
+                matches!(m, Msg::Enter { .. })
+            });
+            let took = at.duration_since(typed);
+            assert!(took > LATE_MOST, "{let_go}: {took:?}");
+            assert!(took < SILENCE_TIMEOUT, "{let_go}: kept for {took:?}");
+            all.extend(all_within(&user, 300));
+            let keys: Vec<_> = all.iter().flat_map(keys_in).collect();
+            assert_eq!(keys, [], "{let_go}: {all:?}");
+            // It looks whether these are down there.
+            assert!(all.contains(&holds(30, false)), "{let_go}: {all:?}");
+            assert_eq!(all.contains(&holds(48, false)), let_go, "{all:?}");
+            if !let_go {
+                script.send(Input::Key(0x42, 48, false)).unwrap();
+                wait_got(&user, 5, |m| (m == key(48, false)).then_some(()));
+            }
+            drop(hangs);
+        }
     }
 
     fn waits_for_a_users_floe_held_up(name: &str) {
