@@ -2041,8 +2041,10 @@ impl Late {
                 t_us: self.asked.into(),
             });
         }
-        // Answered as they come: the server is to know this side is back.
-        if self.waits && !matches!(msg, Msg::Ping { .. }) {
+        // Answered as they come: the server is to know this side is back. But
+        // not ahead of what waits: the answer says that this went in, and
+        // nobody would put it in were this side gone before that.
+        if self.waits && (!matches!(msg, Msg::Ping { .. }) || !self.came.is_empty()) {
             self.came.push(msg);
             return ask;
         }
@@ -7176,14 +7178,17 @@ mod tests {
         let [Msg::Ping { t_us }] = asked[..] else {
             panic!("{asked:?}");
         };
-        // Pings are answered meanwhile, and nothing goes in.
-        assert_eq!(answered(&mut conn, false, 8001), [Msg::Pong { t_us: 8001 }]);
+        // Nothing goes in meanwhile, and no answer says that it did.
+        conn.send(&Msg::Ping { t_us: 8001 }).unwrap();
+        assert_eq!(conn.within(Duration::from_millis(200)), None);
         batch.extend(rx.try_iter());
         assert_eq!(apply(&mut batch), []);
         conn.send(&kept()).unwrap();
         conn.send(&Msg::Pong { t_us }).unwrap();
-        taken(&mut conn, &mut batch, Cmd::Kept);
+        let mut said = taken(&mut conn, &mut batch, Cmd::Kept);
         assert_eq!(apply(&mut batch), [Cmd::Kept]);
+        said.extend(answered(&mut conn, true, 8002));
+        assert!(said.contains(&Msg::Pong { t_us: 8002 }), "{said:?}");
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
@@ -7356,6 +7361,12 @@ mod tests {
             after(true, true, LATE_AFTER, &[key(30), key(31)]),
             (vec![], vec![key(30), key(31)])
         );
+        // A ping behind one that waits is not answered before that went in.
+        let pinged = [ping.clone(), key(30), ping.clone(), key(31)];
+        assert_eq!(
+            after(true, true, LATE_AFTER, &pinged),
+            (vec![ping.clone()], vec![key(30), ping.clone(), key(31)])
+        );
         // Not where the cursor is elsewhere, nor where the two take turns.
         for (here, helped) in [(false, true), (true, false)] {
             let got = after(here, helped, LATE_AFTER, &came);
@@ -7364,8 +7375,8 @@ mod tests {
         // Held up while the cursor came here and left again: what was
         // clicked and typed here in between is out of date too.
         let came = [enter.clone(), key(30), kept.clone(), ping.clone()];
-        let rest = vec![enter.clone(), kept.clone()];
-        let want = (vec![ping.clone()], rest);
+        let rest = vec![enter.clone(), kept.clone(), ping.clone()];
+        let want = (vec![], rest);
         assert_eq!(after(false, true, LATE_ENTER_AFTER, &came), want);
         // An `Enter` after a usual rest does not wait.
         let rest = Duration::from_millis(1100);
