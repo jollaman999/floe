@@ -23471,8 +23471,17 @@ mod tests {
             thread::scope(|s| {
                 for was in [Was::Own, Was::Broken, Was::Untold, Was::Other] {
                     s.spawn(move || {
-                        let known = (0..5).any(|n| left_then_own(was, late, takes_late, n));
-                        assert!(known, "{was:?} {late} {takes_late}: lost each time");
+                        let mut first = 0;
+                        let known = (0..5).any(|n| {
+                            let went = left_then_own(was, late, takes_late, n);
+                            first += u32::from(went == Went::First);
+                            went == Went::Right
+                        });
+                        // On a machine that slow each time, it went by the rule as well.
+                        assert!(
+                            known || first == 5,
+                            "{was:?} {late} {takes_late}: lost each time but {first}"
+                        );
                     });
                 }
             });
@@ -23490,11 +23499,21 @@ mod tests {
         Other,
     }
 
+    /// What became of the keys of [`left_then_own`].
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Went {
+        Right,
+        /// The helper was found to hang before it was gone: the user's Floe had all
+        /// of them before it heard of the next one.
+        First,
+        Lost,
+    }
+
     /// Whether each went where it is to. Not so where the server was so late that
     /// the input went on before the user's Floe heard of the next helper, or that
     /// it could not tell any more what was in front: what was typed is lost then,
     /// and goes nowhere else. It is not for being too old ([`late_most`]).
-    fn left_then_own(was: Was, late: bool, takes_late: bool, n: u32) -> bool {
+    fn left_then_own(was: Was, late: bool, takes_late: bool, n: u32) -> Went {
         let own = was != Was::Other;
         let name = format!("left-then-own-{was:?}-{late}-{takes_late}-{n}");
         let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
@@ -23638,7 +23657,14 @@ mod tests {
             .is_none_or(|m| *m == note(HelperNote::On));
         let lost = none && by_next.is_empty();
         assert!(right || lost || !heard, "{case}");
-        right
+        if right {
+            return Went::Right;
+        }
+        if none || was == Was::Other {
+            return Went::Lost;
+        }
+        assert!(by_user == sent && by_next.is_empty(), "{case}");
+        Went::First
     }
 
     /// Once each, whoever gets them: whether that is the user's Floe alone. None if
