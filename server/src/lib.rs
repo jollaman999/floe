@@ -20875,13 +20875,17 @@ mod tests {
     /// for it ([`FIRST_WORD`]).
     fn typed_before_the_first_word(known: bool, word: Option<bool>, n: u32) -> bool {
         let what = format!("{known}-{word:?}-{n}");
-        let (script, addr, watch, _pins) = placed_a_keeping(&format!("first-word-{what}"));
+        let name = format!("first-word-{what}");
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        // How long it waits is for the one that says nothing to show.
+        let waits = word.map_or(FIRST_WORD, |_| VOUCH_FIRST);
+        lock(&FIRST_WORDS).push((name.clone(), waits));
         let held = Identity::generate().unwrap();
         if known {
-            drop(proved_helper(addr, &held, true));
+            drop(proved_helper_of(&name, addr, &held, true));
             wait_for("no client", || watch.get().clients.is_empty());
         }
-        let u = hello(addr, "a", 1920, 1080);
+        let u = hello(addr, &name, 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
         let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
         let (user, user_say) = answering_own(u);
@@ -20896,9 +20900,9 @@ mod tests {
         script.send(Input::Key(0x120, 32, true)).unwrap();
         wait_got(&user, 5, |m| (m == key(32, true)).then_some(()));
 
-        let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let mut h = hello_as(addr, &name, 1920, 1080, true).0;
         let proves = Instant::now();
-        h.send(&h.helper_proof(&held, "a")).unwrap();
+        h.send(&h.helper_proof(&held, &name)).unwrap();
         assert!(told_proven(&mut h).unwrap());
         let _socket = punch_with(&h, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
         for (code, down) in [(30, true), (30, false), (31, true)] {
@@ -20922,7 +20926,7 @@ mod tests {
         let (helper, say) = answering_own(h);
         // By when the server has the word, not when it was sent.
         let mut by_helper = taken(&script, &helper, &say);
-        let late = proves.elapsed() >= FIRST_WORD;
+        let late = proves.elapsed() >= waits;
         let counts = |m: &Msg| Press::of(m).is_some() || matches!(m, Msg::Wheel { .. });
         let all = [
             key(30, true),
