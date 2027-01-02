@@ -18485,6 +18485,75 @@ mod tests {
         }
     }
 
+    /// An administrator's window comes to the front and is gone again while the
+    /// next input helper is waited for, and the user's Floe says so once it is:
+    /// what was typed until then goes to nobody, and what comes after that to
+    /// the user's Floe.
+    #[test]
+    fn what_was_typed_for_a_window_that_came_and_went_goes_to_nobody_without_a_helper() {
+        let (script, addr, watch, _pins) = placed_a_keeping("came-and-went");
+        let held = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering_own(u);
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let (mut h, _socket, vouches) = proved_helper(addr, &held, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        let gate = Arc::default();
+        let (helper, helper_say) = answering_held(h, &gate, false);
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        thread::sleep(Duration::from_millis(200));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&helper, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+        // The input waits for the next one with that down.
+        script.send(Input::Key(0x41, 30, true)).unwrap();
+        thread::sleep(PING_QUICK * 3);
+        says(&user_say, front_told(0, 1));
+        says(&helper_say, note(HelperNote::Own(true)));
+        vouches.store(KEEPALIVE_OWN, Ordering::Release);
+        thread::sleep(Duration::from_millis(200));
+        let stopped = lock(&gate);
+        script.send(Input::Key(0x41, 30, false)).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let types = |scan, code| {
+            script.send(Input::Key(scan, code, true)).unwrap();
+            script.send(Input::Key(scan, code, false)).unwrap();
+        };
+        // One that was sent there, as it is in front for a moment.
+        types(0x42, 48);
+        thread::sleep(Duration::from_millis(30));
+        ends(&helper_say);
+        let killed = Instant::now();
+        thread::sleep(Duration::from_millis(50));
+        // And one that was not.
+        types(0x44, 32);
+        thread::sleep(Duration::from_millis(60));
+        for own_ms in [0, 1] {
+            says(&user_say, front_told(0, own_ms));
+        }
+        thread::sleep(Duration::from_millis(50));
+        types(0x45, 18);
+        let mut keys = Vec::new();
+        while killed.elapsed() < Duration::from_millis(2500) {
+            script.send(Input::Raw(1, 0)).unwrap();
+            for m in all_within(&user, 10) {
+                match &m {
+                    Msg::Late { presses, .. } => {
+                        keys.extend(presses.iter().map(|p| (p.code, p.down)));
+                    }
+                    m => keys.extend(holds_of(m).or(match m {
+                        Msg::Key { code, down } => Some((*code, *down)),
+                        _ => None,
+                    })),
+                }
+            }
+        }
+        drop(stopped);
+        assert_eq!(keys, [(18, true), (18, false)]);
+    }
+
     /// A key is pressed on an input helper that hangs, and let go of on the
     /// user's Floe, which has the input by then. The input is at the helper
     /// again as it gets on and presses that key: it is told that it is up.
