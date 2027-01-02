@@ -5799,8 +5799,9 @@ struct LeftDown {
     /// The client.
     name: String,
     press: Press,
-    /// The input helper that was told, and when: until it answers after that
-    /// it may not have heard, and [`LOOKS_BY`] after that it may not have looked.
+    /// The session that was told, an input helper's or the user's Floe's as
+    /// it took the input, and when: until it answers after that it may not
+    /// have heard, and [`LOOKS_BY`] after that it may not have looked.
     told: Option<(u64, Instant)>,
 }
 
@@ -8599,13 +8600,12 @@ where
         for &(press, down, _) in &passed {
             m.out.send(press.note(down));
         }
-        if helper {
-            // It may hang or be gone before it heard.
-            let told = Some((id, Instant::now()));
-            let up: Vec<Press> = passed.iter().filter(|p| !p.1).map(|p| p.0).collect();
-            desk.told_up(m, &up);
-            leaves_down(&mut self.left_down, &name, up, told);
-        }
+        // It may hang or be gone before it heard, or before it looked: the
+        // user's Floe looks at them as a helper does.
+        let told = Some((id, Instant::now()));
+        let up: Vec<Press> = passed.iter().filter(|p| !p.1).map(|p| p.0).collect();
+        desk.told_up(m, &up);
+        leaves_down(&mut self.left_down, &name, up, told);
         // By then it has what is held there.
         if let Some(none_late) = none_late {
             m.out.send(none_late);
@@ -15633,6 +15633,55 @@ mod tests {
         wait_got(&next, 5, |m| {
             (holds_of(&m) == Some((42, false))).then_some(())
         });
+    }
+
+    /// The user's Floe pressed a key, the input helper took the input with it
+    /// held and is gone, and the key is let go of with no helper there. After
+    /// the wait for the next helper the input goes to the user's Floe, which is
+    /// told to look at that key, and is gone too before it looked: the next
+    /// helper is told. As it is when the user's Floe heard of the key among
+    /// what came late, which it never knows to have gone in.
+    #[test]
+    fn what_the_users_floe_was_to_look_at_as_it_was_lost_is_the_next_helpers() {
+        let (script, addr, watch) = placed_a();
+        let p = pair(addr, &watch, TAKES, TAKES);
+        says(&p.user_say, Msg::Turn { mine: true });
+        script.send(Input::Local(1919, 300)).unwrap();
+        script.send(Input::Key(0x41, 0x1E, true)).unwrap();
+        input_until(&p.user, &key(30, true), 0);
+        says(&p.helper_say, Msg::Turn { mine: true });
+        script.send(Input::Raw(1, 0)).unwrap();
+        wait_got(&p.helper, 5, |m| (m == holds(30, true)).then_some(()));
+        ends(&p.helper_say);
+        // Let go of once the server knows of that: it goes to nobody.
+        wait_got(&p.user, 5, |m| (m == note(HelperNote::Off)).then_some(()));
+        script.send(Input::Key(0x41, 0x1E, false)).unwrap();
+        let told = |m: &Msg| match m {
+            Msg::Late { presses, .. } => presses.iter().any(|p| p.code == 30 && !p.down),
+            m => *m == holds(30, false),
+        };
+        // Not the user's own window in front, as its Floe says when asked.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen: Vec<Msg> = Vec::new();
+        while !seen.iter().any(told) {
+            assert!(
+                Instant::now() < deadline,
+                "the user's Floe was not told: {seen:?}"
+            );
+            script.send(Input::Raw(1, 0)).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            for m in p.user.try_iter().filter_map(|(_, m)| m.ok()) {
+                if let Msg::Helper(HelperNote::AskFront(n)) = m {
+                    lock(&p.user_say).send(&front_told(n, 0)).unwrap();
+                }
+                seen.push(m);
+            }
+        }
+        ends(&p.user_say);
+        wait_for("no client", || watch.get().clients.is_empty());
+        let p = pair(addr, &watch, TAKES, TAKES);
+        says(&p.helper_say, Msg::Turn { mine: true });
+        wait_got(&p.helper, 5, |m| (m == holds(30, false)).then_some(()));
     }
 
     #[test]
