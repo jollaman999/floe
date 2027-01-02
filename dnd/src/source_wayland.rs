@@ -201,6 +201,8 @@ enum Cmd {
     /// Told back on the sender once the compositor has the drag declined.
     Crossed(Option<SyncSender<()>>),
     EndDrag,
+    /// See [`DragSource::goes_on`].
+    GoesOn,
     /// See [`DragSource::end_unsent`].
     EndUnsent,
 }
@@ -358,6 +360,13 @@ impl DragSource for WaylandSource {
             return;
         }
         self.send(Cmd::EndDrag);
+    }
+
+    fn goes_on(&mut self, paths: Vec<PathBuf>) {
+        match &mut self.xwayland {
+            Some(x) => x.goes_on(paths),
+            None => self.send(Cmd::GoesOn),
+        }
     }
 
     fn end_unsent(&mut self) {
@@ -1060,6 +1069,26 @@ impl St {
                 self.went = Some(now);
                 self.left = self.left.map(|_| (now, ASK_FOR));
             }
+        }
+    }
+
+    /// The drag that went to a client goes on here (see
+    /// [`DragSource::goes_on`]). Still over the strips, its list is read anew.
+    fn goes_on(&mut self, conn: &Connection) {
+        self.declining = false;
+        self.crossed = None;
+        if self.left.is_some() {
+            self.forget();
+        }
+        self.went = None;
+        self.question = None;
+        let over = self.over.as_ref().map(|o| (o.offer.clone(), o.files));
+        let list = over.and_then(|(offer, files)| files.then(|| self.read_list(&offer, conn))?);
+        if let Some(o) = &mut self.over {
+            (o.list, o.carried) = (list, false);
+            let (mime, actions, preferred) = answer(o.files, false, false);
+            o.offer.set_actions(actions, preferred);
+            o.offer.accept(o.serial, mime.map(String::from));
         }
     }
 
@@ -1843,6 +1872,7 @@ fn run(
                     st.declining = true;
                     st.sweep(true, &qh);
                 }
+                Ok(Cmd::GoesOn) => st.goes_on(&conn),
                 Ok(Cmd::EndUnsent) => st.end_unsent(&qh),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => break 'run,

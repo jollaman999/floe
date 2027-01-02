@@ -178,6 +178,11 @@ pub struct Engine {
     /// the drag source here: it goes on with the cursor to the next client
     /// while its buttons are held, its local drag living on.
     own: Option<(u64, Vec<String>)>,
+    /// The buttons seen held on the server as it crossed: held here again
+    /// when it comes back with them.
+    own_buttons: u32,
+    /// Those it came back with last ([`Engine::take_back_buttons`]).
+    back_buttons: u32,
     /// What the clients report of their file drags.
     remote: Arc<RemoteDrag>,
     /// Escape went to the client with a button held there: the drag of that
@@ -530,6 +535,8 @@ impl Engine {
             drag_buttons: 0,
             relayed: None,
             own: None,
+            own_buttons: 0,
+            back_buttons: 0,
             remote: RemoteDrag::new(),
             remote_off: false,
             thrown: None,
@@ -1451,6 +1458,7 @@ impl Engine {
             Msg::DragFiles { transfer_id, names } => Some((*transfer_id, names.clone())),
             _ => None,
         };
+        self.own_buttons = self.local_buttons;
         self.carry_drag(drag, self.dragging_buttons(), out);
         self.own = own;
     }
@@ -1667,6 +1675,25 @@ impl Engine {
         }
     }
 
+    /// The cursor comes back with the server's own drag: it goes on here.
+    /// Returns the buttons seen held for it, whose button-up is the system's.
+    fn own_goes_on(&mut self) -> u32 {
+        let held = self.drag_buttons & self.held_buttons;
+        let on = self.own.is_some() && held != 0 && self.drag.as_ref().is_some_and(|d| d.goes_on());
+        self.back_buttons = if on { held & self.own_buttons } else { 0 };
+        self.back_buttons
+    }
+
+    /// The buttons the server's own drag came back with (bit `n` for button
+    /// `n`), and whether they are down still: once, and only while the cursor
+    /// is on the server. For a capture that has the system let go of them as
+    /// the drag goes over.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn take_back_buttons(&mut self) -> Option<(u32, bool)> {
+        let buttons = std::mem::take(&mut self.back_buttons);
+        (buttons != 0 && !self.is_remote()).then_some((buttons, self.local_buttons & buttons != 0))
+    }
+
     /// The server's own drag carried to the client was called off on the
     /// server, by an Escape its desktop came to only after the crossing: the
     /// client calls it off too, and the button held drops nothing there.
@@ -1713,7 +1740,7 @@ impl Engine {
     /// (told `DragCancel`, which the hub takes for the hand-on, see
     /// [`RemoteDrag::hand_on`]) and the server or the next client drags it
     /// on. A drag from the source here goes on to the next client the same
-    /// way, its local drag living on; back on the server it is over there.
+    /// way, its local drag living on; back on the server it goes on as that.
     pub fn on_raw_motion(&mut self, dx: i32, dy: i32, out: &mut Vec<Out>) {
         self.on_fine_motion(
             dx.saturating_mul(SUBPIXELS),
@@ -2363,7 +2390,12 @@ impl Engine {
             self.throw_over();
         }
         self.cancel_carried(out);
+        let held = match reason {
+            LeaveReason::Edge | LeaveReason::Hotkey => self.own_goes_on(),
+            _ => 0,
+        };
         self.release_held(false, out);
+        self.local_buttons |= held;
         self.orphan_keys.clear();
         self.orphan_buttons = 0;
         self.muted = 0;
@@ -4326,6 +4358,156 @@ pub(crate) mod tests {
             assert_eq!(r.take_handed_on(100), None, "not handed on");
             assert_eq!(*ended.lock().unwrap(), [100]);
         }
+    }
+
+    /// What is told of the drags of `d`: those over on the server, and those
+    /// that go on there, with their files.
+    type Told = Arc<std::sync::Mutex<(Vec<u64>, Vec<(u64, Vec<std::path::PathBuf>)>)>>;
+
+    fn told_of(d: &Arc<DragState>) -> Told {
+        let told = Told::default();
+        let t = told.clone();
+        d.set_ender(Some(Box::new(move |id| t.lock().unwrap().0.extend(id))));
+        let t = told.clone();
+        d.set_returner(Box::new(move |id, files| {
+            t.lock().unwrap().1.push((id, files));
+        }));
+        told
+    }
+
+    /// The server's drag of `/src/a.txt` from the edge onto the client at
+    /// its right, as copy `id`, and back over it with the button held.
+    fn out_and_back(e: &mut Engine, d: &Arc<DragState>, id: u64, out: &mut Vec<Out>) {
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 300), out));
+        let sent = Msg::DragFiles {
+            transfer_id: id,
+            names: vec!["a.txt".into()],
+        };
+        assert!(out.contains(&Out::Send(sent)), "{out:?}");
+        assert!(e.is_remote());
+        out.clear();
+        e.on_raw_motion(-10, 0, out);
+        assert!(!e.is_remote());
+    }
+
+    #[test]
+    fn the_servers_drag_that_comes_back_held_goes_on_there() {
+        let d = drag_state(true);
+        let told = told_of(&d);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        for id in 100..103 {
+            out_and_back(&mut e, &d, id, &mut out);
+            // The client drops nothing and is left with no button.
+            assert_eq!(
+                out[..2],
+                [
+                    Out::Send(Msg::DragCancel { transfer_id: id }),
+                    Out::Send(Msg::Button {
+                        button: BUTTON_LEFT,
+                        down: false
+                    }),
+                ],
+                "{out:?}"
+            );
+            assert!(matches!(out[2..], [Out::Left { .. }]), "{out:?}");
+            let (ended, back) = told.lock().unwrap().clone();
+            assert!(ended.is_empty(), "the drag here is not ended");
+            assert_eq!(back.len() as u64, id - 99);
+            assert_eq!(back.last(), Some(&(id, vec!["/src/a.txt".into()])));
+            assert_eq!(e.take_back_buttons(), Some((bit(BUTTON_LEFT), true)));
+            assert_eq!(e.take_back_buttons(), None, "once");
+            out.clear();
+        }
+        // Out once more, and dropped there: as ever.
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        out.clear();
+        assert!(e.on_button(BUTTON_LEFT, false, &mut out));
+        assert_eq!(
+            out,
+            [Out::Send(Msg::Button {
+                button: BUTTON_LEFT,
+                down: false
+            })]
+        );
+        assert_eq!(told.lock().unwrap().0, [103]);
+        assert_eq!(told.lock().unwrap().1.len(), 3);
+    }
+
+    #[test]
+    fn the_button_of_a_drag_that_is_back_goes_up_on_the_server() {
+        let d = drag_state(true);
+        let _told = told_of(&d);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        out_and_back(&mut e, &d, 100, &mut out);
+        out.clear();
+        assert!(!e.on_button(BUTTON_LEFT, false, &mut out), "the system's");
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(e.take_back_buttons(), Some((bit(BUTTON_LEFT), false)));
+        // No button is taken for held at the border.
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        assert!(e.is_remote());
+        assert_eq!(e.take_back_buttons(), None);
+    }
+
+    #[test]
+    fn a_button_the_capture_never_saw_is_not_held_after_it_is_back() {
+        // The portal: it sees no press made on the server.
+        let d = drag_state(true);
+        let told = told_of(&d);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        out_and_back(&mut e, &d, 100, &mut out);
+        assert_eq!(told.lock().unwrap().1.len(), 1);
+        assert_eq!(e.take_back_buttons(), None);
+        // Its button went up unseen: the cursor goes over alone.
+        out.clear();
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        assert_eq!(e.drag_buttons(), 0);
+        assert_eq!(e.held_buttons, 0);
+    }
+
+    #[test]
+    fn the_servers_drag_back_through_two_clients_goes_on_there() {
+        let d = drag_state(true);
+        let told = told_of(&d);
+        let mut e = row_of_three().with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        for n in 1..3 {
+            d.set_files(vec!["/src/a.txt".into()]);
+            assert!(e.on_local_move(&hit(1919, 300), &mut out));
+            e.on_raw_motion(1919, 0, &mut out);
+            e.on_raw_motion(1, 0, &mut out);
+            assert!(told.lock().unwrap().1.len() < n, "on B, not back");
+            e.on_raw_motion(-1, 0, &mut out);
+            e.on_raw_motion(-1920, 0, &mut out);
+            assert!(!e.is_remote());
+            assert_eq!(told.lock().unwrap().1.len(), n);
+            assert_eq!(e.take_back_buttons(), Some((bit(BUTTON_LEFT), true)));
+        }
+        assert!(told.lock().unwrap().0.is_empty(), "never ended here");
+    }
+
+    #[test]
+    fn a_drag_whose_client_is_gone_is_over_on_the_server() {
+        let d = drag_state(true);
+        let told = told_of(&d);
+        let mut e = single(RIGHT, CLIENT).with_drag(d.clone());
+        let mut out = Vec::new();
+        assert!(!e.on_button(BUTTON_LEFT, true, &mut out));
+        d.set_files(vec!["/src/a.txt".into()]);
+        assert!(e.on_local_move(&hit(1919, 300), &mut out));
+        e.release(&mut out);
+        assert!(!e.is_remote());
+        assert_eq!(told.lock().unwrap().0, [100]);
+        assert!(told.lock().unwrap().1.is_empty());
+        assert_eq!(e.take_back_buttons(), None);
     }
 
     #[test]

@@ -101,6 +101,8 @@ const WM_SESSION: u32 = WM_APP + 7;
 const WM_LONE_MODIFIER: u32 = WM_APP + 8;
 /// Posted as the drag source reports files: see [`Ctx::files_told`].
 const WM_FILES: u32 = WM_APP + 9;
+/// Asks the capture thread for the press [`press_again`] is asked for.
+const WM_PRESS: u32 = WM_APP + 10;
 /// A virtual key that means nothing, to any program: with it in between,
 /// Alt or the Windows key going down and up opens no menu.
 const VK_NOTHING: u16 = 0xE8;
@@ -1615,6 +1617,7 @@ fn key_event(info: &KBDLLHOOKSTRUCT) -> Option<bool> {
         // keep its button down.
         if down && info.vkCode == u32::from(VK_ESCAPE) && !c.engine.is_remote() {
             queue_sink(&mut c.sink_out, SinkCall::Escape);
+            end_again(&mut c.engine);
         }
         (s, c.flush())
     })?;
@@ -1830,6 +1833,73 @@ fn let_go_of_carried_drag(buttons: u32) {
             "file drag: did not put the button-up (buttons {buttons:#x}) in here: {why}"
         )),
     });
+}
+
+/// The drag that is back on the server ([`press_again`]).
+struct Again {
+    /// The capture thread.
+    thread: u32,
+    /// The flag of a press asked of it.
+    asked: Option<Arc<AtomicBool>>,
+    /// That of the last drag pressed for.
+    pressed: Option<Arc<AtomicBool>>,
+}
+
+static AGAIN: Mutex<Again> = Mutex::new(Again {
+    thread: 0,
+    asked: None,
+    pressed: None,
+});
+
+/// Has the button of a file drag that is back on the server, which
+/// [`let_go_of_carried_drag`] let go of, put in down again under the cursor;
+/// sets `off` when it is not, and when Escape goes down after it.
+pub(crate) fn press_again(off: Arc<AtomicBool>) {
+    let mut again = crate::lock(&AGAIN);
+    // SAFETY: a plain call; it fails once the thread ended.
+    if unsafe { PostThreadMessageW(again.thread, WM_PRESS, 0, 0) } != 0 {
+        again.asked = Some(off);
+    } else {
+        off.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Escape went down on the server: no drag goes on, nor is one pressed for
+/// that is just back. Windows' loop hears only of an Escape in the window in
+/// front, not one of the drag's thread, and may miss it.
+fn end_again(engine: &mut Engine) {
+    engine.take_back_buttons();
+    if let Some(off) = crate::lock(&AGAIN).pressed.take() {
+        off.store(true, Ordering::SeqCst);
+    }
+}
+
+/// [`press_again`], on the capture thread: the hook has each button before
+/// Windows does, so the user's button-up comes after this press, or was seen
+/// and goes in with it. Not with a window run as administrator in front,
+/// where it may not be seen.
+fn put_press_again() {
+    let Some(off) = crate::lock(&AGAIN).asked.take() else {
+        return;
+    };
+    let raised = LINK.with(|l| l.try_borrow().is_ok_and(|l| l.may_be_raised()));
+    let back = with_ctx(|c| c.engine.take_back_buttons()).flatten();
+    let put = match back.filter(|_| !raised) {
+        None => Err("its button is not known to be down".to_string()),
+        Some((buttons, held)) => (BUTTON_LEFT..=BUTTON_FORWARD)
+            .filter(|b| buttons & 1 << b != 0)
+            .flat_map(|b| [(b, true), (b, false)])
+            .filter(|&(_, down)| down || !held)
+            .map(|(b, down)| sink_button(b, down))
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|inputs| send_sink(&inputs)),
+    };
+    if let Err(e) = put {
+        log!("file drag: it does not go on here: {e}");
+        off.store(true, Ordering::SeqCst);
+    } else {
+        crate::lock(&AGAIN).pressed = Some(off);
+    }
 }
 
 /// Puts `button` in down or up for the server sink, marked
@@ -2825,6 +2895,7 @@ fn capture_thread(
             unsafe { PostThreadMessageW(id, WM_FILES, 0, 0) };
         });
     });
+    crate::lock(&AGAIN).thread = id;
     let _ = ready.send(Ok(id));
     log!("input capture started");
     let (session_wake, session_rx) = mpsc::channel::<()>();
@@ -2860,6 +2931,10 @@ fn capture_thread(
         }
         if msg.hwnd.is_null() && msg.message == WM_FILES {
             warp(with_ctx(Ctx::files_told).flatten());
+            continue;
+        }
+        if msg.hwnd.is_null() && msg.message == WM_PRESS {
+            put_press_again();
             continue;
         }
         if msg.hwnd.is_null() && msg.message == WM_LONE_MODIFIER {

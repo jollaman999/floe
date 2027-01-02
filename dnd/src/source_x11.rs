@@ -274,6 +274,8 @@ enum Cmd {
     /// Told back once the decline went out (see [`X11Source::holding`]).
     Crossed(Option<SyncSender<()>>),
     EndDrag,
+    /// See [`DragSource::goes_on`].
+    GoesOn,
 }
 
 /// The X11 drag source; see the module comment.
@@ -391,6 +393,10 @@ impl DragSource for X11Source {
 
     fn end_drag(&mut self) {
         self.send(Cmd::EndDrag);
+    }
+
+    fn goes_on(&mut self, _paths: Vec<PathBuf>) {
+        self.send(Cmd::GoesOn);
     }
 
     fn catches_up(&self) -> bool {
@@ -1343,6 +1349,15 @@ impl Xdnd {
                         end_at = Some(Instant::now() + END_SETTLE);
                         let_go = held == 0;
                     }
+                    Ok(Cmd::GoesOn) => {
+                        declining = false;
+                        wl.back();
+                        if let Some(o) = &mut over {
+                            (o.asked, o.carried) = (false, false);
+                            self.ask(o, x11rb::CURRENT_TIME);
+                            self.status(o, o.uri_list);
+                        }
+                    }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => return,
                 }
@@ -1778,6 +1793,15 @@ impl Wl {
         if self.left.take().is_some_and(|(_, o)| o.reported) {
             on_files(Vec::new());
         }
+    }
+
+    /// The drag that went over with its files is back on the server and goes
+    /// on, as if it started now.
+    fn back(&mut self) {
+        self.started = self.started.map(|_| Instant::now());
+        self.carried = None;
+        self.crossed = None;
+        self.left = None;
     }
 
     /// The file list of a drag that went by the strips came: the hub has a

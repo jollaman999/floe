@@ -361,6 +361,14 @@ impl Watch {
         self.crossed = true;
     }
 
+    /// The cursor came back with the drag, which goes on here: told of on a
+    /// strip, or found there, it is a new one.
+    fn goes_on(&mut self) {
+        self.crossed = false;
+        self.over = false;
+        self.told();
+    }
+
     /// The cursor crossed from a client with the drag: what its button-up waits
     /// for, `None` when it need not. Before macOS told a strip of the drag, it
     /// would drop the files on the window they were over last.
@@ -3051,6 +3059,12 @@ mod imp {
                 }
                 end_on(cover, at);
             });
+        }
+
+        fn goes_on(&mut self, _paths: Vec<PathBuf>) {
+            if let Some(s) = &self.strips {
+                s.shared.watch().goes_on();
+            }
         }
 
         fn stop(&mut self) {

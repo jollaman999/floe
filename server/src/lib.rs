@@ -739,6 +739,9 @@ pub(crate) enum Event {
     /// To the hub: the drag that crossed as transfer `id` is over on the
     /// client side; the local drag has to end.
     DragEnded(u64),
+    /// The cursor came back with the button of that drag, of these files,
+    /// held: it goes on here.
+    DragBack(u64, Vec<PathBuf>),
     /// To the hub: the button of a drag that did not go over, and will not,
     /// may have gone up on a client; the local drag has to end.
     DragUnsent,
@@ -6997,6 +7000,15 @@ where
                         s.end_drag();
                     }
                 }
+                Event::DragBack(id, paths) => {
+                    log!("drag of copy {id:016x} is back: it goes on here");
+                    if self.own_drag.as_ref().is_some_and(|(o, _)| *o == id) {
+                        self.own_drag = None;
+                    }
+                    if let Some(s) = &mut self.source {
+                        s.goes_on(paths);
+                    }
+                }
                 Event::DragUnsent => {
                     if let Some(s) = &mut self.source {
                         s.end_unsent();
@@ -10753,6 +10765,10 @@ where
         self.drag.set_ender(Some(Box::new(move |id| {
             let _ = tx.send(id.map_or(Event::DragUnsent, Event::DragEnded));
         })));
+        let tx = self.tx.clone();
+        self.drag.set_returner(Box::new(move |id, paths| {
+            let _ = tx.send(Event::DragBack(id, paths));
+        }));
         let mut source = drag::open_source();
         match source.start(edges, self.drag.on_files()) {
             Ok(()) => self.source = Some(source),

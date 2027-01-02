@@ -48,7 +48,7 @@ impl DragSource for NoSource {
 pub(crate) fn open_source() -> Box<dyn DragSource> {
     #[cfg(windows)]
     {
-        Box::new(dnd::WinSource::new(crate::log_line))
+        Box::new(dnd::WinSource::new(crate::log_line).pressing(crate::win::press_again))
     }
     #[cfg(target_os = "linux")]
     {
@@ -91,11 +91,17 @@ struct Inner {
     /// The drag that crossed last while the local system's drag of it
     /// lives on (until [`DragState::end_local`]).
     local: Option<u64>,
+    /// The files of that one.
+    files: Vec<PathBuf>,
 }
 
 /// Told the transfer id of a crossed drag that is over on the client side, or
 /// `None` for one that never went over ([`DragState::end_unsent`]).
 pub(crate) type Ender = Box<dyn Fn(Option<u64>) + Send + Sync>;
+
+/// Told the files of a crossed drag that goes on on the server
+/// ([`DragState::goes_on`]).
+pub(crate) type Returner = Box<dyn Fn(u64, Vec<PathBuf>) + Send + Sync>;
 
 /// Called as the source reports a file drag over an edge, on the source's
 /// thread; see [`DragState::wake_with`]. Must not wait.
@@ -120,6 +126,7 @@ pub(crate) struct DragState {
     inner: Mutex<Inner>,
     starter: Mutex<Option<Starter>>,
     ender: Mutex<Option<Ender>>,
+    returner: Mutex<Option<Returner>>,
     /// The source's, to hear of a press.
     stir: Mutex<Option<Stir>>,
     approach: Mutex<Approach>,
@@ -217,6 +224,11 @@ impl DragState {
         *lock(&self.ender) = ender;
     }
 
+    /// Tells `returner` from now on when a crossed drag goes on here.
+    pub fn set_returner(&self, returner: Returner) {
+        *lock(&self.returner) = Some(returner);
+    }
+
     /// The crossed drag whose local drag is not over yet.
     pub fn local(&self) -> Option<u64> {
         lock(&self.inner).local
@@ -231,6 +243,22 @@ impl DragState {
         if let Some(e) = lock(&self.ender).as_ref() {
             e(Some(id));
         }
+    }
+
+    /// The cursor came back with the button of the crossed drag held: it goes
+    /// on here, in place of [`DragState::end_local`], and can cross again.
+    /// False when there is none, or nobody to tell.
+    pub fn goes_on(&self) -> bool {
+        let returner = lock(&self.returner);
+        let mut inner = lock(&self.inner);
+        let (Some(tell), Some(id)) = (returner.as_ref(), inner.local) else {
+            return false;
+        };
+        inner.local = None;
+        let files = std::mem::take(&mut inner.files);
+        drop(inner);
+        tell(id, files);
+        true
     }
 
     /// The button of a drag that did not go over, and will not, may have gone
@@ -253,13 +281,14 @@ impl DragState {
         }
         let id = {
             let starter = lock(&self.starter);
-            (starter.as_ref()?)(paths)?
+            (starter.as_ref()?)(paths.clone())?
         };
         let mut inner = lock(&self.inner);
         // The drag is the client's now; a new one has to reach an edge again.
         inner.paths = None;
         inner.crossed = Some(id);
         inner.local = Some(id);
+        inner.files = paths;
         self.over.store(false, Ordering::Release);
         self.called_off.store(false, Ordering::Release);
         Some(Msg::DragFiles {
@@ -761,6 +790,29 @@ mod tests {
         d.end_local();
         d.end_local();
         assert_eq!(*lock(&ended), [5]);
+    }
+
+    #[test]
+    fn a_crossed_drag_goes_on_or_is_over_never_both() {
+        let d = DragState::new();
+        let (ended, back) = (Arc::new(Mutex::new(Vec::new())), Arc::default());
+        {
+            let ended = ended.clone();
+            d.set_ender(Some(Box::new(move |id| lock(&ended).extend(id))));
+        }
+        d.set_starter(Some(Box::new(|_| Some(5))));
+        d.set_files(paths(&["x"]));
+        assert!(d.cross().is_some());
+        assert!(!d.goes_on(), "nobody to tell");
+        {
+            let back: Arc<Mutex<Vec<_>>> = Arc::clone(&back);
+            d.set_returner(Box::new(move |id, files| lock(&back).push((id, files))));
+        }
+        assert!(d.goes_on());
+        assert!(!d.goes_on());
+        d.end_local();
+        assert!(lock(&ended).is_empty());
+        assert_eq!(*lock(&back), [(5, paths(&["x"]))]);
     }
 
     #[test]

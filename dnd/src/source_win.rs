@@ -9,7 +9,11 @@
 //! must end without a drop: the button-up goes to the client, so Windows would
 //! keep dragging here. [`WinSource::crossed`] posts Escape to the thread that
 //! runs the drag (found with `CoGetCallerTID` in `DragEnter`), which cancels
-//! it, and the strips refuse it until then.
+//! it, and the strips refuse it until then. A cursor that comes back with the
+//! button held finds no drag to take up again: [`WinSource::goes_on`] drags
+//! the same files anew from this process
+//! ([`drag_again`](crate::sink_win::drag_again)), which the strips report
+//! like any other drag.
 //!
 //! The strips show only while a button is down (looked at every
 //! [`POLL_MS`] while one may be, see [`poll_every`], and at once as the
@@ -62,6 +66,13 @@ const HELD_NEAR: Duration = Duration::from_millis(30);
 /// How long [`WinSource::stop`] waits for the strip thread, which may be
 /// asking a slow network folder about a drag's files.
 const STOP_WAIT: Duration = Duration::from_secs(1);
+
+/// How long [`WinSource::goes_on`] waits for the drag it takes the place of
+/// to let go of the mouse, and how often it looks.
+#[cfg(windows)]
+const GONE_WAIT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const GONE_EVERY: Duration = Duration::from_millis(5);
 
 const DROPEFFECT_NONE: u32 = 0;
 const DROPEFFECT_COPY: u32 = 1;
@@ -285,8 +296,8 @@ mod imp {
     use windows_sys::core::{BOOL, GUID, HRESULT};
 
     use super::{
-        HELD_NEAR, POLL_MS, Press, STOP_WAIT, effect, hold_strips, join_within, near_strip,
-        poll_every, press, raise_again, report, strips, want_strips,
+        GONE_EVERY, GONE_WAIT, HELD_NEAR, POLL_MS, Press, STOP_WAIT, effect, hold_strips,
+        join_within, near_strip, poll_every, press, raise_again, report, strips, want_strips,
     };
     use crate::source::{DragSource, Edge, NEAR_BORDER, OnFiles};
     use crate::{Log, Rect};
@@ -295,6 +306,8 @@ mod imp {
     const WM_CROSSED: u32 = WM_APP + 1;
     /// Posted to the strip thread: a button may be down soon.
     const WM_STIR: u32 = WM_APP + 2;
+    /// Posted to the strip thread: the drag that crossed goes on here.
+    const WM_BACK: u32 = WM_APP + 3;
     /// Largest `CF_HDROP` read.
     const HDROP_MAX: usize = 16 << 20;
 
@@ -320,6 +333,10 @@ mod imp {
         ended: mpsc::Receiver<()>,
     }
 
+    /// Has the button of a drag that is back put in down under the cursor.
+    /// Sets the flag when it is not, and when Escape calls that drag off.
+    pub type Presses = fn(Arc<AtomicBool>);
+
     /// The Windows [`DragSource`].
     pub struct WinSource {
         shared: Arc<Shared>,
@@ -327,6 +344,11 @@ mod imp {
         log: Log,
         /// Strips stay up after a crossing until the buttons are up.
         hold: bool,
+        /// See [`WinSource::pressing`].
+        presses: Option<Presses>,
+        /// Calls off the drag begun last by [`DragSource::goes_on`], as it
+        /// crosses.
+        again: Option<Arc<AtomicBool>>,
     }
 
     impl WinSource {
@@ -336,6 +358,8 @@ mod imp {
                 worker: None,
                 log,
                 hold: false,
+                presses: None,
+                again: None,
             }
         }
 
@@ -347,6 +371,14 @@ mod imp {
             let mut s = WinSource::new(log);
             s.hold = true;
             s
+        }
+
+        /// For a server, which has Windows let go of the button of a drag
+        /// that crosses: one that comes back goes on here
+        /// ([`DragSource::goes_on`]), from a press put in by `presses`.
+        pub fn pressing(mut self, presses: Presses) -> WinSource {
+            self.presses = Some(presses);
+            self
         }
 
         /// The monitors in the order [`Edge::server_monitor`] numbers them
@@ -405,6 +437,9 @@ mod imp {
 
         fn crossed(&mut self) {
             self.shared.crossed.store(true, Ordering::SeqCst);
+            if let Some(crossed) = self.again.take() {
+                crossed.store(true, Ordering::SeqCst);
+            }
             if let Some(w) = &self.worker {
                 // SAFETY: plain call; the thread may have ended, then it fails.
                 unsafe { PostThreadMessageW(w.thread_id, WM_CROSSED, 0, 0) };
@@ -427,6 +462,52 @@ mod imp {
             }
         }
 
+        fn goes_on(&mut self, paths: Vec<PathBuf>) {
+            let strips = self.worker.as_ref().map(|w| w.thread_id);
+            let (Some(strips), Some(presses)) = (strips, self.presses) else {
+                return self.end_drag();
+            };
+            let before = self.shared.source_thread.swap(0, Ordering::SeqCst);
+            let (crossed, off): (Arc<AtomicBool>, Arc<AtomicBool>) = Default::default();
+            self.again = Some(crossed.clone());
+            let (shared, log) = (self.shared.clone(), self.log);
+            let drag = move || {
+                let until = Instant::now() + GONE_WAIT;
+                while before != 0 && !capture_of(before).is_null() {
+                    if Instant::now() >= until {
+                        log(format_args!(
+                            "file drag: the drag before still has the mouse: it does not go on \
+                             here"
+                        ));
+                        return;
+                    }
+                    thread::sleep(GONE_EVERY);
+                }
+                // Such as those an archive was unpacked to for the drag only.
+                if !paths.iter().all(|p| p.exists()) {
+                    log(format_args!(
+                        "file drag: its files are there no more: it does not go on here"
+                    ));
+                    return;
+                }
+                shared.crossed.store(false, Ordering::SeqCst);
+                if !shared.stopped.load(Ordering::SeqCst) {
+                    // SAFETY: plain call; the thread may have ended, then it
+                    // fails.
+                    unsafe { PostThreadMessageW(strips, WM_BACK, 0, 0) };
+                }
+                let press = Box::new({
+                    let off = off.clone();
+                    move || presses(off)
+                });
+                crate::sink_win::drag_again(&paths, press, [crossed, off], log);
+            };
+            let started = thread::Builder::new().name("drag-again".into()).spawn(drag);
+            if let Err(e) = started {
+                (self.log)(format_args!("file drag: it does not go on here: {e}"));
+            }
+        }
+
         fn stop(&mut self) {
             if let Some(w) = self.worker.take() {
                 self.shared.stopped.store(true, Ordering::SeqCst);
@@ -442,20 +523,25 @@ mod imp {
         }
     }
 
+    /// The window of thread `tid` that has the mouse capture; null for none.
+    fn capture_of(tid: u32) -> HWND {
+        let mut gui: GUITHREADINFO = unsafe { zeroed() };
+        gui.cbSize = size_of::<GUITHREADINFO>() as u32;
+        // SAFETY: `gui` is a GUITHREADINFO with its size set.
+        if unsafe { GetGUIThreadInfo(tid, &mut gui) } != 0 {
+            gui.hwndCapture
+        } else {
+            null_mut()
+        }
+    }
+
     /// Ends the OLE drag that thread `tid` runs, as Escape would: `DoDragDrop`
     /// looks at the keyboard messages of its own thread, and its drop source
     /// then cancels, so nothing is dropped on any window. Posted to the window
     /// holding the mouse capture (the drag's), else to the thread unless
     /// `only_captured`.
     fn cancel_drag(tid: u32, only_captured: bool, log: Log) {
-        let mut gui: GUITHREADINFO = unsafe { zeroed() };
-        gui.cbSize = size_of::<GUITHREADINFO>() as u32;
-        // SAFETY: `gui` is a GUITHREADINFO with its size set.
-        let capture = if unsafe { GetGUIThreadInfo(tid, &mut gui) } != 0 {
-            gui.hwndCapture
-        } else {
-            null_mut()
-        };
+        let capture = capture_of(tid);
         if capture.is_null() && only_captured {
             return;
         }
@@ -827,6 +913,10 @@ mod imp {
                         {
                             every = next;
                         }
+                        continue;
+                    }
+                    if msg.hwnd.is_null() && msg.message == WM_BACK {
+                        strips.armed = true;
                         continue;
                     }
                     if msg.hwnd.is_null() && msg.message == WM_CROSSED {

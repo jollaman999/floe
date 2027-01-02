@@ -53,6 +53,11 @@
 //! in ([`served`]), so that the copy does not stay for good; a copy
 //! Explorer reads after that is not found. A drop nothing took has its
 //! placeholders removed at once ([`clip::files::cloud_win::unwanted`]).
+//!
+//! The server's own drag that comes back from a client is begun anew here
+//! too ([`drag_again`]): of the files where they are, and from a press put in
+//! for the button the user still holds. Explorer copies them, also where it
+//! would move those of its own drag, unless Shift asks it to move them.
 
 #[cfg(windows)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -281,6 +286,8 @@ fn served(ended: bool, shared: bool, in_for: Option<Duration>) -> Option<Served>
 
 #[cfg(windows)]
 pub use imp::WinSink;
+#[cfg(windows)]
+pub(crate) use imp::drag_again;
 
 #[cfg(windows)]
 mod imp {
@@ -314,7 +321,7 @@ mod imp {
     use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Ole::{
-        CF_HDROP, DROPEFFECT_COPY, DoDragDrop, OleInitialize, OleUninitialize,
+        CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, DoDragDrop, OleInitialize, OleUninitialize,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, GetCapture, SetCapture, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -424,6 +431,8 @@ mod imp {
         took: Cell<u32>,
         /// The button had gone up before the drag loop had the mouse.
         early: Cell<bool>,
+        /// Whether the target told last takes the files.
+        takes: Cell<bool>,
     }
 
     impl Dropped {
@@ -498,6 +507,7 @@ mod imp {
                 grip: self.grip.clone(),
                 own: self.own,
                 waits,
+                press: None,
             };
             let thread = thread::Builder::new()
                 .name("drag-sink".into())
@@ -885,6 +895,44 @@ mod imp {
         own: bool,
         /// See [`DropSource::waits`].
         waits: Option<Arc<AtomicBool>>,
+        /// Asks for the press once the grip is there; without it, the core
+        /// puts it in.
+        press: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    /// Drags `paths`, the user's own files, as if the drag had begun on this
+    /// computer; returns once it is over. For a drag that Windows was told to
+    /// call off, which cannot be taken up again. `press` has the button put
+    /// in down under the cursor. The flags call the drag off: `crossed` as it
+    /// went over to a client again, `off` with its button still the server's.
+    pub(crate) fn drag_again(
+        paths: &[PathBuf],
+        press: Box<dyn FnOnce() + Send>,
+        [crossed, off]: [Arc<AtomicBool>; 2],
+        log: Log,
+    ) {
+        let paths = paths.iter().map(|p| p.to_string_lossy().into_owned());
+        let (follows, _follows) = mpsc::channel();
+        let told = Told {
+            follows,
+            grip: Arc::default(),
+            own: false,
+            waits: None,
+            press: Some(press),
+        };
+        let (ready, began) = mpsc::sync_channel(1);
+        drag_thread(
+            Offer::Paths(paths.collect()),
+            [crossed, off],
+            Arc::default(),
+            told,
+            ready,
+            log,
+            &Kept::default(),
+        );
+        if let Ok(Err(e)) = began.try_recv() {
+            log(format_args!("file drag: it does not go on here: {e}"));
+        }
     }
 
     fn drag_thread(
@@ -904,6 +952,7 @@ mod imp {
         }
         let picture = Picture::of(&offer);
         let placed = matches!(offer, Offer::Placed { .. });
+        let own = told.press.is_some();
         let made = (|| -> Result<_, String> {
             let preferred = format(wide("Preferred DropEffect").as_ptr())?;
             let copy = (preferred, DROPEFFECT_COPY.to_le_bytes().to_vec());
@@ -964,6 +1013,9 @@ mod imp {
         };
         let _ = ready.send(Ok(()));
         PRESSED.with(|p| p.set(0));
+        if let Some(press) = told.press {
+            press();
+        }
         let pressed = wait_press(&called_off);
         // Called off right after the press went in, which the grip has.
         let mut up_comes = pressed.is_none() && grip_pressed(grip);
@@ -981,7 +1033,7 @@ mod imp {
             let dropped = Rc::new(Dropped::default());
             let follows = Some((told.follows, told.own));
             let source = DropSource::create(
-                cancelled,
+                cancelled.clone(),
                 taking,
                 dropped.clone(),
                 follows,
@@ -994,16 +1046,20 @@ mod imp {
                 DoDragDrop(
                     data.as_raw(),
                     source as *mut c_void,
-                    DROPEFFECT_COPY,
+                    // To copy is what the data object prefers.
+                    DROPEFFECT_COPY | if own { DROPEFFECT_MOVE } else { 0 },
                     &mut effect,
                 )
             };
-            if hr == DRAGDROP_S_CANCEL {
+            // Gone over to a client again, its button-up does not come here.
+            if hr == DRAGDROP_S_CANCEL && !(own && cancelled.load(Ordering::SeqCst)) {
                 up_comes = true;
                 take_mouse(grip);
             }
             let taken = match hr {
-                DRAGDROP_S_DROP if effect != 0 => {
+                // None is told of files the target moved itself. One that
+                // wants them deleted after it copied them is not heeded.
+                DRAGDROP_S_DROP if effect != 0 || own && dropped.takes.get() => {
                     log(format_args!("file drag: dropped {items} item(s)"));
                     landed.landed(true);
                     true
@@ -1510,6 +1566,7 @@ mod imp {
                 told.set(told.get() + 1);
                 took.set(took.get() + u32::from(effect != 0));
             }
+            me.dropped.takes.set(effect != 0);
             me.taking.set(Some(effect != 0));
             DRAGDROP_S_USEDEFAULTCURSORS
         }

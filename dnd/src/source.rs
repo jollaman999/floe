@@ -321,10 +321,19 @@ pub trait DragSource: Send {
 
     /// The drag that crossed is over on the client side: its button went
     /// up there (the drop), it was called off there or here, or the cursor
-    /// came back. The source ends the local drag by declining it on its own
-    /// drop target, never letting it fall onto another window. Called once
-    /// per crossed drag.
+    /// came back without its button. The source ends the local drag by
+    /// declining it on its own drop target, never letting it fall onto
+    /// another window. Called once per crossed drag.
     fn end_drag(&mut self);
+
+    /// The cursor came back from the client with the button of the drag that
+    /// crossed, of `paths`, still held: that drag goes on here, and is
+    /// reported again at an edge as a new one. In place of `end_drag`, which
+    /// it is by default, for a source that cannot go on with it.
+    fn goes_on(&mut self, paths: Vec<PathBuf>) {
+        let _ = paths;
+        self.end_drag();
+    }
 
     /// The button went up on a client and no drag went over, nor will: one the
     /// source knows to have been on an edge as the
