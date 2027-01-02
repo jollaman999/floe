@@ -269,6 +269,11 @@ const REST: Duration = Duration::from_millis(300);
 #[cfg(any(target_os = "macos", test))]
 const HUNG: Duration = Duration::from_secs(1);
 
+/// From the button-up until a drag that did not end is stuck: longer than
+/// macOS waits for a program that hangs ([`HUNG`]).
+#[cfg(any(target_os = "macos", test))]
+const STUCK: Duration = Duration::from_secs(20);
+
 /// Whether the mouse, last seen at `p`, is at `at`.
 #[cfg(any(target_os = "macos", test))]
 fn there(p: (f64, f64), at: (f64, f64)) -> bool {
@@ -388,6 +393,13 @@ impl Moves {
     fn taken_later(&self, now: Instant) -> bool {
         let at = self.lock().let_go_at;
         at.is_some_and(|t| now.saturating_duration_since(t) >= HUNG)
+    }
+
+    /// The drag goes on `now`: whether it was let go, and macOS may still wait
+    /// for what it was let go over, rather than it being [`STUCK`].
+    fn waited_for(&self, now: Instant) -> bool {
+        let at = self.lock().let_go_at;
+        at.is_some_and(|t| now.saturating_duration_since(t) < STUCK)
     }
 
     /// The loop saw no move since its button-up, which is one as well, though
@@ -2490,6 +2502,20 @@ mod imp {
         on_main_after(END_AGAIN, move || end_last(tries + 1, then));
     }
 
+    /// Calls `then` once the last drag is over, or [`HUNG`] after its button
+    /// went up, with whether macOS still waits for the program it was let go
+    /// over: another drag would take the files from that one.
+    fn after_last(then: impl FnOnce(bool) + Send + 'static) {
+        let cancelled = CURRENT.with(|c| c.borrow().as_ref().is_some_and(|c| c.cancelled));
+        let now = Instant::now();
+        let waits = RUNNING.get() && !cancelled && MOVES.waited_for(now);
+        if waits && !MOVES.taken_later(now) {
+            on_main_after(END_AGAIN, move || after_last(then));
+        } else {
+            then(waits);
+        }
+    }
+
     /// Posts mouse events of these types where the cursor is.
     fn post_moves(types: &[u32]) {
         // SAFETY: plain calls; the events are let go of here and in `post`.
@@ -2635,12 +2661,17 @@ mod imp {
             let abandoned = Arc::new(AtomicBool::new(false));
             {
                 let (abandoned, off) = (abandoned.clone(), self.off.clone());
-                on_main(move || {
+                let begins = move |last_waits: bool| {
                     if abandoned.load(Ordering::Acquire) {
                         return;
                     }
                     if off.load(Ordering::Acquire) {
                         let _ = tx.send(Err("called off".into()));
+                        return;
+                    }
+                    if last_waits {
+                        let why = "the last one waits for a program that hangs";
+                        let _ = tx.send(Err(why.into()));
                         return;
                     }
                     // The core has the last drag as over: one that goes on is
@@ -2655,7 +2686,8 @@ mod imp {
                             }
                         }
                     });
-                });
+                };
+                on_main(move || after_last(begins));
             }
             let r = rx.recv_timeout(BEGIN_WAIT).or_else(|e| {
                 if !MAIN_RAN.load(Ordering::Acquire) {
@@ -3332,6 +3364,19 @@ mod tests {
         moves.saw(at, || 1);
         thread::sleep(REST);
         moves
+    }
+
+    #[test]
+    fn a_drag_let_go_lately_is_not_stuck() {
+        let moves = Moves::new();
+        moves.next();
+        let now = Instant::now();
+        assert!(!moves.waited_for(now), "its button is not up");
+        moves.lets_go(false);
+        assert!(moves.waited_for(now + HUNG * 16), "macOS waits that long");
+        assert!(!moves.waited_for(Instant::now() + STUCK));
+        moves.next();
+        assert!(!moves.waited_for(now), "another drag");
     }
 
     #[test]
