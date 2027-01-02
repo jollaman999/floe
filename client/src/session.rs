@@ -8771,14 +8771,16 @@ mod tests {
                 }
             }
         });
-        // Past the ones that go out soon after one another.
-        let first: u64 = KEEPALIVE_FIRST.iter().sum();
-        let until = Instant::now() + Duration::from_millis(first) + KEEPALIVE_EVERY * 2;
-        let mut last = Instant::now();
-        while Instant::now() < until {
-            udp.recv_from(&mut buf)
-                .unwrap_or_else(|e| panic!("no keepalive for {:?}: {e}", last.elapsed()));
-            last = Instant::now();
+        // The ones that go out soon after one another, and the next one: all
+        // of them before this side ends the connection, the server being silent.
+        for _ in 0..=KEEPALIVE_FIRST.len() {
+            let waited = Instant::now();
+            while udp
+                .recv_from(&mut buf)
+                .unwrap_or_else(|e| panic!("no keepalive for {:?}: {e}", waited.elapsed()))
+                .1
+                != motion
+            {}
         }
         let started = Instant::now();
         let closer = thread::spawn(move || conn.close());
