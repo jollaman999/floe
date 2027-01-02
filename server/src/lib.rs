@@ -4735,6 +4735,8 @@ fn punch_loop(socket: UdpSocket, punchers: Punchers, stop: Arc<AtomicBool>) {
             }
             if m.y & KEEPALIVE_OWN != 0 {
                 pulse.own_at = Some(now);
+                #[cfg(test)]
+                lock(&VOUCHED_LAST).insert(src, now);
                 pulse.own_from.get_or_insert(now);
                 again = std::mem::take(&mut pulse.own_lapsed);
             }
@@ -6503,6 +6505,11 @@ const MAX_EARLY_FILES: usize = 16;
 /// front at a client, with the file it keeps the input helpers' keys in.
 #[cfg(test)]
 static HEARD: Mutex<Vec<(std::path::PathBuf, Instant)>> = Mutex::new(Vec::new());
+
+/// When a server got the last keepalive that vouches ([`KEEPALIVE_OWN`]) from
+/// each address.
+#[cfg(test)]
+static VOUCHED_LAST: Mutex<BTreeMap<SocketAddr, Instant>> = Mutex::new(BTreeMap::new());
 
 /// Where a test stops a hub: as a keepalive vouches again
 /// ([`Event::VouchesAgain`]), or before it hears that a helper said that another
@@ -20375,17 +20382,29 @@ mod tests {
             Prompt,
             /// A UAC prompt came and went: it says so, and that it is over.
             CameAndWent,
+            /// A UAC prompt comes once the user's Floe has the input, and the hub
+            /// gets to that only after some more was typed.
+            PromptLate,
             /// It is kept from running a moment after it hung.
             Starved,
+            /// It is once the user's Floe has the input.
+            StarvedLate,
         }
-        for then in [Then::Says, Then::Prompt, Then::CameAndWent, Then::Starved] {
-            let (script, addr, watch, _pins) = placed_a_keeping(&format!("fast-{then:?}"));
+        for then in [
+            Then::Says,
+            Then::Prompt,
+            Then::CameAndWent,
+            Then::PromptLate,
+            Then::Starved,
+            Then::StarvedLate,
+        ] {
+            let (script, addr, watch, pins) = placed_a_keeping(&format!("fast-{then:?}"));
             let held = Identity::generate().unwrap();
             let u = hello(addr, "a", 1920, 1080);
             wait_for("the client", || watch.get().clients.len() == 1);
             let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
             let (user, _user_say) = answering_own(u);
-            let (h, _socket, says_own) = proved_helper(addr, &held, true);
+            let (h, socket, says_own) = proved_helper(addr, &held, true);
             let (mut reader, writer) = h.split();
             let writer = Mutex::new(writer);
             let tell = |m: Msg| lock(&writer).send(&m).unwrap();
@@ -20414,47 +20433,135 @@ mod tests {
                 thread::sleep(PING_QUICK * 3);
                 stopped.store(true, Ordering::Release);
                 let since = Instant::now();
-                let mut sent = Vec::new();
-                let mut told = false;
+                let (mut sent, mut sent_at) = (Vec::new(), Vec::new());
+                let (mut told, mut over) = (false, None);
+                let (mut knows, mut hub_waits) = (None, None);
+                let tells_at = match then {
+                    Then::PromptLate | Then::StarvedLate => HANG * 2,
+                    _ => Duration::from_millis(150),
+                };
                 while since.elapsed() < Duration::from_millis(1800) {
-                    let code = 16 + sent.len() as u32 / 2 % 10;
+                    let code = 30 + sent.len() as u32 / 2 % 50;
                     let down = sent.len() % 2 == 0;
+                    sent_at.push(Instant::now());
                     script.send(Input::Key(0x100 + code, code, down)).unwrap();
                     script.send(Input::Raw(1, 0)).unwrap();
                     sent.push((code, down));
                     thread::sleep(Duration::from_millis(20));
-                    if since.elapsed() > Duration::from_millis(150) && !told {
+                    let waited = knows.is_some_and(|at: Instant| at.elapsed() > PING_QUICK);
+                    hub_waits.take_if(|_| waited);
+                    if since.elapsed() > tells_at && !told {
                         told = true;
                         match then {
                             Then::Says => {}
                             Then::Prompt => tell(note(HelperNote::Own(false))),
                             Then::CameAndWent => {
                                 tell(note(HelperNote::Own(false)));
+                                over = Some(Instant::now());
                                 tell(note(HelperNote::Own(true)));
                             }
-                            Then::Starved => says_own.store(-1, Ordering::Release),
+                            Then::PromptLate => {
+                                let (there, is_there) = mpsc::channel();
+                                let (go_on, goes_on) = mpsc::channel::<()>();
+                                let stop = (pins.0.clone(), StopsAt::Other, there, goes_on);
+                                lock(&STOPS).push(stop);
+                                tell(note(HelperNote::Own(false)));
+                                is_there.recv_timeout(Duration::from_secs(5)).unwrap();
+                                (knows, hub_waits) = (Some(Instant::now()), Some(go_on));
+                            }
+                            Then::Starved | Then::StarvedLate => {
+                                says_own.store(-1, Ordering::Release);
+                            }
                         }
                     }
                 }
+                drop(hub_waits);
                 let (ended, mut got) = (Instant::now(), Vec::new());
-                loop {
-                    got.extend(all_within(&user, 300).iter().flat_map(keys_in));
-                    let all = together(&got, &lock(&by_helper), &sent);
-                    if all || ended.elapsed() > HANDS_ON {
-                        break;
+                // The word holds that long after the last keepalive, and the hub
+                // may look a moment later.
+                let holds = QUIET + Duration::from_millis(20);
+                let lapses = || lock(&VOUCHED_LAST)[&socket.local_addr().unwrap()] + holds;
+                // What is typed on the prompt, or with the word gone, goes nowhere
+                // while the input is at the user's Floe still: it may be of a
+                // password. So does one the server had yet to take by then.
+                let all_but_those = |got: &[(u32, bool)], by_helper: &[(u32, bool)]| {
+                    let mut sent = sent.clone();
+                    let knows = match then {
+                        Then::StarvedLate => Some(lapses() - holds + QUIET),
+                        _ => knows,
+                    };
+                    if let Some(knows) = knows {
+                        let n = sent_at.iter().take_while(|&&at| at < knows).count();
+                        let nowhere = |k: &&(u32, bool)| !got.contains(k) && !by_helper.contains(k);
+                        // The first may be a release that is the user's Floe's yet.
+                        let mut near = n.saturating_sub(1)..=n + 1;
+                        let n = near.find(|&i| sent.get(i).is_some_and(|k| nowhere(&k)));
+                        if let Some(n) = n {
+                            let more = sent[n..].iter().take_while(nowhere).count();
+                            sent.drain(n..n + more);
+                        }
+                    }
+                    sent
+                };
+                let mut first = None;
+                // On a slow machine the first were too old as the user's Floe
+                // got the input, or the helper's word did not hold for them:
+                // those are the helper's alone.
+                let fits = |got: &[(u32, bool)], first: Option<Instant>| {
+                    let held = says_own.held(since, Instant::now());
+                    let its = |at: &&Instant| {
+                        first.is_some_and(|first| !held || first - **at > LATE_MOST)
+                    };
+                    let most = sent_at.iter().take_while(its).count();
+                    let by_helper = lock(&by_helper);
+                    let sent = all_but_those(got, &by_helper);
+                    let from = |&n: &usize| {
+                        by_helper.starts_with(&sent[..n]) && together(got, &by_helper, &sent[n..])
+                    };
+                    (0..=most).find(from)
+                };
+                while fits(&got, first).is_none() && ended.elapsed() <= HANDS_ON {
+                    let until = Instant::now() + Duration::from_millis(300);
+                    let left = || until.saturating_duration_since(Instant::now());
+                    while let Ok((came, Ok(m))) = user.recv_timeout(left()) {
+                        let keys = keys_in(&m);
+                        if !keys.is_empty() {
+                            first.get_or_insert(came);
+                        }
+                        got.extend(keys);
                     }
                 }
                 let held = says_own.held(since, Instant::now());
                 let _ = lock(&writer).shutdown();
-                go_together(&got, &lock(&by_helper), &sent);
-                match then {
-                    Then::Says if held => assert_eq!(got, sent, "{then:?}"),
-                    Then::Says => {}
-                    // Nor what comes after those typed on the prompt: the
-                    // helper has them yet to put in.
-                    Then::CameAndWent | Then::Prompt | Then::Starved => {
-                        assert_eq!(got, [], "{then:?}");
+                let gone = fits(&got, first).unwrap_or(0);
+                let all = all_but_those(&got, &lock(&by_helper));
+                go_together(&got, &lock(&by_helper), &all[gone..]);
+                if then == Then::Says {
+                    if held {
+                        assert_eq!(got, sent[gone..], "{then:?}");
                     }
+                    return;
+                }
+                // No key that was pressed once the server knew of the prompt, until
+                // it was over, or once the last word of the helper held no more.
+                let heard = lock(&HEARD).iter().find(|h| h.0 == pins.0).map(|h| h.1);
+                let heard = knows.or(heard);
+                let not_own = |at: Instant| match then {
+                    Then::Starved | Then::StarvedLate => at > lapses(),
+                    _ => at > heard.unwrap() && over.is_none_or(|over| at < over),
+                };
+                let typed = sent.iter().zip(&sent_at);
+                let theirs: Vec<_> = typed
+                    .filter(|k| k.0.1 && not_own(*k.1))
+                    .map(|k| *k.0)
+                    .collect();
+                let leaked: Vec<_> = got.iter().filter(|k| theirs.contains(k)).collect();
+                assert!(leaked.is_empty(), "{then:?}: {leaked:?}");
+                // Nor the others, which the helper has yet to put in. But where the
+                // machine stood still the input was the user's Floe's before.
+                let still = sent_at.windows(2).any(|w| w[1] - w[0] > QUIET / 2);
+                if !still && !matches!(then, Then::PromptLate | Then::StarvedLate) {
+                    assert_eq!(got, [], "{then:?}");
                 }
             });
         }
