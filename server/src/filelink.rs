@@ -283,6 +283,8 @@ pub(crate) fn incoming_root() -> Option<PathBuf> {
     match root {
         Some(root) => {
             clip::files::clean_stale(&root, clip::files::STALE_AFTER);
+            #[cfg(not(test))]
+            clip::files::clean_stale_later(&root);
             log!("received files go to {}", root.display());
             Some(root)
         }

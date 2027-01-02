@@ -24,7 +24,8 @@
 //! [`paste`]) once the clipboard no longer holds it and no paste reads it.
 //! Folders older than [`STALE_AFTER`], or never completed and left alone for
 //! [`UNFINISHED_AFTER`] (those of this computer at once after
-//! [`receiving_alone`]), go when the program starts ([`clean_stale`]).
+//! [`receiving_alone`]), go when the program starts ([`clean_stale`]); those
+//! of a run before that are newer then, later ([`clean_stale_later`]).
 //!
 //! There is no fixed limit on the size of a copy: the receiver takes one
 //! only when it leaves a margin free where it lands, and not over the
@@ -285,6 +286,46 @@ pub fn clean_stale(root: &Path, age: Duration) {
     clean(root, age, here);
 }
 
+/// Removes what [`clean_stale`] finds too new at the start of the program
+/// once it is [`STALE_AFTER`] old as well, as the program may run on for long:
+/// nothing else knows of a copy of a run before, such as one a drag dropped as
+/// paths that Floe ended too soon to remove. Of this process only once.
+pub fn clean_stale_later(root: &Path) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let (root, began) = (root.to_path_buf(), SystemTime::now());
+    ONCE.call_once(|| {
+        let spawned = thread::Builder::new()
+            .name("files-old".into())
+            .spawn(move || {
+                thread::sleep(STALE_AFTER);
+                clean_before(&root, began);
+            });
+        if let Err(e) = spawned {
+            note(&format!("old copies stay until the next start: {e}"));
+        }
+    });
+}
+
+/// Removes the complete copy folders in `root` last changed before `began`.
+fn clean_before(root: &Path, began: SystemTime) {
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        remove_old(&e, |t| t < began);
+    }
+}
+
+/// Removes `e` when it is the folder of a complete copy that is `old` by its
+/// last change.
+fn remove_old(e: &fs::DirEntry, old: impl FnOnce(SystemTime) -> bool) {
+    let copy = e.file_name().to_str().is_some_and(copy_name);
+    let changed = e.metadata().and_then(|m| m.modified());
+    let unfinished = || transfer::part_mark(&e.path()).exists();
+    let dir = || e.file_type().is_ok_and(|t| t.is_dir());
+    if copy && changed.is_ok_and(old) && dir() && !unfinished() {
+        note(&format!("removing old copy {}", e.path().display()));
+        transfer::remove_dir(&e.path());
+    }
+}
+
 /// [`clean_stale`]; copies never completed whose mark holds `here`, this
 /// computer's name when nothing else on it receives, go whatever their age.
 fn clean(root: &Path, age: Duration, here: Option<&str>) {
@@ -310,17 +351,7 @@ fn clean(root: &Path, age: Duration, here: Option<&str>) {
             transfer::remove_dir(&folder);
             continue;
         }
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|d| d > age);
-        let unfinished = || transfer::part_mark(&e.path()).exists();
-        if copy_name(name) && old && e.file_type().is_ok_and(|t| t.is_dir()) && !unfinished() {
-            note(&format!("removing old copy {}", e.path().display()));
-            transfer::remove_dir(&e.path());
-        }
+        remove_old(&e, |t| now.duration_since(t).is_ok_and(|d| d > age));
     }
 }
 
@@ -6616,6 +6647,30 @@ pub(crate) mod tests {
             dir.join("sub").join("f"),
             mark,
         ]
+    }
+
+    #[test]
+    fn copies_of_a_run_before_are_cleaned_while_the_next_one_runs() {
+        let t = TempDir::new("before");
+        let root = t.path();
+        let copy = |id| {
+            fs::create_dir_all(root.join(dir_name(id)).join("folder")).unwrap();
+            root.join(dir_name(id))
+        };
+        changed_ago(Duration::from_secs(600), &[copy(1)]);
+        unfinished(root, 2);
+        changed_ago(Duration::from_secs(600), &[root.join(dir_name(2))]);
+        // Too new at the start of the program.
+        clean_stale(root, STALE_AFTER);
+        assert!(root.join(dir_name(1)).exists());
+        let began = SystemTime::now() - Duration::from_secs(60);
+        // Received by this run, and perhaps still on the clipboard.
+        copy(3);
+        clean_before(root, began);
+        let mark = format!("{}.part", dir_name(2));
+        let mut left = vec![dir_name(2), mark, dir_name(3)];
+        left.sort();
+        assert_eq!(listing(root), left);
     }
 
     #[test]

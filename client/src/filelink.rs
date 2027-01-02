@@ -24,6 +24,7 @@ pub(crate) fn enable(link: &ClipLink) {
         return;
     };
     clip::files::clean_stale(&root, clip::files::STALE_AFTER);
+    clip::files::clean_stale_later(&root);
     log(format!("received files go to {}", root.display()));
     link.enable_files(root);
 }
