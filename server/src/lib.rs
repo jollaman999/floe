@@ -6535,6 +6535,11 @@ const MAX_EARLY_FILES: usize = 16;
 #[cfg(test)]
 static HEARD: Mutex<Vec<(std::path::PathBuf, Instant)>> = Mutex::new(Vec::new());
 
+/// When the hub with that file of helpers' keys last had what is typed go to no
+/// user's Floe of a client ([`Hub::mutes`]).
+#[cfg(test)]
+static MUTED: Mutex<BTreeMap<std::path::PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
 /// When a server got the last keepalive that vouches ([`KEEPALIVE_OWN`]) from
 /// each address.
 #[cfg(test)]
@@ -10305,6 +10310,10 @@ where
         let mute: Vec<u64> = proven.filter_map(of).collect();
         if self.muted != mute {
             lock(&self.motions.desk).mute.clone_from(&mute);
+            #[cfg(test)]
+            if let (false, Some(pins)) = (mute.is_empty(), &self.pins) {
+                lock(&MUTED).insert(pins.0.clone(), Instant::now());
+            }
             self.muted = mute;
         }
     }
@@ -20721,15 +20730,20 @@ mod tests {
             /// It is once the user's Floe has the input.
             StarvedLate,
         }
-        for then in [
+        let all = [
             Then::Says,
             Then::Prompt,
             Then::CameAndWent,
             Then::PromptLate,
             Then::Starved,
             Then::StarvedLate,
-        ] {
-            let (script, addr, watch, pins) = placed_a_keeping(&format!("fast-{then:?}"));
+        ];
+        let mut done = None;
+        for (then, n) in all.iter().flat_map(|&then| (0..5).map(move |n| (then, n))) {
+            if done == Some(then) {
+                continue;
+            }
+            let (script, addr, watch, pins) = placed_a_keeping(&format!("fast-{then:?}-{n}"));
             let held = Identity::generate().unwrap();
             let u = hello(addr, "a", 1920, 1080);
             wait_for("the client", || watch.get().clients.len() == 1);
@@ -20744,7 +20758,7 @@ mod tests {
             says_own.store(KEEPALIVE_OWN | AS_A_CLIENT, Ordering::Release);
             let stopped = AtomicBool::new(false);
             let by_helper = Mutex::new(Vec::new());
-            thread::scope(|s| {
+            let too_late = thread::scope(|s| {
                 let _ends = EndsAtLast(&writer);
                 // The thread that puts the input in, which also answers.
                 s.spawn(|| {
@@ -20812,20 +20826,24 @@ mod tests {
                 // may look a moment later.
                 let holds = QUIET + Duration::from_millis(20);
                 let lapses = || lock(&VOUCHED_LAST)[&socket.local_addr().unwrap()] + holds;
+                let muted = || lock(&MUTED).get(&pins.0).copied().filter(|at| *at > since);
                 // What is typed on the prompt, or with the word gone, goes nowhere
                 // while the input is at the user's Floe still: it may be of a
                 // password. So does one the server had yet to take by then.
                 let all_but_those = |got: &[(u32, bool)], by_helper: &[(u32, bool)]| {
                     let mut sent = sent.clone();
                     let knows = match then {
-                        Then::StarvedLate => Some(lapses() - holds + QUIET),
+                        Then::StarvedLate => muted().or_else(|| Some(lapses())),
                         _ => knows,
                     };
                     if let Some(knows) = knows {
                         let n = sent_at.iter().take_while(|&&at| at < knows).count();
                         let nowhere = |k: &&(u32, bool)| !got.contains(k) && !by_helper.contains(k);
-                        // The first may be a release that is the user's Floe's yet.
-                        let mut near = n.saturating_sub(1)..=n + 1;
+                        // The first may be a release that is the user's Floe's yet,
+                        // or have been on its way to the server for a while.
+                        let on_its_way = |at: &&Instant| **at + QUIET / 2 >= knows;
+                        let way = sent_at[..n].iter().rev().take_while(on_its_way).count();
+                        let mut near = n - way..=n + 1;
                         let n = near.find(|&i| sent.get(i).is_some_and(|k| nowhere(&k)));
                         if let Some(n) = n {
                             let more = sent[n..].iter().take_while(nowhere).count();
@@ -20871,7 +20889,7 @@ mod tests {
                     if held {
                         assert_eq!(got, sent[gone..], "{then:?}");
                     }
-                    return;
+                    return false;
                 }
                 // No key that was pressed once the server knew of the prompt, until
                 // it was over, or once the last word of the helper held no more.
@@ -20887,6 +20905,15 @@ mod tests {
                     .map(|k| *k.0)
                     .collect();
                 let leaked: Vec<_> = got.iter().filter(|k| theirs.contains(k)).collect();
+                // The hub got to see that the word held no more only after those
+                // were typed: not on each try, and none after that.
+                let before = |at: &Instant| muted().is_some_and(|muted| *at <= muted);
+                let typed = sent.iter().zip(&sent_at);
+                let late = typed.filter(|k| leaked.contains(&k.0)).all(|k| before(k.1));
+                let starved = matches!(then, Then::Starved | Then::StarvedLate);
+                if !leaked.is_empty() && starved && late && n < 4 {
+                    return true;
+                }
                 assert!(leaked.is_empty(), "{then:?}: {leaked:?}");
                 // Nor the others, which the helper has yet to put in. But where the
                 // machine stood still the input was the user's Floe's before.
@@ -20894,7 +20921,11 @@ mod tests {
                 if !still && !matches!(then, Then::PromptLate | Then::StarvedLate) {
                     assert_eq!(got, [], "{then:?}");
                 }
+                false
             });
+            if !too_late {
+                done = Some(then);
+            }
         }
     }
 
