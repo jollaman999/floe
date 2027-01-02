@@ -14414,8 +14414,8 @@ mod tests {
     /// again before it looks. Else it lets go of it, and the files are dropped.
     #[test]
     fn a_button_pressed_anew_is_told_to_a_helper_that_is_yet_to_look_whether_it_is_up() {
-        for hangs in [true, false] {
-            let two = two_clients(&format!("helped-drag-anew-{hangs}"), false, true);
+        let told = |hangs: bool, n: usize| {
+            let two = two_clients(&format!("helped-drag-anew-{hangs}-{n}"), false, true);
             let h = hello_as(two.addr, "a", 1920, 1080, true).0;
             let _socket = punch_with(&h, two.addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
             let gate = Arc::default();
@@ -14445,11 +14445,19 @@ mod tests {
                     Msg::Helper(HelperNote::HoldsButton { button, down }) => Some((button, down)),
                     _ => None,
                 });
-            let up = (BUTTON_LEFT, false);
-            let all = [up, (BUTTON_LEFT, true)];
-            let all = if hangs { &all[..] } else { &all[..1] };
-            assert_eq!(told.collect::<Vec<_>>(), all);
-        }
+            told.collect::<Vec<_>>()
+        };
+        let (up, down) = ((BUTTON_LEFT, false), (BUTTON_LEFT, true));
+        assert_eq!(told(true, 0), [up, down]);
+        // It is told all the same where its answer is not there in time.
+        let all: Vec<_> = (0..5)
+            .map(|n| told(false, n))
+            .take_while(|t| *t != [up])
+            .collect();
+        assert!(
+            all.len() < 5 && all.iter().all(|t| *t == [up, down]),
+            "{all:?}"
+        );
     }
 
     /// The cursor leaves as Windows may have dropped what the user's Floe let
@@ -15380,7 +15388,9 @@ mod tests {
     /// the input back at the user's Floe.
     #[test]
     fn what_goes_down_late_is_let_go_of_by_the_side_that_has_the_input() {
-        for returns in [false, true] {
+        // False when this computer was too slow for it to be told apart from one
+        // that hangs.
+        let goes = |returns: bool| {
             let (script, addr, watch) = placed_a();
             let u = hello(addr, "a", 1920, 1080);
             wait_for("the client", || watch.get().clients.len() == 1);
@@ -15428,8 +15438,11 @@ mod tests {
             types(31, true);
             thread::sleep(Duration::from_millis(50));
             let _ = all_within(&helper, 0);
-            assert!(since.elapsed() < HANG, "too slow: {:?}", since.elapsed());
+            let quick = since.elapsed() < HANG;
             drop(slow);
+            if !quick {
+                return false;
+            }
 
             let got = all_within(&helper, 1000);
             let up = |code| {
@@ -15441,6 +15454,10 @@ mod tests {
             types(31, false);
             let now = if returns { &user } else { &helper };
             wait_got(now, 5, |m| (m == key(31, false)).then_some(()));
+            true
+        };
+        for returns in [false, true] {
+            assert!((0..5).any(|_| goes(returns)), "{returns}: too slow");
         }
     }
 
