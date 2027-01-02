@@ -665,16 +665,18 @@ in the process list, where other users of the computer may see it.
   go of; it keeps and sends none of it. To lose none when that helper stops or
   hangs, the server keeps the keys and clicks the helper has yet to confirm, in
   memory only. Floe in your account gets none older than a second. Before it
-  gets any, the server asks it what is in front, and hands over none if a window
-  run as administrator, a UAC prompt or the lock screen came to the front since.
-  What was typed there goes only to the next helper, if that comes within about
-  a second, or a little later where it is connecting by then. Else it goes
-  nowhere. The helper tells Floe in your account only how many went in, not
-  which. If it hangs in the middle of a mouse button, that Floe watches the
-  mouse input of the computer until the helper gets on or is gone, to stop that
-  button from coming late; it keeps and sends none of it. A released Floe
-  installs or updates the helper only from a file that carries Floe's release
-  signature.
+  gets any, the server asks it what is in front, and hands over none if a
+  window run as administrator, a UAC prompt or the lock screen came to the
+  front since. What was typed there goes only to the next helper, if that comes
+  within about a second, or a little later where it is connecting by then. Else
+  it goes nowhere. While no helper runs, what you type goes to Floe in your
+  account, and so may some of what you type into such a window. Once the helper
+  is on, what you type there goes to it. The helper tells Floe in your account
+  only how many went in, not which. If it hangs in the middle of a mouse
+  button, that Floe watches the mouse input of the computer until the helper
+  gets on or is gone, to stop that button from coming late; it keeps and sends
+  none of it. A released Floe installs or updates the helper only from a file
+  that carries Floe's release signature.
 - **Locked server.** On Windows the cursor comes back as the server locks; on
   Linux (GNOME and KDE Plasma, which tell logind) and macOS at the next move
   or key there.
