@@ -13,7 +13,8 @@ pub struct Size {
     pub h: i32,
 }
 
-/// How far inside the edge the server cursor is put back on `Leave`.
+/// How far inside the edge the server cursor is put back on `Leave`, at least:
+/// a move that goes on past the border takes it further ([`go_on`]).
 pub const RETURN_INSET: i32 = 2;
 
 /// True if the pixel (x, y) lies on the `side` border of `area`.
@@ -245,6 +246,39 @@ pub fn return_point(
     }
 }
 
+/// Where a move over the `side` border of a client, `past` it by that many
+/// pixels of the server, takes the cursor that [`return_point`] has `at` there:
+/// as far as the move goes, on the same monitor (`monitor` or another one of
+/// `monitors`) and no nearer to its border on that side than that point is to
+/// the one it came over.
+pub fn go_on(
+    at: (i32, i32),
+    side: Side,
+    past: f32,
+    monitor: Rect,
+    monitors: &[Rect],
+) -> (i32, i32) {
+    let on = |m: &&Rect| (m.left..m.right).contains(&at.0) && (m.top..m.bottom).contains(&at.1);
+    let Some(m) = [&monitor].into_iter().chain(monitors).find(on) else {
+        return at;
+    };
+    let room = match side {
+        Side::Left => at.0 - m.left,
+        Side::Right => m.right - 1 - at.0,
+        Side::Top => at.1 - m.top,
+        Side::Bottom => m.bottom - 1 - at.1,
+    };
+    // Past the border by one pixel is the server's first.
+    let by = past.round() as i32 - (RETURN_INSET + 1);
+    let by = by.min(room - RETURN_INSET).max(0);
+    match side {
+        Side::Left => (at.0 - by, at.1),
+        Side::Right => (at.0 + by, at.1),
+        Side::Top => (at.0, at.1 - by),
+        Side::Bottom => (at.0, at.1 + by),
+    }
+}
+
 /// Result of moving the virtual cursor on a client screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -318,6 +352,30 @@ mod tests {
         bottom: 1080,
     };
     const CLIENT: Size = Size { w: 2560, h: 1440 };
+
+    #[test]
+    fn a_move_goes_on_over_each_border_within_the_monitor() {
+        let m = |left, right| Rect {
+            left,
+            top: 0,
+            right,
+            bottom: 1080,
+        };
+        let (one, two) = (m(0, 1920), m(1920, 3840));
+        let on = |at, side, past| go_on(at, side, past, one, &[two]);
+        assert_eq!(on((1917, 500), Side::Left, 20.0), (1900, 500));
+        assert_eq!(on((2, 500), Side::Right, 20.0), (19, 500));
+        assert_eq!(on((700, 1077), Side::Top, 20.0), (700, 1060));
+        assert_eq!(on((700, 2), Side::Bottom, 20.0), (700, 19));
+        // Never back towards the border, and short of the other one.
+        assert_eq!(on((1917, 500), Side::Left, 0.4), (1917, 500));
+        assert_eq!(on((1917, 500), Side::Left, 5000.0), (2, 500));
+        assert_eq!(on((2, 500), Side::Right, 5000.0), (1917, 500));
+        assert_eq!(on((1, 500), Side::Left, 20.0), (1, 500));
+        // On another monitor than the one it left by, or on none.
+        assert_eq!(on((3837, 500), Side::Left, 5000.0), (1922, 500));
+        assert_eq!(on((5000, 500), Side::Left, 20.0), (5000, 500));
+    }
 
     #[test]
     fn edges_of_each_side() {

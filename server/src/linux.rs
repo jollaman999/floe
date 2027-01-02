@@ -60,7 +60,7 @@ use reis::ei;
 use reis::event::{DeviceCapability, EiEvent, EiEventConverter};
 use zbus::OwnedObjectPath;
 
-use crate::edge::Rect;
+use crate::edge::{RETURN_INSET, Rect};
 use crate::engine::{Engine, LeaveReason, Out};
 use crate::layout::{self, Root};
 use crate::mac_logic::source_size;
@@ -74,6 +74,9 @@ use crate::{
 
 /// How long input that arrives before the portal's `Activated` waits for it.
 const ACTIVATION_WAIT: Duration = Duration::from_millis(50);
+/// How long after a capture was let go of the moves that still came by it are
+/// put in on the server ([`Late`]): later, the cursor would be seen to jump.
+const LATE_MOST: Duration = Duration::from_millis(250);
 /// How long the capture goes on for the click that has KWin count the buttons
 /// as up (see [`Clicked`]).
 const CLICK_WAIT: Duration = Duration::from_millis(500);
@@ -683,9 +686,30 @@ struct Active {
     /// How far the pointer moved since the click was asked for, which the
     /// cursor has yet to follow.
     slid: (f32, f32),
+    /// The moves of a capture that was let go of, on their way by then.
+    late: Option<Late>,
     /// The keys (evdev codes) that went down since then and are no one's so
     /// far ([`typed_to_no_one`]), in order.
     typed: Vec<u32>,
+}
+
+/// A capture that was let go of with the cursor put `at` there. Until the
+/// desktop does so, which libei tells (`StopEmulating`), moves still come here
+/// and not to its cursor.
+struct Late {
+    at: (i32, i32),
+    by: (f32, f32),
+    until: Instant,
+}
+
+impl Late {
+    fn new(at: (i32, i32)) -> Late {
+        Late {
+            at,
+            by: (0.0, 0.0),
+            until: Instant::now() + LATE_MOST,
+        }
+    }
 }
 
 /// A capture that started at `pt` on the edge of the monitor `zone`.
@@ -899,6 +923,26 @@ fn comes_back(out: &[Out]) -> Option<u32> {
     })
 }
 
+/// How far the cursor, put `at` there, goes on for moves `by` that much: not
+/// onto a border, where they might start a capture.
+fn late_by(at: (i32, i32), by: (f32, f32), zones: &[Rect]) -> (i32, i32) {
+    let (x, y) = slid_to(at, by, zones);
+    let Some(z) = zones
+        .iter()
+        .find(|z| (z.left..z.right).contains(&x) && (z.top..z.bottom).contains(&y))
+    else {
+        return (0, 0);
+    };
+    let off = |to: i32, at: i32, from: i32, end: i32| {
+        let (first, last) = (from + RETURN_INSET, end - 1 - RETURN_INSET);
+        to.max(first.min(at)).min(last.max(at))
+    };
+    (
+        off(x, at.0, z.left, z.right) - at.0,
+        off(y, at.1, z.top, z.bottom) - at.1,
+    )
+}
+
 #[derive(Default)]
 struct Stats {
     moves: u64,
@@ -1061,6 +1105,7 @@ impl Capturer {
             clicked: Clicked::default(),
             kept: None,
             slid: (0.0, 0.0),
+            late: None,
             typed: Vec::new(),
             roots,
             zones: Vec::new(),
@@ -1256,8 +1301,9 @@ impl Capturer {
                 "file drag from a client: the capture went on for {:.1} ms; server cursor at ({x}, {y})",
                 k.since.elapsed().as_micros() as f64 / 1000.0
             );
-            if let Err(e) = (self.portal).release(Some(k.id), Some((f64::from(x), f64::from(y)))) {
-                log!("releasing the capture: {e}");
+            match (self.portal).release(Some(k.id), Some((f64::from(x), f64::from(y)))) {
+                Ok(()) => a.late = Some(Late::new((x, y))),
+                Err(e) => log!("releasing the capture: {e}"),
             }
             // Typed to the capture, with the cursor here already: they go
             // in now, each once and let go of at once.
@@ -1274,6 +1320,26 @@ impl Capturer {
             }
         }
         crate::sink::KEEPS.free();
+    }
+
+    /// The desktop let go of the capture: what moved until then ([`Late`]) goes
+    /// in on the server, should the cursor still be there, as the desktop would
+    /// have moved it. It gave the moves accelerated, and takes them as they are.
+    /// Never asks for the permission: without it they are lost.
+    fn put_in_late(&mut self) {
+        let Some(a) = &mut self.active else {
+            return;
+        };
+        let Some(l) = a.late.take().filter(|l| Instant::now() < l.until) else {
+            return;
+        };
+        if a.engine.is_remote() || a.reached.is_some() {
+            return;
+        }
+        let (dx, dy) = late_by(l.at, l.by, &a.zones);
+        if (dx, dy) != (0, 0) && remote_desktop::pointer() == Grant::Yes {
+            remote_desktop::nudge(dx, dy, l.until);
+        }
     }
 
     /// The capture that was kept ([`Kept`]) is over on its own.
@@ -1684,10 +1750,11 @@ impl Capturer {
                             });
                         }
                         (Some(id), None) => {
-                            if let Err(e) = (self.portal)
+                            match (self.portal)
                                 .release(Some(id), Some((f64::from(warp.0), f64::from(warp.1))))
                             {
-                                log!("releasing the capture: {e}");
+                                Ok(()) => a.late = Some(Late::new(warp)),
+                                Err(e) => log!("releasing the capture: {e}"),
                             }
                         }
                         (None, _) => {}
@@ -1737,11 +1804,13 @@ impl Capturer {
     }
 
     /// Input that comes before the portal's `Activated` was seen waits a
-    /// little for it, so the first moves of a capture are not lost.
+    /// little for it, so the first moves of a capture are not lost. Not what
+    /// still comes by the one before ([`Late`]).
     fn await_activation(&mut self) -> Result<(), String> {
         let waiting = self.active.as_ref().is_some_and(|a| {
             !a.engine.is_remote()
                 && a.reached.is_none()
+                && a.late.as_ref().is_none_or(|l| Instant::now() >= l.until)
                 && a.refused.is_none_or(|t| t.elapsed() >= ACTIVATION_WAIT)
         });
         if !waiting {
@@ -1822,8 +1891,17 @@ impl Capturer {
                     d.explanation.map(|e| format!(" ({e})")).unwrap_or_default()
                 ));
             }
+            EiEvent::DeviceStopEmulating(e) => {
+                if e.device.has_capability(DeviceCapability::Pointer) {
+                    self.put_in_late();
+                }
+            }
             EiEvent::PointerMotion(m) => {
                 if let Some(a) = &mut self.active {
+                    if let Some(l) = &mut a.late {
+                        l.by.0 += m.dx;
+                        l.by.1 += m.dy;
+                    }
                     if a.clicked.until.is_some() || a.kept.is_some() {
                         a.slid.0 += m.dx;
                         a.slid.1 += m.dy;
@@ -1984,6 +2062,36 @@ mod tests {
         assert_eq!(slid_to((3837, 500), (10.0, -900.0), &zones), (3839, 0));
         assert_eq!(slid_to((2, 1075), (-10.0, 30.0), &zones[..1]), (0, 1079));
         assert_eq!(slid_to((5000, 500), (1.0, 1.0), &zones), (5000, 500));
+    }
+
+    #[test]
+    fn late_moves_take_the_cursor_on_but_not_onto_a_border() {
+        let zones = [
+            Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            Rect {
+                left: 1920,
+                top: 0,
+                right: 3840,
+                bottom: 1080,
+            },
+        ];
+        let at = (1917, 500);
+        assert_eq!(late_by(at, (-9.0, 2.0), &zones[..1]), (-9, 2));
+        assert_eq!(late_by(at, (-0.4, 0.4), &zones[..1]), (0, 0));
+        // Back toward the client that it came from: it stays where it is.
+        assert_eq!(late_by(at, (40.0, 7.0), &zones[..1]), (0, 7));
+        // Further than the monitor goes: short of the other border.
+        assert_eq!(late_by(at, (-5000.0, 900.0), &zones[..1]), (-1915, 577));
+        // From one that was put right at a border, no nearer to it.
+        assert_eq!(late_by((1919, 500), (3.0, 0.0), &zones[..1]), (0, 0));
+        // To the monitor beside.
+        assert_eq!(late_by(at, (40.0, 0.0), &zones), (40, 0));
+        assert_eq!(late_by((5000, 500), (-3.0, 0.0), &zones), (0, 0));
     }
 
     #[test]

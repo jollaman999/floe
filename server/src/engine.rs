@@ -230,6 +230,9 @@ pub struct Engine {
     source_scale_pct: u16,
     source_size: Option<(u32, u32)>,
     remainder: (i64, i64),
+    /// How far the move being made goes on the server for each pixel it goes
+    /// on the client, across and down.
+    stride: (f32, f32),
     /// Set while the server's session is locked or not at the console: the
     /// cursor comes back and stays on the server.
     lock: &'static AtomicBool,
@@ -553,6 +556,7 @@ impl Engine {
             source_scale_pct: 100,
             source_size: None,
             remainder: (0, 0),
+            stride: (1.0, 1.0),
             lock: &session_lock::LOCKED,
             waits: false,
             crossing: &crossing::CROSSING,
@@ -1768,9 +1772,16 @@ impl Engine {
         let Mode::Remote(r) = self.mode else {
             return;
         };
+        let moved = (dx, dy);
         let (dx, dy) = self.scaled(r.slot, r.v, dx, dy);
         if dx != 0 || dy != 0 {
+            let stride = |moved: i32, scaled: i32| match scaled {
+                0 => 1.0,
+                _ => (moved as f32 / scaled as f32).abs(),
+            };
+            self.stride = (stride(moved.0, dx), stride(moved.1, dy));
             self.step(r, dx, dy, out);
+            self.stride = (1.0, 1.0);
             self.carry_thrown(out);
         }
     }
@@ -1874,6 +1885,13 @@ impl Engine {
         match hop {
             Hop::Stay => {}
             Hop::Server => {
+                let over = |whole: i64, frac: u8, at: i32| {
+                    ((whole - i64::from(at)) as f32 + f32::from(frac) / SUBPIXELS as f32).abs()
+                };
+                let past = match side {
+                    Side::Left | Side::Right => over(whole.0, frac.0, at.0) * self.stride.0,
+                    Side::Top | Side::Bottom => over(whole.1, frac.1, at.1) * self.stride.1,
+                };
                 r.v = at;
                 if r.slot == r.root {
                     r.root_v = at;
@@ -1881,14 +1899,14 @@ impl Engine {
                 }
                 self.mode = Mode::Remote(r);
                 let Some((id, names)) = dragged.clone().or(handed) else {
-                    self.leave(LeaveReason::Edge, out);
+                    self.come_back(side, past, out);
                     return;
                 };
                 let buttons = self.held_buttons;
                 if dragged.is_some() {
                     out.push(Out::Send(Msg::DragSend { transfer_id: id }));
                 }
-                self.leave(LeaveReason::Edge, out);
+                self.come_back(side, past, out);
                 self.start_sink(id, names, buttons, out);
             }
             Hop::Client { slot, v } => {
@@ -2393,6 +2411,18 @@ impl Engine {
         }
     }
 
+    /// Comes back to the server over the `side` border of the client, by a
+    /// move that goes on `past` it by that many pixels of the server.
+    fn come_back(&mut self, side: Side, past: f32, out: &mut Vec<Out>) {
+        let Mode::Remote(r) = self.mode else {
+            return;
+        };
+        let at = self.return_point(&r);
+        // Not every capture keeps `monitors` up to date.
+        let warp = edge::go_on(at, side, past, r.border.monitor, &self.monitors);
+        self.leave_to(LeaveReason::Edge, warp, out);
+    }
+
     /// Leaves remote mode, with the local cursor put at `warp`.
     fn leave_to(&mut self, reason: LeaveReason, warp: (i32, i32), out: &mut Vec<Out>) {
         self.late_drag = None;
@@ -2526,6 +2556,52 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         assert!(e.on_local_move(&hit(1919, 540), &mut out));
         (e, out)
+    }
+
+    #[test]
+    fn a_move_that_brings_the_cursor_back_goes_on_from_the_border() {
+        let px = |v: i32| v * SUBPIXELS;
+        let come = |mut e: Engine, moves: &[(i32, i32)]| {
+            let mut out = Vec::new();
+            assert!(e.on_local_move(&hit(1919, 540), &mut out));
+            for (x, y) in moves {
+                assert!(e.is_remote());
+                e.on_fine_motion(*x, *y, &mut out);
+            }
+            edge_left(&out).unwrap()
+        };
+        let new = || single(RIGHT, CLIENT);
+        // From x 0 on the client, which comes after 1919: 20 pixels back.
+        assert_eq!(come(new(), &[(px(-20), 0)]), (1900, 540));
+        // Never nearer to the border than it is put by the smallest move.
+        for by in 1..=3 {
+            assert_eq!(come(new(), &[(px(-by), 0)]), (1917, 540));
+        }
+        assert_eq!(come(new(), &[(px(-4), 0)]), (1916, 540));
+        // Only what is past the border counts.
+        assert_eq!(come(new(), &[(px(12), 0), (px(-20), 0)]), (1912, 540));
+        // In the pixels of the server, should it go further on the client.
+        assert_eq!(come(scaling(CLIENT, 200), &[(px(-20), 0)]), (1900, 540));
+        // Within the monitor, short of its other border.
+        assert_eq!(come(new(), &[(px(-9000), 0)]), (2, 540));
+        // The same where it crosses only with a key held.
+        let mut e = new();
+        cross_by(&mut e, held("ctrl"));
+        e.on_key(VK_LCONTROL, 0x1D, false, true, &mut Vec::new());
+        assert_eq!(come(e, &[(px(-20), 0)]), (1900, 540));
+        // Not by the hotkey, the lock or the end.
+        for reason in [
+            LeaveReason::ScrollLock,
+            LeaveReason::Locked,
+            LeaveReason::Stopped,
+        ] {
+            let (mut e, _) = entered();
+            let mut out = Vec::new();
+            e.on_fine_motion(px(50), 0, &mut out);
+            e.leave(reason, &mut out);
+            let warp = (1917, 540);
+            assert_eq!(out.last(), Some(&Out::Left { reason, warp }));
+        }
     }
 
     #[test]
@@ -2858,7 +2934,7 @@ pub(crate) mod tests {
                 Out::Motion(50, 600, (0, 0)),
                 Out::Left {
                     reason: LeaveReason::Edge,
-                    warp: (1917, 900)
+                    warp: (1910, 900)
                 }
             ]
         );
@@ -3228,7 +3304,7 @@ pub(crate) mod tests {
                 }),
                 Out::Left {
                     reason: LeaveReason::Edge,
-                    warp: (1917, 540)
+                    warp: (1915, 540)
                 },
             ]
         );
@@ -3561,7 +3637,7 @@ pub(crate) mod tests {
                 }),
                 Out::Left {
                     reason: LeaveReason::Edge,
-                    warp: (1917, 540)
+                    warp: (1915, 540)
                 },
                 Out::SinkStart {
                     id,
@@ -6593,7 +6669,7 @@ pub(crate) mod tests {
         out.clear();
         e.on_raw_motion(5, 0, &mut out);
         assert!(!e.is_remote());
-        assert_eq!(edge_left(&out), Some((2, 540)));
+        assert_eq!(edge_left(&out), Some((4, 540)));
 
         // The right border: the left end of the laptop.
         out.clear();
@@ -6667,7 +6743,7 @@ pub(crate) mod tests {
             out.clear();
             e.on_raw_motion(5, 0, &mut out);
             assert!(!e.is_remote());
-            assert_eq!(edge_left(&out), Some((2, 540)));
+            assert_eq!(edge_left(&out), Some((4, 540)));
         }
     }
 
@@ -6785,8 +6861,8 @@ pub(crate) mod tests {
                     assert_eq!(left, told, "monitor {i} {side}: {out:?}");
                     // Back at the cut: on the server border on that side.
                     let back = match (i, side) {
-                        (0, Side::Right) => Some((2, 540)),
-                        (1, Side::Left) => Some((1917, 540)),
+                        (0, Side::Right) => Some((4, 540)),
+                        (1, Side::Left) => Some((1915, 540)),
                         _ => None,
                     };
                     assert_eq!(edge_left(&out), back, "monitor {i} {side}");
@@ -7203,7 +7279,7 @@ pub(crate) mod tests {
             out,
             [Out::Left {
                 reason: LeaveReason::Edge,
-                warp: (1917, 540)
+                warp: (2, 540)
             }]
         );
     }
@@ -7220,7 +7296,7 @@ pub(crate) mod tests {
         out.clear();
         e.on_raw_motion(-5000, 0, &mut out);
         assert!(!e.is_remote());
-        assert_eq!(edge_left(&out).map(|w| w.0), Some(1917));
+        assert_eq!(edge_left(&out).map(|w| w.0), Some(2));
         // With none there the keys are the server's own.
         s.live.set(1, None);
         release_hotkey(&mut e, &mut out);

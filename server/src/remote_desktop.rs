@@ -76,6 +76,8 @@ enum Req {
     },
     /// The pointer by these steps, asked for at that time.
     Push(Instant, Vec<(i32, i32)>),
+    /// The pointer by that much, if it goes by that time.
+    Nudge(Instant, (i32, i32)),
     /// The session will be needed: see [`need`].
     Need,
     /// See [`may_ask`].
@@ -228,6 +230,15 @@ pub(crate) fn kde(desktop: &str) -> bool {
 pub(crate) fn push(steps: Vec<(i32, i32)>) {
     if let Some(w) = WORKER.get() {
         w.send(Req::Push(Instant::now(), steps));
+    }
+}
+
+/// Moves the pointer by (dx, dy), unless that is not done `until` then. Does
+/// nothing with no session open, and opens none again when it fails: the
+/// desktop might ask the user for that.
+pub(crate) fn nudge(dx: i32, dy: i32, until: Instant) {
+    if let Some(w) = WORKER.get() {
+        w.send(Req::Nudge(until, (dx, dy)));
     }
 }
 
@@ -616,6 +627,15 @@ impl Worker {
                 if let Err(e) = steps.iter().try_for_each(|(dx, dy)| s.motion(*dx, *dy)) {
                     drop(self.ended(&e));
                     self.reopen();
+                }
+            }
+            Req::Nudge(until, (dx, dy)) => {
+                let Some(s) = &self.session else { return };
+                if self.granted & POINTER == 0 || Instant::now() >= until {
+                    return;
+                }
+                if let Err(e) = s.motion(dx, dy) {
+                    drop(self.ended(&e));
                 }
             }
             Req::Need => self.reopen(),
@@ -1388,6 +1408,40 @@ mod tests {
         // One given up on before its turn does not go in.
         assert!(h.button(BUTTON_LEFT, false).is_ok());
         assert_eq!(*crate::lock(&PUT), [true, false, false]);
+    }
+
+    #[test]
+    fn a_nudge_goes_in_in_time_and_opens_no_session_when_it_fails() {
+        static OURS: Shared = Shared::new();
+        static PUT: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+        static OPENED: AtomicU8 = AtomicU8::new(0);
+        struct Moves;
+        impl Inputs for Moves {
+            fn tap(&self, _: i32) -> Result<(), String> {
+                Ok(())
+            }
+            fn motion(&self, dx: i32, dy: i32) -> Result<(), String> {
+                crate::lock(&PUT).push((dx, dy));
+                if dx < 0 { Ok(()) } else { Err("gone".into()) }
+            }
+            fn button(&self, _: u32, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let h = Handle::start(&OURS, |_, _, _| {
+            OPENED.fetch_add(1, Ordering::AcqRel);
+            Ok((Box::new(Moves), DEVICE_POINTER))
+        });
+        becomes(&h, Grant::Yes);
+        let now = Instant::now();
+        h.send(Req::Nudge(now, (-1, 0)));
+        h.send(Req::Nudge(now + BUTTON_WAIT, (-3, 1)));
+        h.send(Req::Nudge(now + BUTTON_WAIT, (4, 0)));
+        becomes(&h, Grant::Ended);
+        h.send(Req::Nudge(now + BUTTON_WAIT, (-5, 0)));
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(*crate::lock(&PUT), [(-3, 1), (4, 0)]);
+        assert_eq!(OPENED.load(Ordering::Acquire), 1);
     }
 
     #[test]
