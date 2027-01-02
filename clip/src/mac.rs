@@ -755,6 +755,8 @@ fn look<'a>(
     loop {
         let mut last = shared.last();
         let waits = looks > 0 && !late();
+        #[cfg(test)]
+        tests::UNSETTLED.store(!waits, Ordering::Release);
         match try_look(shared, &mut last, over, calm.as_ref(), waits) {
             Ok(true) => return Some(last),
             Ok(false) => {}
@@ -796,6 +798,10 @@ fn try_look(
             };
         }
         return Ok(true);
+    }
+    #[cfg(test)]
+    if mark::mac(&now.names).is_some() {
+        tests::MARKED.fetch_add(1, Ordering::AcqRel);
     }
     let went = last.fresh > 0 || (last.sent && now.count == last.sight.count);
     if went && mark::mac(&now.names).is_some() {
@@ -1446,34 +1452,70 @@ mod tests {
         }
     }
 
+    /// Whether the look going on waits no longer for the types to stay the same,
+    /// and how often a look found a mark.
+    pub(super) static UNSETTLED: AtomicBool = AtomicBool::new(false);
+    pub(super) static MARKED: AtomicIsize = AtomicIsize::new(0);
+
     /// Passwords copied one after another, each with its mark a moment after
-    /// its text: none is told of, or it is taken back. Ignored: it takes the
-    /// pasteboard of whoever runs it. CI runs it.
+    /// its text, later than a text is waited with, or once the text went and was
+    /// looked at again, and then gone at once: none is told of, or it is taken back
+    /// by the first look that finds a mark, its own or that of a next one. What is
+    /// told of with its mark on time is one of a slow Mac, where the types changed
+    /// for all the looks there are. Ignored: it takes the pasteboard of whoever runs
+    /// it. CI runs it.
     #[test]
     #[ignore]
     fn no_text_is_left_with_the_peer_whose_mark_comes_after_it() {
-        let got: Arc<Mutex<Vec<Formats>>> = Arc::default();
+        // Each with whether it was waited for no longer, and the marks found.
+        type Told = (Formats, bool, isize);
+        let got: Arc<Mutex<Vec<Told>>> = Arc::default();
         let mut cb = MacClipboard::new().unwrap();
         let g = got.clone();
         cb.watch(Box::new(move |f| {
-            g.lock().unwrap().push(f);
+            let unsettled = UNSETTLED.load(Ordering::Acquire);
+            let marked = MARKED.load(Ordering::Acquire);
+            g.lock().unwrap().push((f, unsettled, marked));
             true
         }));
+        let (gap, pause) = (Duration::from_millis(20), Duration::from_millis(210));
+        let mut copied = Vec::new();
         for i in 0..60 {
+            let (wait, stays) = match i % 6 {
+                1 | 2 => (SETTLE * (SETTLED + 4), pause),
+                4 => (POLL * 3, gap),
+                _ => (gap, pause),
+            };
             let text = format!("hunter {i}");
-            put_in_steps(
-                &[(TYPE_TEXT, text.as_bytes()), (mark::MAC_CONCEALED, b"")],
-                Duration::from_millis(20),
-                false,
-            );
-            thread::sleep(Duration::from_millis(210));
+            begin(&[]);
+            thread::sleep(gap);
+            let from = Instant::now();
+            add(TYPE_TEXT, text.as_bytes());
+            thread::sleep(wait);
+            add(mark::MAC_CONCEALED, b"");
+            // No less than the text was there without its mark: on a slow Mac that
+            // is found some time after it was put.
+            let marked = || mark::mac(&Sight::now().unwrap().names).is_some();
+            assert!(until(marked));
+            let bare = from.elapsed();
+            copied.push((vec![(MIME_TEXT.to_owned(), text.into_bytes())], bare));
+            thread::sleep(stays);
         }
         thread::sleep(POLL * 4);
-        until(|| got.lock().unwrap().last().is_none_or(Vec::is_empty));
+        until(|| got.lock().unwrap().last().is_none_or(|t| t.0.is_empty()));
         let told = std::mem::take(&mut *got.lock().unwrap());
-        for (i, f) in told.iter().enumerate() {
+        for (i, (text, unsettled, marked)) in told.iter().enumerate() {
+            if text.is_empty() {
+                continue;
+            }
+            let bare = copied.iter().find(|c| c.0 == *text).unwrap().1;
+            let late = bare >= SETTLE * SETTLED;
             let next = told.get(i + 1);
-            assert!(f.is_empty() || next.is_some_and(Vec::is_empty), "{told:?}");
+            let gone = next.is_some_and(|n| n.0.is_empty() || n.2 == *marked);
+            assert!(
+                (late || *unsettled) && gone,
+                "{i}: {told:?}, copied {copied:?}"
+            );
         }
     }
 
