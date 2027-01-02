@@ -15182,7 +15182,16 @@ mod tests {
     /// what is down there, though keys wait for the helper by then.
     #[test]
     fn what_is_down_is_let_go_of_as_the_input_goes_on_without_it() {
-        let (script, addr, watch, _pins) = placed_a_keeping("down-goes-on-without");
+        assert!(
+            (0..5).any(goes_on_without_what_is_down),
+            "its first word came too late each time"
+        );
+    }
+
+    /// False if the first word of the helper came so late that what was typed
+    /// before did not wait for it ([`FIRST_WORD`]).
+    fn goes_on_without_what_is_down(round: u32) -> bool {
+        let (script, addr, watch, _pins) = placed_a_keeping(&format!("down-without-{round}"));
         let held = Identity::generate().unwrap();
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
@@ -15195,6 +15204,7 @@ mod tests {
         script.send(Input::Key(0x120, 32, true)).unwrap();
         wait_got(&user, 5, |m| (m == key(32, true)).then_some(()));
         let mut h = hello_as(addr, "a", 1920, 1080, true).0;
+        let proves = Instant::now();
         h.send(&h.helper_proof(&held, "a")).unwrap();
         assert!(told_proven(&mut h).unwrap());
         // Typed before its first word.
@@ -15206,10 +15216,15 @@ mod tests {
         let (helper, say) = answering_own(h);
         says(&user_say, Msg::Turn { mine: false });
         says(&say, Msg::Turn { mine: true });
-        wait_got(&helper, 5, |m| (m == key(30, false)).then_some(()));
+        if proves.elapsed() < FIRST_WORD {
+            wait_got(&helper, 5, |m| (m == key(30, false)).then_some(()));
+        } else if !all_within(&helper, 500).contains(&key(30, false)) {
+            return false;
+        }
         let got = all_within(&user, 300);
         let keys: Vec<_> = got.iter().filter(|m| Press::of(m).is_some()).collect();
         assert_eq!(keys, [&key(32, false)]);
+        true
     }
 
     /// An input helper alone is replaced by its next one while it holds a key:
