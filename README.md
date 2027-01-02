@@ -320,6 +320,9 @@ second: with a 1000 Hz mouse its cursor moved every 8 ms.
      computers, and Floe's program under the name it was downloaded or
      installed with. If the helper stops or hangs, Floe takes the input over,
      with the keys and clicks the helper left out just before.
+   - After you sign in, it takes the input on your desktop until Floe in your
+     account has started, which Windows does some seconds later, for a minute at
+     the most. Only where Floe is set to start at login.
    - It keeps its own copy of the server's address, the pairing string and this
      client's name. When you change one in the settings window, or switch
      between client and server, UAC asks once to give it the new ones.

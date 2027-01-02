@@ -33,7 +33,8 @@
 //! The helper connects under the client's name only while another desktop
 //! than the user's gets the input, or a window there of a process above the
 //! user's integrity level (an elevated program, the "Windows Security"
-//! credential prompt) is in front, which drops the user's client's input;
+//! credential prompt) is in front, which drops the user's client's input,
+//! and after a sign-in until the user's client, which starts at login, is there;
 //! the user's client lets go then, and the server hands the cursor from one
 //! to the other (see the client's `turn`).
 //! It injects input and nothing else: no clipboard, files or drags.

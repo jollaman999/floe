@@ -11,16 +11,22 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, MutexGuard, Once};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GENERIC_ALL, HANDLE, HWND, LPARAM, LocalFree, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::PtInRect;
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
-    TOKEN_QUERY, TokenIntegrityLevel,
+    TOKEN_QUERY, TOKEN_USER, TokenIntegrityLevel, TokenUser,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_USERS, RRF_NOEXPAND, RRF_RT_REG_BINARY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegGetValueW,
 };
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientProtocolType,
-    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEXW, WTSQuerySessionInformationW,
-    WTSSessionInfoEx,
+    WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSINFOEX_LEVEL1_W, WTSINFOEXW,
+    WTSQuerySessionInformationW, WTSQueryUserToken, WTSSessionInfoEx,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
@@ -462,12 +468,134 @@ fn input_words() -> String {
     )
 }
 
-/// Whether this process is in the session at the console.
-pub(crate) fn on_console() -> bool {
+/// The session this process is in.
+fn own_session() -> Option<u32> {
     let mut mine = 0u32;
     // SAFETY: plain calls.
     let known = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut mine) } != 0;
-    known && mine == unsafe { WTSGetActiveConsoleSessionId() }
+    known.then_some(mine)
+}
+
+/// Whether this process is in the session at the console.
+pub(crate) fn on_console() -> bool {
+    // SAFETY: a plain call.
+    own_session().is_some_and(|mine| mine == unsafe { WTSGetActiveConsoleSessionId() })
+}
+
+/// The input helper: the last sign-in to this session.
+static SIGN_IN: Mutex<turn::SignIn> = Mutex::new(turn::SignIn::new());
+
+/// The input helper: whether it keeps the turn on `desktop`, which gets the
+/// input, as somebody just signed in whose Floe is yet to start (see
+/// [`turn::SignIn`]).
+fn signs_in(desktop: Option<&str>) -> bool {
+    let mut sign_in = SIGN_IN.lock().unwrap_or_else(|e| e.into_inner());
+    sign_in.keeps(desktop, Instant::now(), signed, || {
+        let starts = starts_floe();
+        proto::logln!(
+            "{} client: somebody signed in, whose Floe {}",
+            crate::APP,
+            if starts {
+                format!(
+                    "starts at login: injecting for up to {} s until it is there",
+                    turn::SIGNED_IN_WAIT.as_secs()
+                )
+            } else {
+                "does not start at login: leaving the user's desktop".into()
+            }
+        );
+        starts
+    })
+}
+
+/// Who is signed in to this session.
+fn signed() -> Option<turn::Signed> {
+    let info = session_info()?;
+    if info.UserName[0] == 0 {
+        return Some(turn::Signed::Nobody);
+    }
+    // In 100 ns; both by the same clock.
+    let ago = info.CurrentTime.saturating_sub(info.LogonTime).max(0) as u64;
+    Some(turn::Signed::In {
+        ago: Duration::from_micros(ago / 10),
+        locked: turn::locked(Some(info.SessionFlags as u32)) == Some(true),
+    })
+}
+
+/// The registry key of the user signed in to this session, in `HKEY_USERS`.
+/// Only SYSTEM may ask.
+fn users_key() -> Option<String> {
+    let mut token = std::ptr::null_mut();
+    // SAFETY: the token is closed; the user is read from the buffer it was
+    // written into, whose alignment fits it, and its SID points into that
+    // buffer; Windows allocates the string, which ends with a zero and is freed
+    // here.
+    unsafe {
+        if WTSQueryUserToken(own_session()?, &mut token) == 0 {
+            return None;
+        }
+        let mut buf = [0u64; 16];
+        let mut needed = 0u32;
+        let read = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut needed,
+        ) != 0;
+        CloseHandle(token);
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        if !read || ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return None;
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Some(sid)
+    }
+}
+
+/// Whether the Floe of the user signed in to this session starts at login: the
+/// value `floe install` makes is there, and was not turned off in Task Manager
+/// or Settings. What it would run is not looked at.
+fn starts_floe() -> bool {
+    const IN: &str = r"Software\Microsoft\Windows\CurrentVersion";
+    let Some(user) = users_key() else {
+        return false;
+    };
+    let value = |key: &str, types: u32, data: &mut [u8]| {
+        let key = wide(&format!(r"{user}\{IN}\{key}"));
+        let name = wide("Floe");
+        let mut len = data.len() as u32;
+        let to = match data.is_empty() {
+            true => (std::ptr::null_mut(), std::ptr::null_mut()),
+            false => (data.as_mut_ptr(), &raw mut len),
+        };
+        // SAFETY: the strings end with a zero, and the buffer, if there is one,
+        // is as long as said.
+        let got = unsafe {
+            RegGetValueW(
+                HKEY_USERS,
+                key.as_ptr(),
+                name.as_ptr(),
+                types,
+                std::ptr::null_mut(),
+                to.0.cast(),
+                to.1,
+            )
+        };
+        (got == 0).then_some(len as usize)
+    };
+    let text = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut approved = [0u8; 64];
+    value("Run", text, &mut []).is_some()
+        && !value(
+            r"Explorer\StartupApproved\Run",
+            RRF_RT_REG_BINARY,
+            &mut approved,
+        )
+        .is_some_and(|len| turn::startup_off(&approved[..len]))
 }
 
 /// What is known of the lock of this session.
@@ -501,6 +629,11 @@ const LOCK_SURE: Duration = Duration::from_secs(1);
 
 /// [`session_locked`] as Windows has it now. Measured: a millisecond.
 fn ask_locked() -> Option<bool> {
+    turn::locked(session_info().map(|i| i.SessionFlags as u32))
+}
+
+/// What Windows has of this session now.
+fn session_info() -> Option<WTSINFOEX_LEVEL1_W> {
     let mut buf: *mut u16 = std::ptr::null_mut();
     let mut len = 0u32;
     // SAFETY: Windows allocates the buffer, read as the structure it holds
@@ -520,9 +653,9 @@ fn ask_locked() -> Option<bool> {
         let info = (len as usize >= size_of::<WTSINFOEXW>())
             .then(|| buf.cast::<WTSINFOEXW>().read_unaligned())
             .filter(|i| i.Level == 1)
-            .map(|i| i.Data.WTSInfoExLevel1.SessionFlags);
+            .map(|i| i.Data.WTSInfoExLevel1);
         WTSFreeMemory(buf.cast());
-        turn::locked(info.map(|f| f as u32))
+        info
     }
 }
 
@@ -788,7 +921,8 @@ impl Turn for UserTurn {
 /// another desktop
 /// than the user's, or a window in front on the user's or under the cursor
 /// there that drops the user's client's input, gets the input in the
-/// session at the console.
+/// session at the console; and there until the user's Floe has started after a
+/// sign-in ([`turn::SignIn`]).
 pub(crate) struct AgentTurn {
     service: ServiceSeen,
     opens: Mutex<Opens>,
@@ -810,15 +944,18 @@ impl Turn for AgentTurn {
             return false;
         }
         let desktop = input_desktop();
+        let signs_in = signs_in(desktop.as_deref());
         turn::mine(
             Who::Agent { service },
             desktop.as_deref(),
-            steady_raised() || session_locked(desktop.as_deref()) == Some(true),
+            steady_raised() || session_locked(desktop.as_deref()) == Some(true) || signs_in,
             on_console(),
         )
     }
 
     fn mine_helped(&self) -> bool {
+        // The server has both sides: the user's Floe is there.
+        SIGN_IN.lock().unwrap_or_else(|e| e.into_inner()).came();
         // As the user's Floe does, for the two to take turns again alike.
         look_raised();
         let desktop = desktop_now().filter(|_| REACHED.load(Ordering::Acquire));
@@ -1433,12 +1570,13 @@ impl Follow {
     /// Whether the desktop the thread is on is where the helper injects when
     /// the two sides take turns: another than the user's, or the user's with
     /// a window in front or under the cursor that drops the user's client's
-    /// input, or while the session is locked. Logs each such window coming
-    /// and going.
+    /// input, while the session is locked, or after a sign-in until the user's
+    /// Floe is there. Logs each such window coming and going.
     fn injects(&mut self) -> bool {
         if self.name.is_empty() {
             return false;
         }
+        let signs_in = signs_in(Some(&self.name));
         if !self.name.eq_ignore_ascii_case(turn::USER_DESKTOP) {
             return true;
         }
@@ -1462,7 +1600,7 @@ impl Follow {
                 );
             }
         }
-        raised
+        raised || signs_in
     }
 }
 

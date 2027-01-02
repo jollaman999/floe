@@ -35,6 +35,11 @@
 //! helper, which runs as SYSTEM, injects there too until such a window is
 //! neither in front nor under the cursor.
 //!
+//! At a sign-in the helper keeps the turn on the user's desktop until the
+//! user's Floe is there ([`SignIn`]), which Windows starts some seconds later:
+//! nobody would have it meanwhile, and the cursor went back to the server with
+//! what is typed next.
+//!
 //! Both sides read whether the helper's service runs, and only while it
 //! does do they take turns: a helper whose service stopped or is being
 //! started again leaves the turn to the user's client, which then has it
@@ -278,6 +283,101 @@ impl Lock {
         let known = known.filter(|k| told && k.0 == n && fresh(k.2));
         known.map(|(_, locked, _)| locked)
     }
+}
+
+/// How long the helper keeps the turn after a sign-in while the user's Floe is
+/// not there. Measured, from the user's desktop on: 5 to 16 s, and 30 s with one
+/// processor. All but half a second of it is Windows, which starts what runs at
+/// login late. Twice the slowest; it only counts where that Floe starts at
+/// login and then does not come.
+pub(crate) const SIGNED_IN_WAIT: Duration = Duration::from_secs(60);
+
+/// How often it is asked who is signed in while another desktop than the
+/// user's has the input.
+const SIGNED_ASK: Duration = Duration::from_secs(1);
+
+/// Who is signed in to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signed {
+    Nobody,
+    /// Somebody, since `ago`.
+    In {
+        ago: Duration,
+        locked: bool,
+    },
+}
+
+/// A sign-in, as the helper sees it: nobody was signed in on the logon screen,
+/// and then the user's desktop has the input. Unlocking, a UAC prompt and a
+/// user who was signed in before are none.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SignIn {
+    /// Somebody signs in, or is yet to.
+    coming: bool,
+    /// When it was last asked who is signed in, or the user's desktop was seen
+    /// first.
+    asked: Option<Instant>,
+    /// Until when the turn is kept, after a sign-in.
+    until: Option<Instant>,
+}
+
+impl SignIn {
+    pub(crate) const fn new() -> SignIn {
+        SignIn {
+            coming: false,
+            asked: None,
+            until: None,
+        }
+    }
+
+    /// Whether the helper keeps the turn at `now`, with the input on
+    /// `desktop`. `signed` asks who is signed in, and `starts` whether that
+    /// user's Floe starts at login: where it does not, nobody asked for the
+    /// server's input there.
+    pub(crate) fn keeps(
+        &mut self,
+        desktop: Option<&str>,
+        now: Instant,
+        signed: impl FnOnce() -> Option<Signed>,
+        starts: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(desktop) = desktop else {
+            return false;
+        };
+        if desktop.eq_ignore_ascii_case(USER_DESKTOP) {
+            self.asked.get_or_insert(now);
+            if std::mem::take(&mut self.coming) {
+                self.until = starts().then(|| now + SIGNED_IN_WAIT);
+            }
+            return self.until.is_some_and(|until| now < until);
+        }
+        let fresh = |at: Instant| now.saturating_duration_since(at) < SIGNED_ASK;
+        if !self.coming && !self.asked.is_some_and(fresh) {
+            // With a sign-in by itself, the helper may start just after it.
+            let first = self.asked.replace(now).is_none();
+            self.coming = match signed() {
+                Some(Signed::Nobody) => true,
+                Some(Signed::In { ago, locked }) => first && !locked && ago < SIGNED_IN_WAIT,
+                None => false,
+            };
+            if self.coming {
+                self.until = None;
+            }
+        }
+        false
+    }
+
+    /// The user's Floe is there: once it is quit, the turn is not kept.
+    pub(crate) fn came(&mut self) {
+        self.until = None;
+    }
+}
+
+/// Whether Windows does not start a program that is set to run at login, by
+/// the value of `StartupApproved` it keeps of it: its first byte is then odd.
+/// Microsoft does not document it.
+pub(crate) fn startup_off(approved: &[u8]) -> bool {
+    approved.first().is_some_and(|first| first & 1 == 1)
 }
 
 /// What a look at the windows found, for as long as nothing says that it may
@@ -681,6 +781,107 @@ mod tests {
         // process started a helper of its own.
         assert!(!own_service(true, 41, &mut started_by));
         assert_eq!(started_by, Some(40));
+    }
+
+    const LOGON: Option<&str> = Some("Winlogon");
+    const DESK: Option<&str> = Some("Default");
+
+    fn here_for(secs: u64, locked: bool) -> Option<Signed> {
+        let ago = Duration::from_secs(secs);
+        Some(Signed::In { ago, locked })
+    }
+
+    /// The cursor went back to the server at each sign-in, until the user's
+    /// Floe was there.
+    #[test]
+    fn a_helper_keeps_the_turn_from_a_sign_in_until_the_users_floe_is_there() {
+        let t = Instant::now();
+        let at = |n: u64| t + ms(n);
+        let mut s = SignIn::new();
+        assert!(!s.keeps(LOGON, at(0), || Some(Signed::Nobody), || unreachable!()));
+        // The password was taken, and the logon screen is there for a while.
+        assert!(!s.keeps(LOGON, at(5000), || here_for(1, false), || unreachable!()));
+        assert!(!s.keeps(None, at(5100), || unreachable!(), || unreachable!()));
+        assert!(s.keeps(DESK, at(5200), || unreachable!(), || true));
+        // Nobody is asked again, also over a UAC prompt.
+        assert!(s.keeps(DESK, at(9000), || unreachable!(), || unreachable!()));
+        assert!(!s.keeps(LOGON, at(9500), || here_for(5, false), || unreachable!()));
+        assert!(s.keeps(DESK, at(9900), || unreachable!(), || unreachable!()));
+        let mut alone = s;
+        s.came();
+        assert!(!s.keeps(DESK, at(10_000), || unreachable!(), || unreachable!()));
+        // It is quit: not at a UAC prompt or a lock after it either.
+        assert!(!s.keeps(LOGON, at(12_000), || here_for(8, false), || unreachable!()));
+        assert!(!s.keeps(DESK, at(13_000), || unreachable!(), || unreachable!()));
+        // One that does not come is not waited for any longer.
+        let end = ms(5200) + SIGNED_IN_WAIT;
+        let mut look = |now| alone.keeps(DESK, now, || unreachable!(), || unreachable!());
+        assert!(look(t + end - ms(1)));
+        assert!(!look(t + end));
+    }
+
+    #[test]
+    fn a_helper_keeps_no_turn_where_the_users_floe_does_not_start_at_login() {
+        let t = Instant::now();
+        let mut s = SignIn::new();
+        s.keeps(LOGON, t, || Some(Signed::Nobody), || unreachable!());
+        assert!(!s.keeps(DESK, t + ms(900), || unreachable!(), || false));
+        assert!(!s.keeps(DESK, t + ms(950), || unreachable!(), || unreachable!()));
+    }
+
+    #[test]
+    fn a_helper_keeps_no_turn_as_the_computer_is_unlocked() {
+        let t = Instant::now();
+        let mut s = SignIn::new();
+        // It started on the user's desktop, or while that was locked.
+        assert!(!s.keeps(DESK, t, || unreachable!(), || unreachable!()));
+        for secs in [2, 4, 6] {
+            let t = t + Duration::from_secs(secs);
+            assert!(!s.keeps(LOGON, t, || here_for(9, true), || unreachable!()));
+            assert!(!s.keeps(DESK, t + ms(900), || unreachable!(), || unreachable!()));
+        }
+        let mut s = SignIn::new();
+        assert!(!s.keeps(LOGON, t, || here_for(9, true), || unreachable!()));
+        assert!(!s.keeps(DESK, t + ms(900), || unreachable!(), || unreachable!()));
+    }
+
+    /// With a sign-in by itself the user is there 0.15 s before the helper.
+    #[test]
+    fn a_helper_that_starts_during_a_sign_in_keeps_the_turn() {
+        let t = Instant::now();
+        for (secs, kept) in [(0, true), (20, true), (3600, false)] {
+            let mut s = SignIn::new();
+            s.keeps(LOGON, t, || here_for(secs, false), || unreachable!());
+            assert_eq!(s.keeps(DESK, t + ms(900), || None, || true), kept, "{secs}");
+        }
+    }
+
+    /// Who signs in next may have no Floe.
+    #[test]
+    fn a_sign_out_ends_what_is_kept_of_the_sign_in_before() {
+        let t = Instant::now();
+        let mut s = SignIn::new();
+        s.keeps(LOGON, t, || Some(Signed::Nobody), || unreachable!());
+        assert!(s.keeps(DESK, t + ms(100), || None, || true));
+        let out = t + ms(3000);
+        assert!(!s.keeps(LOGON, out, || here_for(3, false), || unreachable!()));
+        assert!(!s.keeps(
+            LOGON,
+            out + SIGNED_ASK,
+            || Some(Signed::Nobody),
+            || unreachable!()
+        ));
+        assert!(!s.keeps(DESK, out + ms(5000), || None, || false));
+    }
+
+    #[test]
+    fn a_start_turned_off_in_the_task_manager_is_off() {
+        for on in [&[2u8, 0, 0, 0][..], &[6, 0], &[]] {
+            assert!(!startup_off(on), "{on:?}");
+        }
+        for off in [&[3u8, 0, 0, 0, 1, 2, 3, 4][..], &[1, 0]] {
+            assert!(startup_off(off), "{off:?}");
+        }
     }
 
     #[test]

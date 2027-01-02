@@ -539,6 +539,13 @@ fn failure_of(e: &ClientError) -> Failure {
     }
 }
 
+/// How long after it connected the user's Floe says that it has the turn, which
+/// the server takes it to have anyway: the helper may have said so before, as
+/// it does after a sign-in, and who said so last gets the input. Only where the
+/// helper does not take all of the input, which the server says at once, as
+/// without UDP to it: nothing changes hands then.
+const TURN_SAID_AFTER: Duration = Duration::from_secs(1);
+
 /// Why a connection ended whose server let go of the client.
 const SAID_BYE: &str = "server said Bye";
 
@@ -581,6 +588,7 @@ fn wait_conn(
     let mut beat = Beat::default();
     conn.vouch(mode);
     tell_turn(conn, mode, &mut said);
+    let mut say_at = (!mode.helper && mode.turn.stays()).then(|| Instant::now() + TURN_SAID_AFTER);
     let mut settle = Settle::new(screen.clone());
     loop {
         // While the helper takes the input, the windows have no say in the
@@ -637,7 +645,12 @@ fn wait_conn(
                     conn.shutdown();
                     return Wait::Remote;
                 }
-                if tell_turn(conn, mode, &mut said) || mode.turn.stays() {
+                let mine = tell_turn(conn, mode, &mut said);
+                if say_at.take_if(|at| Instant::now() >= *at).is_some() && mine && !conn.helped.on()
+                {
+                    conn.send(Msg::Turn { mine });
+                }
+                if mine || mode.turn.stays() {
                     ended = None;
                     continue;
                 }
@@ -6459,6 +6472,69 @@ mod tests {
 
         ev_tx.send(Event::Stop).unwrap();
         assert!(client.join().unwrap().is_ok());
+    }
+
+    /// The helper had the turn from a sign-in on, and kept it beside the user's
+    /// Floe where it does not take all of the input.
+    #[test]
+    fn a_users_floe_says_its_turn_soon_unless_the_helper_takes_the_input() {
+        for (helped, turns) in [(false, vec![true]), (true, vec![])] {
+            let (listener, _udp) = loopback_ports();
+            let addr = listener.local_addr().unwrap();
+            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            let (ev_tx, ev_rx) = mpsc::channel();
+            let cfg = ClientConfig {
+                server: addr.into(),
+                secret: "pw".into(),
+                trust: pinned(),
+                name: "test-desk".into(),
+            };
+            let client = {
+                let ev_tx = ev_tx.clone();
+                thread::spawn(move || {
+                    let inj = InjectorHandle {
+                        cmds: cmd_tx.into(),
+                        direct: None,
+                        clip: None,
+                    };
+                    let mode = Mode {
+                        turn: &Staying(AtomicBool::new(true)),
+                        grace: Duration::from_millis(300),
+                        drags: false,
+                        helper: false,
+                        proof: None,
+                        remote: &|| false,
+                    };
+                    serve_with(&cfg, screen(), &inj, &Status::new(), &ev_tx, &ev_rx, &mode)
+                })
+            };
+            let (s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut conn = Conn::server(s, "pw", server_id()).unwrap();
+            assert!(matches!(next(&mut conn), Msg::Hello { .. }));
+            conn.send(&Msg::Welcome {
+                version: PROTOCOL_VERSION,
+                session_id: 1,
+                app: proto::APP_VERSION.into(),
+            })
+            .unwrap();
+            if helped {
+                conn.send(&Msg::Helper(HelperNote::On)).unwrap();
+            }
+            thread::sleep(TURN_SAID_AFTER * 3);
+            conn.send(&Msg::Ping { t_us: 5 }).unwrap();
+            let mut said = Vec::new();
+            loop {
+                match next(&mut conn) {
+                    Msg::Turn { mine } => said.push(mine),
+                    Msg::Pong { t_us: 5 } => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(said, turns, "the helper takes the input: {helped}");
+            ev_tx.send(Event::Stop).unwrap();
+            assert!(client.join().unwrap().is_ok());
+        }
     }
 
     #[test]

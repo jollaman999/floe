@@ -12119,8 +12119,10 @@ struct Leg {
 /// let go is the one leaving, and the input goes on at the other at once
 /// rather than to nobody until the other's own look catches up; of two
 /// alike, the user's Floe. A connection alone gets it only while it says
-/// it has the turn: a helper alone whose turn it is not cannot inject on
-/// the user's desktop, and the cursor does not go there.
+/// it has the turn: a helper alone leaves the user's desktop to a user's
+/// Floe that is not there, as it was quit or never set up, and the cursor does
+/// not go there. Right after a sign-in the helper says it has the turn there
+/// too, until that Floe has started.
 fn turn_holder(legs: &[Leg]) -> Option<usize> {
     let claiming = legs.iter().any(|l| l.claims);
     if !claiming && legs.len() < 2 {
