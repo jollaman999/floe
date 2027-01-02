@@ -6181,12 +6181,14 @@ static HEARD: Mutex<Vec<(std::path::PathBuf, Instant)>> = Mutex::new(Vec::new())
 
 /// Where a test stops a hub: as a keepalive vouches again
 /// ([`Event::VouchesAgain`]), or before it hears that a helper said that another
-/// window is in front ([`Hub::own_from`]).
+/// window is in front ([`Hub::own_from`]), or as it waited long enough for a
+/// helper to say that it has the turn ([`Hub::turn_over`]).
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq)]
 enum StopsAt {
     Vouches,
     Other,
+    Turn,
 }
 
 /// Hubs to stop once, by the file each keeps the input helpers' keys in: it
@@ -8160,6 +8162,7 @@ where
             self.status.set_screen(&j.name, j.monitors.list());
         }
         let met = self.moment();
+        let joined = Instant::now();
         self.members.push(Member {
             id: j.id,
             name: j.name,
@@ -8173,7 +8176,7 @@ where
             leaves: false,
             stays: j.stays,
             ip: j.ip,
-            joined: Instant::now(),
+            joined,
             size: j.size,
             present: layout::Present {
                 id: j.id,
@@ -8182,7 +8185,7 @@ where
                 monitors: j.monitors,
             },
             claims: !j.helper,
-            turn_due: (j.helper && j.proven).then(|| Instant::now() + NEXT_READY),
+            turn_due: (j.helper && j.proven).then(|| joined + NEXT_READY),
             claimed: None,
             released: None,
             notes: j.notes,
@@ -10030,6 +10033,10 @@ where
     /// the input goes on without.
     fn turn_over(&mut self) {
         let over = |m: &Member| m.turn_due.is_some_and(|due| due <= Instant::now());
+        #[cfg(test)]
+        if self.members.iter().any(over) {
+            self.stops(StopsAt::Turn);
+        }
         let Some(m) = self.members.iter_mut().find(|m| over(m)) else {
             return;
         };
@@ -10397,9 +10404,10 @@ where
         let vouched =
             proven.is_none_or(|h| !h.lapsed && self.vouches(h) && !self.vouch_behind(h, slot));
         // Nor does it go to the user's Floe and back before the helper that
-        // just came said whether it has the turn.
+        // just came said whether it has the turn. Once that was waited for it
+        // does not go to the helper first either: the cursor may go along.
         let now = self.shared.live.read().get(slot).copied().flatten();
-        let comes = proven.is_some_and(|h| h.turn_due.is_some());
+        let comes = proven.is_some_and(|h| h.turn_due.is_some_and(|due| Instant::now() < due));
         let want = match (want, proven) {
             // But for a drag of files, which only the user's Floe drops: it
             // has that one's moves and buttons ([`Hub::mutes`]).
@@ -16251,6 +16259,61 @@ mod tests {
                 "{own_ms:?}: {told:?}"
             );
         }
+    }
+
+    /// The next helper never says that it has the turn: once that was waited for,
+    /// the user's Floe has the input and is told what is held, and the cursor does
+    /// not go to the helper first, which would leave the user's Floe without.
+    #[test]
+    fn what_is_held_goes_past_a_helper_that_does_not_say_that_it_has_the_turn() {
+        let (script, addr, watch, pins) = placed_a_keeping("no-turn-held");
+        let id = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (user, user_say) = answering(u);
+        let (h, _old_socket, _old_says) = proved_helper(addr, &id, true);
+        let (_old, old_say) = answering(h);
+        says(&old_say, note(HelperNote::Hears));
+        says(&old_say, Msg::Turn { mine: true });
+        wait_got(&user, 5, |m| (m == note(HelperNote::On)).then_some(()));
+        says(&user_say, front_told(0, 1));
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 5, |m| (m == note(HelperNote::Here)).then_some(()));
+        script.send(Input::Key(0x57, 0x11, true)).unwrap();
+        // Just connected, the user's Floe would wait for the helper.
+        thread::sleep(LOST_HELPER_WAIT);
+
+        let (stops, goes_on) = (mpsc::channel(), mpsc::channel());
+        let stop = (pins.0.clone(), StopsAt::Turn, stops.0, goes_on.1);
+        lock(&STOPS).push(stop);
+        let (next, _socket, _says) = proved_helper(addr, &id, true);
+        let (next, _next_say) = answering(next);
+        let (_, n) = wait_got(&user, 5, |m| match m {
+            Msg::Helper(HelperNote::AskFront(n)) if n > 0 => Some(n),
+            _ => None,
+        });
+        says(&user_say, front_told(n, u32::MAX));
+        // The wait for its word is over, and the mouse moves before the hub gets
+        // any further.
+        stops.1.recv_timeout(Duration::from_secs(5)).unwrap();
+        script.send(Input::Raw(1, 0)).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        drop(goes_on.0);
+        // What is typed there then is typed with what is held.
+        let mut told = Vec::new();
+        wait_moving(&script, &user, |m| {
+            told.push(m.clone());
+            matches!(m, Msg::Enter { .. })
+        });
+        script.send(Input::Key(0x1e, 0x1e, true)).unwrap();
+        wait_got(&user, 5, |m| {
+            told.push(m);
+            (told.last() == Some(&key(0x1e, true))).then_some(())
+        });
+        assert!(told.contains(&holds(17, true)), "{told:?}");
+        let entered = |m: &Msg| matches!(m, Msg::Enter { .. });
+        assert!(!all_within(&next, 50).iter().any(entered));
     }
 
     /// It waits to join until the user's Floe has what the one before left,
