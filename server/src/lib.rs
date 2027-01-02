@@ -1962,6 +1962,9 @@ impl Sessions {
                 {
                     p.counts_anew(proto::random_word().ok(), &open.out);
                     p.worded = Some(open.out.mark());
+                    // Not at its next ping only: until it answered one behind
+                    // that, what is typed goes nowhere if it ends.
+                    let _ = open.out.tx.send(Event::PingNow);
                 }
             }
         }
@@ -18462,6 +18465,48 @@ mod tests {
         assert_eq!(downs, [30, 30, 30, 30, 30, 30, 30, 48]);
         let to_user = all_within(&user, 200);
         assert!(!to_user.iter().any(tells_input), "{to_user:?}");
+    }
+
+    /// The user's window comes to the front: the input helper counts anew what
+    /// is typed for it, and is asked at once whether it heard, before the first
+    /// of that. Were it killed until it answered, that would go nowhere.
+    #[test]
+    fn a_helper_that_counts_anew_is_pinged_right_behind_that() {
+        let (script, addr, watch, _pins) = placed_a_keeping("counts-anew-pinged");
+        let key = Identity::generate().unwrap();
+        let u = hello(addr, "a", 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, KEEPALIVE_HELPER | KEEPALIVE_LATE);
+        let (_user, _user_say) = answering_own(u);
+        let (mut h, _socket, says) = proved_helper(addr, &key, false);
+        h.send(&note(HelperNote::Hears)).unwrap();
+        h.send(&Msg::Turn { mine: true }).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        script.send(Input::Local(1919, 300)).unwrap();
+        let next = |h: &mut Conn| {
+            let m = h.recv().unwrap();
+            if let Msg::Ping { t_us } = m {
+                h.send(&Msg::Pong { t_us }).unwrap();
+            }
+            m
+        };
+        while !matches!(next(&mut h), Msg::Enter { .. }) {}
+        // Right after one: the next is not due for a while.
+        while !matches!(next(&mut h), Msg::Ping { .. }) {}
+        says.store(KEEPALIVE_OWN, Ordering::Release);
+        h.send(&note(HelperNote::Own(true))).unwrap();
+        while !matches!(next(&mut h), Msg::Helper(HelperNote::Word { .. })) {}
+        script.send(Input::Key(0x41, 30, true)).unwrap();
+        script.send(Input::Key(0x41, 30, false)).unwrap();
+        let mut pinged = false;
+        loop {
+            match next(&mut h) {
+                Msg::Ping { .. } => pinged = true,
+                Msg::Key { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(pinged, "typed for it before it was asked");
     }
 
     /// The placement is for any client: a program of the client's user
