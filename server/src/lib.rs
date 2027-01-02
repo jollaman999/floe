@@ -8775,7 +8775,13 @@ where
         // The user's Floe only while it is on the desktop in front: keys typed
         // on a UAC prompt or the lock screen are not for it.
         let takes_late = m.late.load(Ordering::Acquire) && (helper || m.claims);
-        let mut front = self.front.take().filter(|f| f.user == id);
+        // One that is gone is still to be seen to once that is answered, or was
+        // waited for long enough ([`Hub::gone_unanswered`]).
+        let asked = match &self.front {
+            Some(f) if f.gone => self.front.clone(),
+            _ => self.front.take(),
+        };
+        let mut front = asked.filter(|f| f.user == id);
         // What the client's helper that proved itself said, it there or gone.
         let vouched = front.as_ref().and_then(|f| self.vouched(f.helper));
         if let (Some(f), Some(v)) = (&mut front, &vouched) {
@@ -19541,6 +19547,105 @@ mod tests {
                 "{case:?}: to the next helper"
             );
         }
+    }
+
+    /// The cursor comes to a client, or the input goes on to its helper, as
+    /// that one is gone and the user's Floe was asked what is in front: what is
+    /// typed once it does not answer is the user's Floe's, not lost for as long
+    /// as no other helper comes.
+    #[test]
+    fn a_helper_that_ends_as_the_cursor_comes_leaves_the_input_to_the_users_floe() {
+        thread::scope(|s| {
+            for own in [true, false] {
+                for crosses in [true, false] {
+                    s.spawn(move || comes_as_it_ends(own, crosses));
+                }
+            }
+        });
+    }
+
+    fn comes_as_it_ends(own: bool, crosses: bool) {
+        let case = (own, crosses);
+        let name = format!("ends-as-{own}-{crosses}");
+        let (script, addr, watch, _pins) = placed_keeping(&name, Some(name.clone()));
+        let key = Identity::generate().unwrap();
+        let bits = KEEPALIVE_HELPER | KEEPALIVE_LATE;
+        let u = hello(addr, &name, 1920, 1080);
+        wait_for("the client", || watch.get().clients.len() == 1);
+        let _user_socket = punch_with(&u, addr, bits);
+        let (user, user_say) = answering(u);
+        says(&user_say, Msg::Turn { mine: true });
+        taken(&script, &user, &user_say);
+        script.send(Input::Local(1919, 300)).unwrap();
+        wait_got(&user, 10, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+
+        // One that came with the helper would wait for the next.
+        thread::sleep(LOST_HELPER_WAIT + Duration::from_millis(200));
+        let mut h = hello_as(addr, &name, 1920, 1080, true).0;
+        h.send(&h.helper_proof(&key, &name)).unwrap();
+        assert!(told_proven(&mut h).unwrap());
+        let _socket = punch_with(&h, addr, bits);
+        for m in [
+            note(HelperNote::Own(own)),
+            note(HelperNote::Hears),
+            Msg::Turn { mine: true },
+        ] {
+            h.send(&m).unwrap();
+        }
+        let (helper, helper_say) = answering(h);
+        taken(&script, &helper, &helper_say);
+        let asked = Msg::Helper(HelperNote::AskFront(0));
+        wait_got(&user, 10, |m| (m == asked).then_some(()));
+        says(&user_say, front_told(0, u32::MAX));
+        taken(&script, &user, &user_say);
+
+        let on_server = || watch.get().cursor == layout::Cursor::Server;
+        if crosses {
+            script.send(Input::Raw(-3000, 0)).unwrap();
+            wait_for("the cursor back", on_server);
+            taken(&script, &user, &user_say);
+        }
+
+        // The hub gets to both at once, in that order.
+        let late = Event::Stuck(Duration::from_millis(600));
+        script.send(Input::Hub(late)).unwrap();
+        ends(&helper_say);
+        thread::sleep(Duration::from_millis(200));
+        script
+            .send(match crosses {
+                true => Input::Local(1919, 300),
+                false => Input::Key(0x11E, 30, true),
+            })
+            .unwrap();
+        script.send(Input::Key(0x11E, 30, false)).unwrap();
+        hub_catches_up(&script);
+        let mut users = Vec::new();
+        for _ in 0..50 {
+            if on_server() {
+                script.send(Input::Local(1919, 300)).unwrap();
+            }
+            for down in [true, false] {
+                script.send(Input::Key(0x122, 34, down)).unwrap();
+            }
+            users.extend(all_within(&user, 100).iter().filter_map(Press::of));
+            if users.contains(&(Press::Key(34), false)) {
+                break;
+            }
+        }
+        users.extend(all_within(&user, 300).iter().filter_map(Press::of));
+        assert!(
+            users.contains(&(Press::Key(34), true)),
+            "{case:?}: nothing typed gets there: {users:?}"
+        );
+        for k in [30, 34] {
+            let its: Vec<bool> = (users.iter().filter(|u| u.0 == Press::Key(k)))
+                .map(|u| u.1)
+                .collect();
+            let strokes = its.chunks(2).all(|c| c == [true, false]);
+            assert!(strokes, "{case:?}: key {k}: {users:?}");
+        }
+        let its = users.iter().any(|u| *u == (Press::Key(30), true));
+        assert!(own || !its, "{case:?}: typed for another window: {users:?}");
     }
 
     /// A key that the capture sends to the helper as that is gone already, which
