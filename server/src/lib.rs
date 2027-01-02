@@ -11826,6 +11826,8 @@ mod tests {
         Stuck(Duration),
         /// The capture got to this.
         Did(mpsc::Sender<()>),
+        /// The capture gets on only once the test drops the sender.
+        Held(mpsc::Receiver<()>),
     }
 
     fn apply(e: &mut Engine, input: Input, out: &mut Vec<Out>) {
@@ -11850,7 +11852,8 @@ mod tests {
             Input::Wheel(dx, dy) => {
                 e.on_wheel(dx, dy, out);
             }
-            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) | Input::Stuck(_) | Input::Did(_) => {}
+            Input::Drag(_) | Input::Sink(_) | Input::Hub(_) => {}
+            Input::Stuck(_) | Input::Held(_) | Input::Did(_) => {}
         }
     }
 
@@ -11918,6 +11921,7 @@ mod tests {
                     Ok(Input::Did(tell)) => {
                         let _ = tell.send(());
                     }
+                    Ok(Input::Held(until)) => _ = until.recv(),
                     Ok(i) => apply(&mut e, i, &mut out),
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -21920,8 +21924,13 @@ mod tests {
         let (to, user) = mpsc::channel();
         let (say, late_now) = (user_say.clone(), is_late.clone());
         let (waits, waited) = mpsc::channel();
+        let ons = Arc::new(AtomicU32::new(0));
+        let hears = ons.clone();
         thread::spawn(move || {
             for (at, m) in got {
+                if matches!(m, Ok(Msg::Helper(HelperNote::On))) {
+                    hears.fetch_add(1, Ordering::AcqRel);
+                }
                 if let Ok(Msg::Helper(HelperNote::AskFront(n))) = m {
                     let late = lock(&late_now);
                     if n == 0 && *late {
@@ -21959,7 +21968,8 @@ mod tests {
         // next one is there.
         if was == Was::Untold {
             helper_says.store(-1, Ordering::Release);
-            thread::sleep(Duration::from_millis(150));
+            // The last one is there by then.
+            thread::sleep(Duration::from_millis(250));
         }
         let stopped = lock(&gate);
         let mut sent = Vec::new();
@@ -21976,13 +21986,29 @@ mod tests {
                 helper_says.goes_on(0);
                 helper_says.goes_on(KEEPALIVE_OWN);
             }
-            Was::Untold | Was::Other => thread::sleep(Duration::from_millis(100)),
+            Was::Untold => thread::sleep(Duration::from_millis(50)),
+            Was::Other => thread::sleep(Duration::from_millis(100)),
         }
         *lock(&is_late) = late;
         let stuck = COMES_WAIT + Duration::from_millis(250);
-        script.send(Input::Stuck(stuck)).unwrap();
+        let (release, until) = mpsc::channel();
+        script.send(Input::Held(until)).unwrap();
+        let before = ons.load(Ordering::Acquire);
         ends(&helper_say);
         let ended = Instant::now();
+        // Until the user's Floe heard of the next one, however slow the machine is:
+        // not for long where it is known what was in front, as that is forgotten.
+        let most = match was {
+            Was::Own => stuck + Duration::from_millis(150),
+            _ => Duration::from_secs(8),
+        };
+        thread::spawn(move || {
+            let heard = || ons.load(Ordering::Acquire) > before;
+            while ended.elapsed() < stuck || !heard() && ended.elapsed() < most {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(release);
+        });
         let (h, _next_socket, _next_says) = joins(true, !takes_late);
         let (next, next_say) = answering(h);
         // What the user's Floe is asked as that one joins it answers only after
@@ -21997,8 +22023,9 @@ mod tests {
         drop(late_now);
         let (mut to_user, mut to_next) = (Vec::new(), Vec::new());
         let mut takes = takes_late;
-        while ended.elapsed() < stuck + Duration::from_millis(1750) {
-            if takes && ended.elapsed() > stuck + Duration::from_millis(450) {
+        let went_on = Instant::now();
+        while went_on.elapsed() < Duration::from_millis(1650) {
+            if takes && went_on.elapsed() > Duration::from_millis(350) {
                 says(&next_say, Msg::Turn { mine: true });
                 takes = false;
             }
