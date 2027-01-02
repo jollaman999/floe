@@ -57,7 +57,9 @@
 //! it. While the helper takes all of the input, only the desktop, the
 //! session at the console and the service count: Windows tells of a switch
 //! of the desktop, which a change of the session comes with, so the two look
-//! that often only for a while after one ([`Heard`]).
+//! that often only for a while after one ([`Heard`]). At what is in front and
+//! under the cursor they look on, if less often: the turn hangs on it again
+//! the moment the helper is gone ([`Steady::helped`]).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -117,7 +119,7 @@ pub(crate) const STEADY: Duration = Duration::from_millis(60);
 pub(crate) const LOOK_GAP: Duration = Duration::from_millis(150);
 
 /// After how long without a look what was taken before says nothing of now: no
-/// side looks while the helper takes all of the client's input.
+/// side looks while the helper's service does not run.
 const FORGOTTEN: Duration = Duration::from_secs(1);
 
 /// [`dropped`] as both sides take it: a change counts once every look for
@@ -165,6 +167,15 @@ impl Steady {
             self.changing = None;
         }
         self.raised
+    }
+
+    /// A look while the helper takes all of the client's input. The turn does
+    /// not hang on it then, but does from the moment the helper is gone: what
+    /// was taken has to be of now. `held`: a mouse button is held, with no
+    /// raised window in front; such a drag stays with the user's Floe, whatever
+    /// is under the cursor.
+    pub(crate) fn helped(&mut self, raised: bool, held: bool, now: Instant) {
+        self.step(raised && !held, now);
     }
 
     /// A look while a mouse button is held, with no raised window in front: the
@@ -739,6 +750,52 @@ mod tests {
         assert!(steady.step(false, ms(5000)));
         assert!(steady.step(false, ms(5030)));
         assert!(!steady.step(false, ms(5060)));
+    }
+
+    /// The helper took all of the client's input, and the user's Floe looked
+    /// every 100 ms or so. What was in front before says nothing as the helper
+    /// is gone: the cursor went back to the server over it.
+    #[test]
+    fn what_came_to_the_front_while_the_helper_had_the_input_counts_once_it_is_gone() {
+        let t = Instant::now();
+        let ms = |ms| t + Duration::from_millis(ms);
+        for (before, after) in [(true, false), (false, true)] {
+            let mut steady = Steady::new();
+            for at in [0, 30, 60, 90] {
+                steady.step(before, ms(at));
+            }
+            assert_eq!(steady.raised(), before);
+            for at in (200..1000).step_by(100) {
+                steady.helped(before, false, ms(at));
+            }
+            // One look alone does not tell.
+            steady.helped(after, false, ms(1000));
+            assert_eq!(steady.raised(), before);
+            steady.helped(after, false, ms(1100));
+            assert_eq!(steady.step(after, ms(1101)), after, "as it is gone");
+        }
+    }
+
+    /// Dragged over an administrator's window as the helper goes, the drag is
+    /// still the user's Floe's; not where that window is in front.
+    #[test]
+    fn a_drag_while_the_helper_has_the_input_counts_as_on_the_users_own() {
+        let t = Instant::now();
+        let ms = |ms| t + Duration::from_millis(ms);
+        let mut steady = Steady::new();
+        for at in (0..500).step_by(100) {
+            steady.helped(true, true, ms(at));
+        }
+        assert!(!steady.held(ms(510)));
+        for at in (600..900).step_by(100) {
+            steady.helped(true, false, ms(at));
+        }
+        assert!(steady.step(true, ms(910)));
+        // That window went behind as the button went down on another.
+        for at in (1000..1300).step_by(100) {
+            steady.helped(false, true, ms(at));
+        }
+        assert!(!steady.held(ms(1310)));
     }
 
     #[test]

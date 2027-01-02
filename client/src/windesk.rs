@@ -344,11 +344,29 @@ pub fn input_raised() -> bool {
     turn::dropped(front_level(), under_cursor_level())
 }
 
+/// What the turns take of [`input_raised`].
+static STEADY: Mutex<turn::Steady> = Mutex::new(turn::Steady::new());
+
+/// Looks at [`input_raised`] while the helper takes all of the client's input
+/// (see `turn::Steady::helped`). Logs nothing: nothing changes by it.
+fn look_raised() {
+    let raised = input_raised();
+    let held = raised && button_held() && !front_raised();
+    let mut steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
+    steady.helped(raised, held, Instant::now());
+}
+
+/// Whether the last look saw another state than the one taken: it is looked
+/// at again soon.
+fn raised_changing() -> bool {
+    let steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
+    steady.changing()
+}
+
 /// [`input_raised`] as the turns take it (see `turn::Steady`), the same
 /// in both sides. Logs each change it takes, and with `FLOE_LOG=debug`
 /// each one it does not take yet, with the windows it saw.
 fn steady_raised() -> bool {
-    static STEADY: Mutex<turn::Steady> = Mutex::new(turn::Steady::new());
     let raised = input_raised();
     let mut steady = STEADY.lock().unwrap_or_else(|e| e.into_inner());
     let (before, changing) = (steady.raised(), steady.changing());
@@ -718,6 +736,7 @@ impl Turn for UserTurn {
     }
 
     fn mine_helped(&self) -> bool {
+        look_raised();
         turn::mine_helped(
             Who::User {
                 service: self.service.running(),
@@ -755,7 +774,7 @@ impl Turn for UserTurn {
     }
 
     fn quiet(&self) -> bool {
-        turns().heard.quiet(Instant::now())
+        turns().heard.quiet(Instant::now()) && !raised_changing()
     }
 }
 
@@ -794,6 +813,8 @@ impl Turn for AgentTurn {
     }
 
     fn mine_helped(&self) -> bool {
+        // As the user's Floe does, for the two to take turns again alike.
+        look_raised();
         let desktop = desktop_now().filter(|_| REACHED.load(Ordering::Acquire));
         let opens = self
             .opens
@@ -846,7 +867,7 @@ impl Turn for AgentTurn {
     fn quiet(&self) -> bool {
         // One that does not open for a moment is looked at until it does, or
         // has not for long enough.
-        turns().heard.quiet(Instant::now()) && REACHED.load(Ordering::Acquire)
+        turns().heard.quiet(Instant::now()) && REACHED.load(Ordering::Acquire) && !raised_changing()
     }
 }
 
@@ -1442,6 +1463,32 @@ impl Follow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was in front before the helper took all of the client's input
+    /// does not count once it is gone.
+    #[test]
+    fn a_side_looks_what_is_in_front_while_the_helper_has_the_input() {
+        let (user, agent) = (UserTurn::new(), AgentTurn::new());
+        let sides: [&dyn Turn; 2] = [&user, &agent];
+        for side in sides {
+            let now = input_raised();
+            {
+                let mut steady = STEADY.lock().unwrap();
+                *steady = turn::Steady::new();
+                let start = Instant::now() - turn::STEADY * 2;
+                steady.step(!now, start);
+                steady.step(!now, start + turn::STEADY);
+                assert_eq!(steady.raised(), !now);
+            }
+            // More than two looks only where this computer is busy.
+            let taken = (0..100).any(|_| {
+                side.mine_helped();
+                std::thread::sleep(turn::STEADY);
+                STEADY.lock().unwrap().raised() == input_raised()
+            });
+            assert!(taken, "still {} as before", !now);
+        }
+    }
 
     #[test]
     fn a_process_reads_its_own_integrity_level() {
