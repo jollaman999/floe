@@ -6667,8 +6667,6 @@ struct Hub<F, C> {
     target_name: String,
     /// The input leaves it, with what is held ([`HelperNote::Kept`]).
     leaving: bool,
-    /// The session that the cursor left last, until it enters one.
-    cursor_left: Option<u64>,
     capture: Option<Box<dyn Capture>>,
     /// Counts the captures started, to tell the end of this one.
     capture_run: u64,
@@ -6855,7 +6853,6 @@ where
             target: None,
             target_name: String::new(),
             leaving: false,
-            cursor_left: None,
             capture: None,
             capture_run: 0,
             recovery: Recovery::default(),
@@ -7007,8 +7004,9 @@ where
         if let Some(i) = self.members.iter().position(|m| m.id == id) {
             let name = self.members[i].name.clone();
             self.remove(i);
-            // The cursor left it before this heard that it is gone.
-            if self.cursor_left == Some(id) {
+            // The cursor left it before this heard that it is gone, for the server
+            // or for another client.
+            if self.watch.get().cursor != layout::Cursor::Client(name.clone()) {
                 self.leaves_down_of_gone(&name);
             }
             self.relays_gone(id);
@@ -8358,11 +8356,6 @@ where
         }
         if let Some(t) = target {
             self.note_pressed(t, &msg);
-        }
-        match msg {
-            Msg::Leave => self.cursor_left = target,
-            Msg::Enter { .. } => self.cursor_left = None,
-            _ => {}
         }
         if matches!(msg, Msg::Leave) {
             let name = self.target_name.clone();
@@ -22041,7 +22034,13 @@ mod tests {
     /// None if the cursor came before the hub had it that the input is the
     /// helper's.
     fn raised_once(secure: bool) -> Option<Raised> {
-        let (script, addr, watch) = placed_a();
+        let (script, inputs) = mpsc::channel();
+        let named = |name: &str, side| Placement {
+            name: Some(name.into()),
+            ..Placement::unnamed(side)
+        };
+        let cfg = config(vec![named("a", Side::Right), named("b", Side::Left)]);
+        let (addr, watch) = start(cfg, scripted(Arc::default(), inputs), no_clipboard);
         let u = hello(addr, "a", 1920, 1080);
         wait_for("the client", || watch.get().clients.len() == 1);
         let mut h = hello_as(addr, "a", 1920, 1080, true).0;
@@ -22471,6 +22470,74 @@ mod tests {
             assert!(late.iter().all(looks), "{way}: {late:?}");
             assert!(late.len() <= 2, "{way}: {late:?}");
         }
+    }
+
+    /// The cursor leaves as the helper is killed with Shift and B held, and the
+    /// server hears only after that that it is gone: once after it answered a ping
+    /// from before, and once with the cursor at another client by then. The user's
+    /// Floe looks at Shift all the same, and the next helper at both.
+    #[test]
+    fn what_a_helper_killed_as_the_cursor_left_has_down_is_let_go_of() {
+        for way in ["home", "answers", "elsewhere"] {
+            let mut r = raised(false);
+            let other = (way == "elsewhere").then(|| {
+                let b = hello(r.addr, "b", 1920, 1080);
+                wait_for("the other client", || r.watch.get().clients.len() == 2);
+                answering(b)
+            });
+            r.script.send(Input::Key(0x42, 48, true)).unwrap();
+            r.known_in();
+            let (mut helper, _) = r.stops();
+            helper
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let t_us = loop {
+                if let Msg::Ping { t_us } = helper.recv().unwrap() {
+                    break t_us;
+                }
+            };
+            r.script.send(Input::Raw(-3000, 0)).unwrap();
+            wait_for("the cursor back", || !r.on_client());
+            if let Some((other, _)) = &other {
+                r.script.send(Input::Local(0, 300)).unwrap();
+                wait_got(other, 5, |m| matches!(m, Msg::Enter { .. }).then_some(()));
+            }
+            if way == "answers" {
+                helper.send(&Msg::Pong { t_us }).unwrap();
+            }
+            none_within(&r.user, 100, |m| holds_of(m).is_some());
+            hub_catches_up(&r.script);
+            drop(helper);
+            r.script.send(Input::Key(0x10, 42, false)).unwrap();
+            r.script.send(Input::Key(0x42, 48, false)).unwrap();
+            let all = all_within(&r.user, 1000);
+            let user: Vec<_> = all.iter().filter_map(holds_of).collect();
+            assert_eq!(user, [(42, false)], "{way}");
+            let (next, _say, _socket) = r.next_helper();
+            let mut told = BTreeSet::new();
+            wait_got(&next, 5, |m| {
+                told.extend(holds_of(&m));
+                (told.len() == 2).then_some(())
+            });
+            assert_eq!(told, [(42, false), (48, false)].into(), "{way}");
+        }
+    }
+
+    /// A helper that is well lets go of all of it itself as the cursor leaves: the
+    /// user's Floe hears nothing, nor does it, or the next one, as that helper is
+    /// gone later.
+    #[test]
+    fn nobody_is_told_of_what_a_helper_that_is_well_let_go_of_as_the_cursor_left() {
+        let mut r = raised(false);
+        r.script.send(Input::Raw(-3000, 0)).unwrap();
+        wait_for("the cursor back", || !r.on_client());
+        r.script.send(Input::Key(0x10, 42, false)).unwrap();
+        let of = |m: &Msg| holds_of(m).is_some() || Press::of(m).is_some();
+        none_within(&r.user, 2500, of);
+        drop(r.stops());
+        none_within(&r.user, 500, of);
+        let (next, _say, _socket) = r.next_helper();
+        none_within(&next, 500, of);
     }
 
     /// The helper is gone, the input is the user's Floe's with the mouse at rest, and
